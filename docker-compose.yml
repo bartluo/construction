@@ -1,0 +1,96 @@
+# Construction PM 本地开发环境（P0-A）。
+# 端口选择 5442/6390/8010/3010，避开本机已被占用的 5432/6379/8000/3000。
+# 所有敏感值通过 .env 注入；下面的默认值仅用于本地开发，不是生产配置。
+
+name: construction-pm
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: construction-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-construction_pm}
+      POSTGRES_USER: ${POSTGRES_USER:-construction}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-construction_pwd}
+    ports:
+      - "${POSTGRES_PORT:-5442}:5432"
+    volumes:
+      - construction_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-construction} -d ${POSTGRES_DB:-construction_pm}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: construction-redis
+    # AOF 持久化，兼顾开发环境数据留存与重启恢复
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "${REDIS_PORT:-6390}:6379"
+    volumes:
+      - construction_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./apps/api
+    container_name: construction-api
+    env_file:
+      - .env
+    environment:
+      # 容器内访问同网络下的服务，覆盖 .env 中的 localhost 主机名
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-construction}:${POSTGRES_PASSWORD:-construction_pwd}@postgres:5432/${POSTGRES_DB:-construction_pm}
+      DATABASE_URL_SYNC: postgresql+psycopg://${POSTGRES_USER:-construction}:${POSTGRES_PASSWORD:-construction_pwd}@postgres:5432/${POSTGRES_DB:-construction_pm}
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_ROOT: /data/storage
+    ports:
+      - "${API_PORT:-8010}:8010"
+    volumes:
+      - construction_storage:/data/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./apps/worker
+    container_name: construction-worker
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./apps/web
+    container_name: construction-web
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: http://localhost:8010
+      NEXT_PUBLIC_APP_ENV: development
+    ports:
+      - "${WEB_PORT:-3010}:3000"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  construction_pg_data:
+  construction_redis_data:
+  construction_storage:

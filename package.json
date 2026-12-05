@@ -1,0 +1,18 @@
+{
+  "name": "construction-pm",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Construction PM - 工程建设项目管理系统（Monorepo 根工程）",
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev:web": "pnpm --filter web dev",
+    "build": "pnpm -r build",
+    "lint": "pnpm -r lint",
+    "typecheck": "pnpm -r typecheck",
+    "test:web": "pnpm --filter web test",
+    "test:web:run": "pnpm --filter web test:run"
+  }
+}

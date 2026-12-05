@@ -1,0 +1,5 @@
+# pnpm workspace：只管理 Node 工程（Next.js 前端与前端共享包）。
+# apps/api 与 apps/worker 为 Python 工程，依赖由各自 pyproject.toml 管理。
+packages:
+  - 'apps/web'
+  - 'packages/*'
