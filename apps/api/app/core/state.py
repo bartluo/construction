@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.core.config import Settings
-from app.infrastructure.storage.base import StorageInterface
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from app.core.config import Settings
+from app.infrastructure.storage.base import StorageInterface
 
 
 @dataclass
