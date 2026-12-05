@@ -1,0 +1,4 @@
+arq>=0.26,<1.0
+redis>=5.2,<6.0
+pydantic>=2.9,<3.0
+pydantic-settings>=2.6,<3.0
