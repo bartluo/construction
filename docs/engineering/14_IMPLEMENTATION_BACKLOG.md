@@ -1,0 +1,120 @@
+# P0-P5 完整开发任务清单
+
+> 任务编号格式：阶段-模块-序号，例如 `P0-CORE-01`。每个任务都应小步提交、先测试后实现。
+
+## 1. P0 基础设施（3 周）
+
+| Task ID | 任务 | 输入条件 | 依赖 | 允许修改范围 | 测试与验收 |
+|---|---|---|---|---|---|
+| P0-CORE-01 | 建立 monorepo 和项目骨架 | Stage 0 获授权 | - | 新建 apps/web、apps/api、packages/shared、deploy | 本地命令可启动空应用，CI 能安装依赖 |
+| P0-CORE-02 | 配置 FastAPI、Pydantic、SQLAlchemy、Alembic | 骨架完成 | P0-CORE-01 | apps/api、alembic | 空库迁移 up/down 成功 |
+| P0-CORE-03 | 配置 Next.js、Tailwind、shadcn/ui、TanStack Query | 骨架完成 | P0-CORE-01 | apps/web | 首页、布局、错误页组件测试通过 |
+| P0-CORE-04 | 实现 Company/User/Role/Permission 模型 | 数据字典冻结 | P0-CORE-02 | core 模块 | 迁移、模型、API 集成测试 |
+| P0-CORE-05 | 实现 JWT、Refresh Token、邮箱验证码 | 用户模型完成 | P0-CORE-04 | auth/core | 登录、刷新、过期、验证码限流测试 |
+| P0-CORE-06 | 实现 Project/ProjectGroup/ProjectTeam | 用户权限完成 | P0-CORE-04 | core | 项目成员和跨项目访问测试 |
+| P0-CORE-07 | 实现权限点、项目角色、供应商范围 | 角色矩阵确认 | P0-CORE-05/06 | core | 12 类角色越权测试 |
+| P0-CORE-08 | 启用 PostgreSQL RLS 和租户上下文 | 数据模型可用 | P0-CORE-04 | 数据库中间件 | 真实 PG 跨租户隔离测试 |
+| P0-CORE-09 | 实现 AuditLog、BusinessEventLog、Outbox 骨架 | 基础事务可用 | P0-CORE-02 | core | 写操作审计和事件同事务测试 |
+| P0-CORE-10 | 实现 DocumentSequence 和 IdempotencyRecord | 单据编号规范确认 | P0-CORE-02 | core | 并发编号不重复、幂等重放测试 |
+| P0-CORE-11 | 实现导入框架和 ImportJob/ImportError | 文件存储方案确认 | P0-CORE-09 | core/import | 两阶段导入、行级错误测试 |
+| P0-CORE-12 | 实现附件元数据和本地/MinIO 存储抽象 | ADR-010 确认 | P0-CORE-01 | attachments | 授权访问、重复 hash、类型限制测试 |
+| P0-CORE-13 | 搭建 Docker Compose、Nginx、健康检查 | 本地开发需要 | P0-CORE-01 | deploy | compose 启动 API/PG/Redis/Web |
+| P0-CORE-14 | 搭建 CI、质量扫描、测试覆盖率 | 骨架稳定 | P0-CORE-01/02/03 | CI 配置 | PR 门禁自动执行 |
+
+P0 退出：公司-项目-成员-角色链路跑通；任意跨项目、跨租户、供应商越权访问被拒；审计可追踪。
+
+## 2. P1 进度管理（4 周）
+
+| Task ID | 任务 | 输入条件 | 依赖 | 允许修改范围 | 测试与验收 |
+|---|---|---|---|---|---|
+| P1-PRG-01 | 实现 WBS 层级、编码、责任人 | P0 完成 | P0-CORE-06 | progress | 层级循环、编码唯一、成员授权测试 |
+| P1-PRG-02 | 实现 Task 和 TaskLink | WBS 可用 | P1-PRG-01 | progress | FS/SS/FF/SF、lag、自环校验 |
+| P1-PRG-03 | 实现工作日历 | 日历规则确认 | P1-PRG-02 | progress/core 字典 | 节假日、周末、夜班边界测试 |
+| P1-PRG-04 | 实现 CPM 纯函数领域服务 | CPM 规范确认 | P1-PRG-02/03 | progress/domain | 9 类算法数据集和性能基准 |
+| P1-PRG-05 | 实现排程 API 和版本状态 | CPM 服务完成 | P1-PRG-04 | progress API | 循环依赖返回 422 和环路径 |
+| P1-PRG-06 | 实现 PlanBaseline 和快照 | 排程通过 | P1-PRG-05 | progress | 冻结后不可修改，版本可追溯 |
+| P1-PRG-07 | 实现 Look-ahead 和 WeeklyCommit | 基线存在 | P1-PRG-06 | progress | 周承诺、受阻原因、历史不可覆盖 |
+| P1-PRG-08 | 实现 ProgressReport | 任务/WBS 存在 | P1-PRG-01 | progress | 百分比/工程量填报、导入测试 |
+| P1-PRG-09 | 实现 PPC 统计 | 周承诺数据完成 | P1-PRG-07 | progress/report | 分母分子规则和取消任务测试 |
+| P1-PRG-10 | 实现 Crew/Workforce 和 ResourceDemand | 资源模板确认 | P1-PRG-05 | progress | 日/周需求、人工调整、版本测试 |
+| P1-PRG-11 | 甘特图组件 spike 和落地 | ADR-008 确认 | P1-PRG-06 | web/progress | 200/1000 工序渲染性能记录 |
+| P1-PRG-12 | 进度驾驶舱和 ECharts 曲线 | 进度数据可用 | P1-PRG-09/10 | web/progress | 基线/实际/周计划可视化验收 |
+
+P1 退出：200 工序 CPM 正确；Last Planner 周会闭环；PPC 自动统计；资源需求可驱动采购。
+
+## 3. P2 成本管理（5 周）
+
+| Task ID | 任务 | 输入条件 | 依赖 | 允许修改范围 | 测试与验收 |
+|---|---|---|---|---|---|
+| P2-COST-01 | 实现 CostCategory 科目树 | 科目口径确认 | P0 | cost | 层级、停用、权限测试 |
+| P2-COST-02 | 实现 NormItem/NormPrice 和 Excel 导入 | 导入框架完成 | P0-CORE-11 | cost | 行级错误、价格版本测试 |
+| P2-COST-03 | 实现 BoqItem/BoqLink | WBS 可用 | P1-PRG-01 | cost | 五栏表、分摊合计 100% 校验 |
+| P2-COST-04 | 实现 Budget 和预算版本 | 清单可用 | P2-COST-03 | cost | WBS×期间×科目、变更版本测试 |
+| P2-COST-05 | 实现 ActualCost 幂等归集接口 | 归集规则确认 | P2-COST-01 | cost | 来源唯一键、重放、Decimal 测试 |
+| P2-COST-06 | 实现冲正和期间状态 | 事实表完成 | P2-COST-05 | cost/core | 负数冲正、关账限制测试 |
+| P2-COST-07 | 实现人工、材料、台班、分包、报销适配器 | 来源单据规则确认 | P2-COST-05 | cost | 五类来源归集矩阵测试 |
+| P2-COST-08 | 实现 EVM 物化和重算版本 | 预算/进度/成本可用 | P1-PRG-08/P2-COST-05 | cost | 手工算值误差 ≤0.01 |
+| P2-COST-09 | 实现现金流计划和付款记录 | 合同基础字段确认 | P2-COST-04 | cost | 计划/实际、资金曲线测试 |
+| P2-COST-10 | 实现 ChangeOrder 审批和影响评估 | 审批机制确认 | P2-COST-04/P1-PRG-06 | cost/progress | 成本/工期影响、基线新版本测试 |
+| P2-COST-11 | 实现 SubContract 台账 | 分包口径确认 | P2-COST-01 | cost/procurement 边界 | 合同、保留金、计量规则测试 |
+| P2-COST-12 | 月结任务和失败恢复 | 队列框架确认 | ADR-009 | worker/cost | 幂等重跑、失败恢复、预警测试 |
+| P2-COST-13 | 成本驾驶舱和报表 | EVM 数据完成 | P2-COST-08 | web/cost | S 曲线、SPI/CPI、TCPI 展示 |
+
+P2 退出：月结自动完成；成本事实不可变；EVM 与手工账一致；变更可保留前后版本。
+
+## 4. P3 采购与物料（7 周，MVP 终点）
+
+| Task ID | 任务 | 输入条件 | 依赖 | 允许修改范围 | 测试与验收 |
+|---|---|---|---|---|---|
+| P3-PROC-01 | 实现 Supplier 主数据和资质附件 | P0 附件可用 | P0-CORE-12 | procurement | 黑白名单、敏感信息授权测试 |
+| P3-MAT-01 | 实现 Material、单位换算、标准损耗 | 物料分类确认 | P0 | material | 换算精度、唯一编码测试 |
+| P3-MAT-02 | 实现 Warehouse 和库位/批次基础 | 仓库组织确认 | P3-MAT-01 | material | 公司仓/项目仓权限测试 |
+| P3-PROC-02 | 实现采购缺口算法 | ResourceDemand 可用 | P1-PRG-10/P3-MAT-02 | procurement/material | 库存、在途、安全库存公式测试 |
+| P3-PROC-03 | 实现 PurchaseReq 和需求行 | 缺口结果可用 | P3-PROC-02 | procurement | 自动/手工来源、审批测试 |
+| P3-PROC-04 | 实现 Inquiry/Quote/Award | 供应商可用 | P3-PROC-01/03 | procurement | 报价截止、定标、供应商门户测试 |
+| P3-PROC-05 | 实现 PurchaseContract | 定标完成 | P3-PROC-04 | procurement | 金额、保留金、履约节点测试 |
+| P3-PROC-06 | 实现 PurchaseOrder/PoLine | 合同或直接采购确认 | P3-PROC-05 | procurement | 状态机、预算校验、审批测试 |
+| P3-LOG-01 | 实现 DeliveryBooking/YardSlot | 订单已审批 | P3-PROC-06 | logistics | 预约冲突、放行状态测试 |
+| P3-PROC-07 | 实现 GoodsReceipt/GrLine | 到货预约 | P3-LOG-01 | procurement | 分批、合格/不合格、退货测试 |
+| P3-MAT-03 | 实现 StockBatch 和 StockMove 入库 | 收货合格行 | P3-PROC-07 | material | 事务、余额、流水一致性测试 |
+| P3-MAT-04 | 实现领料审批、出库、退库 | 批次库存可用 | P3-MAT-03 | material | 行锁、负库存、FEFO、并发测试 |
+| P3-MAT-05 | 实现盘点、冻结、报损、冲正 | 库存事务稳定 | P3-MAT-04 | material | 调整审批、流水可追溯测试 |
+| P3-COST-01 | 接入材料出库成本事件 | StockMove 过账 | P3-MAT-04/P2-COST-05 | material/cost | 幂等归集和冲正 E2E |
+| P3-PROC-08 | 实现 Settlement 三单匹配 | 合同/订单/收货完成 | P3-PROC-07 | procurement | 差异、发票字段、对账测试 |
+| P3-PROC-09 | 实现 PaymentRequest 并接现金流 | 对账完成 | P3-PROC-08/P2-COST-09 | procurement/cost | 付款申请、审批、付款记录测试 |
+| P3-MAT-06 | 实现 WasteReport 损耗分析 | 领料和理论用量可用 | P3-MAT-04 | material | 超耗预警、阈值测试 |
+| P3-E2E-01 | 全链路 E2E 和单据追溯 | 上述功能完成 | 全部 P3 | 全模块 | 缺口→询价→订单→入库→领料→成本→EVM |
+
+P3 退出：完整业务闭环可演示，同一单据链可从驾驶舱指标追溯到来源。
+
+## 5. P4 后勤管理（4 周）
+
+| Task ID | 任务 | 输入条件 | 依赖 | 测试与验收 |
+|---|---|---|---|---|
+| P4-LOG-01 | 实现 Plant 主数据和状态 | 机械分类确认 | P0 | 自有/租赁、状态、授权测试 |
+| P4-LOG-02 | 实现 PlantHour 台班和油耗 | Plant 可用、任务可挂接 | P4-LOG-01/P1 | 台班金额、反过账测试 |
+| P4-COST-01 | 台班事件接入成本归集 | PlantHour posted | P4-LOG-02/P2 | 自动计成本、幂等测试 |
+| P4-LOG-03 | 完善到货预约和堆场看板 | P3 预约基础 | P3-LOG-01 | 冲突看板、门禁放行 E2E |
+| P4-LOG-04 | 实现 Camp/Room/Occupancy | 营地容量规则确认 | P0 | 入住/退房、容量、水电费测试 |
+| P4-LOG-05 | 实现 SiteWorker 实名制和证书预警 | 隐私方案确认 | P0 | 证件加密、到期预警测试 |
+| P4-LOG-06 | 实现 SiteWorkerDaily 考勤 | 人员台账 | P4-LOG-05 | 每日唯一、考勤汇总测试 |
+| P4-LOG-07 | 实现 SiteDiary 和附件 | 附件服务可用 | P0-CORE-12 | 每日唯一、照片、移动端 H5 测试 |
+| P4-WEB-01 | H5 响应式改造日志/周计划/收货 | 核心页面稳定 | P1/P3/P4 | 手机浏览器 E2E |
+
+## 6. P5 增强（按需立项）
+
+| Task ID | 任务 | 前置 | 验收 |
+|---|---|---|---|
+| P5-BIM-01 | BIM/xeokit 独立查看器 Spike | P3 后 | License、部署隔离、性能结论 |
+| P5-RPT-01 | 报表中心深化、Excel/PDF 模板 | P3/P4 | 报表口径与数据字典一致 |
+| P5-NOTI-01 | 微信/钉钉/邮件通知集成 | 通知抽象完成 | 订阅、重试、失败告警 |
+| P5-FX-01 | 多币种和汇率版本 | 财务需求确认 | 汇率历史、本位币重算测试 |
+| P5-PGM-01 | 项目群资源冲突/跨项目 CPM | 项目群需求确认 | 单项目排程不受影响 |
+
+## 7. 任务管理规则
+
+1. 每个任务必须包含自动化测试，不允许只靠手工点验。
+2. 允许修改范围外的文件时，先更新设计文档并说明原因。
+3. 数据库变更必须和任务 ID 绑定到 Alembic 迁移。
+4. API 变更必须同步 OpenAPI、前端类型和测试。
+5. 阶段退出条件未满足时，不进入下一阶段开发。

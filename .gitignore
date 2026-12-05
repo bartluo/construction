@@ -1,0 +1,52 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage/
+htmlcov/
+.venv/
+venv/
+env/
+dist/
+build/
+*.egg-info/
+
+# ===== Node / Next.js / pnpm =====
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# ===== 环境变量与密钥（.env.example 例外） =====
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# ===== 测试报告与临时文件 =====
+.test-results/
+playwright-report/
+test-results/
+*.log
+
+# ===== 本地附件存储与数据库持久化数据 =====
+storage/data/
+infra/docker/volumes/
+pgdata/
+redisdata/
+
+# ===== 编辑器 / 系统 =====
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
+
+# ===== Docker 本地运行产物 =====
+docker-compose.override.yml
