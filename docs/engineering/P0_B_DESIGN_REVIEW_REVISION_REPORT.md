@@ -624,3 +624,306 @@ PD-06、PD-11、PD-12、PD-13 及其余 PD-01~10 保持 OPEN/PROPOSAL；跨项�
 **DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
 
 不代表 P0-B Design Gate 通过，不代表获得 P0-B 实施授权。
+
+---
+
+# Round 11 — Critical Defect Closure & Cross-Document Reconciliation
+
+> **执行日期**：2026-12-06  
+> **执行人**：数据库架构负责人 / PostgreSQL 安全审查负责人 / 技术审计负责人  
+> **目标**：修复 Round 10 独立审查发现的四个真实逻辑缺陷（B01/B05/I01/I02），确保 SQL、触发器、RLS、字段、状态机和事务顺序之间不存在自相矛盾
+
+## 0. Git 基线与执行边界
+
+| 项 | 值 |
+|---|---|
+| **基线 HEAD** | `3ff5462898c485aacd915322bd4ea4124b859361` ✅ 核验一致 |
+| **当前分支** | `main` |
+| **工作区状态** | 干净（基线提交后无未提交修改） |
+| **远程仓库** | `git@github.com:bartluo/construction.git` |
+| **本地 commit SHA** | `652192b6f2d9164aa4b08d5142ac1f3994d086bf` |
+| **parent SHA（基线）** | `3ff5462898c485aacd915322bd4ea4124b859361` |
+| **最终 HEAD** | `652192b6f2d9164aa4b08d5142ac1f3994d086bf` |
+| **是否 push** | **未推送**（按要求完成后等待负责人审查） |
+| **执行边界** | 仅修改 04/05/CONSISTENCY_MATRIX/TEST_PLAN 四份 Markdown |
+| **禁止** | 无实际代码/Docker/API/RLS/DB 变更 |
+| **PD-06/11/12/13** | 保持 OPEN ✅ |
+
+## 1. 实际修改文件（Git 白名单核验）
+
+| 文件 | 行数变化 | 说明 |
+|---|---|---|
+| `docs/engineering/04_DATABASE_DESIGN.md` | **+672 / -133** | 核心修复（4 处大改） |
+| `docs/engineering/05_DATA_DICTIONARY.md` | +1 / -0 | outbox_events 加 R11 触发器说明 |
+| `docs/engineering/P0_B_DESIGN_CONSISTENCY_MATRIX.md` | +20 / -0 | 追加 Round 11 13 项一致性核验 |
+| `docs/engineering/P0_B_DESIGN_REVIEW_TEST_PLAN.md` | +71 / -0 | 追加 T-179~T-222 共 44 条测试 |
+| **合计** | **+764 / -133** | **4 份文件，均在允许白名单内** |
+
+静态检查：`git diff --check` exit code 0（通过）。
+
+## 2. R11-B01：Outbox Worker claim 与状态触发器冲突
+
+### 2.1 缺陷根因
+
+Round 10 `fn_check_outbox_status_update()` 中规则：**所有 `pending→pending` UPDATE 必须 `retry_count` +1**。但 Worker 领取事件也是 `pending→pending`，只更新 `claim_token/lease_until`，**不应该**增加 `retry_count`。这导致正常领取被触发器 RAISE EXCEPTION 拒绝——**claim 机制与状态机设计自相矛盾**。
+
+### 2.2 修复方案（`04 §5.1.2 fn_check_outbox_status_update()` 完整重写）
+
+| 类型 | 识别条件 | retry_count 行为 | claim_token 行为 | 放行/拒绝 |
+|---|---|---|---|---|
+| **A. 领取 / 过期重领** | OLD.claim_token ≠ NEW.claim_token（变化），且 NEW.retry_count = OLD.retry_count（未递增） | 保持不变 | 设置（首次领取）或覆盖（过期重领） | ✅ 放行 |
+| **B. 投递失败重试** | NEW.retry_count - OLD.retry_count = 1（恰好 +1），且 OLD.claim_token 非空、NEW.claim_token 为 NULL（释放） | 原子 +1 | 清空 | ✅ 放行 |
+| **C. 非法 pending→pending** | 既不是 A 也不是 B | 任意 | 任意 | ❌ 拒绝 |
+| **D. 终态转移** | NEW.status ∈ ('published', 'dead') | 可任意（一般业务层不改） | 必须清空 | ✅ 放行 |
+
+### 2.3 四种完整 SQL（`04 §5.1.2` 领取协议）
+
+1. **领取 SQL**：`FOR UPDATE SKIP LOCKED` + 原子条件 UPDATE；条件 `(lease_until IS NULL OR lease_until < now())`
+2. **投递成功 SQL**：条件 `status='pending' AND claim_token=:my_token AND lease_until>now()`；后置清空 claim
+3. **投递失败 SQL**：`retry_count = retry_count + 1` 表达式 + 条件 claim_token 匹配 + lease 有效；后置清空 claim
+4. **重试耗尽转 dead**：同投递成功，额外要求 `retry_count >= max_retries`
+
+### 2.4 9 项并发安全保证（逐条可证明）
+
+1. 仅一个 Worker 领取成功（`FOR UPDATE SKIP LOCKED` + 原子条件 UPDATE）
+2. Worker 崩溃可恢复（`lease_until < now()` 条件让过期租约重新可领取）
+3. 过期 Worker 无法写（投递成功/失败 SQL 都带 `lease_until > now()`）
+4. 新 Worker 重领后旧 Worker 无法覆盖（`claim_token = :my_token` 条件）
+5. retry_count 不丢失不并发覆盖（表达式 + claim 匹配 + lease 有效三重保护）
+6. 已发布事件不可回退（领取查询 + 投递条件 + 触发器三重）
+7. 触发器不拒绝合法领取（R11 核心修复，通过 claim 变化识别）
+8. claim_token 不匹配拒绝（SQL `claim_token=:my_token` 条件）
+9. **数据库幂等 ≠ 业务副作用幂等**——消费者必须自己做业务幂等键
+
+### 2.5 列级 GRANT 同步
+
+字段白名单表（`04 §5.1.2`）原来只列 `status、retry_count、available_at、last_error`，R11 补上 `claim_token、lease_until`，与 `GRANT UPDATE (status, retry_count, available_at, last_error, claim_token, lease_until) ON outbox_events TO cp_worker` 完全一致。
+
+## 3. R11-I01：调拨三表 RLS 完整修复
+
+### 3.1 stock_transfers
+
+| 策略 | 修复内容 |
+|---|---|
+| SELECT | Round 10 已正确（source/target 项目参与范围 + 管理员），R11 保持 |
+| **INSERT WITH CHECK** | **R11 修复**：从仅 `tenant_id` 扩展为 source 或 target 至少一个在 `fn_current_project_scope()` 内，管理员可跨项目 |
+| **UPDATE USING** | Round 10 已有项目范围检查，R11 保持 |
+| **UPDATE WITH CHECK** | **R11 修复**：与 USING 对称，新记录的 source/target 也必须在权限范围内，防止利用 UPDATE 修改项目字段绕过隔离 |
+| **DELETE** | **R11 修复**：新增项目范围 + `NOT EXISTS (SELECT 1 FROM stock_transfer_executions WHERE status='completed')` 检查；原来仅 `tenant_id + status IN ('draft','cancelled')` 太宽松 |
+
+### 3.2 stock_transfer_lines
+
+| 策略 | 修复内容 |
+|---|---|
+| SELECT | Round 10 已正确（经 transfer_id 继承），R11 保持 |
+| **INSERT WITH CHECK** | **R11 修复**：从仅 `tenant_id + transfer_id EXISTS` 扩展为 transfer 也必须在项目范围（经子查询 `stock_transfers.source/target_project_id IN scope`） |
+| **UPDATE USING** | **R11 修复**：从仅 `tenant_id` 扩展为经 transfer 继承项目范围 |
+| **UPDATE WITH CHECK** | **R11 修复**：同 USING 对称，并加 `transfer_id = OLD.transfer_id` 约束，防止修改 transfer_id 指向无关调拨单 |
+| DELETE | 不创建策略（默认拒绝），更正走调拨单取消 |
+
+### 3.3 stock_transfer_executions（**新增 UPDATE policy**）
+
+| 策略 | 修复内容 |
+|---|---|
+| SELECT | Round 10 已正确，R11 保持 |
+| INSERT WITH CHECK | Round 10 已有 transfer EXISTS 检查，R11 补上 transfer 项目范围 |
+| **UPDATE** | **R11 新增**：Round 10 无任何 UPDATE 策略（默认拒绝），但执行流程必须 pending→completed。选择**受限 UPDATE policy**（而非 SECURITY DEFINER）：USING 检查 `status='pending'` + 项目范围；WITH CHECK 检查新记录项目范围。`fn_check_execution_status` 触发器再兜底终态不可回退 |
+| DELETE | 不创建策略（默认拒绝） |
+
+### 3.4 SECURITY DEFINER 辅助函数信任边界加强
+
+R11 明确声明：**PostgreSQL 自定义 GUC 可被任何拥有 SET 权限的会话伪造**。防护不靠 GUC 本身，而靠连接层：
+- pg_hba.conf 限定 cp_app/cp_worker 仅可信服务端 IP
+- 应用后端每个请求开始时 SET GUC，结束时 RESET ALL（PgBouncer 连接池）
+- cp_app 角色凭据仅应用后端进程持有，不暴露给前端用户
+- SECURITY DEFINER 辅助函数 owner=cp_migration，固定 search_path，仅读 GUC，不查询业务表
+
+## 4. R11-I02：调拨 pending 生命周期延迟触发器修复
+
+### 4.1 缺陷根因
+
+Round 10 `fn_check_execution_completion()`（T7）是 **`AFTER INSERT OR UPDATE DEFERRABLE INITIALLY DEFERRED`** 触发器，延迟到事务提交时执行。但函数直接用 `NEW.status` 判断——INSERT pending 事件的 NEW 永远是 pending，即使事务内后来 UPDATE 成 completed。**合法执行事务会被触发器 RAISE EXCEPTION 拒绝提交**。
+
+### 4.2 修复方案（`04 §6.6.5 fn_check_execution_completion()` 完整重写）
+
+```sql
+-- 关键修复：延迟触发器必须重新查询数据库当前状态
+SELECT status INTO cur_status
+  FROM public.stock_transfer_executions
+ WHERE id = NEW.id AND tenant_id = NEW.tenant_id;
+
+IF cur_status = 'pending' THEN
+  RAISE EXCEPTION 'pending 执行记录不能单独提交';
+ELSIF cur_status = 'completed' THEN
+  -- 统计配对流水（out/in 各 1 条，数量相等）
+  ...
+ELSIF cur_status = 'cancelled' THEN
+  RETURN NEW;  -- cancelled 合法，不要求流水配对
+END IF;
+```
+
+### 4.3 完整事务时序（R11 证明）
+
+| 时序 | 操作 | NEW.status（事件镜像） | 数据库真实状态 | 触发器行为 |
+|---|---|---|---|---|
+| T1 | INSERT execution (pending) | pending | pending | （未执行，延迟） |
+| T2 | INSERT stock_moves (out + in) | - | pending + 2 流水 | （未执行，延迟） |
+| T3 | UPDATE execution SET status='completed' | pending→completed | completed | （未执行，延迟） |
+| COMMIT | 延迟触发器执行 | 查数据库 → completed | completed + 2 流水 | **放行** ✅ |
+
+Round 10 错误：延迟触发器用 T1 的 NEW(pending) → RAISE EXCEPTION ❌  
+R11 修复：延迟触发器查数据库当前状态(completed) → 校验配对 → 放行 ✅
+
+### 4.4 fn_check_move_project 项目链闭环（`04 §6.6.5`）
+
+| 校验项 | 修复 |
+|---|---|
+| transfer_out.project_id = stock_transfers.source_project_id | **R11 新增** |
+| transfer_in.project_id = stock_transfers.target_project_id | **R11 新增** |
+| source_batch.project_id = stock_transfers.source_project_id | **R11 新增** |
+| target_batch.project_id = stock_transfers.target_project_id | **R11 新增** |
+| transfer_line → execution → transfer 复合 FK 证明同调拨单 | Round 10 已有 |
+| 批次仓库归属 | Round 10 已有 |
+
+R11 总结：五者（transfer_line、execution、transfer、batch、stock_move）tenant/project 关系全闭环。
+
+## 5. R11-B05：ActualCost 冲正四层关系闭合
+
+### 5.1 四层关系图
+
+```
+request ──→ request_line ──→ original_fact (actual_costs, normal)
+   │                              ↑
+   │ reversal_request_id          │ original_fact_id
+   │                              │
+   └──→ reversal_fact ────────────┘
+         (actual_costs, reversal)
+         reversal_of_id ──→ original_fact.id  ← R11 补齐的自引用 FK
+         reversal_request_id ──→ request.id
+         line.reversal_fact_id ──→ reversal_fact.id
+```
+
+### 5.2 FK 能保证的 vs. 不能保证的
+
+**FK 保证**（存在性 + 同租户）：
+- request_line → request / original_fact / reversal_fact
+- reversal_fact → request（reversal_request_id）
+- reversal_fact → original_fact（reversal_of_id）← **R11 补齐**
+
+**FK 不能保证（R11 新增触发器）**：
+- request.project_id = line.project_id = reversal.project_id = original.project_id（`fn_check_reversal_fact_project`，Round 10 已有）
+- **reversal_fact.reversal_of_id = line.original_fact_id 且 reversal_fact.reversal_request_id = line.request_id**（`fn_check_reversal_line_alignment`，**R11 新增**，双向闭合）
+- original_fact.posting_type = normal（`fn_check_reversal_target`，已有）
+- reversal_fact.posting_type = reversal + 不允许对 reversal 再冲正（已有）
+
+### 5.3 新增触发器（双向闭合）
+
+- `fn_check_reversal_line_alignment()`：BEFORE INSERT actual_costs（reversal）+ BEFORE UPDATE reversal_request_lines（回填 reversal_fact_id）
+- 注册：`trg_reversal_fact_line_alignment`（fact INSERT 时校验）+ `trg_reversal_line_fact_alignment`（line UPDATE 回填时校验）
+
+### 5.4 事务插入顺序（无循环 FK）
+
+```text
+Step 1: INSERT reversal_requests (pending)
+Step 2: INSERT reversal_request_lines (reversal_fact_id=NULL, pending)  ← 可空 FK，无循环
+Step 3: INSERT reversal_fact (reversal_request_id + reversal_of_id 指向已存在数据)
+Step 4: UPDATE reversal_request_lines SET reversal_fact_id = fact.id  ← 回填可空 FK
+Step 5: UPDATE reversal_requests SET status='completed'
+Step 6: INSERT outbox_events
+```
+
+全部单向引用已存在数据，**无需 DEFERRABLE FK**。
+
+### 5.5 全量 FK 审计（§6.5 重新统计）
+
+| 统计项 | Round 10 | Round 11 | 变化 |
+|---|---:|---:|---:|
+| FK 总数 | 56 | **57** | +1（actual_costs.reversal_of_id 自引用） |
+| PASS | 56 | **57** | |
+| REVISE / UNKNOWN | 0 | **0** | |
+
+新增条目：`actual_costs (tenant_id, reversal_of_id) → actual_costs (tenant_id, id)`，保证 reversal 行引用真实 normal 行且同租户。
+
+## 6. 跨文档一致性同步（R11-B06）
+
+| 检查项 | 结果 |
+|---|---|
+| Outbox 状态转换表包含领取/失败/成功/过期恢复 | ✅ `04 §5.1.2` 四种 SQL + 触发器区分三类 pending→pending |
+| claim_token/lease_until 字段/权限/触发器一致 | ✅ `04 §5.1.2` 字段白名单 + `05 §3.14` 字段定义 + 触发器同步更新 |
+| 调拨 RLS 所有命令完整 | ✅ `04 §6.6.4` transfers 5 策略 + lines 4 策略 + executions 3 策略 |
+| execution UPDATE 通道存在 | ✅ `04 §6.6.4` 新增 `ste_update` policy |
+| T7 按数据库当前状态判断 | ✅ `04 §6.6.5 fn_check_execution_completion` 完整重写 |
+| 调拨 source/target 项目链一致 | ✅ RLS 项目范围 + `fn_check_move_project` 四向校验双重证明 |
+| ActualCost 四层关系一致 | ✅ FK + 触发器双向闭合 + 事务顺序线性无循环 |
+| FK 清单与唯一键总表一致 | ✅ 57 条 FK 均指向 `§10` 声明的 UNIQUE 键 |
+| Backlog 无循环 | ✅ `14_IMPLEMENTATION_BACKLOG.md` 未涉及 R11 新增模块，无循环依赖 |
+| PD-06/11/12/13 保持 OPEN | ✅ `P0_B_OPEN_DECISIONS.md` 未修改 |
+
+## 7. 测试计划（T-179 ~ T-222，共 44 条）
+
+| 分组 | 编号 | 数量 |
+|---|---|---:|
+| Outbox 领取协议与触发器 | T-179 ~ T-188 | 10 |
+| 调拨 RLS | T-189 ~ T-203 | 15 |
+| T7 延迟触发器修复验证 | T-204 ~ T-214 | 11 |
+| ActualCost 冲正四层关系闭合 | T-215 ~ T-222 | 8 |
+| **合计** | | **44** |
+
+**状态**：全部 **NOT TESTED**（设计层测试计划，真实 PostgreSQL 未执行）。
+
+## 8. 静态审查结果
+
+| 检查项 | 结果 |
+|---|---|
+| `git diff --check` | ✅ exit 0（通过） |
+| SQL 函数字段引用核验 | ✅ 所有触发器函数引用的字段均在数据字典定义；无拼写错误 |
+| CREATE FUNCTION 与 CREATE TRIGGER 注册对应 | ✅ `fn_check_outbox_status_update` / `fn_check_execution_completion` / `fn_check_move_project` / `fn_check_reversal_line_alignment` / `fn_check_reversal_target` / `fn_check_reversal_fact_project` / `fn_check_execution_status` 七函数，与触发器注册一一对应 |
+| FK 清单与唯一键总表交叉核验 | ✅ 57 条 FK 全部指向 `§10` 声明的 UNIQUE (tenant_id, id) 或 UNIQUE (tenant_id, project_id, id) |
+| 旧规则与新规则冲突搜索 | ✅ R11 重写的触发器函数已完全替换旧版本；无两个同名函数并存 |
+| 修改文件白名单 | ✅ 仅 04/05/CONSISTENCY_MATRIX/TEST_PLAN/REVISION_REPORT 五份（含本报告） |
+
+## 9. NOT TESTED 项（必须诚实声明）
+
+**全部测试均为设计层计划，真实 PostgreSQL/并发/RLS/触发器未执行**，包括：
+- T-61 ~ T-222 所有业务/集成/并发测试
+- Outbox claim + lease 真实并发竞争测试
+- DEFERRABLE INITIALLY DEFERRED 触发器的 PostgreSQL 真实执行语义验证
+- RLS 策略的真实 PostgreSQL RLS 引擎验证
+- ActualCost 四层关系闭合的真实事务顺序执行
+- `fn_check_execution_completion` 在 INSERT→UPDATE→COMMIT 时序下的真实行为（**Round 10 这里有致命错误，R11 设计层修复了，但必须真实跑通才能确认**）
+
+**设计层通过 ≠ 功能层已验证**。
+
+## 10. 未解决问题（保持 OPEN）
+
+- PD-06、PD-11、PD-12、PD-13 及其余 PD 系列决策保持 OPEN/PROPOSAL
+- 跨项目调拨的具体业务规则、价值/成本转移、目标批次成本继承未擅自决策
+- 真实 PostgreSQL 集成测试、并发基准、RLS 安全审计未执行
+
+## 11. Git 最终状态
+
+| 项 | 值 |
+|---|---|
+| 基线 SHA | `3ff5462898c485aacd915322bd4ea4124b859361` |
+| parent SHA | 同上 |
+| 本地 commit SHA | `652192b6f2d9164aa4b08d5142ac1f3994d086bf`（本报告为追加，将产生第二个 commit） |
+| 最终 HEAD | 待下一次 commit |
+| 修改文件准确数量 | **4**（不含本报告，本报告为 Round 11 追加） |
+| 实际静态检查结果 | 通过（exit 0） |
+| 未执行测试列表 | T-61~T-222 全部（共 162 条） |
+| 未解决问题列表 | PD-06/11/12/13 及真实 DB 集成测试 |
+| **是否推送** | **未推送** |
+
+## 12. 最终结论
+
+**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+
+Round 11 修复完成四个真实逻辑缺陷：
+- **B01**：Outbox claim 机制与状态触发器冲突 → 触发器完整重写，区分领取/重试/成功/终态四类操作
+- **I01**：调拨三表 RLS INSERT/UPDATE/WITH CHECK/DELETE 不完整 + executions 缺 UPDATE 通道 → 三表各自完整策略补齐
+- **I02**：T7 DEFERRABLE 触发器用 NEW 镜像而非数据库当前状态 → 改用 `SELECT ... WHERE id=NEW.id` 查真实状态；fn_check_move_project 补项目链四向校验
+- **B05**：ActualCost 四层关系 FK 自引用缺失 + 跨表一致性无触发器 → 补 reversal_of_id 自引用 FK + 新增双向闭合触发器
+
+**本轮所有修复均为设计层**，SQL/触发器/RLS 策略在 PostgreSQL 语义下逻辑自洽。**但未执行任何真实数据库 DDL 或并发测试**——必须在 P0-B Design Gate 之前执行 T-179~T-222 全部测试（至少是 Outbox + T7 + RLS 关键路径）。
+
+不代表 P0-B Design Gate 通过，不代表获得 P0-B 实施授权，未推送远程仓库。
