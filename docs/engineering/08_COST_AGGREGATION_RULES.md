@@ -31,6 +31,41 @@
 UNIQUE (tenant_id, idempotency_key)
 ```
 
+### 3.1.1 字段定义统一表（Round 5，R5-B05）
+
+| 字段 | 真实列 | 类型 | NULL | 默认 | CHECK | UNIQUE/部分唯一索引 | 外键 | 派生 |
+|---|---|---|---|---|---|---|---|---|
+| id | 是 | uuid | 否 | - | - | PRIMARY KEY | - | 否 |
+| tenant_id | 是 | uuid | 否 | - | - | - | → companies(id) | 否 |
+| project_id | 是 | uuid | 否 | - | - | - | → projects(tenant_id, project_id) | 否 |
+| wbs_id | 是 | uuid | 否 | - | - | - | → wbs(tenant_id, project_id, id) | 否 |
+| task_id | 是 | uuid | 可空 | NULL | - | - | → tasks(tenant_id, project_id, id) | 否 |
+| category_id | 是 | uuid | 否 | - | - | - | → cost_categories(tenant_id, id) | 否 |
+| source_type | 是 | varchar | 否 | - | CHECK in (labor/material/plant/subcontract/expense/adjustment) | - | - | 否 |
+| source_id | 是 | uuid | 否 | - | - | - | - | 否 |
+| source_line_id | 是 | uuid | 可空 | NULL | - | - | - | 否 |
+| qty | 是 | numeric(18,4) | 否 | 0 | - | - | - | 否 |
+| unit_price | 是 | numeric(18,4) | 否 | 0 | - | - | - | 否 |
+| amount | 是 | numeric(18,2) | 否 | - | 见 3.1.2 | - | - | 否 |
+| currency | 是 | varchar(3) | 否 | 'CNY' | - | - | - | 否 |
+| posting_type | 是 | varchar | 否 | - | CHECK in (normal, reversal) | - | - | 否 |
+| reversal_of_id | 是 | uuid | 可空（normal 为 NULL） | NULL | CHECK（见 3.3） | - | `(tenant_id, reversal_of_id)` → actual_costs(tenant_id, id) | 否 |
+| reversal_request_id | 是 | uuid | 可空（normal 为 NULL，reversal 必填） | NULL | - | `UNIQUE (tenant_id, reversal_request_id) WHERE posting_type='reversal'` | - | 否 |
+| idempotency_key | 是 | varchar(255) | 否 | - | - | `UNIQUE (tenant_id, idempotency_key)` | - | 否 |
+| **reversal_amount** | **否（派生值）** | numeric(18,2) | - | - | - | - | - | **是：`ABS(amount)`（仅对 posting_type='reversal' 行有效）** |
+| reversed_amount（原事实累计已冲正） | 否（不落列） | numeric(18,2) | - | - | - | - | - | 是：`SUM(ABS(amount)) WHERE reversal_of_id=:原事实id`（锁内计算，禁止 UPDATE 原事实） |
+
+> **统一口径（Round 5）**：`reversal_amount` 与 `reversed_amount` 均为**派生值**，不是数据库列；所有 SQL 一律用 `ABS(amount)` 与 `SUM(ABS(amount))` 表达，不得当作真实字段查询。
+
+### 3.1.2 金额与数量方向（行内 CHECK）
+
+```sql
+CONSTRAINT chk_actual_costs_amount_sign CHECK (
+  (posting_type = 'normal' AND amount >= 0 AND qty >= 0)
+  OR (posting_type = 'reversal' AND amount <= 0 AND qty <= 0)
+)
+```
+
 ### 3.2 幂等键（normal 与 reversal 分开）
 
 | 事实类型 | 幂等键格式 | 说明 |
@@ -113,22 +148,42 @@ CREATE UNIQUE INDEX uq_actual_costs_reversal_request
 ```text
 1. 发起冲正请求（生成 reversal_request_id，附原因、金额、审批）
 2. 事务内：SELECT ... FOR UPDATE 锁定原 normal 事实行（锁定对象唯一：原事实 id）
-3. 锁内重新计算累计已冲正金额：
-     SUM(reversal_amount) FROM actual_costs WHERE reversal_of_id = :原事实id
-4. 校验：本次冲正金额 + 累计已冲正金额 <= 原事实金额（否则拒绝）
+3. 锁内重新计算累计已冲正金额与数量：
+     SUM(ABS(amount)) FROM actual_costs WHERE reversal_of_id = :原事实id
+     SUM(ABS(qty))   FROM actual_costs WHERE reversal_of_id = :原事实id
+4. 校验（同一事务内）：
+     - 本次冲正金额 + 累计已冲正金额 <= 原事实 amount（否则拒绝）
+     - 本次冲正数量 + 累计已冲正数量 <= 原事实 qty（否则拒绝）
 5. 插入 reversal 事实：
      idempotency_key = reversal:{reversal_request_id}
-     posting_type = reversal，amount = -金额，qty = -数量
-     reversal_of_id = 原事实 id，reversal_amount = 金额（绝对值）
+     posting_type = reversal，amount = -金额，qty = -数量（满足 3.1.2 CHECK）
+     reversal_of_id = 原事实 id
 6. 写 Outbox 事件（同事务）；提交
 ```
+
+- 锁顺序：所有冲正事务按原事实 id 升序加锁，禁止先锁其他行。
+- 并发竞争：两个请求并发冲正同一原事实时，后提交者在锁内重新读取累计值，超限则拒绝并回滚。
+- 所有冲正事务对同一原事实使用同一锁定对象与同一锁顺序（避免死锁）。
 
 ### 3.6 并发冲正规则
 
 - **锁定对象**：所有冲正事务锁同一原事实行（`WHERE id = :original_id FOR UPDATE`）。
 - **锁顺序**：所有事务按原事实 id 升序加锁，禁止在冲正事务内先锁其他来源行，避免死锁。
 - 两次并发冲正同一原事实：后提交者按步骤 4 在锁内重新读取累计值，超上限则拒绝。
-- 幂等冲突：重复提交同一 reversal_request_id 时，唯一约束兜底返回既有事实。
+- 幂等冲突：重复提交同一 reversal_request_id 时，唯一索引兜底返回既有事实（详见 3.6.1）。
+
+### 3.6.1 幂等行为完整定义（Round 5，R5-B05）
+
+**normal posting 幂等**：
+- 重试同一来源行：按 `(tenant_id, idempotency_key)` 查存在 → 返回既有 normal 事实，不重复写入。
+- 并发重试：唯一约束冲突 → 事务回滚 → 重试读取既有事实。
+
+**reversal request 幂等**：
+- 重复提交同一 reversal_request_id：唯一索引 `uq_actual_costs_reversal_request` 兜底；应用先按 `(tenant_id, reversal_request_id)` 查询，命中则返回既有 reversal 事实。
+- **请求参数一致性校验**：命中既有 reversal 时，必须校验本次请求的 `reversal_of_id`、金额、数量与既有事实一致；不一致 → 拒绝并返回 409 CONFLICT（不能静默返回旧结果）。
+- 并发重复写入同一 request_id：唯一索引冲突 → 回滚 → 重试读取既有事实并校验参数。
+
+**不同 reversal_request_id 的多次部分冲正**：各自独立 request ID，生成多条 reversal；累计金额与数量不超过原事实可冲余额（3.5 步骤 4 锁内校验）。
 
 ### 3.7 部分冲正
 

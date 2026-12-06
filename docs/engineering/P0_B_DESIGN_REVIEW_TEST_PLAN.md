@@ -65,6 +65,21 @@
 | T-34 | **冲正 reversal 拒绝（R4-B05）** | 对 reversal 行再冲正被触发器拒绝 |
 | T-35 | **reversal_request_id 唯一（R4-B05）** | 同一 (tenant_id, reversal_request_id) 重复插入被部分唯一索引拒绝 |
 
+### 1.6 Round 5 新增测试
+
+| 编号 | 测试 | 关键断言 |
+|---|---|---|
+| T-36 | **不可变事实权限（R5-B01）** | cp_app UPDATE/DELETE actual_costs 被拒；cp_worker UPDATE/DELETE stock_moves 被拒；cp_audit_ro 业务写入失败 |
+| T-37 | **有限状态更新表白名单（R5-B01）** | cp_worker 修改 business_event_logs 的 status/processed_at 成功；修改 event_id/payload/tenant_id/created_at 失败；outbox_events 同理 |
+| T-38 | **权限-触发器组合（R5-B01）** | RLS、GRANT/REVOKE、触发器三者组合不能互相绕过（直连 SQL 也受限） |
+| T-39 | **采购订单仓库归属（R5-I01）** | 项目 A 采购订单引用项目 B 项目仓被拒；引用公司仓允许 |
+| T-40 | **领料单头表归属（R5-I01）** | 项目 A 领料单引用项目 B 项目仓被拒；引用公司仓允许 |
+| T-41 | **领料行归属（R5-I01）** | 行批次≠领料单仓库、材料≠批次材料、批次项目≠领料单项目，均被拒 |
+| T-42 | **调拨模型（R5-I01）** | 同租户跨项目调拨（审批）生成 transfer_out+transfer_in 两条配对流水；缺一整事务回滚；跨租户调拨被拒；并发调拨不重复库存；调拨不产生成本 |
+| T-43 | **冲正字段方向（R5-B05）** | normal amount/qty ≥ 0；reversal ≤ 0（CHECK 拒绝违反） |
+| T-44 | **冲正幂等参数一致性（R5-B05）** | 同一 reversal_request_id 携带不同金额/原事实 ID → 409 拒绝；一致 → 返回既有事实 |
+| T-45 | **累计冲正含数量（R5-B05）** | 锁内 SUM(ABS(amount)) 与 SUM(ABS(qty)) 双上限校验 |
+
 ## 2. 测试分层
 
 1. 单元层：权限判断、幂等键生成、冲正金额校验（纯函数）。

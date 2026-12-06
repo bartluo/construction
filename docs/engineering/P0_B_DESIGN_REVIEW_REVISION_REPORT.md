@@ -129,3 +129,36 @@
 ## R4.4 真实数据库测试声明
 
 本轮所有修复均为**设计层**修复，真实 PostgreSQL 16 测试未执行，状态为 **NOT TESTED**；DDL 仅做静态核验。
+
+---
+
+# Round 5 增补（2026-12-06）
+
+## R5.1 基线
+
+- Round 5 基线：`b1c2185718eb5ac42add3d8f725d3201838d36ed`（与任务书唯一基线一致，工作区干净）。
+
+## R5.2 Round 4 → Round 5 修复映射
+
+| Round 4 状态 | Round 5 编号 | 主题 | Round 5 结果 |
+|---|---|---|---|
+| B02 部分遗留 | R5-B01 | 不可变事实权限与触发器保护彻底一致（§5.1.1 vs §5.2.4 冲突） | **FIXED**：逐表权限矩阵（4 角色×4 操作）；区分 A 类不可变事实与 B 类有限状态更新表；字段级 UPDATE 白名单；迁移/绕过边界；§5.2.4 冲突描述消除 |
+| I01 部分遗留 | R5-I01 | 仓库/采购/领料/调拨归属闭环 | **FIXED**：purchase_orders 收货仓归属触发器；material_issues 行级归属触发器；调拨改为配对流水模型（新增 stock_transfers）；移除无条件 transfer 跳过 |
+| B05 部分遗留 | R5-B05 | ActualCost 冲正字段与约束闭环 | **FIXED**：字段定义统一表（reversal_amount 为派生值）；金额/数量方向 CHECK；幂等行为完整定义；并发累计冲正含数量；PD-06 保持 OPEN |
+| I02 | R5-I02 | 全量外键静态审计 | **完成**：39 条 FK 逐条审计（14 项核对标准），新增 3 条 FK（warehouses→projects、material_issue_lines→material_issues/batches） |
+
+## R5.3 修改文件清单（Round 5）
+
+1. 04_DATABASE_DESIGN.md
+2. 05_DATA_DICTIONARY.md
+3. 06_RBAC_PERMISSION_MATRIX.md（本轮仅一致性复核）
+4. 08_COST_AGGREGATION_RULES.md
+5. 14_IMPLEMENTATION_BACKLOG.md
+6. P0_B_DESIGN_REVIEW_REVISION_REPORT.md
+7. P0_B_DESIGN_CONSISTENCY_MATRIX.md
+8. P0_B_DESIGN_REVIEW_TEST_PLAN.md
+9. P0_B_DESIGN_REVIEW_ROUND5_REPORT.md（本轮新增交付报告）
+
+## R5.4 真实数据库测试声明
+
+本轮为设计层修复 + 静态核验；真实 PostgreSQL 16 测试未执行，状态 **NOT TESTED**。

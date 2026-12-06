@@ -57,7 +57,7 @@
 | settlements / payment_requests | PROJECT_LEVEL | 否 | 否 |
 | materials / material_uom_conversions | TENANT_LEVEL | 否 | 无 |
 | warehouses | TENANT_LEVEL（唯一分类） | 否 | 公司仓无，项目仓必填（CHECK） |
-| stock_batches / stock_moves / material_issues / issue_lines / waste_reports | PROJECT_LEVEL | 否 | 否 |
+| stock_batches / stock_moves / stock_transfers / material_issues / issue_lines / waste_reports | PROJECT_LEVEL | 否 | 否 |
 | plants | TENANT_LEVEL | 否 | 无 |
 | plant_hours / delivery_bookings / yard_slots / site_diaries | PROJECT_LEVEL | 否 | 否 |
 | camps / camp_rooms / site_workers / site_worker_dailies | TENANT_LEVEL（唯一分类） | 否 | 可空（上下文） |
@@ -267,6 +267,7 @@
   - reversal 幂等键：`idempotency_key = reversal:{reversal_request_id}`（每个冲正请求独立 request ID），唯一约束 `UNIQUE (tenant_id, idempotency_key)`；**同一冲正请求重复提交只生成一条 reversal 事实**。
   - 同一来源行可存在多条 reversal（多次部分冲正），各自有独立 `reversal_request_id`。
 - **Round 4 补充（B05）**：`reversal_of_id` 用复合外键 `(tenant_id, reversal_of_id)` → `actual_costs (tenant_id, id)`（保证存在且同租户）；同项目/同币种/目标为 normal/禁止冲正 reversal 由触发器 `fn_check_reversal_target` 校验（见 08 §3.3）；`reversal_request_id` 用部分唯一索引 `UNIQUE (tenant_id, reversal_request_id) WHERE posting_type='reversal'`。
+- **Round 5 补充（R5-B05）**：金额/数量方向 CHECK（normal≥0、reversal≤0）；`reversal_amount` 与 `reversed_amount` 为**派生值**（`ABS(amount)` / `SUM(ABS(amount))`），不是真实列；字段定义统一表见 08 §3.1.1。
 - 规则：只追加；冲正用负数事实；原事实与冲正事实均不可更新/删除（数据库保护见 04 §5.1.1）。
 
 ### 5.6 earned_values【PROJECT_LEVEL】
@@ -317,6 +318,7 @@
 
 - purchase_orders：采购订单。字段 tenant_id、project_id、po_number、contract_id NULL、supplier_id、warehouse_id、total_amount、status draft/approved/sent/partially_received/received/closed/cancelled。
 - 外键：`(tenant_id, project_id)` 指向 projects；`(tenant_id, supplier_id)` 指向同租户 suppliers；`(tenant_id, warehouse_id)` 指向同租户 warehouses。
+- **收货仓归属（Round 5）**：项目仓必须属于采购订单同一项目（触发器 `fn_check_po_warehouse`，见 04 §6.6.5）；公司仓可收货。
 - po_lines：订单行。字段 tenant_id、po_id、material_id、wbs_id、qty_ordered、qty_received、uom、unit_price、tax_rate、amount。
 
 ### 6.6 goods_receipts / gr_lines【PROJECT_LEVEL】
@@ -359,15 +361,24 @@
 
 - 职责：不可变库存流水。字段 tenant_id、project_id、move_number、warehouse_id、material_id、batch_id、move_type in/out/adjust/transfer/return/waste；direction sign；quantity、unit_cost、wbs_id、task_id、source_type、source_id、source_line_id、posted_at。
 - 外键：`(tenant_id, batch_id)` 指向 stock_batches `(tenant_id, id)`。
-- **项目归属（Round 4）**：project_id 必须 = 所属 batch 的 project_id（transfer 类型记录调拨上下文例外）；触发器校验（04 §6.6）。
+- **项目归属（Round 5）**：project_id 必须 = 所属 batch 的 project_id；**调拨改用配对流水** `move_type IN ('transfer_out','transfer_in')`，字段 `transfer_id`、`transfer_line_key`（'out'/'in'）关联同一调拨单（见 04 §6.6.4）；触发器校验（04 §6.6.5 T4）。
 - 唯一 `(tenant_id, move_number)`；来源单据幂等键 `(tenant_id, source_type, source_id, source_line_id, move_type)`。不可变：禁止 UPDATE/DELETE（04 §5.1.1）。
+
+### 7.5.1 stock_transfers【PROJECT_LEVEL】
+
+- 职责：跨仓库/跨项目调拨单；**一张调拨单生成两条配对库存流水**（transfer_out + transfer_in）。
+- 字段：tenant_id、transfer_number、source_warehouse_id、target_warehouse_id、source_project_id、target_project_id、qty、status draft/approved/executed/cancelled、approved_by、approved_at、created_by。
+- 外键：`(tenant_id, source_warehouse_id)`、`(tenant_id, target_warehouse_id)` 指向同租户 warehouses。
+- 唯一：`(tenant_id, transfer_number)`。
+- 规则：跨项目调拨必须审批；同租户约束由复合外键保证；调拨不产生项目成本；两条流水同事务（04 §6.6.4）。
 
 ### 7.6 material_issues / material_issue_lines【PROJECT_LEVEL】
 
 - material_issues：领料单。字段 tenant_id、project_id、issue_number、warehouse_id、wbs_id、task_id、applicant_id、approver_id、status draft/submitted/approved/issued/returned/cancelled。
 - 外键：`(tenant_id, warehouse_id)` 指向 warehouses `(tenant_id, id)`；`(tenant_id, project_id, wbs_id)` 指向 wbs。
-- **仓库归属（Round 4）**：issue.project_id 决定成本归属；出库仓库允许公司仓或该项目仓（项目仓必须属于 issue 的项目，触发器校验）。
+- **仓库归属（Round 5）**：issue.project_id 决定成本归属；出库仓库允许公司仓或该项目仓（项目仓必须属于 issue 的项目，触发器校验）。
 - material_issue_lines：领料行。字段 tenant_id、issue_id、material_id、batch_id、qty_requested、qty_issued、uom、purpose。
+- **行级归属（Round 5）**：`(tenant_id, issue_id)` 指向 material_issues；`(tenant_id, batch_id)` 指向 stock_batches；触发器 `fn_check_issue_line` 校验：批次=领料单仓库、材料=批次材料、批次项目=领料单项目（04 §6.6.5 T3）。
 
 ### 7.7 waste_reports【PROJECT_LEVEL】
 
@@ -456,6 +467,8 @@ erDiagram
 | plan_baselines | UNIQUE (tenant_id, project_id, id) | 供 baseline_items/budgets 引用 |
 | purchase_orders | UNIQUE (tenant_id, id) | 供 goods_receipts/po_lines 引用 |
 | stock_batches | UNIQUE (tenant_id, id) | 供 stock_moves/material_issue_lines 引用 |
+| material_issues | UNIQUE (tenant_id, id) | 供 material_issue_lines 引用 |
+| material_issue_lines | UNIQUE (tenant_id, id) | 供库存流水来源行引用（如需） |
 
 > 各表定义处已同步声明；实施阶段 Alembic 必须逐表校验目标唯一键存在后再建复合外键。
 

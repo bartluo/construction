@@ -17,8 +17,8 @@
 | P0-CORE-05 | 实现 JWT、Refresh Token、邮箱验证码 | **TODO** | 用户模型完成 | P0-CORE-04 | apps/api/app/modules/core（auth）、alembic | 允许认证相关表 | 登录、刷新、过期、验证码限流测试 | 是 | - | Token、验证码 | 15 分钟 Access、可撤销 Refresh、验证码限流 |
 | P0-CORE-06 | 实现 Project/ProjectGroup/ProjectTeam | **TODO** | 用户权限完成 | P0-CORE-04/05 | apps/api/app/modules/core、alembic | 允许 projects/project_groups/project_teams 表 | 项目成员、跨项目访问测试、任职历史/离项撤销测试 | 是 | 是（projects 等 PROJECT_LEVEL 表） | - | projects 有 project_id 生成列；project_teams 部分唯一索引（有效任职唯一）；离项撤销项目角色（触发器） |
 | P0-CORE-07 | 实现权限点、项目角色、供应商范围 | **TODO** | 角色矩阵确认（06 Round 3 版） | P0-CORE-05/06 | apps/api/app/modules/core | 权限相关表已在 CORE-04；**P0 仅建内部角色，供应商角色模型预留、P3 启用** | 12 类角色越权测试（供应商角色 P3 补测） | 是 | 是（RLS 数据范围） | 供应商敏感字段 | 权限点全部原子化（无通配符）；`cost:period:close_request/close_approve/reopen_request/reopen_approve` 拆分；系统管理员不含财务权限 |
-| P0-CORE-08 | 启用 PostgreSQL RLS 和租户上下文 | **TODO** | 数据模型、项目模型、成员关系、权限模型、可信上下文全部可用 | **P0-CORE-04/06/07**（不得只依赖 CORE-04） | apps/api/app/infrastructure/db、alembic | 允许 RLS 策略与数据库角色（cp_app/cp_worker/cp_migration 等） | 真实 PG 隔离、上下文缺失失败关闭、并发隔离、连接池复用测试 | 是 | 是（核心目标） | - | 事务级上下文；FORCE RLS；无上下文查询返回 0 行/写入被拒 |
-| P0-CORE-09 | 实现 AuditLog、BusinessEventLog、Outbox 骨架 | **TODO** | 基础事务可用 | P0-CORE-02/08 | apps/api/app/modules/core、alembic | 允许 audit_logs/outbox_events/business_event_logs 表 | 写操作审计和事件同事务测试 | 是 | 是 | 审计内容脱敏 | 审计只追加；事件幂等消费 |
+| P0-CORE-08 | 启用 PostgreSQL RLS、数据库角色与不可变事实权限（Round 5） | **TODO** | 数据模型、项目模型、成员关系、权限模型、可信上下文全部可用 | **P0-CORE-04/06/07**（不得只依赖 CORE-04） | apps/api/app/infrastructure/db、alembic | 允许 RLS 策略与数据库角色（cp_app/cp_worker/cp_migration 等）；不可变事实表权限矩阵与触发器（04 §5.1.1/§5.1.2） | 真实 PG 隔离、上下文缺失失败关闭、并发隔离、连接池复用；cp_app/cp_worker 对 actual_costs/stock_moves/audit_logs 的 UPDATE/DELETE 被拒；outbox/business_event_logs 状态字段白名单 | 是 | 是（核心目标） | - | 事务级上下文；FORCE RLS；无上下文查询返回 0 行/写入被拒；不可变事实逐表权限与触发器生效 |
+| P0-CORE-09 | 实现 AuditLog、BusinessEventLog、Outbox 骨架 | **TODO** | 基础事务可用 | P0-CORE-02/08 | apps/api/app/modules/core、alembic | 允许 audit_logs/outbox_events/business_event_logs 表 | 写操作审计和事件同事务测试；audit_logs 不可变（UPDATE/DELETE 被拒）；outbox 状态字段白名单 | 是 | 是 | 审计内容脱敏 | 审计只追加；事件幂等消费；事件主体字段不可变 |
 | P0-CORE-10 | 实现 DocumentSequence 和 IdempotencyRecord | **TODO** | 单据编号规范确认（ISSUE-03 已修订） | P0-CORE-02 | apps/api/app/modules/core | 允许 document_sequences/idempotency_records 表 | 并发编号不重复、幂等重放测试 | 是 | 是 | - | period 空值唯一性用 NULLS NOT DISTINCT；行锁防重号 |
 | P0-CORE-11 | 实现导入框架和 ImportJob/ImportError | **TODO** | 文件存储方案确认 | P0-CORE-09 | apps/api/app/modules/core（import） | 允许 import_jobs/import_errors 表 | 两阶段导入、行级错误测试 | 是 | 是 | 导入文件含敏感信息需脱敏 | 上传→校验报告→确认提交闭环 |
 | P0-CORE-12 | 实现附件元数据和本地/MinIO 存储抽象 | **DONE（本地适配器）/ TODO（元数据）** | ADR-010 确认 | P0-CORE-01 | apps/api/app/infrastructure/storage、alembic | 允许 attachments 表 | 路径穿越、授权访问、重复 hash、类型限制测试 | 是 | 是 | 附件内容访问控制 | StorageInterface 已冻结；attachments 元数据表补建 |
@@ -125,11 +125,13 @@ P2 退出：月结自动完成；成本事实不可变；EVM 与手工账一致�
 | P3-MAT-03 | 实现 StockBatch 和 StockMove 入库 | 收货合格行 | P3-PROC-07 | material | 事务、余额、流水一致性测试 |
 | P3-MAT-04 | 实现领料审批、出库、退库 | 批次库存可用 | P3-MAT-03 | material | 行锁、负库存、FEFO、并发测试 |
 | P3-MAT-05 | 实现盘点、冻结、报损、冲正 | 库存事务稳定 | P3-MAT-04 | material | 调整审批、流水可追溯测试 |
+| P3-MAT-07 | 实现 StockTransfer 跨仓库/跨项目调拨（Round 5） | 调拨审批规则确认 | P3-MAT-04 | material、alembic | 新增 stock_transfers 表；调拨出库/入库两条配对流水同事务；跨项目调拨审批；并发调拨不重复库存；调拨不产生成本（04 §6.6.4 测试） |
+| P3-MAT-08 | 实现仓库/采购/领料/库存归属触发器（Round 5） | 归属规则冻结 | P3-MAT-02/03/04、P3-PROC-06 | material/procurement、alembic | fn_check_batch_project / fn_check_po_warehouse / fn_check_issue_line / fn_check_move_project；跨租户/跨项目引用拒绝测试（04 §6.6.5） |
 | P3-COST-01 | 接入材料出库成本事件 | StockMove 过账 | P3-MAT-04/P2-COST-05 | material/cost | 幂等归集和冲正 E2E |
 | P3-PROC-08 | 实现 Settlement 三单匹配 | 合同/订单/收货完成 | P3-PROC-07 | procurement | 差异、发票字段、对账测试 |
 | P3-PROC-09 | 实现 PaymentRequest 并接现金流 | 对账完成 | P3-PROC-08/P2-COST-09 | procurement/cost | 付款申请、审批、付款记录测试 |
 | P3-MAT-06 | 实现 WasteReport 损耗分析 | 领料和理论用量可用 | P3-MAT-04 | material | 超耗预警、阈值测试 |
-| P3-E2E-01 | 全链路 E2E 和单据追溯 | 上述功能完成 | 全部 P3 | 全模块 | 缺口→询价→订单→入库→领料→成本→EVM |
+| P3-E2E-01 | 全链路 E2E 和单据追溯 | 上述功能完成 | 全部 P3 | 全模块 | 缺口→询价→订单→入库→领料→成本→EVM；含调拨与归属触发器场景 |
 
 P3 退出：完整业务闭环可演示，同一单据链可从驾驶舱指标追溯到来源。
 
