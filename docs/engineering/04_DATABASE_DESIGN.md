@@ -176,17 +176,19 @@ CREATE TRIGGER trg_audit_logs_immutable
 -- 若先 GRANT UPDATE ON TABLE 再 REVOKE 单列，REVOKE 列会限制该列。
 -- 本设计：只做列级 GRANT，不授予表级 UPDATE 给 cp_worker。
 GRANT SELECT, INSERT ON public.outbox_events TO cp_worker;
-GRANT UPDATE (status, retry_count, available_at) ON public.outbox_events TO cp_worker;
+GRANT UPDATE (status, retry_count, available_at, last_error) ON public.outbox_events TO cp_worker;
 GRANT SELECT, INSERT ON public.business_event_logs TO cp_worker;
-GRANT UPDATE (status, error_message, processed_at) ON public.business_event_logs TO cp_worker;
+GRANT UPDATE (status, error_message, processed_at, retry_count) ON public.business_event_logs TO cp_worker;
 ```
 
 字段白名单：
 
 | 表 | 允许 Worker 更新的字段 | 永久禁止修改的字段 |
 |---|---|---|
-| outbox_events | status、retry_count、available_at | event_type、aggregate_type、aggregate_id、payload、tenant_id、created_at、id |
-| business_event_logs | status、error_message、processed_at | event_id、consumer、tenant_id、created_at、id |
+| outbox_events | status、retry_count、available_at、last_error | event_type、aggregate_type、aggregate_id、payload、tenant_id、created_at、id |
+| business_event_logs | status、error_message、processed_at、retry_count | event_id、consumer、tenant_id、created_at、id |
+
+> outbox_events 无 published_at 字段（投递成功时间由 status=published 与 updated_at 表达）；business_event_logs 无 last_error 字段（失败原因存 error_message）。
 
 触发器白名单（第二道防线，防止绕过列级权限的直连 SQL）：
 
@@ -203,22 +205,31 @@ BEGIN
      OR NEW.id IS DISTINCT FROM OLD.id THEN
     RAISE EXCEPTION 'outbox_events 主体字段禁止修改';
   END IF;
-  -- 2) 状态机（只允许 pending->published / pending->dead；不允许回退）
+  -- 2) 状态机：pending->pending（重试信息更新）/ pending->published / pending->dead；published、dead 为终态
   IF NOT (
-    OLD.status = 'pending' AND NEW.status IN ('published', 'dead')
+    (OLD.status = 'pending' AND NEW.status IN ('pending', 'published', 'dead'))
   ) THEN
     RAISE EXCEPTION '非法 outbox 状态转换: % -> %', OLD.status, NEW.status;
   END IF;
-  -- 3) retry_count 只能递增，且仅当状态仍为 pending 时允许
+  -- 3) retry_count 只能递增或不变，禁止递减
   IF NEW.retry_count < OLD.retry_count THEN
-    RAISE EXCEPTION 'retry_count 只能递增';
+    RAISE EXCEPTION 'retry_count 禁止递减';
   END IF;
-  IF NEW.status = 'published' AND NEW.retry_count IS DISTINCT FROM OLD.retry_count THEN
-    RAISE EXCEPTION 'published 时禁止修改 retry_count';
+  -- pending->pending 重试时 retry_count 必须 +1（合法重试信息更新）
+  IF OLD.status = 'pending' AND NEW.status = 'pending' AND NEW.retry_count <= OLD.retry_count THEN
+    RAISE EXCEPTION 'pending 重试更新必须递增 retry_count';
   END IF;
-  -- 4) available_at 仅允许在 pending 状态修改
-  IF NEW.available_at IS DISTINCT FROM OLD.available_at AND NEW.status <> 'pending' THEN
+  -- 进入终态后禁止再改 retry_count
+  IF OLD.status IN ('published', 'dead') AND NEW.retry_count IS DISTINCT FROM OLD.retry_count THEN
+    RAISE EXCEPTION '终态事件禁止修改 retry_count';
+  END IF;
+  -- 4) available_at 仅允许在 pending（含重试）状态修改
+  IF NEW.available_at IS DISTINCT FROM OLD.available_at AND NEW.status NOT IN ('pending') THEN
     RAISE EXCEPTION 'available_at 仅允许在 pending 状态修改';
+  END IF;
+  -- 5) last_error 仅允许在 pending 状态修改（记录失败原因）；published 时清空/保持由业务决定，但终态不可再写新错误
+  IF NEW.last_error IS DISTINCT FROM OLD.last_error AND NEW.status = 'published' THEN
+    RAISE EXCEPTION 'published 事件禁止修改 last_error';
   END IF;
   RETURN NEW;
 END;
@@ -238,7 +249,7 @@ BEGIN
      OR NEW.id IS DISTINCT FROM OLD.id THEN
     RAISE EXCEPTION 'business_event_logs 主体字段禁止修改';
   END IF;
-  -- 2) 状态机：pending->processed / pending->failed / failed->retrying / retrying->processed / retrying->failed
+  -- 2) 状态机：pending->processed/failed；failed->retrying；retrying->processed/failed；processed 终态
   IF NOT (
     (OLD.status = 'pending' AND NEW.status IN ('processed', 'failed'))
     OR (OLD.status = 'failed' AND NEW.status = 'retrying')
@@ -246,17 +257,27 @@ BEGIN
   ) THEN
     RAISE EXCEPTION '非法 business_event_logs 状态转换: % -> %', OLD.status, NEW.status;
   END IF;
-  -- 3) 终态不可变
-  IF OLD.status = 'processed' AND NEW.status IS DISTINCT FROM OLD.status THEN
+  -- 3) 终态不可变（processed 已被状态机排除，显式兜底）
+  IF OLD.status = 'processed' THEN
     RAISE EXCEPTION 'processed 为终态，禁止再修改';
   END IF;
-  -- 4) processed_at 仅允许在进入 processed 时设置/修改
+  -- 4) processed_at 仅允许在进入 processed 时设置
   IF NEW.processed_at IS DISTINCT FROM OLD.processed_at AND NEW.status <> 'processed' THEN
     RAISE EXCEPTION 'processed_at 仅允许在 processed 状态设置';
   END IF;
   -- 5) error_message 仅允许在 failed 状态修改
   IF NEW.error_message IS DISTINCT FROM OLD.error_message AND NEW.status <> 'failed' THEN
     RAISE EXCEPTION 'error_message 仅允许在 failed 状态修改';
+  END IF;
+  -- 6) retry_count 只能递增或不变，禁止递减；仅 failed->retrying 时递增
+  IF NEW.retry_count < OLD.retry_count THEN
+    RAISE EXCEPTION 'retry_count 禁止递减';
+  END IF;
+  IF NEW.status = 'retrying' AND NEW.retry_count <= OLD.retry_count THEN
+    RAISE EXCEPTION '进入 retrying 必须递增 retry_count';
+  END IF;
+  IF NEW.status = 'processed' AND NEW.retry_count IS DISTINCT FROM OLD.retry_count THEN
+    RAISE EXCEPTION 'processed 终态禁止修改 retry_count';
   END IF;
   RETURN NEW;
 END;
@@ -285,6 +306,38 @@ CREATE TRIGGER trg_event_log_status_update
 | retrying | processed / failed | 重试后成功/失败 |
 
 非法转换（如 published→pending、processed→pending、pending→retrying）由上述触发器函数内的状态机校验 `RAISE EXCEPTION` 拒绝（状态机已完整并入 `fn_check_outbox_status_update` / `fn_check_event_log_status_update`，不再使用独立 IF 片段）。
+
+**Worker 并发协议（R9-B01 §3.3）**：
+
+采用**条件 UPDATE（乐观状态机）+ 行锁**，两个 Worker 竞争同一事件时只有一个能推进终态，避免重复终态、状态覆盖与重试次数丢失：
+
+```sql
+-- 投递成功：仅当事件仍为 pending 时才能置 published（原子条件更新）
+UPDATE public.outbox_events
+   SET status = 'published', updated_at = now()
+ WHERE id = :event_id
+   AND tenant_id = :tenant_id
+   AND status = 'pending';
+-- 影响行数=0 表示已被其他 Worker 处理，当前 Worker 放弃（幂等）
+
+-- 投递失败重试：条件更新 + retry_count 原子递增
+UPDATE public.outbox_events
+   SET status = 'pending',
+       retry_count = retry_count + 1,
+       available_at = :next_retry_time,
+       last_error = :error_text
+ WHERE id = :event_id AND status = 'pending';
+
+-- business_event_logs 消费成功同理
+UPDATE public.business_event_logs
+   SET status = 'processed', processed_at = now()
+ WHERE id = :log_id AND status IN ('pending', 'retrying');
+```
+
+- 条件 UPDATE 在单语句内完成"检查状态 + 推进"，行级锁保证原子性；无需先 SELECT 再 UPDATE，消除 TOCTOU。
+- 失败重试以 `retry_count = retry_count + 1` 表达式递增，杜绝丢失重试次数。
+- 重试耗尽转 dead 同样带 `status='pending'` 条件；终态（published/dead/processed）的后续更新被条件与触发器双重拦截。
+- 触发器为第二道防线：即使绕过条件更新直接写，状态机与字段白名单仍拒绝非法转换。
 
 ### 5.1.3 迁移与绕过权限边界（R5-B01）
 
@@ -654,10 +707,10 @@ transfer_line_key   varchar NULL  -- 'out' / 'in'
 CREATE OR REPLACE FUNCTION fn_check_transfer_pair_complete() RETURNS trigger AS $$
 DECLARE out_cnt int; in_cnt int; out_qty numeric; in_qty numeric;
 BEGIN
-  SELECT count(*) FILTER (WHERE transfer_line_key = ''out''),
-         count(*) FILTER (WHERE transfer_line_key = ''in''),
-         COALESCE(sum(quantity) FILTER (WHERE transfer_line_key = ''out''), 0),
-         COALESCE(sum(quantity) FILTER (WHERE transfer_line_key = ''in''), 0)
+  SELECT count(*) FILTER (WHERE transfer_line_key = 'out'),
+         count(*) FILTER (WHERE transfer_line_key = 'in'),
+         COALESCE(sum(quantity) FILTER (WHERE transfer_line_key = 'out'), 0),
+         COALESCE(sum(quantity) FILTER (WHERE transfer_line_key = 'in'), 0)
     INTO out_cnt, in_cnt, out_qty, in_qty
     FROM public.stock_moves
    WHERE tenant_id = NEW.tenant_id AND transfer_execution_id = NEW.transfer_execution_id;
@@ -694,6 +747,7 @@ $$ LANGUAGE plpgsql;
 - FK 插入顺序：execution（无流水 FK）→ 流水（FK → execution）单向，**无循环依赖、无需关闭约束**。
 - 任一流水写入失败 → 整体回滚，无单边库存变化。
 - Outbox 与两条流水同事务；失败无孤立事件。
+- **Round 9 提交边界（R9-I01 §4.4/§4.6）**：步骤 8/9 允许流水在同事务中引用 pending 执行记录（fn_check_move_project 仅拒绝 cancelled，不强制 completed）；步骤 10 将 execution 置 completed；提交时两个 DEFERRABLE 约束触发器共同保证——`trg_execution_completion_reg` 校验 completed 必有恰好 out/in 各一条，`trg_transfer_pair_complete_reg` 校验一出一入且数量一致。若执行记录无完整配对流水，提交失败；pending 执行记录不允许留下可提交的孤立流水。
 
 **并发与 TOCTOU（R8-I01 §5.5）**：
 - 锁对象与锁顺序：调拨单 → 调拨明细 → 来源批次（按 id 升序）→ 目标批次；全系统一致。
@@ -817,13 +871,13 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- T4（Round 8）：普通流水项目归属 + 调拨流水归属（经执行记录→明细→调拨单链路）
+-- T4（Round 9）：普通流水项目归属 + 调拨流水归属（允许同事务引用 pending 执行记录）
 CREATE OR REPLACE FUNCTION fn_check_move_project() RETURNS trigger AS $$
 DECLARE
   batch_project uuid; batch_wh uuid;
-  ex_status varchar; ex_tenant uuid; ex_line uuid; ex_qty numeric;
-  ln_material uuid; ln_qty numeric; ln_src_batch uuid; ln_tgt_batch uuid; ln_status varchar;
-  tr_status varchar; tr_src_wh uuid; tr_tgt_wh uuid;
+  ex_status varchar; ex_tenant uuid; ex_line uuid;
+  ln_material uuid; ln_qty numeric; ln_src_batch uuid; ln_tgt_batch uuid;
+  tr_status varchar; tr_src_wh uuid; tr_tgt_wh uuid; tr_id uuid;
 BEGIN
   -- 普通流水：项目必须等于批次项目
   IF NEW.move_type NOT IN ('transfer_out','transfer_in') THEN
@@ -840,21 +894,21 @@ BEGIN
     RAISE EXCEPTION '调拨流水必须携带 transfer_execution_id';
   END IF;
 
-  -- 执行记录存在且同租户
-  SELECT execution_status, tenant_id, transfer_line_id, quantity
-    INTO ex_status, ex_tenant, ex_line, ex_qty
+  -- 执行记录存在且同租户（Round 9：字段名严格为 status，不引用 execution_status）
+  SELECT status, tenant_id, transfer_line_id
+    INTO ex_status, ex_tenant, ex_line
     FROM public.stock_transfer_executions WHERE id = NEW.transfer_execution_id;
   IF NOT FOUND THEN RAISE EXCEPTION '调拨执行记录不存在'; END IF;
   IF ex_tenant <> NEW.tenant_id THEN RAISE EXCEPTION '调拨执行记录跨租户'; END IF;
-  IF ex_status <> 'completed' THEN RAISE EXCEPTION '调拨执行记录未完成，禁止写入流水'; END IF;
+  -- 事务顺序：允许引用 pending（同事务内两条流水先于 completed 写入）；拒绝 cancelled
+  IF ex_status = 'cancelled' THEN RAISE EXCEPTION '已取消执行记录禁止写入流水'; END IF;
 
-  -- 调拨明细（经执行记录）
-  SELECT material_id, quantity, source_batch_id, target_batch_id, status
-    INTO ln_material, ln_qty, ln_src_batch, ln_tgt_batch, ln_status
+  -- 调拨明细（经执行记录；数量/物料权威来源是明细，不引用 execution.quantity）
+  SELECT material_id, quantity, source_batch_id, target_batch_id
+    INTO ln_material, ln_qty, ln_src_batch, ln_tgt_batch
     FROM public.stock_transfer_lines
    WHERE id = ex_line AND tenant_id = NEW.tenant_id;
   IF NOT FOUND THEN RAISE EXCEPTION '调拨明细不存在'; END IF;
-  IF ln_status <> 'executed' THEN RAISE EXCEPTION '调拨明细未执行'; END IF;
 
   -- 物料与数量一致
   IF NEW.material_id IS DISTINCT FROM ln_material THEN RAISE EXCEPTION '流水物料必须与调拨明细一致'; END IF;
@@ -866,17 +920,17 @@ BEGIN
   IF NOT FOUND THEN RAISE EXCEPTION '批次不存在或跨租户'; END IF;
   IF NEW.project_id <> batch_project THEN RAISE EXCEPTION '流水项目必须等于批次项目'; END IF;
 
+  SELECT transfer_id INTO tr_id FROM public.stock_transfer_executions
+   WHERE id = NEW.transfer_execution_id;
   IF NEW.transfer_line_key = 'out' THEN
     IF NEW.batch_id <> ln_src_batch THEN RAISE EXCEPTION 'transfer_out 必须对应来源批次'; END IF;
     SELECT status, source_warehouse_id INTO tr_status, tr_src_wh
-      FROM public.stock_transfers
-     WHERE id = (SELECT transfer_id FROM public.stock_transfer_executions WHERE id = NEW.transfer_execution_id);
+      FROM public.stock_transfers WHERE id = tr_id;
     IF batch_wh <> tr_src_wh THEN RAISE EXCEPTION '出库批次必须属于来源仓库'; END IF;
   ELSIF NEW.transfer_line_key = 'in' THEN
     IF NEW.batch_id IS DISTINCT FROM ln_tgt_batch THEN RAISE EXCEPTION 'transfer_in 必须对应目标批次'; END IF;
     SELECT status, target_warehouse_id INTO tr_status, tr_tgt_wh
-      FROM public.stock_transfers
-     WHERE id = (SELECT transfer_id FROM public.stock_transfer_executions WHERE id = NEW.transfer_execution_id);
+      FROM public.stock_transfers WHERE id = tr_id;
     IF batch_wh <> tr_tgt_wh THEN RAISE EXCEPTION '入库批次必须属于目标仓库'; END IF;
   ELSE
     RAISE EXCEPTION 'transfer_line_key 必须为 out 或 in';
@@ -923,6 +977,24 @@ BEGIN
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
+
+-- T7（Round 9）：执行记录转 completed 时，提交边界校验配对流水完整
+CREATE OR REPLACE FUNCTION fn_check_execution_completion() RETURNS trigger AS $$
+DECLARE out_cnt int; in_cnt int;
+BEGIN
+  IF TG_OP = 'UPDATE' AND NEW.status = 'completed' AND OLD.status IS DISTINCT FROM 'completed' THEN
+    SELECT count(*) FILTER (WHERE transfer_line_key = 'out'),
+           count(*) FILTER (WHERE transfer_line_key = 'in')
+      INTO out_cnt, in_cnt
+      FROM public.stock_moves
+     WHERE tenant_id = NEW.tenant_id AND transfer_execution_id = NEW.id;
+    IF out_cnt <> 1 OR in_cnt <> 1 THEN
+      RAISE EXCEPTION '执行记录转 completed 必须已存在恰好一条 out 和一条 in 流水';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
 ```
 
 **触发器注册（完整 CREATE TRIGGER，逐表列出）**：
@@ -959,6 +1031,14 @@ CREATE CONSTRAINT TRIGGER trg_transfer_pair_complete_reg
   FOR EACH ROW
   WHEN (NEW.transfer_execution_id IS NOT NULL)
   EXECUTE FUNCTION fn_check_transfer_pair_complete();
+
+-- 延迟约束触发器：执行记录转 completed 时校验配对流水（Round 9，T7）
+CREATE CONSTRAINT TRIGGER trg_execution_completion_reg
+  AFTER UPDATE ON public.stock_transfer_executions
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW
+  WHEN (NEW.status = 'completed')
+  EXECUTE FUNCTION fn_check_execution_completion();
 ```
 
 **stock_moves 调拨流水的 INSERT/UPDATE/DELETE 保护**：
@@ -1026,6 +1106,7 @@ CREATE CONSTRAINT TRIGGER trg_transfer_pair_complete_reg
 | stock_transfer_executions | (tenant_id, transfer_id) | stock_transfers | (tenant_id, id) | UNIQUE (tenant_id, id) |
 | stock_transfer_executions | (tenant_id, transfer_line_id) | stock_transfer_lines | (tenant_id, id) | UNIQUE (tenant_id, id) |
 | actual_cost_reversal_requests | (tenant_id, project_id) | projects | (tenant_id, project_id) | UNIQUE (tenant_id, project_id) |
+| actual_costs | (tenant_id, reversal_request_id) | actual_cost_reversal_requests | (tenant_id, id) | UNIQUE (tenant_id, id)（reversal 行非空） |
 | actual_cost_reversal_request_lines | (tenant_id, request_id) | actual_cost_reversal_requests | (tenant_id, id) | UNIQUE (tenant_id, id) |
 | actual_cost_reversal_request_lines | (tenant_id, original_fact_id) | actual_costs | (tenant_id, id) | UNIQUE (tenant_id, id) |
 | actual_cost_reversal_request_lines | (tenant_id, reversal_fact_id) | actual_costs | (tenant_id, id) | UNIQUE (tenant_id, id)（可空，完成后必填） |

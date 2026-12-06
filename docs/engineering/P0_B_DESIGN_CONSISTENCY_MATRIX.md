@@ -77,3 +77,12 @@ Round 3 已修订的全部矛盾项标记 REVISE→PASS；设计层一致。真�
 | 调拨事务模型（R8-I01） | §6.6.4 方案 A（无循环引用）+ §6.6.5 单向 FK + DEFERRABLE 约束触发器 | §7.5.3 精简执行记录 | - | - | P3-MAT-07 | REVISE→PASS（设计层；NOT TESTED） |
 | ActualCost 三层冲正（R8-B05） | §6.5 冲正 FK | §5.5/§5.5.1 去部分唯一索引 | - | §3.2/§3.3/§3.5/§3.6.1 统一三层幂等 | P2-COST-05/06 | REVISE→PASS（设计层；NOT TESTED） |
 | 全量 FK 审计（R8-I02） | §6.5 **54 条**（删除 2 条循环 FK） | §10 唯一键总表 | - | - | P3-MAT-07 | PASS（静态核验 54/54，循环引用 0） |
+
+## Round 9 增补
+
+| 检查项 | 04 | 05 | 06 | 08 | 14 | 结果 |
+|---|---|---|---|---|---|---|
+| 事件重试状态机（R9-B01） | §5.1.2 pending→pending 重试 + last_error + 条件 UPDATE 并发协议 | §3.14 last_error/retry_count 字段 | - | - | P0-CORE-08/09 | REVISE→PASS（设计层；NOT TESTED） |
+| 调拨事务顺序（R9-I01） | §6.6.4 pending execution 先于流水 + T7 提交边界触发器 | §7.5.3 字段统一 status | - | - | P3-MAT-07 | REVISE→PASS（设计层；NOT TESTED） |
+| 冲正 FK 闭环（R9-B05） | §6.5 补 reversal_request_id FK | §5.5.1 | - | §3.3/§3.8 + 两触发器注册 | P2-COST-05/06 | REVISE→PASS（设计层；NOT TESTED） |
+| 全量 FK 审计（R9-I02） | §6.5 **55 条**（新增 1 条冲正请求 FK） | §10 | - | - | P3/P2 | PASS（静态核验 55/55） |

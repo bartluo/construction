@@ -446,3 +446,93 @@ STATIC_REVIEW_PASS（设计层）；真实测试 NOT TESTED。
 **DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
 
 不代表 P0-B Design Gate 通过，不代表授权 P0-B 编码；未推送远程。
+
+---
+
+# Round 9 执行报告（2026-12-06）
+
+## 1. Git 基线
+
+| 项 | 值 |
+|---|---|
+| 基线 commit | `afa216505a4e594dc3a6c0bc22c913c295c75507`（核验一致，工作区干净） |
+| 本地 commit | 见 Git 交付（本轮文档提交） |
+| 是否推送 | 按固定动作，提交后推送（见最终 Git 信息） |
+| 是否改代码/连数据库 | 否（仅九份授权 Markdown） |
+
+## 2. 修改文件
+
+04、05、08、CONSISTENCY_MATRIX、REVISION_REPORT、TEST_PLAN（06/14/OPEN_DECISIONS 复核无需内容变更）。
+
+## 3. R9-B01 修复前后对比（事件状态机）
+
+| 项 | 修复前 | 修复后 |
+|---|---|---|
+| outbox 重试 | pending→published/dead，无 pending→pending | 允许 pending→pending（retry_count 必须 +1） |
+| last_error | 字段未定义 | 05 定义、04 列级 GRANT 与触发器白名单对齐，仅 pending 可写 |
+| event_log retry_count | 字段未定义 | 05 新增，触发器限制 failed→retrying 递增 |
+| 并发协议 | 仅文字"行锁" | 条件 UPDATE（乐观状态机）+ 行锁，可执行 SQL 证明无重复终态 |
+| 主体字段 | 已保护 | 保持永久不可变，published_at 明确不存在（用 status+updated_at） |
+
+## 4. R9-I01 修复前后对比（调拨事务）
+
+| 项 | 修复前 | 修复后 |
+|---|---|---|
+| SQL 字符串 | `''out''` 双单引号 | 修正为 `'out'`/`'in'` |
+| 函数字段 | 引用不存在的 execution_status、quantity | 严格用 status；数量从 stock_transfer_lines 查询 |
+| 事务顺序矛盾 | T4 要求 execution completed 才能插流水，但顺序是先插流水后置 completed | T4 允许引用 pending（仅拒绝 cancelled）；新增 T7 提交边界触发器校验 completed 必有配对 |
+| 提交校验 | 单一延迟触发器 | stock_moves 配对触发器 + execution 完成触发器（两个 DEFERRABLE） |
+
+## 5. R9-B05 修复前后对比（冲正 FK）
+
+| 项 | 修复前 | 修复后 |
+|---|---|---|
+| actual_costs.reversal_request_id FK | 缺失 | 补 `(tenant_id, reversal_request_id)` → 请求主表 |
+| 请求项目一致性 | 仅校验 reversal 与原事实同项目 | 新增 fn_check_reversal_request_project 校验请求主表/明细/原事实项目一致 |
+| 触发器注册 | 两函数无 CREATE TRIGGER | 补齐两个触发器注册 |
+| 旧规则 | 已在 Round 8 清理 | 确认无 uq_actual_costs_reversal_request 活动 DDL（仅历史说明文字） |
+
+## 6. R9-I02 FK 逐项审计与统计
+
+| 统计项 | 值 |
+|---|---:|
+| FK 总数（04 §6.5） | **55** |
+| PASS | 55 |
+| REVISE | 0 |
+| UNKNOWN | 0 |
+
+变化：Round 8 为 54，本轮新增 1 条（actual_costs.reversal_request_id → 请求主表）；循环引用保持 0；触发器（13 函数 ↔ 16 触发器）不冒充 FK，分类清晰。
+
+## 7. 跨文档一致性
+
+04 函数引用字段 ↔ 05 真实字段（status、last_error、retry_count）；08 触发器注册补齐；事件/调拨/冲正状态机在 04/05/08/测试计划一致；Backlog DAG 无环。
+
+## 8. 测试计划
+
+新增 T-132~T-150（事件重试 9 项、调拨事务 5 项、冲正 FK 5 项），编号连续，均 NOT TESTED。
+
+## 9. 静态检查真实结果
+
+git diff --check 通过；单美元符缺陷 0；双单引号残留 0；不存在字段残留 0；13 函数全部有触发器注册；FK 55/55 PASS；OPEN 决策 PD-06/11/12/13 未关闭。
+
+## 10. NOT TESTED 项
+
+T-61~T-150 全部测试设计，真实 PostgreSQL/并发/RLS/权限未执行。
+
+## 11. OPEN 项
+
+PD-06、PD-11、PD-12、PD-13 及其余 PD-01~10 保持 OPEN/PROPOSAL，未擅自决策。
+
+## 12. 未解决问题
+
+触发器/约束/状态机的真实数据库行为待 P0-B/P2/P3 实施验证；跨项目调拨业务规则待负责人决策。
+
+## 13. 最终 Git 信息
+
+本地 commit SHA、parent、HEAD、git status 见提交记录；提交后按固定动作推送远程并核验同步。
+
+## 14. 最终结论
+
+**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+
+不代表 P0-B Design Gate 通过，不代表获得 P0-B 实施授权。

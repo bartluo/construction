@@ -209,3 +209,41 @@
 | T-131 | Outbox 原子性 | reversal 事实与事件同事务，无孤立 |
 
 > 以上 T-61~T-131 均为测试设计，真实 PostgreSQL 未执行，状态 **NOT TESTED**。
+
+### 1.10 Round 9 新增测试
+
+**事件重试状态机（R9-B01）**
+
+| 编号 | 初始/角色 | 操作 | 预期 |
+|---|---|---|---|
+| T-132 | pending/cp_worker | retry_count+1、available_at 重排、status 保持 pending | 成功（合法重试） |
+| T-133 | pending/cp_worker | retry_count 递减 | 拒绝 |
+| T-134 | pending/cp_worker | 不递增 retry_count 但改 available_at | 拒绝（重试必须 +1） |
+| T-135 | pending/cp_worker | 改 last_error | 成功 |
+| T-136 | published/cp_worker | 改 last_error/retry_count | 拒绝（终态） |
+| T-137 | pending/两 Worker 并发 | 条件 UPDATE 竞争 published | 仅一个成功，另一个影响 0 行幂等放弃 |
+| T-138 | event_log failed | →retrying 且 retry_count+1 | 成功 |
+| T-139 | event_log retrying | →retrying 但 retry_count 不增 | 拒绝 |
+| T-140 | 已发布事件重放 | 重复投递 | 条件 UPDATE 影响 0 行，无重复终态 |
+
+**调拨事务（R9-I01）**
+
+| 编号 | 场景 | 预期 |
+|---|---|---|
+| T-141 | 流水引用 pending 执行记录（同事务） | fn_check_move_project 允许（不强制 completed） |
+| T-142 | 流水引用 cancelled 执行记录 | 拒绝 |
+| T-143 | execution 转 completed 但缺配对流水 | T7 约束触发器提交时拒绝 |
+| T-144 | 仅 out 无 in 即提交 | 延迟约束触发器拒绝 |
+| T-145 | 函数引用 execution_status/quantity 不存在字段 | 静态检查无残留（字段权威为 status、明细 quantity） |
+
+**冲正 FK 闭环（R9-B05）**
+
+| 编号 | 场景 | 预期 |
+|---|---|---|
+| T-146 | actual_costs.reversal_request_id 指向请求主表 | FK 成立，跨租户拒绝 |
+| T-147 | 明细项目 ≠ 请求项目 | fn_check_reversal_request_project 拒绝 |
+| T-148 | 原事实项目 ≠ 请求项目 | 拒绝 |
+| T-149 | reversal_of_id 缺失的 reversal 行 | 行内 CHECK 拒绝 |
+| T-150 | reversal_request_id 缺失的 reversal 行 | 触发器/FK 拒绝 |
+
+> T-132~T-150 均为测试设计，真实 PostgreSQL 未执行，状态 **NOT TESTED**。

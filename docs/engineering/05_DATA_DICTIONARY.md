@@ -173,8 +173,8 @@
 
 ### 3.14 outbox_events / business_event_logs【IMMUTABLE_FACT】
 
-- outbox_events：事件发件箱。字段 tenant_id、event_type、aggregate_type、aggregate_id、payload jsonb、status pending/published/dead、retry_count、available_at。
-- business_event_logs：已处理业务事件日志。字段 tenant_id、event_id、consumer、status、error_message、processed_at。
+- outbox_events：事件发件箱。字段 tenant_id、event_type、aggregate_type、aggregate_id、payload jsonb、status pending/published/dead、retry_count（默认 0，仅递增）、available_at（下次可投递时间）、last_error（最近一次失败原因，Round 9 新增，仅 pending 可写）。无 published_at 字段——投递成功时间由 status=published 与 updated_at 表达。
+- business_event_logs：已处理业务事件日志。字段 tenant_id、event_id、consumer、status pending/processed/failed/retrying、error_message、processed_at、retry_count（Round 9 新增，默认 0，仅递增）。
 - 唯一：`(event_id, consumer)` 保证消费幂等。
 
 ### 3.15 period_closes【PROJECT_LEVEL】
