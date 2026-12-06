@@ -1,10 +1,12 @@
 # 数据库设计规范
 
+> 本文件为 P0-B Design Review 修订版。原 Stage 0 规则全部保留，新增/修订内容以本版为准。
+> 决策状态标记：ACCEPTED=负责人已批准；PROPOSAL=建议；OPEN=待决策；DEFERRED=延期；UNKNOWN=证据不足。
+
 ## 1. 基础约定
 
 - 数据库：PostgreSQL 16。
 - 主键：默认 `uuid`，字段名 `id`，应用生成 UUID v7（PROPOSAL，兼顾排序与分布式唯一性）。
-- 租户字段：所有公司级和项目级业务表包含 `tenant_id`，项目级表同时包含 `project_id`。
 - 时间：`created_at timestamptz NOT NULL DEFAULT now()`、`updated_at timestamptz NOT NULL DEFAULT now()`。
 - 软删除：主数据可用 `deleted_at timestamptz NULL`；事实流水、成本、库存、审计不软删除。
 - 乐观锁：核心主数据和单据包含 `version integer NOT NULL DEFAULT 1`。
@@ -26,31 +28,258 @@
 - 编号由 `DocumentSequence` 按租户、单据类型、期间生成。
 - 状态使用小写英文枚举字符串，配合 PostgreSQL CHECK。
 - 所有写操作记录 `created_by`、`updated_by`；关键状态变化写 AuditLog。
-- 来源单据采用 `(source_type, source_id)`，并对成本归集建立唯一键防重复。
+- 来源单据采用 `(source_type, source_id, source_line_id)`，并对成本归集建立唯一键防重复。
 
-## 4. 多租户与 RLS
+## 4. 租户根实体模型（ACCEPTED）
 
-每张业务表启用租户隔离：
+### 4.1 唯一根实体
+
+负责人已批准以下模型，**不得引入第二套租户根实体**：
+
+1. `companies.id` 即租户 ID（tenant_id）。
+2. `companies` 是唯一租户根表。
+3. `companies` 自身不设置指向自身或其他公司的 `tenant_id`，也不设置 `project_id`。
+4. 其他公司级、项目级业务表的 `tenant_id` 外键统一指向 `companies.id`。
+5. 项目级业务表必须同时具有 `tenant_id` 与 `project_id`。
+6. 公司级业务表不得因为通用字段模板而错误地增加必填 `project_id`。
+
+### 4.2 表类型分类与字段规则
+
+每张表必须标记以下一种类型，字段规则如下：
+
+| 类型 | 定义 | tenant_id | project_id | 示例 |
+|---|---|---|---|---|
+| TENANT_ROOT | 租户根表，唯一 | 无（自身即租户身份） | 无 | companies |
+| TENANT_LEVEL | 公司级业务表，属于租户但不属于项目 | 必填，NOT NULL | 无 | users、roles、suppliers、materials、plants、cost_categories、norm_items |
+| PROJECT_LEVEL | 项目级业务表 | 必填，NOT NULL | 必填，NOT NULL | projects 及以下各项目资源、事实 |
+| GLOBAL_REFERENCE | 全局共享引用（跨租户公共数据） | 无（或按需） | 无 | permissions（权限点全局共享，见 4.3） |
+| CONNECTION_TABLE | 连接表 | 必填 | 按需 | project_teams、user_roles、role_permissions、boq_links |
+| IMMUTABLE_FACT | 不可变事实流水 | 必填 | 必填 | actual_costs、stock_moves、audit_logs、outbox_events、business_event_logs |
+
+规则：
+- TENANT_LEVEL 与 PROJECT_LEVEL 表必须保证 `tenant_id` 与 `project_id` 的强一致性（见第 6 节）。
+- IMMUTABLE_FACT 禁止软删除，禁止 UPDATE/DELETE 接口，更正只追加冲正/反向事实。
+- CONNECTION_TABLE 采用联合主键或强唯一约束，不引入无业务意义的代理主键（允许例外：审计需要）。
+
+### 4.3 关键实体租户归属（ACCEPTED）
+
+| 实体 | 归属 | 说明 |
+|---|---|---|
+| companies | TENANT_ROOT | id 即 tenant_id |
+| users | TENANT_LEVEL | `tenant_id` NOT NULL；供应商用户仍属创建公司的租户，`supplier_id` 再限定供应商范围 |
+| projects | PROJECT_LEVEL | `tenant_id` + `project_id`（project_id 即本表 id） |
+| project_groups | TENANT_LEVEL | `tenant_id` NOT NULL，`manager_id` 指向同租户 users |
+| roles | TENANT_LEVEL | `(tenant_id, code)` 唯一；系统内置角色由各租户初始化时复制 |
+| permissions | GLOBAL_REFERENCE | 权限点全局共享，`code` 全局唯一，不按租户复制 |
+| role_permissions | CONNECTION_TABLE | `tenant_id` + role_id（指向本租户 roles）+ permission_id（指向全局 permissions） |
+| suppliers | TENANT_LEVEL | `tenant_id` NOT NULL，`(tenant_id, code)` 唯一 |
+| warehouses | TENANT_LEVEL（公司仓）/ PROJECT_LEVEL（项目仓） | 公司仓 `project_id` 为 NULL；项目仓 `project_id` NOT NULL |
+
+## 5. 多租户与 RLS
+
+### 5.1 数据库角色边界（ACCEPTED）
+
+| 角色 | 用途 | DDL | RLS 绕过 | 说明 |
+|---|---|---|---|---|
+| `cp_migration` | Alembic 迁移 | 允许 | 允许（表所有者） | 只在迁移/部署窗口使用 |
+| `cp_app` | API 运行账号 | 禁止 | 禁止 | 业务表 owner 分离：表属 `cp_migration`，`cp_app` 仅 DML |
+| `cp_worker` | ARQ Worker 运行账号 | 禁止 | 禁止 | 与 `cp_app` 权限一致，可单独审计 |
+| `cp_audit_ro` | 只读审计账号 | 禁止 | 允许但只读 | 只能 SELECT，用于审计导出 |
+| `cp_admin` | 数据库管理员 | 允许 | 允许 | 极少使用，不得作为应用账号 |
+
+约束：
+- 普通应用运行账号 `cp_app` / `cp_worker` **不得**成为业务表所有者或超级用户，**禁止** `BYPASSRLS`。
+- 表所有者与运行账号分离；所有业务表启用 `FORCE ROW LEVEL SECURITY`。
+- 迁移账号 `cp_migration` 是业务表所有者，可绕过 RLS，但仅在迁移窗口使用；迁移脚本不得写入业务数据。
+
+### 5.2 RLS 策略设计（PROPOSAL，可实施）
+
+租户级策略（适用于 TENANT_LEVEL / PROJECT_LEVEL / CONNECTION_TABLE / IMMUTABLE_FACT）：
 
 ```sql
-ALTER TABLE schema.table ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON schema.table
-USING (tenant_id = current_setting('app.tenant_id')::uuid);
+ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.users FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation_select ON public.users
+  FOR SELECT USING (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+CREATE POLICY tenant_isolation_insert ON public.users
+  FOR INSERT WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
 ```
 
-项目级表追加项目范围策略。数据库连接从连接池取出后必须设置 `app.tenant_id`、`app.user_id`、`app.project_scope`，请求结束重置。
+项目级策略（适用于 PROJECT_LEVEL 表）：
 
-**RLS 是最后一道防线，不替代 API 和服务层授权。**
+```sql
+CREATE POLICY project_isolation_select ON public.actual_costs
+  FOR SELECT USING (
+    tenant_id = current_setting('app.tenant_id', true)::uuid
+    AND project_id = ANY(
+      string_to_array(current_setting('app.project_scope', true), ',')::uuid[]
+    )
+  );
 
-## 5. 索引策略
+CREATE POLICY project_isolation_insert ON public.actual_costs
+  FOR INSERT WITH CHECK (
+    tenant_id = current_setting('app.tenant_id', true)::uuid
+    AND project_id = ANY(
+      string_to_array(current_setting('app.project_scope', true), ',')::uuid[]
+    )
+  );
+```
 
-- 外键默认建索引。
+`USING` 与 `WITH CHECK` 的区别：
+- `USING`：控制对**已有行**的可见性（SELECT/UPDATE/DELETE 的目标行）。
+- `WITH CHECK`：控制**写入行**是否允许被写入（INSERT 的新行、UPDATE 后的新行）。
+- 对 UPDATE 同时需要两种：`USING` 过滤旧行，`WITH CHECK` 校验新值。
+- 缺省 `WITH CHECK` 会回退到 `USING` 表达式，但显式写出更安全。
+
+公司级角色的项目访问范围：`app.project_scope` 由服务端按授权结果写入**全部项目 ID 列表**（公司级角色）或**已任职项目列表**（项目级角色）。
+
+供应商账号数据范围：供应商用户不进入 `app.project_scope`；其 RLS 基于 `app.supplier_id` 对 supplier 关联表过滤，供应商默认无法读取任何 `projects` 行（见 06 文档）。
+
+### 5.3 请求上下文生命周期（ACCEPTED）
+
+上下文变量（事务级，`set_config(..., true)` / `SET LOCAL`）：
+
+| 变量 | 内容 | 来源 |
+|---|---|---|
+| `app.tenant_id` | 租户 ID | 可信服务端身份解析结果 |
+| `app.user_id` | 用户 ID | 可信服务端身份解析结果 |
+| `app.project_scope` | 项目 ID 列表（逗号分隔） | 授权服务计算结果 |
+| `app.supplier_id` | 供应商 ID（供应商会话） | 供应商身份解析结果 |
+| `app.request_id` | 请求 ID | 服务端生成，用于日志关联 |
+
+**不得直接信任浏览器或客户端提交的 tenant_id / project_scope**；上下文必须由服务端身份与授权逻辑建立。
+
+事务生命周期（每请求固定顺序）：
+
+```text
+1. 从连接池获取连接
+2. 开始事务（BEGIN）
+3. SELECT set_config('app.tenant_id', :tenant_id, true)   -- 事务级，提交/回滚自动失效
+4. SELECT set_config('app.project_scope', :scope, true)
+5. 执行业务 SQL（受 RLS 约束）
+6. COMMIT 或 ROLLBACK
+7. 归还连接（上下文已随事务结束失效，不存在污染）
+```
+
+规则：
+- 正常提交后上下文随事务失效；异常回滚同样失效；连接复用隔离由事务级上下文天然保证。
+- **嵌套事务**：SAVEPOINT 不改变外层事务上下文；禁止在嵌套事务中改写 `app.*`。
+- **Worker 任务**：每个任务独立开启事务并设置上下文；任务上下文必须包含 `app.tenant_id` 与 `app.user_id`（系统任务使用专用系统用户 ID）。
+- **没有上下文时必须失败关闭**：RLS 策略要求 `tenant_id` 匹配，未设置上下文时 `current_setting(..., true)` 返回 NULL，任何查询返回 0 行、写入被 WITH CHECK 拒绝；**不允许静默退化为全租户查询**。
+
+安全边界说明：自定义 GUC 不是身份认证机制。能直接执行 SQL 的角色可自行设置 GUC，因此数据库连接必须限制为可信服务端使用；RLS 只作为纵深防御的最后一道防线，不能替代 API 层认证与授权。
+
+## 6. 跨租户外键一致性
+
+### 6.1 原则
+
+1. 复合外键是数据库层防跨租户/跨项目引用的主要手段，**不允许只依赖 API 层校验**。
+2. 复合键必须按实际实体关系设计，**不允许无差别给所有表机械添加**。
+3. 通过 `(tenant_id, id)` 复合主键/唯一约束建立跨表引用时，被引用表必须存在对应复合唯一索引。
+
+### 6.2 代表性 DDL 示例
+
+租户级主数据（如 users）：
+
+```sql
+CREATE TABLE public.users (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL REFERENCES public.companies(id),
+    email varchar(255) NOT NULL
+);
+CREATE UNIQUE INDEX uq_users_tenant_email ON public.users (tenant_id, email);
+
+CREATE TABLE public.projects (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL REFERENCES public.companies(id),
+    project_manager_id uuid NOT NULL,
+    -- 复合外键：保证 manager 与 project 同租户
+    CONSTRAINT fk_projects_manager_tenant
+      FOREIGN KEY (tenant_id, project_manager_id)
+      REFERENCES public.users (tenant_id, id),
+    CONSTRAINT uq_projects_tenant_id UNIQUE (tenant_id, id)
+);
+```
+
+项目级引用（WBS 挂项目、任务挂 WBS，防止项目 A 引用项目 B 的 WBS）：
+
+```sql
+CREATE TABLE public.wbs (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    CONSTRAINT uq_wbs_tenant_project UNIQUE (tenant_id, project_id, id),
+    CONSTRAINT fk_wbs_project
+      FOREIGN KEY (tenant_id, project_id)
+      REFERENCES public.projects (tenant_id, project_id)
+);
+
+CREATE TABLE public.tasks (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    wbs_id uuid NOT NULL,
+    CONSTRAINT fk_tasks_wbs_tenant_project
+      FOREIGN KEY (tenant_id, project_id, wbs_id)
+      REFERENCES public.wbs (tenant_id, project_id, id)
+);
+```
+
+事实表来源引用（ActualCost 引用 WBS 与来源单据）：
+
+```sql
+CREATE TABLE public.actual_costs (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    wbs_id uuid NOT NULL,
+    CONSTRAINT fk_actual_costs_wbs
+      FOREIGN KEY (tenant_id, project_id, wbs_id)
+      REFERENCES public.wbs (tenant_id, project_id, id),
+    CONSTRAINT uq_actual_costs_tenant_idempotency
+      UNIQUE (tenant_id, idempotency_key)
+);
+```
+
+### 6.3 关键关联要求
+
+| 关联 | 复合键方案 |
+|---|---|
+| projects → project_groups | `(tenant_id, group_id)` → `project_groups (tenant_id, id)` |
+| projects → users（manager） | `(tenant_id, project_manager_id)` → `users (tenant_id, id)` |
+| project_teams → projects/users/roles | `(tenant_id, project_id)`、`(tenant_id, user_id)`、`(tenant_id, role_id)` |
+| user_roles → users/roles/projects | `(tenant_id, user_id)`、`(tenant_id, role_id)`；项目角色额外 `(tenant_id, project_id)` |
+| wbs → projects / parent wbs | `(tenant_id, project_id)`；父子 `(tenant_id, project_id, parent_id)` 指向同表 `(tenant_id, project_id, id)` |
+| tasks → wbs | `(tenant_id, project_id, wbs_id)` |
+| task_links → predecessor/successor | `(tenant_id, project_id, predecessor_id)`、`(tenant_id, project_id, successor_id)` 指向 tasks |
+| budgets → wbs/categories/baselines | `(tenant_id, project_id, wbs_id)`；`(tenant_id, category_id)`；`(tenant_id, project_id, baseline_id)` |
+| actual_costs → projects/wbs/tasks/来源 | `(tenant_id, project_id)`；`(tenant_id, project_id, wbs_id)`；`(tenant_id, project_id, task_id)`；来源单据按类型复合 |
+| purchase_reqs → projects/wbs/suppliers/materials | `(tenant_id, project_id)`；`(tenant_id, project_id, wbs_id)`；`(tenant_id, supplier_id)`；`(tenant_id, material_id)` |
+| purchase_orders → projects/suppliers/warehouses | `(tenant_id, project_id)`；`(tenant_id, supplier_id)`；`(tenant_id, warehouse_id)` |
+| goods_receipts → purchase_orders | `(tenant_id, po_id)` → `purchase_orders (tenant_id, id)` |
+| stock_batches → warehouses/materials/receipt lines | `(tenant_id, warehouse_id)`；`(tenant_id, material_id)`；收货行 `(tenant_id, receipt_line_id)` |
+| stock_moves → batches/projects/wbs/来源 | `(tenant_id, batch_id)`；`(tenant_id, project_id)`；`(tenant_id, project_id, wbs_id)`；来源单据复合 |
+| material_issues → projects/warehouses/wbs/users | `(tenant_id, project_id)`；`(tenant_id, warehouse_id)`；`(tenant_id, project_id, wbs_id)`；`(tenant_id, user_id)` |
+| logistics 关联 | plants 为 TENANT_LEVEL；plant_hours 为 PROJECT_LEVEL 且 `(tenant_id, project_id, plant_id)` 指向 plants |
+
+### 6.4 约束职责划分
+
+- **复合外键**：防止跨租户/跨项目引用（项目 A 的记录引用项目 B 的 WBS、租户 A 引用租户 B 的用户/供应商/仓库/单据）。
+- **CHECK**：状态枚举、金额非负、`project_id` 与表类型匹配（公司仓允许 NULL 等）。
+- **UNIQUE**：业务编号、编码、幂等键。
+- **RLS**：运行时行级可见性过滤（纵深防御，不替代上述约束）。
+
+## 7. 索引策略
+
+- 外键默认建索引；复合外键对应复合索引。
 - 租户、项目、状态、期间、单据编号、来源单据建立复合索引。
 - 财务和库存查询优先建 `(tenant_id, project_id, period)`、`(tenant_id, project_id, wbs_id)`。
 - 唯一约束必须包含 `tenant_id`，避免跨租户编号冲突。
 - 大表归档按期间分区（PROPOSAL：ActualCost、StockMove、AuditLog 从 P2/P3 评估分区）。
 
-## 6. 事务边界
+## 8. 事务边界
 
 | 操作 | 事务要求 |
 |---|---|
@@ -58,9 +287,9 @@ USING (tenant_id = current_setting('app.tenant_id')::uuid);
 | 收货入库 | 收货行、库存批次、库存流水、Outbox 同事务 |
 | 领料出库 | 领料单、批次余额、流水、Outbox 同事务，对批次加行锁 |
 | 成本归集 | ActualCost、幂等记录、Outbox 同事务 |
-| 月结 | 期间状态、归集任务、EVM 物化版本同事务或可恢复 Saga |
+| 月结 | 期间状态、归集任务、EVM 物化版本同事务或可恢复 Saga；并发边界见 08 文档 |
 
-## 7. 数据生命周期
+## 9. 数据生命周期
 
 | 数据 | 保留策略 |
 |---|---|
@@ -71,10 +300,17 @@ USING (tenant_id = current_setting('app.tenant_id')::uuid);
 | Notice / Notification | 已读 180 天后可归档 |
 | 临时导入会话 | 24 小时未确认自动清理 |
 
-## 8. 迁移规范
+## 10. 迁移规范
 
 1. Alembic 迁移必须可审查、可回滚；不可逆迁移需在 ADR 说明备份和恢复方案。
 2. 大表索引使用 `CONCURRENTLY`，并拆分为迁移步骤。
 3. 枚举新增优先兼容旧数据；删除枚举值必须先做数据清洗。
 4. 每个迁移在空库和带样本库的 PostgreSQL 16 中验证。
 5. P0-P5 每个阶段只允许该阶段 backlog 声明的数据变更。
+6. 迁移账号 `cp_migration` 与运行账号分离；业务表 owner 为 `cp_migration`，运行账号 `cp_app`/`cp_worker` 仅授 DML，禁止 DDL。
+
+## 11. Revision History
+
+| 日期 | 原因 | 内容 | 对应 BLOCKER/ISSUE | 决策状态 |
+|---|---|---|---|---|
+| 2026-12-06 | P0-B Design Review | 新增第 4 节租户根实体模型与表类型分类；新增第 5 节 RLS 细化与上下文生命周期；新增第 6 节跨租户外键一致性；修订来源单据字段 | BLOCKER-01/02/03；ISSUE-03/07 | ACCEPTED（负责人指定模型）；PROPOSAL（未指定细节） |

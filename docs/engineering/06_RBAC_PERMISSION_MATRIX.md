@@ -1,88 +1,197 @@
 # RBAC 权限矩阵
 
-## 1. 权限模型
+> 本文件为 P0-B Design Review 修订版。四层模型：Permission（权限点）、Role（角色）、Data Scope（数据范围）、Business Constraint（业务约束）。
 
-采用 `用户 → 用户角色 → 权限点` 的 RBAC，并叠加项目任职和数据范围。
+## 1. 权限模型（四层）
 
-- 公司级角色：跨项目查看或管理，数据范围为 tenant。
-- 项目级角色：默认仅限被分配项目，数据范围为 project。
-- 供应商角色：数据范围限定 supplier_id，只能访问被授权询价、订单、对账。
-- 单据级权限：审批、作废、冲正、导出等敏感动作独立授权。
+采用 `用户 → 角色（Role）→ 权限点（Permission）`，叠加 **Data Scope（数据范围）** 与 **Business Constraint（业务约束）**：
 
-权限点格式：`模块:资源:动作`，例如 `cost:actual_cost:approve`。
-
-## 2. 操作定义
-
-| 操作 | 含义 |
-|---|---|
-| C | Create，创建 |
-| R | Read，查看 |
-| U | Update，更新未冻结数据 |
-| D | Delete，仅限草稿或主数据停用，不适用事实流水 |
-| A | Approve，审批/过账/关账 |
-| E | Export，导出 |
-| I | Import，批量导入 |
-| X | Audit，查看审计或执行稽核 |
-
-## 3. 角色矩阵
-
-| 角色 | core | progress | cost | procurement | material | logistics |
-|---|---|---|---|---|---|---|
-| 系统管理员 | C/R/U/D/E/I/X | R | R | R | R | R |
-| 公司管理层 | R/E | R/E | R/E/A | R/E | R/E | R/E |
-| 项目总工 | R | C/R/U/A/E | R/A | R | R/E | R/E |
-| 计划员 | R | C/R/U/E/I | R | R | R | R |
-| 造价员 | R | R | C/R/U/E/I | R | R | - |
-| 成本员 | R | R/E | C/R/U/A/E/I/X | R/E | R/E | R/E |
-| 采购员 | R | R | R | C/R/U/A/E/I | R | R |
-| 仓库管理员 | R | R | R | R | C/R/U/A/E/I | R |
-| 机械员 | R | R | R | R | R | C/R/U/A/E |
-| 资料员 | C/R/U/E | R | R | R | R | R/E |
-| 安全员 | R | R | R | - | - | R/E/X |
-| 供应商用户 | R 自身资料 | - | - | R 授权单据 | R 授权收货 | R 授权预约 |
-
-说明：`-` 表示默认无权限；所有例外权限必须通过 user_roles 或临时授权单记录，不能私下给数据库权限。
-
-## 4. 数据范围
-
-| 角色 | 租户范围 | 项目范围 | 单据限制 |
-|---|---|---|---|
-| 系统管理员 | 单租户 | 全部项目 | 不默认拥有财务过账权 |
-| 公司管理层 | 单租户 | 全部项目 | 审批按金额阈值 |
-| 项目总工/计划员/成本员等 | 单租户 | 已任职项目 | 项目内按模块授权 |
-| 采购员 | 单租户 | 授权项目或公司采购组织 | 仅自己负责供应商/单据可编辑 |
-| 仓库管理员 | 单租户 | 授权项目/仓库 | 仅限管辖仓库 |
-| 供应商用户 | 单租户 | 不授予项目浏览权 | supplier_id 匹配且单据已发布 |
-
-## 5. 关键权限点
-
-| 权限点 | 建议角色 | 数据范围 |
+| 层 | 内容 | 存储 |
 |---|---|---|
-| `core:project:create` | 系统管理员、公司管理层 | tenant |
-| `core:user:manage` | 系统管理员 | tenant |
-| `progress:schedule:run_cpm` | 项目总工、计划员 | project |
-| `progress:baseline:freeze` | 项目总工 | project |
-| `cost:budget:approve` | 公司管理层、项目总工 | project |
-| `cost:actual:post` | 成本员、系统任务 | project |
-| `cost:period:close` | 成本员发起、管理层审批 | project |
-| `procurement:po:approve` | 采购负责人、管理层 | tenant/project |
-| `material:stock:adjust` | 仓库主管、成本员复核 | warehouse/project |
-| `logistics:plant_hour:post` | 机械员 | project |
-| `audit:log:read` | 系统管理员、安全员、成本员按域 | tenant/project |
+| Permission | 最小授权单位 `module:resource:action` | permissions（GLOBAL_REFERENCE，全局唯一） |
+| Role | 角色 = 权限点集合 + 默认数据范围 | roles、role_permissions |
+| Data Scope | 数据范围（tenant/project/warehouse/supplier/document） | user_roles 范围字段 + 服务端计算 |
+| Business Constraint | 业务约束（状态、金额阈值、审批/过账/冲正条件） | 服务层规则，不属于权限点本身 |
 
-## 6. 安全设计
+授权检查顺序（服务端，缺一不可）：
+
+```text
+1. 认证：用户身份有效
+2. 项目成员/供应商身份：是否在项目或供应商范围内（project_teams / user.supplier_id）
+3. 权限点：用户有效角色是否包含该 Permission
+4. 数据范围：目标实体 ID 是否落在允许的 tenant/project/warehouse/supplier 范围
+5. 业务约束：实体状态是否允许该动作（如已冻结不可改、closing 期间禁止过账）
+```
+
+## 2. 项目成员与角色授权唯一权威规则（ACCEPTED）
+
+`project_teams` 与 `user_roles` 分工如下，**不存在两个相互矛盾的授权来源**：
+
+| 表 | 职责 | 说明 |
+|---|---|---|
+| project_teams | **项目任职/成员关系权威**：用户在哪些项目任职 | 唯一 `(tenant_id, project_id, user_id)`；is_owner 标记项目经理；left_at 表示离项 |
+| user_roles | **角色授权**：用户拥有哪些角色及其数据范围 | 公司角色 project_id=NULL；项目角色 project_id 必填且必须存在于该用户的 project_teams |
+
+权威规则：
+1. **用户进入项目的必要条件**：必须先有 project_teams 记录（任职）才能获得项目角色授权。
+2. **项目成员必须拥有项目角色**：是——项目角色授权是成员可执行项目内操作的来源；但成员身份（能否看到项目）由 project_teams 决定。
+3. **一致性约束**：user_roles 的项目角色行，其 `(tenant_id, user_id, project_id)` 必须存在于 project_teams；由应用服务在授权变更时校验，数据库用复合外键 + 触发器辅助。
+4. **用户离开项目**：project_teams.left_at 置为非空，同时终止该项目下全部项目角色（user_roles.revoked_at 置为当前时间，历史保留）。
+5. **公司级角色覆盖项目范围**：公司级角色（scope_type=company）不受项目任职限制，其项目范围 = 全部项目（服务端注入 `app.project_scope` 全量）。
+6. **临时授权**：user_roles.scope_start/scope_end 定义有效期；到期自动失效，授权检查时过滤过期行。
+7. **供应商角色**：user_roles.supplier_id 绑定供应商；供应商用户默认**不能**浏览项目，只能访问与 supplier_id 匹配的询价/订单/对账/收货范围。
+
+## 3. 权限点命名规范（统一）
+
+格式：`module:resource:action`，全小写，下划线连接。
+
+| 段 | 规则 | 示例 |
+|---|---|---|
+| module | 域：core/progress/cost/procurement/material/logistics/audit | `cost` |
+| resource | 实体复数或单数：actual_cost / period / baseline / purchase_order | `actual_cost` |
+| action | create/read/update/delete/post/reverse/approve/freeze/close/export/import/audit | `post` |
+
+**本轮命名统一**（修复原文档不一致）：
+
+| 原写法 | 新写法 | 说明 |
+|---|---|---|
+| `cost:actual:post` | `cost:actual_cost:post` | resource 用实体名 actual_cost |
+| `cost:actual_cost:approve` | 拆分为 `cost:actual_cost:approve`（审批归集）与 `cost:actual_cost:post`（过账） | 审批与过账是不同动作 |
+| `progress:baseline:freeze` | 保持 `progress:baseline:freeze` | 已合规 |
+| `cost:period:close` | 保持 `cost:period:close` | 已合规 |
+
+## 4. 操作定义（动作层）
+
+| 动作 | 含义 |
+|---|---|
+| create | 创建草稿 |
+| read | 查看 |
+| update | 更新未冻结数据 |
+| delete | 仅限草稿或主数据停用，不适用事实流水 |
+| post | 过账/发布（生成不可变事实） |
+| approve | 审批 |
+| reverse | 冲正 |
+| freeze | 冻结（基线/期间） |
+| close | 关账 |
+| export | 导出 |
+| import | 批量导入 |
+| audit | 查看审计或执行稽核 |
+
+## 5. 角色矩阵（权限点集合）
+
+### 5.1 权限点清单（与数据字典实体对应）
+
+| 权限点 | 资源实体 | 数据范围 |
+|---|---|---|
+| `core:company:manage` | companies | tenant |
+| `core:user:create/read/update/disable` | users | tenant |
+| `core:role:manage` | roles/role_permissions | tenant |
+| `core:project:create/read/update/close` | projects | tenant / project |
+| `core:member:manage` | project_teams | project |
+| `core:grant:manage` | user_roles | tenant/project |
+| `core:attachment:read/create/delete` | attachments | 按挂接对象 |
+| `core:audit:read` | audit_logs | tenant/project |
+| `progress:wbs:create/read/update` | wbs | project |
+| `progress:task:create/read/update` | tasks | project |
+| `progress:schedule:run_cpm` | tasks/task_links | project |
+| `progress:baseline:freeze` | plan_baselines | project |
+| `progress:weekly_commit:create/read/update` | weekly_commits | project |
+| `progress:progress_report:create/read/import` | progress_reports | project |
+| `progress:resource_demand:create/read/update` | resource_demands | project |
+| `cost:category:manage` | cost_categories | tenant |
+| `cost:norm:create/read/update/import` | norm_items/norm_prices | tenant |
+| `cost:boq:create/read/update/import` | boq_items | project |
+| `cost:budget:create/read/update/approve` | budgets | project |
+| `cost:actual_cost:create/read/post/reverse/approve` | actual_costs | project |
+| `cost:period:close`、`cost:period:reopen` | period_closes | project |
+| `cost:evm:read/export` | earned_values | project |
+| `cost:change_order:create/read/update/approve` | change_orders | project |
+| `cost:sub_contract:create/read/update` | sub_contracts | project |
+| `procurement:supplier:create/read/update` | suppliers | tenant |
+| `procurement:req:create/read/update/approve` | purchase_reqs | project |
+| `procurement:inquiry:create/read/update/close` | inquiries | project |
+| `procurement:quote:create/read` | inquiry_quotes | 供应商/项目 |
+| `procurement:award:create/read/approve` | award_records | project |
+| `procurement:contract:create/read/update` | purchase_contracts | tenant |
+| `procurement:purchase_order:create/read/update/approve` | purchase_orders | project |
+| `procurement:goods_receipt:create/read/post` | goods_receipts | project |
+| `procurement:settlement:create/read/update/approve` | settlements | project |
+| `procurement:payment_request:create/read/approve` | payment_requests | project |
+| `material:material:create/read/update` | materials | tenant |
+| `material:warehouse:create/read/update` | warehouses | tenant/project |
+| `material:stock:read`、`material:stock_move:create/post` | stock_batches/stock_moves | project/warehouse |
+| `material:issue:create/read/update/approve` | material_issues | project |
+| `material:stock_adjust:create/approve` | stock_moves(adjust) | project/warehouse |
+| `material:waste:read/export` | waste_reports | project |
+| `logistics:plant:create/read/update` | plants | tenant |
+| `logistics:plant_hour:create/read/post/reverse` | plant_hours | project |
+| `logistics:delivery_booking:create/read/update` | delivery_bookings | project |
+| `logistics:site_worker:create/read/update` | site_workers | tenant |
+| `logistics:site_diary:create/read/update` | site_diaries | project |
+| `logistics:camp:create/read/update` | camps/camp_rooms | tenant |
+
+### 5.2 角色 × 权限点集合
+
+| 角色 | 核心权限点集合 | 租户范围 | 项目范围 | 仓库范围 | 供应商范围 | 单据范围 | 审批 | 过账 | 冲正 | 导出 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 系统管理员 | `core:company:manage`、`core:user:*`、`core:role:manage`、`core:audit:read`；**不含财务过账/冲正/成本审批** | 单租户 | 全部项目（只读业务） | - | - | - | 仅组织类 | 否 | 否 | 是 |
+| 公司管理层 | `core:project:create/close`、`core:grant:manage`、全模块 read/export、`cost:budget:approve`、`cost:period:close`、`procurement:purchase_order:approve`、`procurement:settlement:approve` | 单租户 | 全部项目 | - | - | - | 预算/期间/大额订单 | 否 | 否 | 是 |
+| 项目总工 | `progress:wbs/task/schedule/baseline`、`progress:weekly_commit`、`cost:change_order:approve`、`cost:budget:approve`（项目内）、全模块 read | 单租户 | 已任职项目 | - | - | 项目内 | 变更/基线/预算 | 否 | 否 | 是 |
+| 计划员 | `progress:wbs:create/update`、`progress:task:create/update`、`progress:schedule:run_cpm`、`progress:weekly_commit:*`、`progress:progress_report:*`、`progress:resource_demand:*` | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
+| 造价员 | `cost:norm:*`（公司级）、`cost:boq:*`、`cost:budget:create/update`、`cost:evm:read/export` | 单租户 | 已任职项目 + 公司定额库 | - | - | 项目内 | 否（预算审批另设） | 否 | 否 | 是 |
+| 成本员 | `cost:actual_cost:create/read/post/reverse`、`cost:period:close`、`cost:sub_contract:*`、`cost:change_order:create/update`、`cost:evm:read/export`、`core:audit:read`（成本域） | 单租户 | 已任职项目 | - | - | 项目内 | 否（发起） | 是 | 是（需审批后执行） | 是 |
+| 采购员 | `procurement:supplier:*`、`procurement:req/inquiry/quote/award/contract/purchase_order/goods_receipt/settlement/payment_request:*` | 单租户 | 已任职项目/公司采购组织 | - | 负责的供应商 | 自己负责单据 | 订单审批另设 | 否 | 否 | 是 |
+| 仓库管理员 | `material:material:read`、`material:warehouse:*`、`material:stock:read`、`material:stock_move:create/post`、`material:issue:*`、`material:stock_adjust:create` | 单租户 | 已任职项目 | 管辖仓库 | - | 管辖仓库单据 | 领料审批 | 是（入库/出库过账） | 否 | 是 |
+| 机械员 | `logistics:plant:*`、`logistics:plant_hour:create/read/post` | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 是（台班过账） | 否（冲正另设审批） | 是 |
+| 资料员 | `core:attachment:*`、`logistics:site_diary:create/update`、全模块 read | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
+| 安全员 | `logistics:site_worker:*`、`logistics:site_diary:read`、`core:audit:read`（安全域） | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
+| 供应商用户 | `procurement:quote:create/read`（被邀请询价）、`procurement:goods_receipt:read`（被授权收货）、`procurement:settlement:read`（被授权对账）、`core:attachment:read`（自身单据附件） | 单租户 | **默认无项目浏览权** | - | 自身 supplier_id | 仅被授权单据 | 否 | 否 | 否 | 否 |
+
+## 6. 数据范围与业务约束分离
+
+- **Data Scope**：决定"能看/能改哪些行"（tenant/project/warehouse/supplier/document 范围），由 user_roles 范围字段 + 服务端注入 `app.project_scope` 表达。
+- **Business Constraint**：决定"在什么状态下允许该动作"，如已冻结不可改、closing 期间禁止过账、已关账禁止冲正直改（只能下期调整）、负库存禁止出库、金额阈值触发审批。
+- **分离原则**：权限点只管"动作类型 + 数据范围"，业务状态规则写在服务层，不在权限点里混入状态条件。
+
+## 7. 职责分离规则（ACCEPTED）
+
+1. **单据发起人与审批人分离**：创建/提交人与审批人不得为同一用户；系统强制检查。
+2. **成本调整发起人与审批人分离**：成本员发起冲正/调整，由管理层或成本主管审批后执行。
+3. **库存盘点人与调整审批人分离**：盘盈/盘亏调整发起与审批分离。
+4. **关键审批动作保留审计**：approve/close/freeze/reverse 全部写入 AuditLog。
+5. **管理员不默认拥有财务权限**：系统管理员仅组织管理 + 只读；财务过账/冲正/审批权需显式授权。
+6. **供应商用户默认不能浏览项目**：无项目范围、无项目权限点；仅供应商门户范围可见。
+
+## 8. 数据范围矩阵
+
+| 角色类型 | 租户范围 | 项目范围 | 单据限制 |
+|---|---|---|---|
+| 系统管理员 | 单租户 | 全部项目（业务只读） | 组织与审计 |
+| 公司管理层 | 单租户 | 全部项目 | 审批按金额阈值 |
+| 项目总工/计划员/成本员等 | 单租户 | 已任职项目（project_teams） | 项目内按权限点 |
+| 采购员 | 单租户 | 已任职项目/公司采购组织 | 仅自己负责供应商/单据可编辑 |
+| 仓库管理员 | 单租户 | 已任职项目 | 仅管辖仓库 |
+| 供应商用户 | 单租户 | 无项目浏览权 | supplier_id 匹配且单据已发布/被授权 |
+
+## 9. 安全设计
 
 1. JWT Access Token 建议 15 分钟；Refresh Token 7-30 天，服务端可撤销，轮换发放。
 2. 邮箱验证码用于登录或敏感操作二次验证；验证码 5-10 分钟过期，限制尝试次数。
 3. 供应商 Magic Link 一次性使用，最短有效期 15 分钟，最长 24 小时，绑定供应商和单据范围。
 4. 每个 API 同时做认证、权限点、项目成员、数据范围、实体状态五类校验。
-5. PostgreSQL RLS 兜底；连接池每次借出设置租户上下文，归还时重置。
+5. PostgreSQL RLS 兜底；连接池上下文用事务级 `set_config(..., true)`，归还自动失效。
 6. 所有对象 ID 访问必须检查所属项目，防止跨项目 IDOR（通过改 URL 中的 ID 越权）。
 7. 附件通过后端授权或短期签名 URL 访问，不能使用永久公开链接。
 8. AuditLog 只追加，数据库账号不给应用用户 UPDATE/DELETE 权限。
 9. 证件号、银行账号、密码哈希加密或脱敏；日志禁止打印密码、Token、完整证件号。
 10. 备份每日一次，保留 30 天；每月做一次恢复演练，RPO 建议 24 小时，RTO 建议 4 小时。
 
-## 7. 冲突处理
+## 10. 冲突处理
 
 权限拒绝默认返回 403；未登录返回 401；资源不存在和无权限对外可统一返回 404，避免向供应商枚举项目 ID。所有拒绝事件记录安全审计。
+
+## 11. Revision History
+
+| 日期 | 原因 | 内容 | 对应 BLOCKER/ISSUE | 决策状态 |
+|---|---|---|---|---|
+| 2026-12-06 | P0-B Design Review | 四层模型；权限点命名统一（修复 cost:actual:post 等）；新增权限点清单与角色集合；project_teams/user_roles 唯一权威规则；职责分离规则；供应商默认无项目浏览权 | BLOCKER-04/05；ISSUE-07 | ACCEPTED（负责人指定）；PROPOSAL（未指定细节） |

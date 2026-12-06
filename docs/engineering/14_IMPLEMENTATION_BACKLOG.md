@@ -1,27 +1,35 @@
 # P0-P5 完整开发任务清单
 
 > 任务编号格式：阶段-模块-序号，例如 `P0-CORE-01`。每个任务都应小步提交、先测试后实现。
+> 任务状态：DONE（已完成）/ TODO（待做）/ REVISE（需修订）/ BLOCKED（被阻塞）/ DEFERRED（延期）。
 
-## 1. P0 基础设施（3 周）
+## 1. P0 基础设施（P0-A 已完成，P0-B 为剩余任务）
 
-| Task ID | 任务 | 输入条件 | 依赖 | 允许修改范围 | 测试与验收 |
-|---|---|---|---|---|---|
-| P0-CORE-01 | 建立 monorepo 和项目骨架 | Stage 0 获授权 | - | 新建 apps/web、apps/api、packages/shared、deploy | 本地命令可启动空应用，CI 能安装依赖 |
-| P0-CORE-02 | 配置 FastAPI、Pydantic、SQLAlchemy、Alembic | 骨架完成 | P0-CORE-01 | apps/api、alembic | 空库迁移 up/down 成功 |
-| P0-CORE-03 | 配置 Next.js、Tailwind、shadcn/ui、TanStack Query | 骨架完成 | P0-CORE-01 | apps/web | 首页、布局、错误页组件测试通过 |
-| P0-CORE-04 | 实现 Company/User/Role/Permission 模型 | 数据字典冻结 | P0-CORE-02 | core 模块 | 迁移、模型、API 集成测试 |
-| P0-CORE-05 | 实现 JWT、Refresh Token、邮箱验证码 | 用户模型完成 | P0-CORE-04 | auth/core | 登录、刷新、过期、验证码限流测试 |
-| P0-CORE-06 | 实现 Project/ProjectGroup/ProjectTeam | 用户权限完成 | P0-CORE-04 | core | 项目成员和跨项目访问测试 |
-| P0-CORE-07 | 实现权限点、项目角色、供应商范围 | 角色矩阵确认 | P0-CORE-05/06 | core | 12 类角色越权测试 |
-| P0-CORE-08 | 启用 PostgreSQL RLS 和租户上下文 | 数据模型可用 | P0-CORE-04 | 数据库中间件 | 真实 PG 跨租户隔离测试 |
-| P0-CORE-09 | 实现 AuditLog、BusinessEventLog、Outbox 骨架 | 基础事务可用 | P0-CORE-02 | core | 写操作审计和事件同事务测试 |
-| P0-CORE-10 | 实现 DocumentSequence 和 IdempotencyRecord | 单据编号规范确认 | P0-CORE-02 | core | 并发编号不重复、幂等重放测试 |
-| P0-CORE-11 | 实现导入框架和 ImportJob/ImportError | 文件存储方案确认 | P0-CORE-09 | core/import | 两阶段导入、行级错误测试 |
-| P0-CORE-12 | 实现附件元数据和本地/MinIO 存储抽象 | ADR-010 确认 | P0-CORE-01 | attachments | 授权访问、重复 hash、类型限制测试 |
-| P0-CORE-13 | 搭建 Docker Compose、Nginx、健康检查 | 本地开发需要 | P0-CORE-01 | deploy | compose 启动 API/PG/Redis/Web |
-| P0-CORE-14 | 搭建 CI、质量扫描、测试覆盖率 | 骨架稳定 | P0-CORE-01/02/03 | CI 配置 | PR 门禁自动执行 |
+> P0-A 已正式 PASS（见 P0_A_IMPLEMENTATION_REPORT.md）。以下基础设施任务标记 DONE 并引用证据；
+> **不得重复建设** monorepo、FastAPI/Next.js 脚手架、Docker Compose、Redis/ARQ、本地 Storage Interface、CI 基础配置。
 
-P0 退出：公司-项目-成员-角色链路跑通；任意跨项目、跨租户、供应商越权访问被拒；审计可追踪。
+| Task ID | 任务 | 状态 | 输入条件 | 依赖 | 允许修改范围 | 迁移边界 | 自动化测试 | 真实 PG | RLS | 敏感数据 | 验收标准 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| P0-CORE-01 | 建立 monorepo 和项目骨架 | **DONE** | P0-A 授权 | - | - | 无 | P0-A 证据 | - | - | - | 已在 P0-A 验收 |
+| P0-CORE-02 | 配置 FastAPI、Pydantic、SQLAlchemy、Alembic | **DONE** | - | P0-CORE-01 | - | 无（空迁移框架） | P0-A 证据 | 是（连接测试） | - | - | 已在 P0-A 验收 |
+| P0-CORE-03 | 配置 Next.js、Tailwind、shadcn/ui | **DONE** | - | P0-CORE-01 | - | 无 | P0-A 证据 | - | - | - | 已在 P0-A 验收（TanStack Query 后续按需引入） |
+| P0-CORE-04 | 实现 Company/User/Role/Permission 模型 | **TODO（REVISE：按本轮设计）** | 数据字典冻结（04/05 修订版） | P0-CORE-02 | apps/api/app/modules/core、alembic | 允许创建 companies/users/roles/permissions/role_permissions/user_roles 表 | 模型、迁移、API 集成测试 | 是 | 部分（表启用 RLS） | 密码哈希、脱敏字段 | 表类型、复合外键、唯一约束与 04/05 一致；迁移可回滚 |
+| P0-CORE-05 | 实现 JWT、Refresh Token、邮箱验证码 | **TODO** | 用户模型完成 | P0-CORE-04 | apps/api/app/modules/core（auth）、alembic | 允许认证相关表 | 登录、刷新、过期、验证码限流测试 | 是 | - | Token、验证码 | 15 分钟 Access、可撤销 Refresh、验证码限流 |
+| P0-CORE-06 | 实现 Project/ProjectGroup/ProjectTeam | **TODO** | 用户权限完成 | P0-CORE-04/05 | apps/api/app/modules/core、alembic | 允许 projects/project_groups/project_teams 表 | 项目成员、跨项目访问测试 | 是 | 是（projects 等 PROJECT_LEVEL 表） | - | project_teams 唯一 `(tenant_id,project_id,user_id)`；离项撤销角色 |
+| P0-CORE-07 | 实现权限点、项目角色、供应商范围 | **TODO** | 角色矩阵确认（06 修订版） | P0-CORE-05/06 | apps/api/app/modules/core | 允许权限相关表（已在 CORE-04 内） | 12 类角色越权测试 | 是 | 是（RLS 数据范围） | 供应商敏感字段 | 权限命名统一；系统管理员不含财务权限；供应商默认无项目浏览权 |
+| P0-CORE-08 | 启用 PostgreSQL RLS 和租户上下文 | **TODO** | 数据模型、项目模型、成员关系、权限模型、可信上下文全部可用 | **P0-CORE-04/06/07**（不得只依赖 CORE-04） | apps/api/app/infrastructure/db、alembic | 允许 RLS 策略与数据库角色（cp_app/cp_worker/cp_migration 等） | 真实 PG 隔离、上下文缺失失败关闭、并发隔离、连接池复用测试 | 是 | 是（核心目标） | - | 事务级上下文；FORCE RLS；无上下文查询返回 0 行/写入被拒 |
+| P0-CORE-09 | 实现 AuditLog、BusinessEventLog、Outbox 骨架 | **TODO** | 基础事务可用 | P0-CORE-02/08 | apps/api/app/modules/core、alembic | 允许 audit_logs/outbox_events/business_event_logs 表 | 写操作审计和事件同事务测试 | 是 | 是 | 审计内容脱敏 | 审计只追加；事件幂等消费 |
+| P0-CORE-10 | 实现 DocumentSequence 和 IdempotencyRecord | **TODO** | 单据编号规范确认（ISSUE-03 已修订） | P0-CORE-02 | apps/api/app/modules/core | 允许 document_sequences/idempotency_records 表 | 并发编号不重复、幂等重放测试 | 是 | 是 | - | period 空值唯一性用 NULLS NOT DISTINCT；行锁防重号 |
+| P0-CORE-11 | 实现导入框架和 ImportJob/ImportError | **TODO** | 文件存储方案确认 | P0-CORE-09 | apps/api/app/modules/core（import） | 允许 import_jobs/import_errors 表 | 两阶段导入、行级错误测试 | 是 | 是 | 导入文件含敏感信息需脱敏 | 上传→校验报告→确认提交闭环 |
+| P0-CORE-12 | 实现附件元数据和本地/MinIO 存储抽象 | **DONE（本地适配器）/ TODO（元数据）** | ADR-010 确认 | P0-CORE-01 | apps/api/app/infrastructure/storage、alembic | 允许 attachments 表 | 路径穿越、授权访问、重复 hash、类型限制测试 | 是 | 是 | 附件内容访问控制 | StorageInterface 已冻结；attachments 元数据表补建 |
+| P0-CORE-13 | 搭建 Docker Compose、Nginx、健康检查 | **DONE** | - | P0-CORE-01 | - | 无 | P0-A 证据 | - | - | - | 已在 P0-A 验收（Nginx 属 P0-B 部署细化） |
+| P0-CORE-14 | 搭建 CI、质量扫描、测试覆盖率 | **DONE** | - | P0-CORE-01/02/03 | - | 无 | P0-A 证据 | - | - | - | 已在 P0-A 验收（覆盖率门禁后续细化） |
+
+P0 退出：公司-项目-成员-角色链路跑通；任意跨项目、跨租户、供应商越权访问被拒；审计可追踪；RLS 在真实 PG 上通过隔离测试。
+
+**供应商账号依赖说明**：供应商用户角色与 supplier_id 绑定依赖 suppliers 主体（P3-PROC-01）。P0-CORE-07 只建立供应商角色模型与数据范围机制，**不假设供应商主体已在 P0 完整存在**；供应商门户功能在 P3 供应商主数据落地后实现。
+
+**P0-B 实施顺序建议**：CORE-04 → CORE-05 → CORE-06 → CORE-07 → CORE-08（RLS 需在 04/06/07 全部完成后实施）→ CORE-09 → CORE-10 → CORE-11 → CORE-12（元数据）。
 
 ## 2. P1 进度管理（4 周）
 
@@ -118,3 +126,9 @@ P3 退出：完整业务闭环可演示，同一单据链可从驾驶舱指标�
 3. 数据库变更必须和任务 ID 绑定到 Alembic 迁移。
 4. API 变更必须同步 OpenAPI、前端类型和测试。
 5. 阶段退出条件未满足时，不进入下一阶段开发。
+
+## 8. Revision History
+
+| 日期 | 原因 | 内容 | 对应 BLOCKER/ISSUE | 决策状态 |
+|---|---|---|---|---|
+| 2026-12-06 | P0-B Design Review | P0 任务增加状态列；P0-CORE-01/02/03/13/14 标 DONE 并引用 P0-A；P0-CORE-04~12 补充前置/依赖/迁移边界/RLS/敏感数据/验收；CORE-08 依赖扩展为 04+06+07；供应商账号 P0/P3 依赖明确 | ISSUE-05/06 | ACCEPTED（P0-A PASS 事实）；PROPOSAL（实施顺序建议） |
