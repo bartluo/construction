@@ -94,3 +94,38 @@
 5. ActualCost 冲正按 reversal_request_id 幂等；并发冲正锁原事实行。
 6. 期间状态机与权限按 Round 3 版执行。
 7. 本报告不代表 P0-B 编码授权；Design Gate 仍需负责人第三轮验收。
+
+---
+
+# Round 4 增补（2026-12-06）
+
+## R4.1 基线
+
+- Round 4 基线：`b1b1de4016d6747fc8ea720c9745900adb3dce15`。
+- 修复范围：R4-B01 / R4-B02 / R4-B05 / R4-I01 / R4-I02，仅修改九份授权文件。
+
+## R4.2 Round 3 → Round 4 修复映射
+
+| Round 3 状态 | Round 4 编号 | 主题 | Round 4 结果 |
+|---|---|---|---|
+| B01 部分遗留 | R4-B01 | plant_hours 复合外键（三列引用 plants 无效） | **FIXED**：改为 `(tenant_id, plant_id)` 引用 plants `(tenant_id, id)`；plants 明确为 TENANT_LEVEL 公司级资产；plant_hours.project_id 为业务归属 |
+| B02（新增核查项） | R4-B02 | 不可变事实数据库级保护 | **FIXED**：04 §5.1.1 权限矩阵 + REVOKE UPDATE/DELETE + 不可变触发器；Worker 例外明确 |
+| I01（新增核查项） | R4-I01 | 仓库与项目归属约束 | **FIXED**：04 §6.6 公司仓/项目仓规则 + stock_batches/stock_moves/material_issues 触发器 |
+| B05（补充跨行） | R4-B05 | ActualCost 冲正跨行约束 | **FIXED**：行内 CHECK 只限本行；跨行用 FK + 触发器（同租户/项目/币种/normal/禁冲 reversal）；reversal_request_id 部分唯一索引 |
+| I02 | R4-I02 | 全量跨文档复核 | **完成**：全量 FK 静态核验、表类型唯一性、权限边界、Backlog DAG 无环；结果见 Consistency Matrix |
+
+## R4.3 修改文件清单（Round 4）
+
+1. 04_DATABASE_DESIGN.md
+2. 05_DATA_DICTIONARY.md
+3. 06_RBAC_PERMISSION_MATRIX.md（本轮无内容变更，仅一致性复核）
+4. 08_COST_AGGREGATION_RULES.md
+5. 14_IMPLEMENTATION_BACKLOG.md（本轮无内容变更，仅一致性复核）
+6. P0_B_DESIGN_REVIEW_REVISION_REPORT.md
+7. P0_B_DESIGN_CONSISTENCY_MATRIX.md
+8. P0_B_DESIGN_REVIEW_TEST_PLAN.md
+9. P0_B_OPEN_DECISIONS.md
+
+## R4.4 真实数据库测试声明
+
+本轮所有修复均为**设计层**修复，真实 PostgreSQL 16 测试未执行，状态为 **NOT TESTED**；DDL 仅做静态核验。

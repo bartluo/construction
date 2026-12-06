@@ -48,9 +48,56 @@ UNIQUE (tenant_id, idempotency_key)
 2. 同一来源行不能重复生成 normal（唯一约束兜底）。
 3. **删除原 `UNIQUE (source_type, source_id, posting_type)`**。
 4. reversal 事实的幂等键与 normal 完全无关（基于 reversal_request_id），保证同一来源行可存在多条合法 reversal。
-5. **禁止冲正 reversal 事实**：`CHECK (posting_type = 'normal' OR (posting_type = 'reversal' AND reversal_of_id IS NOT NULL))` + 触发器校验 `reversal_of_id` 指向行 `posting_type='normal'`。
-6. **同租户、同项目、同币种约束**：`reversal_of_id` 指向的事实必须与 reversal 行满足 `tenant_id`、`project_id`、`currency` 一致（触发器校验）。
-7. 原事实与冲正事实均不可 UPDATE/DELETE；**禁止在原始 ActualCost 行更新 `reversed_amount`**（不落列，累计值由查询计算）。
+5. **行内 CHECK（只能引用本行，不能查询其他行）**：
+
+```sql
+CONSTRAINT chk_actual_costs_posting CHECK (
+  (posting_type = 'normal' AND reversal_of_id IS NULL)
+  OR (posting_type = 'reversal' AND reversal_of_id IS NOT NULL)
+)
+```
+
+6. **跨行约束（必须用外键 + 触发器，不能用 CHECK）**：
+
+```sql
+-- 外键：reversal_of_id 必须指向真实存在的事实，且同租户
+CONSTRAINT fk_actual_costs_reversal
+  FOREIGN KEY (tenant_id, reversal_of_id)
+  REFERENCES actual_costs (tenant_id, id)
+
+-- 触发器：校验项目一致、币种一致、目标为 normal、禁止冲正 reversal
+CREATE OR REPLACE FUNCTION fn_check_reversal_target() RETURNS trigger AS $$
+DECLARE target_project uuid; target_currency varchar; target_posting varchar;
+BEGIN
+  IF NEW.posting_type = 'normal' THEN RETURN NEW; END IF;
+  SELECT project_id, currency, posting_type
+    INTO target_project, target_currency, target_posting
+    FROM public.actual_costs
+   WHERE id = NEW.reversal_of_id AND tenant_id = NEW.tenant_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION '冲正目标事实不存在';
+  END IF;
+  IF target_posting <> 'normal' THEN
+    RAISE EXCEPTION '禁止冲正 reversal 事实';
+  END IF;
+  IF NEW.project_id <> target_project OR NEW.currency <> target_currency THEN
+    RAISE EXCEPTION '冲正事实必须与原事实同项目、同币种';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+```
+
+7. **reversal_request_id 唯一范围（Round 4）**：部分唯一索引，只约束 reversal 行：
+
+```sql
+CREATE UNIQUE INDEX uq_actual_costs_reversal_request
+  ON public.actual_costs (tenant_id, reversal_request_id)
+  WHERE posting_type = 'reversal';
+```
+
+同一冲正请求（同一 reversal_request_id）重复提交 → 唯一索引兜底，只生成一条 reversal；重试返回既有事实。
+8. 原事实与冲正事实均不可 UPDATE/DELETE；**禁止在原始 ActualCost 行更新 `reversed_amount`**（不落列，累计值由查询计算）。数据库级保护见 04 §5.1.1。
 
 ### 3.4 正常归集时序
 

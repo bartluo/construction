@@ -52,6 +52,19 @@
 | T-26 | **离项撤销项目角色（Round 3 新增）** | left_at 置位后项目角色立即失效（触发器） |
 | T-27 | 临时授权过期 | scope_end 到期后授权检查过滤 |
 
+### 1.5 Round 4 新增测试
+
+| 编号 | 测试 | 关键断言 |
+|---|---|---|
+| T-28 | **不可变事实 UPDATE/DELETE 拒绝（R4-B02）** | cp_app/cp_worker 对 actual_costs、stock_moves、audit_logs 执行 UPDATE/DELETE 被数据库拒绝；触发器拦截直连 SQL |
+| T-29 | **不可变事实权限矩阵（R4-B02）** | cp_app 无 UPDATE/DELETE；cp_worker 对 outbox_events/business_event_logs 仅允许状态字段 UPDATE；cp_audit_ro 只读 |
+| T-30 | **仓库项目归属（R4-I01）** | 公司仓批次必须显式指定项目；项目仓批次项目必须等于仓库项目；流水项目必须等于批次项目 |
+| T-31 | **跨项目调拨（R4-I01）** | 仅 transfer 类型允许来源/目标批次项目不同；调拨不产生成本；需审批 |
+| T-32 | **跨租户仓库引用拒绝（R4-I01）** | 插入租户 A 的批次引用租户 B 仓库被复合外键拒绝 |
+| T-33 | **冲正跨行约束（R4-B05）** | reversal_of_id 指向不存在/不同租户/不同项目/不同币种/非 normal 事实均被拒绝 |
+| T-34 | **冲正 reversal 拒绝（R4-B05）** | 对 reversal 行再冲正被触发器拒绝 |
+| T-35 | **reversal_request_id 唯一（R4-B05）** | 同一 (tenant_id, reversal_request_id) 重复插入被部分唯一索引拒绝 |
+
 ## 2. 测试分层
 
 1. 单元层：权限判断、幂等键生成、冲正金额校验（纯函数）。

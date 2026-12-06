@@ -266,7 +266,8 @@
   - normal 幂等键：`idempotency_key = {source_type}:{source_id}:{source_line_id}:normal`，唯一约束 `UNIQUE (tenant_id, idempotency_key)`。
   - reversal 幂等键：`idempotency_key = reversal:{reversal_request_id}`（每个冲正请求独立 request ID），唯一约束 `UNIQUE (tenant_id, idempotency_key)`；**同一冲正请求重复提交只生成一条 reversal 事实**。
   - 同一来源行可存在多条 reversal（多次部分冲正），各自有独立 `reversal_request_id`。
-- 规则：只追加；冲正用负数事实；**禁止冲正 reversal 事实**（CHECK：`reversal_of_id` 指向的行 `posting_type` 必须为 normal）；原事实与冲正事实均不可更新/删除；`reversal_of_id` 引用保持同租户、同项目、同币种。
+- **Round 4 补充（B05）**：`reversal_of_id` 用复合外键 `(tenant_id, reversal_of_id)` → `actual_costs (tenant_id, id)`（保证存在且同租户）；同项目/同币种/目标为 normal/禁止冲正 reversal 由触发器 `fn_check_reversal_target` 校验（见 08 §3.3）；`reversal_request_id` 用部分唯一索引 `UNIQUE (tenant_id, reversal_request_id) WHERE posting_type='reversal'`。
+- 规则：只追加；冲正用负数事实；原事实与冲正事实均不可更新/删除（数据库保护见 04 §5.1.1）。
 
 ### 5.6 earned_values【PROJECT_LEVEL】
 
@@ -340,25 +341,32 @@
 
 - 职责：单位换算。字段 tenant_id、material_id、from_uom、to_uom、factor numeric(18,8)。唯一 `(tenant_id, material_id, from_uom, to_uom)`。
 
-### 7.3 warehouses【TENANT_LEVEL 或 PROJECT_LEVEL】
+### 7.3 warehouses【TENANT_LEVEL（唯一分类）】
 
 - 职责：公司仓/项目仓。字段 tenant_id、code、name、warehouse_type company/project、project_id NULL、manager_id、location、status。
-- 规则：warehouse_type=company 时 project_id 必须为 NULL；=project 时 project_id 必填（CHECK 约束）。
+- **规则（Round 4，R4-I01）**：warehouse_type=company 时 project_id 必须为 NULL；=project 时 project_id 必填且指向同租户 projects（CHECK 约束）。公司仓为租户级共享，可被任意项目领料；项目仓仅服务该项目。
 - 唯一 `(tenant_id, code)`。
+  - 外键：`(tenant_id, project_id)` 指向 projects（项目仓时非空）。
 
 ### 7.4 stock_batches【PROJECT_LEVEL】
 
 - 职责：批次库存余额。字段 tenant_id、project_id、warehouse_id、material_id、batch_no、quantity_on_hand、quantity_reserved、quantity_frozen、unit_cost、receipt_line_id、status。
+- 外键：`(tenant_id, warehouse_id)` 指向 warehouses `(tenant_id, id)`。
+- **项目归属（Round 4）**：project_id 必填且 = 所属仓库的 project_id（公司仓批次由业务显式指定项目）；触发器校验（04 §6.6）。
 - 唯一 `(tenant_id, project_id, warehouse_id, material_id, batch_no)`。可用量=on_hand-reserved-frozen，不允许负数。
 
 ### 7.5 stock_moves【IMMUTABLE_FACT】
 
 - 职责：不可变库存流水。字段 tenant_id、project_id、move_number、warehouse_id、material_id、batch_id、move_type in/out/adjust/transfer/return/waste；direction sign；quantity、unit_cost、wbs_id、task_id、source_type、source_id、source_line_id、posted_at。
-- 唯一 `(tenant_id, move_number)`；来源单据幂等键 `(tenant_id, source_type, source_id, source_line_id, move_type)`。
+- 外键：`(tenant_id, batch_id)` 指向 stock_batches `(tenant_id, id)`。
+- **项目归属（Round 4）**：project_id 必须 = 所属 batch 的 project_id（transfer 类型记录调拨上下文例外）；触发器校验（04 §6.6）。
+- 唯一 `(tenant_id, move_number)`；来源单据幂等键 `(tenant_id, source_type, source_id, source_line_id, move_type)`。不可变：禁止 UPDATE/DELETE（04 §5.1.1）。
 
 ### 7.6 material_issues / material_issue_lines【PROJECT_LEVEL】
 
 - material_issues：领料单。字段 tenant_id、project_id、issue_number、warehouse_id、wbs_id、task_id、applicant_id、approver_id、status draft/submitted/approved/issued/returned/cancelled。
+- 外键：`(tenant_id, warehouse_id)` 指向 warehouses `(tenant_id, id)`；`(tenant_id, project_id, wbs_id)` 指向 wbs。
+- **仓库归属（Round 4）**：issue.project_id 决定成本归属；出库仓库允许公司仓或该项目仓（项目仓必须属于 issue 的项目，触发器校验）。
 - material_issue_lines：领料行。字段 tenant_id、issue_id、material_id、batch_id、qty_requested、qty_issued、uom、purpose。
 
 ### 7.7 waste_reports【PROJECT_LEVEL】
@@ -375,7 +383,8 @@
 ### 8.2 plant_hours【PROJECT_LEVEL】
 
 - 职责：台班记录。字段 tenant_id、project_id、sheet_number、plant_id、wbs_id、task_id、work_date、hours、shifts、fuel_qty、unit_rate、amount、operator_id、status draft/posted/reversed。
-- 外键：`(tenant_id, project_id, plant_id)` 指向 plants（plants 为 TENANT_LEVEL，跨项目共享但成本归集限定项目）；`(tenant_id, project_id, wbs_id)` 指向 wbs。
+- 外键：`(tenant_id, plant_id)` 指向 plants `(tenant_id, id)`（plants 为 TENANT_LEVEL 公司级机械主数据，跨项目共享）；`(tenant_id, project_id, wbs_id)` 指向 wbs。
+- **项目归属约束（Round 4）**：plant_hours.project_id 记录机械被使用时的归属项目，由业务写入并通过 RLS 校验；plants 本身不分项目，跨项目共享由 plant_hours.project_id 表达。
 - 规则：posted 后发布事件；更正用 reversal 单据。
 
 ### 8.3 delivery_bookings / yard_slots【PROJECT_LEVEL】

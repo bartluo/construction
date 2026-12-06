@@ -93,6 +93,48 @@
 - 表所有者与运行账号分离；所有业务表启用 `FORCE ROW LEVEL SECURITY`。
 - 迁移账号 `cp_migration` 是业务表所有者，可绕过 RLS，但仅在迁移窗口使用；迁移脚本不得写入业务数据。
 
+### 5.1.1 不可变事实表权限矩阵（Round 4，R4-B02）
+
+不可变事实表包括：actual_costs、stock_moves、audit_logs、business_event_logs、outbox_events（其中 outbox_events 含 Worker 状态更新例外）。
+
+**规则：cp_app 不得默认拥有不可变事实表 UPDATE/DELETE 权限。** 权限通过数据库角色 GRANT/REVOKE 控制，RLS 不能替代对象权限。
+
+| 表 | cp_app（API） | cp_worker（Worker） | cp_audit_ro（审计只读） | cp_migration（迁移/owner） |
+|---|---|---|---|---|
+| actual_costs | SELECT, INSERT | SELECT, INSERT | SELECT | 全部（含维护窗口） |
+| stock_moves | SELECT, INSERT | SELECT, INSERT | SELECT | 全部 |
+| audit_logs | SELECT, INSERT | SELECT, INSERT | SELECT | 全部 |
+| business_event_logs | SELECT, INSERT | SELECT, INSERT, UPDATE（标记 processed/failed） | SELECT | 全部 |
+| outbox_events | SELECT（读待投递由 Worker 专用） | SELECT, INSERT, UPDATE（pending→published/dead） | SELECT | 全部 |
+
+说明：
+- actual_costs / stock_moves / audit_logs：cp_app 与 cp_worker 只有 SELECT、INSERT；**REVOKE UPDATE, DELETE**。
+- business_event_logs / outbox_events：Worker 例外允许 UPDATE（状态标记），cp_app 仍无 UPDATE/DELETE。
+- cp_audit_ro：仅 SELECT；允许 `BYPASSRLS` 但只读。
+- cp_migration：表 owner，DDL 与维护；正常运行时不得使用。
+
+**触发器保护（不能单靠 GRANT 表达的限制）**：
+
+```sql
+-- 不可变事实禁止 UPDATE/DELETE（冲正必须追加新事实）
+CREATE OR REPLACE FUNCTION fn_block_immutable_write() RETURNS trigger AS $$
+BEGIN
+  RAISE EXCEPTION 'immutable fact table % does not allow UPDATE/DELETE', TG_TABLE_NAME;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_actual_costs_immutable
+  BEFORE UPDATE OR DELETE ON public.actual_costs
+  FOR EACH ROW EXECUTE FUNCTION fn_block_immutable_write();
+-- stock_moves / audit_logs / business_event_logs 同理；
+-- outbox_events 仅允许状态字段 UPDATE，触发器校验只允许 status 变更。
+```
+
+边界声明：
+- 冲正必须追加新 reversal 事实，禁止 UPDATE/DELETE 原事实。
+- `FORCE ROW LEVEL SECURITY` 对所有业务表生效；`cp_migration`（owner）与 `cp_audit_ro`（BYPASSRLS）是唯一允许绕过 RLS 的角色，且均不用于日常业务写入。
+- RLS 过滤的是行可见性；对象权限（GRANT/REVOKE）+ 触发器保护的是"能否执行该操作"，二者必须同时存在。
+
 ### 5.2 RLS 策略设计（Round 3 完整版，PROPOSAL 可实施）
 
 #### 5.2.0 策略组合语义（关键前提）
@@ -362,7 +404,7 @@ CREATE TABLE public.actual_costs (
 | stock_batches → warehouses/materials/receipt lines | `(tenant_id, warehouse_id)`；`(tenant_id, material_id)`；收货行 `(tenant_id, receipt_line_id)` |
 | stock_moves → batches/projects/wbs/来源 | `(tenant_id, batch_id)`；`(tenant_id, project_id)`；`(tenant_id, project_id, wbs_id)`；来源单据复合 |
 | material_issues → projects/warehouses/wbs/users | `(tenant_id, project_id)`；`(tenant_id, warehouse_id)`；`(tenant_id, project_id, wbs_id)`；`(tenant_id, user_id)` |
-| logistics 关联 | plants 为 TENANT_LEVEL；plant_hours 为 PROJECT_LEVEL 且 `(tenant_id, project_id, plant_id)` 指向 plants |
+| logistics 关联 | plants 为 TENANT_LEVEL（公司级机械主数据）；plant_hours 为 PROJECT_LEVEL，`(tenant_id, plant_id)` 指向 plants `(tenant_id, id)`；plant_hours.project_id 记录机械使用时的归属项目（业务写入 + RLS 控制） |
 
 ### 6.4 约束职责划分
 
@@ -370,6 +412,69 @@ CREATE TABLE public.actual_costs (
 - **CHECK**：状态枚举、金额非负、`project_id` 与表类型匹配（公司仓允许 NULL 等）。
 - **UNIQUE**：业务编号、编码、幂等键。
 - **RLS**：运行时行级可见性过滤（纵深防御，不替代上述约束）。
+
+### 6.6 仓库与项目归属约束（Round 4，R4-I01）
+
+#### 6.6.1 仓库分类规则
+
+| 仓库类型 | warehouse_type | project_id | 服务范围 |
+|---|---|---|---|
+| 公司仓 | company | NULL（CHECK 强制） | 租户级共享，可被本租户任意项目领料 |
+| 项目仓 | project | NOT NULL（CHECK 强制），指向同租户 projects | 仅服务该项目 |
+
+#### 6.6.2 库存事实归属规则
+
+1. **stock_batches.project_id 必须非空**，且 = 所属仓库的 project_id；公司仓（project_id NULL）的批次必须由业务显式指定项目（成本归集需要项目归属）。
+2. **stock_moves.project_id 必须 = 所属 batch 的 project_id**（transfer 类型记录调拨上下文，见规则 4）。
+3. **material_issues.project_id 决定成本归属**；出库仓库允许为公司仓或该项目仓（跨仓库领料允许，成本归属由 issue.project_id 决定）。
+4. **跨项目调拨**：transfer 类型 stock_moves 记录 `source_batch_id`、`target_batch_id`、`source_warehouse_id`、`target_warehouse_id`；来源与目标批次 project_id 允许不同，但必须有调拨审批；**调拨本身不产生项目成本**。
+
+#### 6.6.3 数据库层实现
+
+- 复合外键：`stock_batches (tenant_id, warehouse_id)` → `warehouses (tenant_id, id)`；`stock_moves (tenant_id, batch_id)` → `stock_batches (tenant_id, id)`；`material_issues (tenant_id, warehouse_id)` → `warehouses (tenant_id, id)`（跨租户/跨项目引用由此拒绝）。
+- 触发器（无法用简单复合外键表达的归属一致性）：
+
+```sql
+-- 1) 批次项目 = 仓库项目（公司仓批次须显式指定项目）
+CREATE OR REPLACE FUNCTION fn_check_batch_project() RETURNS trigger AS $$
+DECLARE wh_project uuid;
+BEGIN
+  SELECT project_id INTO wh_project FROM public.warehouses
+   WHERE id = NEW.warehouse_id AND tenant_id = NEW.tenant_id;
+  IF NEW.project_id IS NULL THEN
+    RAISE EXCEPTION 'stock_batches.project_id 不能为空';
+  END IF;
+  IF wh_project IS NOT NULL AND NEW.project_id <> wh_project THEN
+    RAISE EXCEPTION '批次项目必须等于项目仓所属项目';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- 2) 库存流水项目 = 批次项目（transfer 类型除外）
+CREATE TRIGGER trg_stock_batches_project_warehouse
+  BEFORE INSERT OR UPDATE ON public.stock_batches
+  FOR EACH ROW EXECUTE FUNCTION fn_check_batch_project();
+
+CREATE OR REPLACE FUNCTION fn_check_move_project() RETURNS trigger AS $$
+DECLARE batch_project uuid;
+BEGIN
+  IF NEW.move_type = 'transfer' THEN RETURN NEW; END IF;
+  SELECT project_id INTO batch_project FROM public.stock_batches
+   WHERE id = NEW.batch_id AND tenant_id = NEW.tenant_id;
+  IF batch_project IS NULL OR NEW.project_id <> batch_project THEN
+    RAISE EXCEPTION '库存流水项目必须等于批次项目';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_stock_moves_batch_project
+  BEFORE INSERT OR UPDATE ON public.stock_moves
+  FOR EACH ROW EXECUTE FUNCTION fn_check_move_project();
+```
+
+- 验证条件（进入测试计划）：公司仓批次指定项目、项目仓批次与仓库项目一致、流水与批次项目一致、跨项目调拨仅 transfer 类型、跨租户仓库引用被复合外键拒绝。
 
 ### 6.5 复合外键完整清单（Round 3 交付物）
 

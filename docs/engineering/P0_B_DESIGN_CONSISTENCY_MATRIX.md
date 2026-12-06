@@ -29,3 +29,14 @@
 ## 结论
 
 Round 3 已修订的全部矛盾项标记 REVISE→PASS；设计层一致。真实数据库行为（RLS、复合外键、冲正并发、月结竞争、触发器）仍标记 **NOT TESTED**，测试计划见 `P0_B_DESIGN_REVIEW_TEST_PLAN.md`。
+
+## Round 4 增补
+
+| 检查项 | 04 | 05 | 06 | 08 | 14 | 结果 |
+|---|---|---|---|---|---|---|
+| plant_hours 复合外键（R4-B01） | §6.3/§6.5 `(tenant_id, plant_id)`→plants | §8.2 同步 | - | - | - | REVISE→PASS（无效三列 FK 已移除，无残留） |
+| 不可变事实权限矩阵（R4-B02） | §5.1.1 REVOKE UPDATE/DELETE + 触发器 | §7.5 stock_moves 不可变标注 | - | §3.3 只追加 | - | REVISE→PASS（设计层；权限测试 NOT TESTED） |
+| 仓库与项目归属（R4-I01） | §6.6 公司仓/项目仓 + 触发器 | §7.3~§7.6 同步 | - | §6.1 调拨不产生成本 | - | REVISE→PASS（设计层；触发器测试 NOT TESTED） |
+| ActualCost 跨行冲正（R4-B05） | §5.1.1 不可变 | §5.5 FK+部分唯一索引 | - | §3.3 FK+触发器 | - | REVISE→PASS（设计层；并发测试 NOT TESTED） |
+| 全量 FK 静态核验（R4-I02） | §6.5 36 条映射 | §10 被引用唯一键总表 | - | - | - | PASS（静态核验） |
+| Backlog DAG | - | - | - | - | §1 DAG 无环 | PASS |
