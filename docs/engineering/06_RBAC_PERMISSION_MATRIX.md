@@ -58,7 +58,19 @@
 | `cost:actual:post` | `cost:actual_cost:post` | resource 用实体名 actual_cost |
 | `cost:actual_cost:approve` | 拆分为 `cost:actual_cost:approve`（审批归集）与 `cost:actual_cost:post`（过账） | 审批与过账是不同动作 |
 | `progress:baseline:freeze` | 保持 `progress:baseline:freeze` | 已合规 |
-| `cost:period:close` | 保持 `cost:period:close` | 已合规 |
+| `cost:period:close` | 拆分为 `cost:period:close_request` / `cost:period:close_approve` | 发起与审批分离 |
+| `cost:period:reopen` | 拆分为 `cost:period:reopen_request` / `cost:period:reopen_approve` | 发起与审批分离 |
+
+### 3.1 通配符规则（Round 3，I02）
+
+**本设计不使用通配符 `*`**：
+
+- 所有权限必须是单一原子 Permission（`module:resource:action` 三要素齐全）。
+- 禁止存储含 `*` 的权限点；权限点清单全部展开（见 5.1）。
+- 权限继承：角色继承 = 角色拥有权限点集合的并集，无层级继承、无通配符展开。
+- 显式拒绝：本设计不引入 DENY 优先级；未授予 = 拒绝。
+- 审计记录：每次授权检查记录的最终权限点为原子权限点本身，无通配符解析步骤。
+- 若未来确需通配符（如临时大范围授权），必须重新评审本规则并更新 ADR，不得直接使用。
 
 ## 4. 操作定义（动作层）
 
@@ -79,73 +91,111 @@
 
 ## 5. 角色矩阵（权限点集合）
 
-### 5.1 权限点清单（与数据字典实体对应）
+### 5.1 原子权限点清单（Round 3 完整展开）
+
+每个权限点均为单一 `module:resource:action`，禁止组合写法。清单按模块组织：
+
+**core**
 
 | 权限点 | 资源实体 | 数据范围 |
 |---|---|---|
-| `core:company:manage` | companies | tenant |
-| `core:user:create/read/update/disable` | users | tenant |
-| `core:role:manage` | roles/role_permissions | tenant |
-| `core:project:create/read/update/close` | projects | tenant / project |
-| `core:member:manage` | project_teams | project |
-| `core:grant:manage` | user_roles | tenant/project |
-| `core:attachment:read/create/delete` | attachments | 按挂接对象 |
+| `core:company:create` / `core:company:read` / `core:company:update` | companies | tenant |
+| `core:user:create` / `core:user:read` / `core:user:update` / `core:user:disable` | users | tenant |
+| `core:role:create` / `core:role:read` / `core:role:update` / `core:role:delete` | roles | tenant |
+| `core:role_permission:grant` / `core:role_permission:revoke` | role_permissions | tenant |
+| `core:project:create` / `core:project:read` / `core:project:update` / `core:project:close` | projects | tenant/project |
+| `core:member:create` / `core:member:read` / `core:member:update` / `core:member:leave` | project_teams | project |
+| `core:grant:create` / `core:grant:read` / `core:grant:revoke` | user_roles | tenant/project |
+| `core:attachment:create` / `core:attachment:read` / `core:attachment:delete` | attachments | 按挂接对象 |
 | `core:audit:read` | audit_logs | tenant/project |
-| `progress:wbs:create/read/update` | wbs | project |
-| `progress:task:create/read/update` | tasks | project |
+| `core:import:create` / `core:import:confirm` / `core:import:read` | import_jobs | tenant/project |
+
+**progress**
+
+| 权限点 | 资源实体 | 数据范围 |
+|---|---|---|
+| `progress:wbs:create` / `progress:wbs:read` / `progress:wbs:update` / `progress:wbs:delete` | wbs | project |
+| `progress:task:create` / `progress:task:read` / `progress:task:update` | tasks | project |
+| `progress:task_link:create` / `progress:task_link:update` | task_links | project |
 | `progress:schedule:run_cpm` | tasks/task_links | project |
-| `progress:baseline:freeze` | plan_baselines | project |
-| `progress:weekly_commit:create/read/update` | weekly_commits | project |
-| `progress:progress_report:create/read/import` | progress_reports | project |
-| `progress:resource_demand:create/read/update` | resource_demands | project |
-| `cost:category:manage` | cost_categories | tenant |
-| `cost:norm:create/read/update/import` | norm_items/norm_prices | tenant |
-| `cost:boq:create/read/update/import` | boq_items | project |
-| `cost:budget:create/read/update/approve` | budgets | project |
-| `cost:actual_cost:create/read/post/reverse/approve` | actual_costs | project |
-| `cost:period:close`、`cost:period:reopen` | period_closes | project |
-| `cost:evm:read/export` | earned_values | project |
-| `cost:change_order:create/read/update/approve` | change_orders | project |
-| `cost:sub_contract:create/read/update` | sub_contracts | project |
-| `procurement:supplier:create/read/update` | suppliers | tenant |
-| `procurement:req:create/read/update/approve` | purchase_reqs | project |
-| `procurement:inquiry:create/read/update/close` | inquiries | project |
-| `procurement:quote:create/read` | inquiry_quotes | 供应商/项目 |
-| `procurement:award:create/read/approve` | award_records | project |
-| `procurement:contract:create/read/update` | purchase_contracts | tenant |
-| `procurement:purchase_order:create/read/update/approve` | purchase_orders | project |
-| `procurement:goods_receipt:create/read/post` | goods_receipts | project |
-| `procurement:settlement:create/read/update/approve` | settlements | project |
-| `procurement:payment_request:create/read/approve` | payment_requests | project |
-| `material:material:create/read/update` | materials | tenant |
-| `material:warehouse:create/read/update` | warehouses | tenant/project |
-| `material:stock:read`、`material:stock_move:create/post` | stock_batches/stock_moves | project/warehouse |
-| `material:issue:create/read/update/approve` | material_issues | project |
-| `material:stock_adjust:create/approve` | stock_moves(adjust) | project/warehouse |
-| `material:waste:read/export` | waste_reports | project |
-| `logistics:plant:create/read/update` | plants | tenant |
-| `logistics:plant_hour:create/read/post/reverse` | plant_hours | project |
-| `logistics:delivery_booking:create/read/update` | delivery_bookings | project |
-| `logistics:site_worker:create/read/update` | site_workers | tenant |
-| `logistics:site_diary:create/read/update` | site_diaries | project |
-| `logistics:camp:create/read/update` | camps/camp_rooms | tenant |
+| `progress:calendar:create` / `progress:calendar:read` / `progress:calendar:update` | calendars | project |
+| `progress:baseline:create` / `progress:baseline:read` / `progress:baseline:freeze` | plan_baselines | project |
+| `progress:weekly_commit:create` / `progress:weekly_commit:read` / `progress:weekly_commit:update` | weekly_commits | project |
+| `progress:progress_report:create` / `progress:progress_report:read` / `progress:progress_report:import` | progress_reports | project |
+| `progress:resource_demand:create` / `progress:resource_demand:read` / `progress:resource_demand:update` | resource_demands | project |
+
+**cost**
+
+| 权限点 | 资源实体 | 数据范围 |
+|---|---|---|
+| `cost:category:create` / `cost:category:read` / `cost:category:update` | cost_categories | tenant |
+| `cost:norm:create` / `cost:norm:read` / `cost:norm:update` / `cost:norm:import` | norm_items/norm_prices | tenant |
+| `cost:boq:create` / `cost:boq:read` / `cost:boq:update` / `cost:boq:import` | boq_items | project |
+| `cost:budget:create` / `cost:budget:read` / `cost:budget:update` / `cost:budget:approve` | budgets | project |
+| `cost:actual_cost:create` / `cost:actual_cost:read` / `cost:actual_cost:post` / `cost:actual_cost:reverse` / `cost:actual_cost:approve` | actual_costs | project |
+| `cost:period:close_request` / `cost:period:close_approve` / `cost:period:reopen_request` / `cost:period:reopen_approve` | period_closes | project |
+| `cost:evm:read` / `cost:evm:export` | earned_values | project |
+| `cost:change_order:create` / `cost:change_order:read` / `cost:change_order:update` / `cost:change_order:approve` | change_orders | project |
+| `cost:sub_contract:create` / `cost:sub_contract:read` / `cost:sub_contract:update` | sub_contracts | project |
+
+**procurement**
+
+| 权限点 | 资源实体 | 数据范围 |
+|---|---|---|
+| `procurement:supplier:create` / `procurement:supplier:read` / `procurement:supplier:update` | suppliers | tenant |
+| `procurement:req:create` / `procurement:req:read` / `procurement:req:update` / `procurement:req:approve` | purchase_reqs | project |
+| `procurement:inquiry:create` / `procurement:inquiry:read` / `procurement:inquiry:update` / `procurement:inquiry:close` | inquiries | project |
+| `procurement:quote:create` / `procurement:quote:read` | inquiry_quotes | 供应商/项目 |
+| `procurement:award:create` / `procurement:award:read` / `procurement:award:approve` | award_records | project |
+| `procurement:contract:create` / `procurement:contract:read` / `procurement:contract:update` | purchase_contracts | tenant |
+| `procurement:purchase_order:create` / `procurement:purchase_order:read` / `procurement:purchase_order:update` / `procurement:purchase_order:approve` | purchase_orders | project |
+| `procurement:goods_receipt:create` / `procurement:goods_receipt:read` / `procurement:goods_receipt:post` | goods_receipts | project |
+| `procurement:settlement:create` / `procurement:settlement:read` / `procurement:settlement:update` / `procurement:settlement:approve` | settlements | project |
+| `procurement:payment_request:create` / `procurement:payment_request:read` / `procurement:payment_request:approve` | payment_requests | project |
+
+**material**
+
+| 权限点 | 资源实体 | 数据范围 |
+|---|---|---|
+| `material:material:create` / `material:material:read` / `material:material:update` | materials | tenant |
+| `material:warehouse:create` / `material:warehouse:read` / `material:warehouse:update` | warehouses | tenant/project |
+| `material:stock:read` | stock_batches | project/warehouse |
+| `material:stock_move:create` / `material:stock_move:post` | stock_moves | project/warehouse |
+| `material:issue:create` / `material:issue:read` / `material:issue:update` / `material:issue:approve` | material_issues | project |
+| `material:stock_adjust:create` / `material:stock_adjust:approve` | stock_moves(adjust) | project/warehouse |
+| `material:waste:read` / `material:waste:export` | waste_reports | project |
+
+**logistics**
+
+| 权限点 | 资源实体 | 数据范围 |
+|---|---|---|
+| `logistics:plant:create` / `logistics:plant:read` / `logistics:plant:update` | plants | tenant |
+| `logistics:plant_hour:create` / `logistics:plant_hour:read` / `logistics:plant_hour:post` / `logistics:plant_hour:reverse` | plant_hours | project |
+| `logistics:delivery_booking:create` / `logistics:delivery_booking:read` / `logistics:delivery_booking:update` | delivery_bookings | project |
+| `logistics:site_worker:create` / `logistics:site_worker:read` / `logistics:site_worker:update` | site_workers | tenant |
+| `logistics:site_diary:create` / `logistics:site_diary:read` / `logistics:site_diary:update` | site_diaries | project |
+| `logistics:camp:create` / `logistics:camp:read` / `logistics:camp:update` | camps/camp_rooms | tenant |
+
+> 全部权限点均为原子权限；角色矩阵引用上表清单，角色 × 权限点的精确集合在 P0-CORE-07 落地时以本清单为准。
 
 ### 5.2 角色 × 权限点集合
 
 | 角色 | 核心权限点集合 | 租户范围 | 项目范围 | 仓库范围 | 供应商范围 | 单据范围 | 审批 | 过账 | 冲正 | 导出 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 系统管理员 | `core:company:manage`、`core:user:*`、`core:role:manage`、`core:audit:read`；**不含财务过账/冲正/成本审批** | 单租户 | 全部项目（只读业务） | - | - | - | 仅组织类 | 否 | 否 | 是 |
-| 公司管理层 | `core:project:create/close`、`core:grant:manage`、全模块 read/export、`cost:budget:approve`、`cost:period:close`、`procurement:purchase_order:approve`、`procurement:settlement:approve` | 单租户 | 全部项目 | - | - | - | 预算/期间/大额订单 | 否 | 否 | 是 |
-| 项目总工 | `progress:wbs/task/schedule/baseline`、`progress:weekly_commit`、`cost:change_order:approve`、`cost:budget:approve`（项目内）、全模块 read | 单租户 | 已任职项目 | - | - | 项目内 | 变更/基线/预算 | 否 | 否 | 是 |
-| 计划员 | `progress:wbs:create/update`、`progress:task:create/update`、`progress:schedule:run_cpm`、`progress:weekly_commit:*`、`progress:progress_report:*`、`progress:resource_demand:*` | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
-| 造价员 | `cost:norm:*`（公司级）、`cost:boq:*`、`cost:budget:create/update`、`cost:evm:read/export` | 单租户 | 已任职项目 + 公司定额库 | - | - | 项目内 | 否（预算审批另设） | 否 | 否 | 是 |
-| 成本员 | `cost:actual_cost:create/read/post/reverse`、`cost:period:close`、`cost:sub_contract:*`、`cost:change_order:create/update`、`cost:evm:read/export`、`core:audit:read`（成本域） | 单租户 | 已任职项目 | - | - | 项目内 | 否（发起） | 是 | 是（需审批后执行） | 是 |
-| 采购员 | `procurement:supplier:*`、`procurement:req/inquiry/quote/award/contract/purchase_order/goods_receipt/settlement/payment_request:*` | 单租户 | 已任职项目/公司采购组织 | - | 负责的供应商 | 自己负责单据 | 订单审批另设 | 否 | 否 | 是 |
-| 仓库管理员 | `material:material:read`、`material:warehouse:*`、`material:stock:read`、`material:stock_move:create/post`、`material:issue:*`、`material:stock_adjust:create` | 单租户 | 已任职项目 | 管辖仓库 | - | 管辖仓库单据 | 领料审批 | 是（入库/出库过账） | 否 | 是 |
-| 机械员 | `logistics:plant:*`、`logistics:plant_hour:create/read/post` | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 是（台班过账） | 否（冲正另设审批） | 是 |
-| 资料员 | `core:attachment:*`、`logistics:site_diary:create/update`、全模块 read | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
-| 安全员 | `logistics:site_worker:*`、`logistics:site_diary:read`、`core:audit:read`（安全域） | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
+| 系统管理员 | `core:company:create/read/update`、`core:user:*`（全部 4 项原子权限）、`core:role:*`、`core:role_permission:*`、`core:audit:read`；**不含财务过账/冲正/成本审批** | 单租户 | 全部项目（业务只读） | - | - | - | 仅组织类 | 否 | 否 | 是 |
+| 公司管理层 | `core:project:create/read/update/close`、`core:grant:*`、全模块 read/export、`cost:budget:approve`、`cost:period:close_approve`、`cost:period:reopen_approve`、`procurement:purchase_order:approve`、`procurement:settlement:approve` | 单租户 | 全部项目 | - | - | - | 预算/期间/大额订单 | 否 | 否 | 是 |
+| 项目总工 | `progress:wbs:*`、`progress:task:*`、`progress:schedule:run_cpm`、`progress:baseline:create/read/freeze`、`progress:weekly_commit:*`、`cost:change_order:approve`、`cost:budget:approve`（项目内）、全模块 read | 单租户 | 已任职项目 | - | - | 项目内 | 变更/基线/预算 | 否 | 否 | 是 |
+| 计划员 | `progress:wbs:create/update`、`progress:task:create/update`、`progress:schedule:run_cpm`、`progress:weekly_commit:create/read/update`、`progress:progress_report:create/read/import`、`progress:resource_demand:create/read/update` | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
+| 造价员 | `cost:norm:*`（公司级 4 项）、`cost:boq:*`（4 项）、`cost:budget:create/read/update`、`cost:evm:read/export` | 单租户 | 已任职项目 + 公司定额库 | - | - | 项目内 | 否（预算审批另设） | 否 | 否 | 是 |
+| 成本员 | `cost:actual_cost:create/read/post`、`cost:actual_cost:reverse`（发起）、`cost:period:close_request`、`cost:period:reopen_request`、`cost:sub_contract:*`、`cost:change_order:create/read/update`、`cost:evm:read/export`、`core:audit:read`（成本域） | 单租户 | 已任职项目 | - | - | 项目内 | 否（发起） | 是 | 是（需审批后执行） | 是 |
+| 采购员 | `procurement:supplier:*`、`procurement:req:*`、`procurement:inquiry:*`、`procurement:quote:*`、`procurement:award:*`、`procurement:contract:*`、`procurement:purchase_order:create/read/update`、`procurement:goods_receipt:create/read/post`、`procurement:settlement:*`、`procurement:payment_request:*` | 单租户 | 已任职项目/公司采购组织 | - | 负责的供应商 | 自己负责单据 | 订单审批另设 | 否 | 否 | 是 |
+| 仓库管理员 | `material:material:read`、`material:warehouse:*`、`material:stock:read`、`material:stock_move:create/post`、`material:issue:create/read/update/approve`、`material:stock_adjust:create` | 单租户 | 已任职项目 | 管辖仓库 | - | 管辖仓库单据 | 领料审批 | 是（入库/出库过账） | 否 | 是 |
+| 机械员 | `logistics:plant:create/read/update`、`logistics:plant_hour:create/read/post` | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 是（台班过账） | 否（冲正另设审批） | 是 |
+| 资料员 | `core:attachment:create/read/delete`、`logistics:site_diary:create/read/update`、全模块 read | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
+| 安全员 | `logistics:site_worker:create/read/update`、`logistics:site_diary:read`、`core:audit:read`（安全域） | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
 | 供应商用户 | `procurement:quote:create/read`（被邀请询价）、`procurement:goods_receipt:read`（被授权收货）、`procurement:settlement:read`（被授权对账）、`core:attachment:read`（自身单据附件） | 单租户 | **默认无项目浏览权** | - | 自身 supplier_id | 仅被授权单据 | 否 | 否 | 否 | 否 |
+
+> 角色矩阵中 `*` 仅表示"引用 5.1 清单中该资源全部原子权限点"，存储与授权检查时仍是单个原子权限，不存储通配符。
 
 ## 6. 数据范围与业务约束分离
 
@@ -195,3 +245,4 @@
 | 日期 | 原因 | 内容 | 对应 BLOCKER/ISSUE | 决策状态 |
 |---|---|---|---|---|
 | 2026-12-06 | P0-B Design Review | 四层模型；权限点命名统一（修复 cost:actual:post 等）；新增权限点清单与角色集合；project_teams/user_roles 唯一权威规则；职责分离规则；供应商默认无项目浏览权 | BLOCKER-04/05；ISSUE-07 | ACCEPTED（负责人指定）；PROPOSAL（未指定细节） |
+| 2026-12-06 | P0-B Design Review Round 3 | 权限点全部原子化（I01）；通配符规则（I02，禁用 `*`）；期间权限拆分 close_request/close_approve/reopen_request/reopen_approve（B06）；角色矩阵更新为原子权限引用 | R3-B06；R3-I01/I02 | ACCEPTED（规则统一） |

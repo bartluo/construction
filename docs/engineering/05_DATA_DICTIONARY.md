@@ -56,12 +56,14 @@
 | purchase_orders / po_lines / goods_receipts / gr_lines | PROJECT_LEVEL | 否 | 否 |
 | settlements / payment_requests | PROJECT_LEVEL | 否 | 否 |
 | materials / material_uom_conversions | TENANT_LEVEL | 否 | 无 |
-| warehouses | TENANT_LEVEL 或 PROJECT_LEVEL | 否 | 公司仓无，项目仓必填 |
+| warehouses | TENANT_LEVEL（唯一分类） | 否 | 公司仓无，项目仓必填（CHECK） |
 | stock_batches / stock_moves / material_issues / issue_lines / waste_reports | PROJECT_LEVEL | 否 | 否 |
 | plants | TENANT_LEVEL | 否 | 无 |
 | plant_hours / delivery_bookings / yard_slots / site_diaries | PROJECT_LEVEL | 否 | 否 |
-| camps / camp_rooms / site_workers / site_worker_dailies | TENANT_LEVEL | 否 | 可空（营地/人员可按项目挂接） |
-| occupancies | TENANT_LEVEL | 否 | 可空 |
+| camps / camp_rooms / site_workers / site_worker_dailies | TENANT_LEVEL（唯一分类） | 否 | 可空（上下文） |
+| occupancies | TENANT_LEVEL（唯一分类） | 否 | 可空（上下文） |
+
+> Round 3 唯一分类规则：每张表只有一个主归属类型；`project_id` 可空列只是业务上下文，不改变类型（见 04 §4.2）。
 
 ## 3. core 基础与平台支撑
 
@@ -75,9 +77,9 @@
 
 ### 3.2 users【TENANT_LEVEL】
 
-- 职责：内部用户与外部供应商用户统一账号，按创建公司归租户。
-- 核心字段：tenant_id uuid NOT NULL（FK companies.id）；email varchar(255) NOT NULL；phone varchar(30) NULL；display_name varchar(100) NOT NULL；user_type varchar(20) NOT NULL CHECK internal/supplier；supplier_id uuid NULL（仅 supplier 类型，FK suppliers）；status varchar(20) NOT NULL；last_login_at timestamptz NULL；password_hash varchar(255) NULL。
-- 外键：`(tenant_id)`、`(tenant_id, supplier_id)` 指向同租户 suppliers（供应商用户与供应商必须同租户）。
+- 职责：内部用户账号，按创建公司归租户。
+- 核心字段：tenant_id uuid NOT NULL（FK companies.id）；email varchar(255) NOT NULL；phone varchar(30) NULL；display_name varchar(100) NOT NULL；user_type varchar(20) NOT NULL DEFAULT 'internal' CHECK user_type IN ('internal')（P0 枚举仅 internal；supplier 类型在 P3 通过迁移扩展）；status varchar(20) NOT NULL；last_login_at timestamptz NULL；password_hash varchar(255) NULL。
+- **supplier_id 生命周期（Round 3，B04）**：P0 不创建 supplier_id 列，也不要求指向尚未创建的 suppliers；P3 建立 suppliers 表后，通过明确 Alembic 迁移新增 `supplier_id uuid NULL` 与 `(tenant_id, supplier_id)` 外键，并将 user_type CHECK 扩展为 `internal/supplier`。
 - 唯一：`(tenant_id, email)`。
 - 敏感：手机号、证件、密码哈希脱敏展示；供应商 Magic Link token 不落长期明文。
 
@@ -86,8 +88,8 @@
 - **roles**【TENANT_LEVEL】：角色定义。字段 code varchar(50)、name、scope_type company/project/supplier、status。唯一 `(tenant_id, code)`；内置角色由各租户初始化时复制，不跨租户共享。
 - **permissions**【GLOBAL_REFERENCE】：权限点，全局共享，`code` 全局唯一，不按租户复制。字段 code（`module:resource:action`，见 06 文档）、module、resource、action、name、status。命名示例：`cost:actual_cost:post`、`cost:period:close`。
 - **role_permissions**【CONNECTION_TABLE】：字段 tenant_id、role_id（FK 本租户 roles）、permission_id（FK 全局 permissions），联合主键 `(tenant_id, role_id, permission_id)`。复合外键 `(tenant_id, role_id)` 指向 roles。
-- **user_roles**【CONNECTION_TABLE】：**角色授权记录**。字段 tenant_id、user_id、role_id、project_id NULL（公司角色为 NULL，项目角色必填）、supplier_id NULL（供应商角色绑定）、scope_start/scope_end、granted_by、revoked_at。唯一 `(tenant_id, user_id, role_id, project_id, supplier_id)` 中可空列用 `NULLS NOT DISTINCT` 处理。
-- 规则：公司角色和项目角色用 scope_type 区分；用户可跨项目任职；供应商角色仅能绑定 supplier_id。**user_roles 与 project_teams 职责分工见 06 文档第 2 节（唯一权威规则）**。
+- **user_roles**【CONNECTION_TABLE】：**角色授权记录**，完整定义见 §3.6.1。唯一 `(tenant_id, user_id, role_id, project_id, supplier_id)` 中可空列用 `NULLS NOT DISTINCT` 处理。
+- 规则：公司角色和项目角色用 scope_type 区分；用户可跨项目任职；供应商角色仅能绑定 supplier_id（P3 起）。**user_roles 与 project_teams 职责分工见 06 文档第 2 节（唯一权威规则）**。
 
 ### 3.4 project_groups【TENANT_LEVEL】
 
@@ -98,19 +100,32 @@
 
 ### 3.5 projects【PROJECT_LEVEL】
 
-- 职责：项目主数据和统一项目身份；**project_id = id，且必须与 tenant_id 一起作为复合键暴露**。
-- 字段：id、tenant_id NOT NULL、group_id uuid NULL、code varchar(50) NOT NULL、name varchar(200) NOT NULL、location varchar(255)、status varchar(20)、contract_amount numeric(18,2)、start_date date、planned_end_date date、actual_end_date date、project_manager_id uuid NOT NULL。
+- 职责：项目主数据和统一项目身份；**project_id = id（生成列），与 tenant_id 一起作为复合键暴露**。
+- 字段：id、tenant_id NOT NULL、**project_id uuid GENERATED ALWAYS AS (id) STORED**、group_id uuid NULL、code varchar(50) NOT NULL、name varchar(200) NOT NULL、location varchar(255)、status varchar(20)、contract_amount numeric(18,2)、start_date date、planned_end_date date、actual_end_date date、project_manager_id uuid NOT NULL。
 - 外键：`(tenant_id, group_id)` 指向 project_groups；`(tenant_id, project_manager_id)` 指向同租户 users。
-- 唯一：`(tenant_id, code)`；`UNIQUE (tenant_id, id)` 供复合外键引用。
+- 唯一：`(tenant_id, code)`；**`UNIQUE (tenant_id, project_id)`** 供 wbs/plan_baselines 等复合外键引用。
 - 状态：planning/active/suspended/completed/closed。
 
 ### 3.6 project_teams【CONNECTION_TABLE】
 
-- 职责：**项目任职/成员关系权威记录**（谁在哪个项目任职）。
-- 字段：tenant_id、project_id、user_id、joined_at、left_at、is_owner boolean。
+- 职责：**项目任职/成员关系权威记录**（谁在哪个项目任职）；支持多次任职历史。
+- 字段：tenant_id、project_id、user_id、joined_at、left_at NULL、is_owner boolean。
 - 外键：`(tenant_id, project_id)` 指向 projects；`(tenant_id, user_id)` 指向 users。
-- 唯一：`(tenant_id, project_id, user_id)`（一名用户在一个项目只有一条任职记录；角色授权在 user_roles 中表达）。
+- **唯一约束（Round 3，I03）**：`CREATE UNIQUE INDEX uq_pt_active ON project_teams (tenant_id, project_id, user_id) WHERE left_at IS NULL;` —— 同一时间只能存在一条有效任职；离项后 left_at 非空，允许重新入项生成新记录。
 - 生命周期：离项保留历史记录（left_at 非空），不删除。用户离开项目后，对应项目角色的 user_roles 由撤销流程终止（见 06 文档）。
+
+### 3.6.1 user_roles【CONNECTION_TABLE】
+
+- 职责：**角色授权记录**；项目角色只对**有效任职**生效。
+- 字段：tenant_id、user_id、role_id、project_id NULL（公司角色 NULL，项目角色必填）、supplier_id NULL（供应商角色，P3 起）、scope_start/scope_end、granted_by、revoked_at。
+- 唯一：`(tenant_id, user_id, role_id, project_id, supplier_id)` 用 `NULLS NOT DISTINCT`（PG16 可用）。
+- **有效成员约束（Round 3，I04）**：项目角色行（project_id NOT NULL）必须存在一条对应 `(tenant_id, project_id, user_id)` 且 `left_at IS NULL` 的 project_teams 有效任职。
+  - 复合外键职责：`(tenant_id, user_id)`、`(tenant_id, role_id)`、`(tenant_id, project_id)` 保证同租户/同项目引用存在（目标唯一键见 04 §6.5）。
+  - **触发器职责**：`trg_user_roles_active_membership` 在 INSERT/UPDATE 时校验有效任职存在，否则拒绝；`project_teams` 离项时（left_at 从 NULL→非空）触发 `trg_pt_leave_revoke`，将该用户该项目下未撤销的项目角色 `revoked_at` 置为当前时间（角色立即失效）。
+  - 临时授权过期：授权检查过滤 `scope_end < now()` 的行；到期不自动删除（保留审计）。
+  - 重新入项：生成新 project_teams 记录后，可重新授权新 user_roles 行。
+  - **不得只依赖 API 层检查**：上述触发器在数据库层强制。
+- 规则：公司角色和项目角色用 scope_type 区分；用户可跨项目任职；供应商角色仅能绑定 supplier_id（P3）。
 
 ### 3.7 audit_logs【IMMUTABLE_FACT】
 
@@ -163,8 +178,8 @@
 
 ### 3.15 period_closes【PROJECT_LEVEL】
 
-- 职责：项目会计期间关账；**状态机统一为 open → closing → closed，reopened 仅由审批触发**（见 08 文档）。
-- 字段：tenant_id、project_id、period char(7)、status open/closing/closed/reopened、closed_by、closed_at、reopen_reason、reopen_approved_by。
+- 职责：项目会计期间关账；**状态机（Round 3 统一）open → closing → closed；closed → reopened（审批）→ closing → closed**（见 08 文档第 5 节）。
+- 字段：tenant_id、project_id、period char(7)、status open/closing/closed/reopened、close_request_by、close_approved_by、close_approved_at、reopen_request_by、reopen_approved_by、reopen_approved_at、reopen_reason。
 - 唯一：`(tenant_id, project_id, period)`。
 
 ## 4. progress 进度域
@@ -244,11 +259,14 @@
 
 ### 5.5 actual_costs【IMMUTABLE_FACT】
 
-- 职责：实际成本不可变事实表；**多行幂等模型见 08 文档第 3 节**。
-- 字段：tenant_id、project_id、period、wbs_id、task_id NULL、category_id、source_type labor/material/plant/subcontract/expense/adjustment、source_id、source_line_id、qty、unit_price、amount、currency、posting_type normal/reversal、reversal_of_id NULL、reversal_amount、idempotency_key。
+- 职责：实际成本不可变事实表；**冲正模型见 08 文档第 3/4 节（Round 3 版）**。
+- 字段：tenant_id、project_id、period、wbs_id、task_id NULL、category_id、source_type labor/material/plant/subcontract/expense/adjustment、source_id、source_line_id、qty、unit_price、amount、currency、posting_type normal/reversal、reversal_of_id NULL、reversal_request_id NULL、idempotency_key。
 - 外键：`(tenant_id, project_id, wbs_id)` 指向 wbs；`(tenant_id, project_id, task_id)` 可空指向 tasks；`(tenant_id, category_id)` 指向 cost_categories；`reversal_of_id` 指向本表 `id`（同租户）。
-- 唯一：`UNIQUE (tenant_id, idempotency_key)`（**唯一幂等约束**）。**删除原 `(source_type, source_id, posting_type)` 唯一约束**（它不允许同一来源多行）。
-- 规则：只追加；冲正用负数事实；同一来源单据可有多行，每行独立生成事实，幂等键区分行。
+- **唯一与幂等（Round 3）**：
+  - normal 幂等键：`idempotency_key = {source_type}:{source_id}:{source_line_id}:normal`，唯一约束 `UNIQUE (tenant_id, idempotency_key)`。
+  - reversal 幂等键：`idempotency_key = reversal:{reversal_request_id}`（每个冲正请求独立 request ID），唯一约束 `UNIQUE (tenant_id, idempotency_key)`；**同一冲正请求重复提交只生成一条 reversal 事实**。
+  - 同一来源行可存在多条 reversal（多次部分冲正），各自有独立 `reversal_request_id`。
+- 规则：只追加；冲正用负数事实；**禁止冲正 reversal 事实**（CHECK：`reversal_of_id` 指向的行 `posting_type` 必须为 normal）；原事实与冲正事实均不可更新/删除；`reversal_of_id` 引用保持同租户、同项目、同币种。
 
 ### 5.6 earned_values【PROJECT_LEVEL】
 
@@ -408,8 +426,33 @@ erDiagram
   plant_hours ||--o{ actual_costs : cost_event
 ```
 
-## 10. Revision History
+## 10. 被引用表唯一键总表（Round 3，I05）
+
+所有被其他表复合外键引用的表，必须存在匹配唯一键。总表如下（与 04 §6.5 一致）：
+
+| 表 | 引用键 | 说明 |
+|---|---|---|
+| users | UNIQUE (tenant_id, id) | 供 projects/project_teams/user_roles/wbs 引用 |
+| roles | UNIQUE (tenant_id, id) | 供 project_teams/user_roles/role_permissions 引用 |
+| project_groups | UNIQUE (tenant_id, id) | 供 projects 引用 |
+| projects | UNIQUE (tenant_id, project_id) | project_id 为生成列（=id），供 wbs/plan_baselines/项目级引用 |
+| suppliers | UNIQUE (tenant_id, id) | 供 purchase_orders/inquiry_quotes/sub_contracts 引用 |
+| warehouses | UNIQUE (tenant_id, id) | 供 purchase_orders/stock_batches/material_issues 引用 |
+| materials | UNIQUE (tenant_id, id) | 供 stock_batches/po_lines 等引用 |
+| plants | UNIQUE (tenant_id, id) | 供 plant_hours 引用 |
+| cost_categories | UNIQUE (tenant_id, id) | 供 budgets/actual_costs/boq_items 引用 |
+| permissions | PRIMARY KEY (id) | GLOBAL_REFERENCE，供 role_permissions 引用 |
+| wbs | UNIQUE (tenant_id, project_id, id) | 供 tasks/budgets/actual_costs/material_issues 引用 |
+| tasks | UNIQUE (tenant_id, project_id, id) | 供 task_links/actual_costs 引用 |
+| plan_baselines | UNIQUE (tenant_id, project_id, id) | 供 baseline_items/budgets 引用 |
+| purchase_orders | UNIQUE (tenant_id, id) | 供 goods_receipts/po_lines 引用 |
+| stock_batches | UNIQUE (tenant_id, id) | 供 stock_moves/material_issue_lines 引用 |
+
+> 各表定义处已同步声明；实施阶段 Alembic 必须逐表校验目标唯一键存在后再建复合外键。
+
+## 11. Revision History
 
 | 日期 | 原因 | 内容 | 对应 BLOCKER/ISSUE | 决策状态 |
 |---|---|---|---|---|
 | 2026-12-06 | P0-B Design Review | 通用字段模板区分表类型；新增表类型总表；逐表标注类型；修订 companies/users/project_teams/user_roles/actual_costs/document_sequences/period_closes/warehouses 等；统一幂等约束 | BLOCKER-01/02/04/06；ISSUE-03/04/07 | ACCEPTED（负责人指定模型）；PROPOSAL（未指定细节） |
+| 2026-12-06 | P0-B Design Review Round 3 | 表类型唯一分类（warehouses/camps/occupancies 等）；users 修订为 P0 仅 internal + supplier_id P3 生命周期；projects 增加 project_id 生成列；project_teams 部分唯一索引（I03）；新增 3.6.1 user_roles 有效任职触发器约束（I04）；actual_costs 冲正幂等模型（B05）；period_closes 状态机统一（B06）；新增被引用表唯一键总表（I05） | R3-B01/B03/B04/B05/B06；R3-I03/I04/I05 | ACCEPTED（规则统一）；PROPOSAL（触发器等实现细节） |

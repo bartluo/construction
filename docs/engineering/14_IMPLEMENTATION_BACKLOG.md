@@ -13,10 +13,10 @@
 | P0-CORE-01 | 建立 monorepo 和项目骨架 | **DONE** | P0-A 授权 | - | - | 无 | P0-A 证据 | - | - | - | 已在 P0-A 验收 |
 | P0-CORE-02 | 配置 FastAPI、Pydantic、SQLAlchemy、Alembic | **DONE** | - | P0-CORE-01 | - | 无（空迁移框架） | P0-A 证据 | 是（连接测试） | - | - | 已在 P0-A 验收 |
 | P0-CORE-03 | 配置 Next.js、Tailwind、shadcn/ui | **DONE** | - | P0-CORE-01 | - | 无 | P0-A 证据 | - | - | - | 已在 P0-A 验收（TanStack Query 后续按需引入） |
-| P0-CORE-04 | 实现 Company/User/Role/Permission 模型 | **TODO（REVISE：按本轮设计）** | 数据字典冻结（04/05 修订版） | P0-CORE-02 | apps/api/app/modules/core、alembic | 允许创建 companies/users/roles/permissions/role_permissions/user_roles 表 | 模型、迁移、API 集成测试 | 是 | 部分（表启用 RLS） | 密码哈希、脱敏字段 | 表类型、复合外键、唯一约束与 04/05 一致；迁移可回滚 |
+| P0-CORE-04 | 实现 Company/User/Role/Permission 模型 | **TODO（REVISE：按 Round 3 设计）** | 数据字典冻结（04/05 修订版） | P0-CORE-02 | apps/api/app/modules/core、alembic | 允许创建 companies/users/roles/permissions/role_permissions/user_roles 表；**P0 版 users 仅 internal，无 supplier_id** | 模型、迁移、API 集成测试 | 是 | 部分（表启用 RLS） | 密码哈希、脱敏字段 | 表类型、复合外键（目标唯一键）、唯一约束与 04/05 一致；user_type 枚举 P0 仅 internal；迁移可回滚 |
 | P0-CORE-05 | 实现 JWT、Refresh Token、邮箱验证码 | **TODO** | 用户模型完成 | P0-CORE-04 | apps/api/app/modules/core（auth）、alembic | 允许认证相关表 | 登录、刷新、过期、验证码限流测试 | 是 | - | Token、验证码 | 15 分钟 Access、可撤销 Refresh、验证码限流 |
-| P0-CORE-06 | 实现 Project/ProjectGroup/ProjectTeam | **TODO** | 用户权限完成 | P0-CORE-04/05 | apps/api/app/modules/core、alembic | 允许 projects/project_groups/project_teams 表 | 项目成员、跨项目访问测试 | 是 | 是（projects 等 PROJECT_LEVEL 表） | - | project_teams 唯一 `(tenant_id,project_id,user_id)`；离项撤销角色 |
-| P0-CORE-07 | 实现权限点、项目角色、供应商范围 | **TODO** | 角色矩阵确认（06 修订版） | P0-CORE-05/06 | apps/api/app/modules/core | 允许权限相关表（已在 CORE-04 内） | 12 类角色越权测试 | 是 | 是（RLS 数据范围） | 供应商敏感字段 | 权限命名统一；系统管理员不含财务权限；供应商默认无项目浏览权 |
+| P0-CORE-06 | 实现 Project/ProjectGroup/ProjectTeam | **TODO** | 用户权限完成 | P0-CORE-04/05 | apps/api/app/modules/core、alembic | 允许 projects/project_groups/project_teams 表 | 项目成员、跨项目访问测试、任职历史/离项撤销测试 | 是 | 是（projects 等 PROJECT_LEVEL 表） | - | projects 有 project_id 生成列；project_teams 部分唯一索引（有效任职唯一）；离项撤销项目角色（触发器） |
+| P0-CORE-07 | 实现权限点、项目角色、供应商范围 | **TODO** | 角色矩阵确认（06 Round 3 版） | P0-CORE-05/06 | apps/api/app/modules/core | 权限相关表已在 CORE-04；**P0 仅建内部角色，供应商角色模型预留、P3 启用** | 12 类角色越权测试（供应商角色 P3 补测） | 是 | 是（RLS 数据范围） | 供应商敏感字段 | 权限点全部原子化（无通配符）；`cost:period:close_request/close_approve/reopen_request/reopen_approve` 拆分；系统管理员不含财务权限 |
 | P0-CORE-08 | 启用 PostgreSQL RLS 和租户上下文 | **TODO** | 数据模型、项目模型、成员关系、权限模型、可信上下文全部可用 | **P0-CORE-04/06/07**（不得只依赖 CORE-04） | apps/api/app/infrastructure/db、alembic | 允许 RLS 策略与数据库角色（cp_app/cp_worker/cp_migration 等） | 真实 PG 隔离、上下文缺失失败关闭、并发隔离、连接池复用测试 | 是 | 是（核心目标） | - | 事务级上下文；FORCE RLS；无上下文查询返回 0 行/写入被拒 |
 | P0-CORE-09 | 实现 AuditLog、BusinessEventLog、Outbox 骨架 | **TODO** | 基础事务可用 | P0-CORE-02/08 | apps/api/app/modules/core、alembic | 允许 audit_logs/outbox_events/business_event_logs 表 | 写操作审计和事件同事务测试 | 是 | 是 | 审计内容脱敏 | 审计只追加；事件幂等消费 |
 | P0-CORE-10 | 实现 DocumentSequence 和 IdempotencyRecord | **TODO** | 单据编号规范确认（ISSUE-03 已修订） | P0-CORE-02 | apps/api/app/modules/core | 允许 document_sequences/idempotency_records 表 | 并发编号不重复、幂等重放测试 | 是 | 是 | - | period 空值唯一性用 NULLS NOT DISTINCT；行锁防重号 |
@@ -28,6 +28,44 @@
 P0 退出：公司-项目-成员-角色链路跑通；任意跨项目、跨租户、供应商越权访问被拒；审计可追踪；RLS 在真实 PG 上通过隔离测试。
 
 **供应商账号依赖说明**：供应商用户角色与 supplier_id 绑定依赖 suppliers 主体（P3-PROC-01）。P0-CORE-07 只建立供应商角色模型与数据范围机制，**不假设供应商主体已在 P0 完整存在**；供应商门户功能在 P3 供应商主数据落地后实现。
+
+**供应商依赖（Round 3，B04 明确）**：
+
+```text
+P0（仅内部用户）:
+  users.user_type = internal（CHECK 仅 internal）
+  users 无 supplier_id 列、无指向 suppliers 的外键
+
+P3（建立供应商主体后）:
+  P3-PROC-01 创建 suppliers 表
+  迁移 1: users 新增 supplier_id uuid NULL
+  迁移 2: 添加 (tenant_id, supplier_id) 外键 → suppliers (tenant_id, id)
+  迁移 3: user_type CHECK 扩展为 internal/supplier
+  P3-PROC-02 启用供应商角色与供应商范围 RLS 策略
+```
+
+**Backlog 依赖 DAG（Round 3，I08）**：
+
+```mermaid
+flowchart LR
+  C01[P0-CORE-01 DONE] --> C02[P0-CORE-02 DONE]
+  C01 --> C03[P0-CORE-03 DONE]
+  C01 --> C13[P0-CORE-13 DONE]
+  C02 --> C04[P0-CORE-04 TODO]
+  C04 --> C05[P0-CORE-05 TODO]
+  C05 --> C06[P0-CORE-06 TODO]
+  C06 --> C07[P0-CORE-07 TODO]
+  C04 --> C08[P0-CORE-08 TODO]
+  C06 --> C08
+  C07 --> C08
+  C08 --> C09[P0-CORE-09 TODO]
+  C02 --> C10[P0-CORE-10 TODO]
+  C09 --> C11[P0-CORE-11 TODO]
+  C01 --> C12[P0-CORE-12 TODO 元数据]
+  C14[P0-CORE-14 DONE]
+```
+
+DAG 检查结论：**无循环依赖**；CORE-08（RLS）依赖 CORE-04/06/07 三支；CORE-12 仅依赖 CORE-01（元数据表 + 已冻结 StorageInterface）；P0 内部无供应商任务依赖（供应商在 P3）。
 
 **P0-B 实施顺序建议**：CORE-04 → CORE-05 → CORE-06 → CORE-07 → CORE-08（RLS 需在 04/06/07 全部完成后实施）→ CORE-09 → CORE-10 → CORE-11 → CORE-12（元数据）。
 
@@ -132,3 +170,4 @@ P3 退出：完整业务闭环可演示，同一单据链可从驾驶舱指标�
 | 日期 | 原因 | 内容 | 对应 BLOCKER/ISSUE | 决策状态 |
 |---|---|---|---|---|
 | 2026-12-06 | P0-B Design Review | P0 任务增加状态列；P0-CORE-01/02/03/13/14 标 DONE 并引用 P0-A；P0-CORE-04~12 补充前置/依赖/迁移边界/RLS/敏感数据/验收；CORE-08 依赖扩展为 04+06+07；供应商账号 P0/P3 依赖明确 | ISSUE-05/06 | ACCEPTED（P0-A PASS 事实）；PROPOSAL（实施顺序建议） |
+| 2026-12-06 | P0-B Design Review Round 3 | P0-CORE-04/06/07 验收更新（P0 仅 internal 用户、project_id 生成列、任职历史、原子权限点、期间权限拆分）；供应商 P0→P3 三步迁移依赖明确（B04）；新增 Backlog 依赖 DAG（I08，无循环） | R3-B04；R3-I08 | ACCEPTED（依赖关系明确） |

@@ -23,107 +23,131 @@
 | 采购入库 | GoodsReceipt/StockBatch | 材料/存货 | 订单行有 WBS 时必填 | 月 | **入库先形成存货，领料时进成本**；直送场景可按规则直接归集 |
 | 调整分录 | 成本调整单 | 指定科目 | 必须 | 月 | 仅成本员发起、管理层审批，记录原因和附件 |
 
-## 3. ActualCost 多行幂等模型（统一，ACCEPTED 修订）
+## 3. ActualCost 多行幂等与冲正模型（Round 3 完整版，ACCEPTED）
 
-### 3.1 统一幂等键
-
-**唯一约束（数据库）**：
+### 3.1 唯一约束
 
 ```sql
 UNIQUE (tenant_id, idempotency_key)
 ```
 
-**幂等键内容（应用生成）**：
+### 3.2 幂等键（normal 与 reversal 分开）
 
-```text
-{source_type}:{source_id}:{source_line_id}:{posting_type}
-```
+| 事实类型 | 幂等键格式 | 说明 |
+|---|---|---|
+| normal | `{source_type}:{source_id}:{source_line_id}:normal` | 每条来源行唯一；同一行重试/并发只生成一条 normal |
+| reversal | `reversal:{reversal_request_id}` | **每个冲正请求独立 request ID（UUID）**；同一冲正请求重复提交只生成一条 reversal；同一来源行可有多条 reversal（多次部分冲正，各自独立 request ID） |
 
 - `source_type`：labor/material/plant/subcontract/expense/adjustment。
-- `source_id`：来源单据主键（如领料单、台班单）。
-- `source_line_id`：来源单据行 ID；**同一单据不同行生成不同事实，幂等键不同**。
-- `posting_type`：normal（正常归集）/ reversal（冲正）。
-- 原文档的 `{tenant_id}:{source_type}:...` 前缀已废弃——tenant_id 已作为唯一约束的一部分，不再拼进键值。
+- `source_id`：来源单据主键；`source_line_id`：来源单据行 ID。
+- 原文档的 `{tenant_id}:...` 前缀已废弃——tenant_id 已作为唯一约束一部分。
 
-### 3.2 约束规则
+### 3.3 约束规则
 
-1. 同一来源单据可以有多条来源行，每行独立生成 ActualCost。
-2. 同一来源行不能因重试/并发/Worker 重放重复生成 normal 事实（由 `(tenant_id, idempotency_key)` 唯一约束兜底）。
-3. **删除原 `UNIQUE (source_type, source_id, posting_type)`**：该约束不允许同一来源多行，与多行模型冲突。
-4. 冲正事实使用**新的幂等键**（posting_type=reversal），与对应 normal 事实的键不同，可独立存在。
-5. 幂等重试：先按 idempotency_key 查询，命中则直接返回既有事实；并发冲突由唯一约束 + 事务回滚处理。
+1. 同一来源单据可有多行，每行独立生成 normal 事实。
+2. 同一来源行不能重复生成 normal（唯一约束兜底）。
+3. **删除原 `UNIQUE (source_type, source_id, posting_type)`**。
+4. reversal 事实的幂等键与 normal 完全无关（基于 reversal_request_id），保证同一来源行可存在多条合法 reversal。
+5. **禁止冲正 reversal 事实**：`CHECK (posting_type = 'normal' OR (posting_type = 'reversal' AND reversal_of_id IS NOT NULL))` + 触发器校验 `reversal_of_id` 指向行 `posting_type='normal'`。
+6. **同租户、同项目、同币种约束**：`reversal_of_id` 指向的事实必须与 reversal 行满足 `tenant_id`、`project_id`、`currency` 一致（触发器校验）。
+7. 原事实与冲正事实均不可 UPDATE/DELETE；**禁止在原始 ActualCost 行更新 `reversed_amount`**（不落列，累计值由查询计算）。
 
-### 3.3 正常归集时序
-
-```text
-1. 来源单据过账（领料/台班/计量/报销）
-2. 生成 ActualCost（idempotency_key = source_type:source_id:line_id:normal）
-3. 写 Outbox 事件（同事务）
-4. 提交；任何一步失败整事务回滚，重试不产生重复
-```
-
-### 3.4 冲正时序
+### 3.4 正常归集时序
 
 ```text
-1. 发起冲正申请（原因、金额、审批）
-2. 生成新 ActualCost 事实：
-   idempotency_key = source_type:source_id:line_id:reversal
-   posting_type = reversal，amount = 负数
-   reversal_of_id = 原 normal 事实 id
-   reversal_amount = 本次冲正金额（绝对值）
+1. 来源单据过账
+2. 生成 ActualCost（idempotency_key = {source_type}:{source_id}:{source_line_id}:normal）
 3. 写 Outbox 事件（同事务）
+4. 提交；失败整事务回滚，重试不产生重复
 ```
 
-### 3.5 部分冲正（PROPOSAL，待确认）
+### 3.5 冲正时序（含并发控制）
 
-- **允许部分冲正**（PROPOSAL）：可对原事实的金额/数量进行部分冲正。
-- **累计限制**：原事实的已冲正金额合计不得超过原事实金额。数据库用约束或应用事务锁保证；建议在原事实行记录 `reversed_amount` 累计值，冲正事务内 `SELECT ... FOR UPDATE` 校验。
-- 多次部分冲正各自生成独立 reversal 事实，均引用同一 `reversal_of_id`。
-- 冲正后原事实保持原样（只追加原则），EVM/报表汇总时把 normal 与 reversal 事实合并计算净值。
-- 部分冲正是否允许数量/金额分离冲正：**OPEN**（见 P0_B_OPEN_DECISIONS）。
+```text
+1. 发起冲正请求（生成 reversal_request_id，附原因、金额、审批）
+2. 事务内：SELECT ... FOR UPDATE 锁定原 normal 事实行（锁定对象唯一：原事实 id）
+3. 锁内重新计算累计已冲正金额：
+     SUM(reversal_amount) FROM actual_costs WHERE reversal_of_id = :原事实id
+4. 校验：本次冲正金额 + 累计已冲正金额 <= 原事实金额（否则拒绝）
+5. 插入 reversal 事实：
+     idempotency_key = reversal:{reversal_request_id}
+     posting_type = reversal，amount = -金额，qty = -数量
+     reversal_of_id = 原事实 id，reversal_amount = 金额（绝对值）
+6. 写 Outbox 事件（同事务）；提交
+```
 
-## 4. 冲正与调整
+### 3.6 并发冲正规则
 
-| 场景 | 处理 |
-|---|---|
-| 领料单错误且未关账 | 作废来源单，生成反向 StockMove，再生成冲正 ActualCost（引用原事实） |
-| 台班金额错误 | 原台班单反过账，新建正确台班单；保留审计链 |
-| 已关账后发现错误 | 下期成本调整单，或经审批 reopen 期间后重算 |
-| 分摊规则变化 | 不重写历史；新版本只影响后续期间，经审批才可重算未关账期间 |
-| 部分冲正 | 允许（PROPOSAL），累计金额受原事实约束 |
+- **锁定对象**：所有冲正事务锁同一原事实行（`WHERE id = :original_id FOR UPDATE`）。
+- **锁顺序**：所有事务按原事实 id 升序加锁，禁止在冲正事务内先锁其他来源行，避免死锁。
+- 两次并发冲正同一原事实：后提交者按步骤 4 在锁内重新读取累计值，超上限则拒绝。
+- 幂等冲突：重复提交同一 reversal_request_id 时，唯一约束兜底返回既有事实。
 
-## 5. 期间和月结（统一状态机，ACCEPTED）
+### 3.7 部分冲正
+
+- 允许多次部分冲正（每次独立 reversal_request_id）。
+- 累计冲正金额上限由 3.5 步骤 4 保证。
+- 数量与金额分离冲正是否允许：**OPEN**（PD-06，待业务决策）。
+
+## 4. 冲正金额与数量口径（Round 3，I07）
+
+| 字段 | 方向 | 规则 |
+|---|---|---|
+| amount（normal） | 正数 | 归集金额 |
+| amount（reversal） | 负数 | -冲正金额 |
+| reversal_amount | 正数（绝对值） | 本次冲正金额，用于累计计算 |
+| qty（normal） | 正数 | 归集数量 |
+| qty（reversal） | 负数 | -冲正数量 |
+
+- 原事实与冲正事实数量关系：reversal.qty 绝对值 ≤ 原事实剩余可冲数量；金额同理。
+- 金额舍入：ROUND_HALF_UP，numeric(18,2)；单价 numeric(18,4)。
+- 累计冲正金额 = `SUM(reversal_amount) WHERE reversal_of_id = 原事实 id`（锁内计算，见 3.5）。
+- 净值计算：EVM/报表用 `SUM(amount)`（normal 正 + reversal 负）。
+
+## 5. 期间和月结（Round 3 统一状态机，ACCEPTED）
 
 ### 5.1 状态机
 
 ```mermaid
 stateDiagram-v2
   [*] --> open
-  open --> closing: 成本员发起关账
-  closing --> closed: 管理层批准
+  open --> closing: close_request
+  closing --> closed: close_approve
   closing --> open: 失败/撤销（记录原因）
-  closed --> reopened: 管理层审批 reopen（需原因）
+  closed --> reopened: reopen_request + reopen_approve
   reopened --> closing: 重跑月结
-  reopened --> closed: 批准
 ```
 
-### 5.2 边界规则
+**统一口径**：`reopened` 是独立状态；期间处于 `reopened` 时允许补录与调整（业务能力等同 open），但状态标记保留 reopened 以便审计；状态图与文字一致，不允许出现"reopen 后回 open"的说法。
 
-1. **谁发起关账**：成本员（`cost:period:close` 发起）。
-2. **谁批准关账**：公司管理层（`cost:period:close` 审批，或专门审批节点）。
-3. **关账前检查**：未归集来源、无 WBS 单据、负库存、科目缺失、金额为零单据；存在未决项时阻止进入 closing。
-4. **closing 期间是否允许普通业务过账**：**禁止**；只允许系统补偿任务（归集补跑、EVM 重算）。
-5. **系统补偿任务范围**：幂等归集、EVM 物化、差异报告生成。
-6. **月结失败如何恢复**：closing → open（自动/人工），从失败步骤重跑，所有步骤幂等；失败原因入日志与 period_closes 记录。
-7. **reopen 审批与原因**：必须管理层审批 + 原因；reopen 后期间回 open 状态允许补录与调整。
-8. **reopen 后如何重新关账**：再次走 closing → closed。
-9. **已关账期间错误调整**：优先下期调整单；确需 reopen 按规则 7。
-10. **EVM 重算版本**：每次重算生成新 `calculation_version`，历史版本保留，不覆盖。
+### 5.2 权限拆分（Round 3，B06）
 
-### 5.3 并发边界
+| 权限点 | 角色 | 说明 |
+|---|---|---|
+| `cost:period:close_request` | 成本员 | 发起关账 |
+| `cost:period:close_approve` | 公司管理层 | 批准关账（含金额阈值复核） |
+| `cost:period:reopen_request` | 成本员 | 发起重开 |
+| `cost:period:reopen_approve` | 公司管理层 | 批准重开（必须附原因） |
 
-- 期间状态行加锁（`SELECT ... FOR UPDATE`）后再做状态迁移，防止并发过账与关账竞态。
-- 业务过账前校验期间状态 ≠ closing/closed（reopened 除外）；校验与写入在同一事务内完成。
+### 5.3 边界规则
+
+1. 发起/批准分离：发起人与审批人不得为同一用户。
+2. **关账前检查**：未归集来源、无 WBS 单据、负库存、科目缺失、金额为零单据；存在未决项阻止进入 closing。
+3. **closing 期间禁止普通业务过账**；只允许系统补偿任务。
+4. **补偿任务范围**：幂等归集、EVM 物化、差异报告生成；补偿任务不改变期间状态。
+5. **月结失败恢复**：closing → open（自动/人工），从失败步骤重跑，所有步骤幂等；失败原因入日志与 period_closes。
+6. **reopen**：必须审批 + 原因；reopened 允许补录与调整。
+7. **reopen 后重新关账**：reopened → closing → closed。
+8. **已关账期间错误**：优先下期调整单；确需 reopen 按规则 6。
+9. **EVM 重算版本**：每次重算生成新 `calculation_version`，历史保留。
+
+### 5.4 期间锁与事务规则（Round 3，B06）
+
+- **同一期间锁对象**：关账、普通过账、冲正、reopen 全部先锁 `period_closes` 对应 `(tenant_id, project_id, period)` 行（`SELECT ... FOR UPDATE`）。
+- **锁顺序**：先锁期间行，再锁业务行（原事实/批次等）；全系统统一该顺序，避免死锁。
+- **死锁处理**：事务设置 `lock_timeout`（建议 5s）；锁等待超时回滚并返回可重试错误；重试保持同一锁顺序。
+- **失败恢复**：期间状态迁移与业务写入同事务；失败回滚后状态不残留。
+- **补偿任务边界**：补偿任务只读期间状态并执行幂等写入，不改变期间状态机。
 
 ## 6. 库存批次成本与价税边界
 
@@ -191,3 +215,4 @@ stateDiagram-v2
 | 日期 | 原因 | 内容 | 对应 BLOCKER/ISSUE | 决策状态 |
 |---|---|---|---|---|
 | 2026-12-06 | P0-B Design Review | 统一幂等键与多行模型；删除矛盾唯一约束；冲正模型（部分冲正）；库存成本边界；计价/价税标 OPEN；月结状态机统一 | BLOCKER-06；ISSUE-01/02/04 | ACCEPTED（模型统一）；OPEN（计价/价税/口径） |
+| 2026-12-06 | P0-B Design Review Round 3 | 冲正模型完整化：reversal 独立请求 ID、重复提交幂等、多次部分冲正、累计上限（锁内 SUM）、并发锁对象与锁顺序、禁止冲正 reversal、同租户/项目/币种约束；冲正金额/数量口径；月结状态机统一 reopened、期间权限拆分 close_request/close_approve/reopen_request/reopen_approve、期间锁与死锁处理 | R3-B05/B06；R3-I07 | ACCEPTED（模型统一）；OPEN（数量/金额分离冲正 PD-06） |
