@@ -173,7 +173,7 @@
 
 ### 3.14 outbox_events / business_event_logs【IMMUTABLE_FACT】
 
-- outbox_events：事件发件箱。字段 tenant_id、event_type、aggregate_type、aggregate_id、payload jsonb、status pending/published/dead、retry_count（默认 0，仅递增）、available_at（下次可投递时间）、last_error（最近一次失败原因，Round 9 新增，仅 pending 可写）。无 published_at 字段——投递成功时间由 status=published 与 updated_at 表达。
+- outbox_events：事件发件箱。字段 tenant_id、event_type、aggregate_type、aggregate_id、payload jsonb、status pending/published/dead、retry_count（默认 0，仅递增）、available_at（下次可投递时间）、last_error（最近一次失败原因，仅 pending 可写）、claim_token uuid NULL（Round 10 新增，Worker 领取令牌）、lease_until timestamptz NULL（Round 10 新增，领取租约到期时间）。无 published_at 字段——投递成功时间由 status=published 与 updated_at 表达。
 - business_event_logs：已处理业务事件日志。字段 tenant_id、event_id、consumer、status pending/processed/failed/retrying、error_message、processed_at、retry_count（Round 9 新增，默认 0，仅递增）。
 - 唯一：`(event_id, consumer)` 保证消费幂等。
 
@@ -388,13 +388,14 @@
 - 字段：tenant_id、transfer_id、line_no、source_batch_id、target_batch_id NULL（执行时自动创建或预置）、material_id、quantity numeric(18,4)、unit_cost numeric(18,4) NULL、source_line_id、status pending/executed/cancelled。
 - 外键：`(tenant_id, transfer_id)` 指向 stock_transfers；`(tenant_id, source_batch_id)` 指向 stock_batches；`(tenant_id, material_id)` 指向 materials。
 - 唯一：`(tenant_id, transfer_id, line_no)`。
+- **Round 10 新增**：`UNIQUE (tenant_id, transfer_id, id)`，供执行记录复合 FK 引用，证明 execution 引用的明细属于同一调拨单。
 - **Round 7 修正**：`target_batch_id` NULL 仅允许 pending 状态（触发器 `fn_check_transfer_line`）；执行时自动创建并回填（继承物料/成本/目标项目）；`(tenant_id, target_batch_id)` 外键在非空时生效；执行后禁止修改数量与批次；配对流水由执行记录保证（04 §6.6.4/§6.6.5）。
 
 ### 7.5.3 stock_transfer_executions【TENANT_LEVEL】
 
 - 职责：调拨执行记录（**Round 8 方案 A 修正版**：执行状态唯一权威，**不持有流水 ID**，消除与 stock_moves 的循环引用）。
 - 字段：tenant_id、transfer_id、transfer_line_id、execution_number、idempotency_key、status pending/completed/cancelled、executed_at、executed_by、created_at、updated_at。
-- 外键：`(tenant_id, transfer_id)` 指向 stock_transfers；`(tenant_id, transfer_line_id)` 指向 stock_transfer_lines。
+- 外键：`(tenant_id, transfer_id)` 指向 stock_transfers；**R10-I01-A 复合外键** `(tenant_id, transfer_id, transfer_line_id)` → `stock_transfer_lines (tenant_id, transfer_id, id)`，数据库层强制 execution.transfer_id = line.transfer_id，防止跨调拨单引用。
 - 唯一：`(tenant_id, idempotency_key)`。
 - 规则：completed 由调拨执行事务置位（触发器 `fn_check_execution_status`）；流水 `(tenant_id, transfer_execution_id, transfer_line_key)` 唯一 + DEFERRABLE 约束触发器保证 out/in 恰好一对（04 §6.6.4/§6.6.5）。
 
@@ -497,6 +498,8 @@ erDiagram
 | material_issue_lines | UNIQUE (tenant_id, id) | 供库存流水来源行引用（如需） |
 | stock_transfers | UNIQUE (tenant_id, id) | 供 stock_transfer_lines 引用 |
 | stock_transfer_lines | UNIQUE (tenant_id, id) | 供 stock_moves（transfer_line_id）引用 |
+| stock_transfer_lines | UNIQUE (tenant_id, transfer_id, id) | 供 stock_transfer_executions 复合 FK 引用（R10-I01-A） |
+| actual_cost_reversal_requests | UNIQUE (tenant_id, id) | 供 actual_costs.reversal_request_id 与明细 request_id 引用 |
 | stock_transfer_executions | UNIQUE (tenant_id, id) | 供 stock_moves（transfer_execution_id）引用 |
 
 > 各表定义处已同步声明；实施阶段 Alembic 必须逐表校验目标唯一键存在后再建复合外键。

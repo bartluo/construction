@@ -247,3 +247,60 @@
 | T-150 | reversal_request_id 缺失的 reversal 行 | 触发器/FK 拒绝 |
 
 > T-132~T-150 均为测试设计，真实 PostgreSQL 未执行，状态 **NOT TESTED**。
+
+### 1.11 Round 10 新增测试
+
+**调拨跨单据关联（R10-I01-A）**
+
+| 编号 | 场景 | 预期 |
+|---|---|---|
+| T-151 | execution 引用其他调拨单的明细（transfer_id 不匹配） | 三列复合 FK 拒绝 |
+| T-152 | 正确同调拨单引用 | 复合 FK 通过 |
+
+**调拨 RLS（R10-I01-B）**
+
+| 编号 | 场景 | 预期 |
+|---|---|---|
+| T-153 | 来源项目成员 SELECT transfers/lines/executions | 可见 |
+| T-154 | 目标项目成员 SELECT | 可见 |
+| T-155 | 无关项目成员 SELECT | 0 行 |
+| T-156 | 公司管理员 SELECT | 可见 |
+| T-157 | 跨租户用户 SELECT | 0 行 |
+| T-158 | 缺失 tenant 上下文 | 失败关闭（0 行/写入拒绝） |
+| T-159 | 空 project_scope 非管理员 | 调拨记录 0 行 |
+| T-160 | lines/executions INSERT 无对应 transfer | 子查询 WITH CHECK 拒绝 |
+| T-161 | executions UPDATE/DELETE | 无策略默认拒绝 |
+
+**pending 生命周期（R10-I01-C，模型 B）**
+
+| 编号 | 场景 | 预期 |
+|---|---|---|
+| T-162 | INSERT pending 后无流水即提交 | T7 延迟触发器拒绝 |
+| T-163 | 仅一条流水提交 | pair/T7 拒绝 |
+| T-164 | 两条流水但未转 completed | T7 拒绝 |
+| T-165 | completed 但缺配对 | T7 拒绝 |
+| T-166 | cancelled execution 写流水 | fn_check_move_project 拒绝 |
+| T-167 | 执行/取消竞争 | 调拨单行锁，后到者按状态拒绝 |
+| T-168 | 审批/执行竞争 | 执行事务校验 approved，未审批拒绝 |
+
+**Outbox 领取（R10-B01）**
+
+| 编号 | 场景 | 预期 |
+|---|---|---|
+| T-169 | 两 Worker 同时领取同一事件 | SKIP LOCKED + 条件 UPDATE，仅一个成功 |
+| T-170 | Worker 崩溃，lease 超时 | 事件可被其他 Worker 重新领取 |
+| T-171 | 旧 Worker 恢复后写入 | claim 失效，影响 0 行 |
+| T-172 | 已发布事件重放 | 领取查询排除 published，无重复副作用 |
+
+**冲正 FK 与项目一致性（R10-B05）**
+
+| 编号 | 场景 | 预期 |
+|---|---|---|
+| T-173 | reversal 事实项目 ≠ 请求项目 | fn_check_reversal_fact_project 拒绝 |
+| T-174 | 原事实项目 ≠ 请求项目 | 拒绝 |
+| T-175 | request_lines.project_id 跨项目 | 复合 FK/触发器拒绝 |
+| T-176 | reversal_of_id / reversal_request_id FK | 跨租户引用被拒 |
+| T-177 | 并发冲正同一原事实 | 行锁 + 累计上限，超额回滚 |
+| T-178 | 冲正整体回滚 Outbox 原子性 | 失败无孤立事件 |
+
+> T-151~T-178 均为测试设计，真实 PostgreSQL 未执行，状态 **NOT TESTED**。

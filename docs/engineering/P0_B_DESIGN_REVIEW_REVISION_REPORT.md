@@ -536,3 +536,91 @@ PD-06、PD-11、PD-12、PD-13 及其余 PD-01~10 保持 OPEN/PROPOSAL，未擅�
 **DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
 
 不代表 P0-B Design Gate 通过，不代表获得 P0-B 实施授权。
+
+---
+
+# Round 10 执行报告（2026-12-06）
+
+## 1. Git 基线
+
+| 项 | 值 |
+|---|---|
+| 基线 commit | `147c9fd1a5b90c68e29462226fd5a4c7b3bc3e66`（核验一致，工作区干净） |
+| 本地 commit | 见 Git 交付 |
+| 是否改代码/连数据库 | 否（仅授权 Markdown） |
+
+## 2. 实际修改文件
+
+04、05、08、CONSISTENCY_MATRIX、REVISION_REPORT、TEST_PLAN（06/14/OPEN_DECISIONS 复核无需内容变更）。
+
+## 3. R10-I01-A 约束设计
+
+- `stock_transfer_lines` 新增 `UNIQUE (tenant_id, transfer_id, id)`。
+- `stock_transfer_executions` 改为三列复合 FK `(tenant_id, transfer_id, transfer_line_id)` → lines `(tenant_id, transfer_id, id)`，数据库层强制 execution.transfer_id = line.transfer_id，防止跨调拨单引用。
+- 职责划分：跨单据归属由复合 FK 保证；状态/批次/数量由触发器保证；字段有效性由 CHECK 保证。
+
+## 4. R10-I01-B 完整 RLS SQL
+
+- 新增 3 个 SECURITY DEFINER 辅助函数（fn_current_tenant_id/fn_current_project_scope/fn_is_company_admin），固定 search_path、仅读 GUC、受限 EXECUTE、不查询业务表（无递归）。
+- 三表各自完整 SELECT/INSERT/UPDATE/DELETE 策略：transfers 按 source/target 项目参与范围；lines 与 executions 经 transfer_id 子查询继承范围；executions 无 UPDATE/DELETE 策略（默认拒绝）；全部 PERMISSIVE，租户条件为必要 AND，不被项目 OR 放宽。
+- 覆盖缺失上下文/空范围/来源成员/目标成员/管理员/无关成员/跨租户失败关闭。
+
+## 5. R10-I01-C 生命周期选择与证明
+
+- 选择模型 B（执行事务内临时 pending），模型 A（长期待执行）REJECTED。
+- T7 函数 `fn_check_execution_completion` 重写：提交边界对 pending 孤立记录、completed 缺配对、cancelled 分支分别校验；注册改为 AFTER INSERT OR UPDATE 的 DEFERRABLE 约束触发器，覆盖无流水/单流水/未 completed/缺配对/取消/回滚全部场景。
+
+## 6. R10-B05 FK 闭环
+
+- 补齐 `actual_cost_reversal_request_lines (tenant_id, project_id)` → projects；既有 reversal_of_id、reversal_request_id FK 复核。
+- 05 §10 同步被引用唯一键（lines 复合键、请求主表键）。
+
+## 7. R10-B05 项目一致性触发器
+
+- 新增 `fn_check_reversal_fact_project` 并注册 `trg_actual_costs_reversal_fact_project`，校验 reversal 事实项目 = 请求项目 = 原事实项目，闭合 request=line=original=reversal 四层项目一致性；配合既有 fn_check_reversal_target（同租户/币种/normal/禁冲 reversal）。
+- 无循环 FK（均为单向引用）；并发由 original_fact 行锁防 TOCTOU。
+
+## 8. R10-B01 Worker 领取协议
+
+- outbox_events 新增 claim_token、lease_until（不引入 version）。
+- `FOR UPDATE SKIP LOCKED` 原子领取 + claim_token 所有权 + lease 超时恢复 + 旧 Worker 失效条件 + retry_count 表达式递增 + 终态防回退，7 项安全保证逐条覆盖。
+
+## 9. FK 逐项统计
+
+| 统计项 | 值 |
+|---|---:|
+| FK 总数（04 §6.5） | **56** |
+| PASS | 56 |
+| REVISE / UNKNOWN | 0 |
+
+变化：Round 9 为 55，本轮新增 1 条（request_lines.project_id → projects），复合 FK 改造不改变计数；循环引用保持 0；FK/UNIQUE/CHECK/索引/触发器分类统计，触发器不冒充 FK。
+
+## 10. 跨文档矩阵
+
+Consistency Matrix 追加 Round 10 六项（跨单据约束、三表 RLS、生命周期、冲正项目一致性、领取协议、FK 56/56）。
+
+## 11. 测试计划
+
+新增 T-151~T-178（跨单据 2、RLS 9、生命周期 7、领取 4、冲正 6），编号连续，均 NOT TESTED。
+
+## 12. 实际执行的静态检查
+
+git diff --check 通过；白名单仅授权文件；单美元符 0；FK 56/56 PASS；函数与触发器注册对应；OPEN 决策 PD-06/11/12/13 未关闭。
+
+## 13. NOT TESTED 项
+
+T-61~T-178 全部测试设计，真实 PostgreSQL/并发/RLS/lease 未执行。
+
+## 14. OPEN 决策
+
+PD-06、PD-11、PD-12、PD-13 及其余 PD-01~10 保持 OPEN/PROPOSAL；跨项目调拨业务规则、价值/成本转移、目标批次成本继承未擅自决策。
+
+## 15. Git 最终状态
+
+本地 commit SHA、parent、HEAD、push 状态见提交记录；提交后按固定动作推送并核验同步。
+
+## 16. 最终结论
+
+**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+
+不代表 P0-B Design Gate 通过，不代表获得 P0-B 实施授权。

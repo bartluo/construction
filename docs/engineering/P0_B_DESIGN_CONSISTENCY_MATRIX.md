@@ -86,3 +86,14 @@ Round 3 已修订的全部矛盾项标记 REVISE→PASS；设计层一致。真�
 | 调拨事务顺序（R9-I01） | §6.6.4 pending execution 先于流水 + T7 提交边界触发器 | §7.5.3 字段统一 status | - | - | P3-MAT-07 | REVISE→PASS（设计层；NOT TESTED） |
 | 冲正 FK 闭环（R9-B05） | §6.5 补 reversal_request_id FK | §5.5.1 | - | §3.3/§3.8 + 两触发器注册 | P2-COST-05/06 | REVISE→PASS（设计层；NOT TESTED） |
 | 全量 FK 审计（R9-I02） | §6.5 **55 条**（新增 1 条冲正请求 FK） | §10 | - | - | P3/P2 | PASS（静态核验 55/55） |
+
+## Round 10 增补
+
+| 检查项 | 04 | 05 | 06 | 08 | 14 | 结果 |
+|---|---|---|---|---|---|---|
+| 执行记录跨单据约束（R10-I01-A） | §6.5 三列复合 FK + lines UNIQUE | §7.5.2 复合唯一键 | - | - | P3-MAT-07 | REVISE→PASS（设计层；NOT TESTED） |
+| 调拨三表 RLS（R10-I01-B） | §6.6.4 完整 CREATE POLICY + SECURITY DEFINER 辅助函数 | §7.5 表类型 | - | - | P3-MAT-07 | REVISE→PASS（设计层；NOT TESTED） |
+| pending 生命周期（R10-I01-C） | §6.6.4 模型 B + T7 提交边界（INSERT/UPDATE） | §7.5.3 | - | - | P3-MAT-07 | REVISE→PASS（设计层；NOT TESTED） |
+| 冲正项目一致性（R10-B05） | §6.5 补 request_lines.project_id FK | §10 | - | 新增 fn_check_reversal_fact_project + 注册 | P2-COST-05/06 | REVISE→PASS（设计层；NOT TESTED） |
+| Outbox 领取协议（R10-B01） | §5.1.2 claim_token/lease_until + SKIP LOCKED | §3.14 新字段 | - | - | P0-CORE-09 | REVISE→PASS（设计层；NOT TESTED） |
+| 全量 FK 审计（R10） | §6.5 **56 条** | §10 | - | - | P2/P3 | PASS（静态核验 56/56） |

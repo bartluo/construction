@@ -164,6 +164,37 @@ CREATE TRIGGER trg_actual_costs_reversal_target
 CREATE TRIGGER trg_reversal_request_lines_project
   BEFORE INSERT OR UPDATE ON public.actual_cost_reversal_request_lines FOR EACH ROW
   EXECUTE FUNCTION fn_check_reversal_request_project();
+
+-- Round 10（R10-B05）：reversal ActualCost 事实项目一致性闭环
+-- 保证 request.project_id = line.project_id = original_fact.project_id = reversal_fact.project_id
+CREATE OR REPLACE FUNCTION fn_check_reversal_fact_project() RETURNS trigger AS $$
+DECLARE req_project uuid; original_project uuid;
+BEGIN
+  IF NEW.posting_type = 'normal' THEN RETURN NEW; END IF;
+  IF NEW.reversal_request_id IS NULL THEN
+    RAISE EXCEPTION 'reversal 事实必须携带 reversal_request_id';
+  END IF;
+  -- 请求主表项目
+  SELECT project_id INTO req_project FROM public.actual_cost_reversal_requests
+   WHERE id = NEW.reversal_request_id AND tenant_id = NEW.tenant_id;
+  IF NOT FOUND THEN RAISE EXCEPTION '冲正请求主表不存在或跨租户'; END IF;
+  IF NEW.project_id <> req_project THEN
+    RAISE EXCEPTION 'reversal 事实项目必须等于请求项目';
+  END IF;
+  -- 原事实项目（reversal_of_id）
+  SELECT project_id INTO original_project FROM public.actual_costs
+   WHERE id = NEW.reversal_of_id AND tenant_id = NEW.tenant_id;
+  IF NOT FOUND THEN RAISE EXCEPTION '原事实不存在或跨租户'; END IF;
+  IF original_project <> req_project THEN
+    RAISE EXCEPTION '原事实项目必须等于请求项目';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_actual_costs_reversal_fact_project
+  BEFORE INSERT OR UPDATE ON public.actual_costs FOR EACH ROW
+  EXECUTE FUNCTION fn_check_reversal_fact_project();
 ```
 
 7. **reversal 事实幂等（Round 8 统一模型）**：删除 Round 4 的部分唯一索引 `uq_actual_costs_reversal_request`；reversal 事实的幂等由**冲正明细行**的 `UNIQUE (tenant_id, idempotency_key)`（键=`reversal:{request_id}:{line_no}`）承担；`reversal_request_id` 改为普通外键列，指向请求主表。
