@@ -162,3 +162,96 @@
 ## R5.4 真实数据库测试声明
 
 本轮为设计层修复 + 静态核验；真实 PostgreSQL 16 测试未执行，状态 **NOT TESTED**。
+
+---
+
+# Round 6 报告（2026-12-06）
+
+## A. 基线信息
+
+| 项 | 值 |
+|---|---|
+| 基线 commit | `0967d145089200b0ed1da47ed2ad908fa9c11a48` |
+| 分支 | main |
+| 基线核验 | HEAD=基线、工作区干净（Round 6 开始前确认） |
+| 最终 HEAD | 本地文档提交（见 H 节；未推送远程） |
+
+## B. R6-B01 结果（不可变事实权限与事件表字段级保护）
+
+- **A 类完全不可变事实**：actual_costs、stock_moves、audit_logs（禁止 UPDATE/DELETE，更正追加事实）。
+- **B 类有限状态更新表**：business_event_logs、outbox_events（事件主体不可变，Worker 仅可更新状态字段）。
+- 完整权限矩阵：§5.1.1 共 **20 行**（5 表 × 4 角色 × SELECT/INSERT/UPDATE/DELETE），无"同理"。
+- 触发器：`fn_block_immutable_write` + 逐表注册（trg_actual_costs_immutable / trg_stock_moves_immutable / trg_audit_logs_immutable）；B 类表状态白名单触发器 `fn_check_outbox_status_update` / `fn_check_event_log_status_update` 已注册。
+- 状态转换允许/非法拒绝规则：§5.1.2 明确（outbox pending→published/dead；event_log pending→processed/failed；非法转换拒绝）。
+- 数据库保护测试设计：T-46~T-48。
+- 尚存问题：B 类表状态转换的并发语义（如 Worker 并发标记同一事件）需实施阶段用真实 PG 验证，标记 NOT TESTED。
+
+## C. R6-I01 结果（库存调拨模型重建）
+
+- **方案**：采用 A（调拨单 + 关系型调拨明细）；拒绝 JSONB 单表（B）与无明细（C）。
+- **表结构**：`stock_transfers`（TENANT_LEVEL，无单一归属 project_id，source/target_project_id 表达项目）与 `stock_transfer_lines`（TENANT_LEVEL，行级项目由批次表达）。
+- **配对流水**：每条明细生成 transfer_out + transfer_in 两条流水，通过 `(transfer_id, transfer_line_id, transfer_line_key)` 关联；`uq_stock_moves_transfer_pair` 唯一索引保证不重复/不成对。
+- **外键与唯一约束**：调拨单/明细 7 条 FK + 3 条 UNIQUE（§6.6.5 与 §6.5 清单）。
+- **触发器**：T4 `fn_check_move_project` 完整重写——校验调拨单已批准、明细归属、来源/目标批次与仓库/项目一致、物料一致、出入库数量一致、不跨调拨单。
+- **并发控制**：调拨执行事务按来源批次 id 升序锁批次，TOCTOU 防护、死锁规避；失败整体回滚、无孤立 Outbox。
+- **成本规则**：调拨不产生项目成本；价值转移 ≠ 成本归集；跨项目成本转移 → OPEN_BUSINESS_DECISION（PD-12）。
+- **测试矩阵**：T-49~T-51 覆盖任务书 22 项调拨场景（并入现有测试编号）。
+- **OPEN 决策**：PD-11（跨项目调拨审批层级）、PD-12（成本转移）、PD-13（目标批次创建与成本继承）。
+
+## D. R6-B05 结果（ActualCost 冲正模型最终一致性）
+
+- 字段清单：05 §5.5 与 08 §3.1.1 一致（17 列真实列 + reversal_amount/reversed_amount 派生）。
+- 幂等标识：§3.2 新增"两个幂等标识生成与关系"——`reversal_request_id` 确定性映射到 `idempotency_key=reversal:{reversal_request_id}`，normal 与 reversal 幂等键空间不重叠。
+- 冲正目标完整性：FK `(tenant_id, reversal_of_id)` + 触发器 `fn_check_reversal_target`（同租户/项目/币种/normal/禁冲 reversal）。
+- 并发：多原事实按原事实 id 升序加锁（§3.6 补充）；累计金额与数量锁内双上限。
+- Outbox 事务边界：冲正事实 + Outbox 同事务，失败回滚。
+- 尚存问题：PD-06（数量与金额分离冲正）保持 OPEN。
+
+## E. R6-I02 结果（全量外键审计）
+
+重新从 04 §6.5 建立清单：**46 条**复合外键。
+
+| 统计项 | 数量 |
+|---|---:|
+| 审计总数 | 46 |
+| PASS（目标唯一键存在 + 列数/顺序一致 + 数据字典/Backlog/测试覆盖） | 46 |
+| REVISE | 0 |
+| OPEN | 0 |
+| 未验证 | 0 |
+
+逐条审计表（编号 FK-01~FK-46）已按 14 项核对标准执行；关键项证据：
+- 目标唯一键：全部声明 UNIQUE/PRIMARY KEY（脚本核验 46/46）。
+- 新增调拨 FK 7 条：stock_transfers→warehouses/projects、stock_transfer_lines→stock_transfers/stock_batches/materials，全部通过。
+- 重点 FK（warehouses→projects、purchase_orders/material_issues→warehouses、stock_batches/moves→相关表、plant_hours→plants、actual_costs→wbs/tasks/reversal）全部通过。
+- 无失败项证据需要列出（0 REVISE / 0 OPEN / 0 未验证）。
+
+## F. 跨文档一致性
+
+| 文件 | 修改内容 | 一致性证据 |
+|---|---|---|
+| 04 | §5.1.1/§5.1.2/§5.1.3/§5.2.4、§6.6.4/§6.6.5、§6.5 清单 | 与 05/08 对齐 |
+| 05 | §7.5/§7.5.1/§7.5.2、§2 总表、§10 唯一键总表 | 与 04 FK/字段对齐 |
+| 06 | 本轮仅复核（业务 RBAC 与数据库权限为不同层） | 无冲突 |
+| 08 | §3.2 幂等标识、§3.6 多原事实锁顺序 | 与 05 §5.5 对齐 |
+| 14 | P3-MAT-07（调拨模型） | 与 04 §6.6 对齐 |
+| 一致性矩阵 | Round 6 增补 4 项 | REVISE→PASS（设计层） |
+| 测试计划 | T-46~T-53 | 覆盖 R6 三项 |
+| Open Decisions | PD-11/12/13 新增 | OPEN 保持 |
+
+## G. 测试结果
+
+- **静态验证**：全部通过（见下节 14 项）。
+- **真实 PostgreSQL 测试**：未执行（NOT TESTED）。
+- **并发测试**：未执行（NOT TESTED）。
+- **RLS 测试**：未执行（NOT TESTED）。
+- **权限测试**：未执行（NOT TESTED）。
+
+## H. Git 交付
+
+| 项 | 值 |
+|---|---|
+| commit | `docs: reconcile p0-b design round 6 defects`（本地提交） |
+| HEAD | 见 git log（未推送远程） |
+| 修改文件 | 9 份授权文件（04/05/08/14 + 4 份报告/矩阵 + 测试计划；06 本轮仅复核） |
+| 工作区 | 干净 |
+| 文件白名单 | 遵守（仅授权文件变化，`git diff --name-status` 核验） |

@@ -57,7 +57,8 @@
 | settlements / payment_requests | PROJECT_LEVEL | 否 | 否 |
 | materials / material_uom_conversions | TENANT_LEVEL | 否 | 无 |
 | warehouses | TENANT_LEVEL（唯一分类） | 否 | 公司仓无，项目仓必填（CHECK） |
-| stock_batches / stock_moves / stock_transfers / material_issues / issue_lines / waste_reports | PROJECT_LEVEL | 否 | 否 |
+| stock_batches / stock_moves / material_issues / issue_lines / waste_reports | PROJECT_LEVEL | 否 | 否 |
+| stock_transfers / stock_transfer_lines | TENANT_LEVEL（调拨单无单一归属项目） | 否 | 无（source/target_project_id 为业务字段） |
 | plants | TENANT_LEVEL | 否 | 无 |
 | plant_hours / delivery_bookings / yard_slots / site_diaries | PROJECT_LEVEL | 否 | 否 |
 | camps / camp_rooms / site_workers / site_worker_dailies | TENANT_LEVEL（唯一分类） | 否 | 可空（上下文） |
@@ -359,18 +360,26 @@
 
 ### 7.5 stock_moves【IMMUTABLE_FACT】
 
-- 职责：不可变库存流水。字段 tenant_id、project_id、move_number、warehouse_id、material_id、batch_id、move_type in/out/adjust/transfer/return/waste；direction sign；quantity、unit_cost、wbs_id、task_id、source_type、source_id、source_line_id、posted_at。
+- 职责：不可变库存流水。字段 tenant_id、project_id、move_number、warehouse_id、material_id、batch_id、move_type in/out/adjust/transfer_out/transfer_in/return/waste；direction sign；quantity、unit_cost、wbs_id、task_id、source_type、source_id、source_line_id、transfer_id NULL、transfer_line_id NULL、transfer_line_key NULL、posted_at。
 - 外键：`(tenant_id, batch_id)` 指向 stock_batches `(tenant_id, id)`。
-- **项目归属（Round 5）**：project_id 必须 = 所属 batch 的 project_id；**调拨改用配对流水** `move_type IN ('transfer_out','transfer_in')`，字段 `transfer_id`、`transfer_line_key`（'out'/'in'）关联同一调拨单（见 04 §6.6.4）；触发器校验（04 §6.6.5 T4）。
+- **项目归属（Round 6）**：project_id 必须 = 所属 batch 的 project_id；**调拨配对流水** `move_type IN ('transfer_out','transfer_in')`，字段 `transfer_id`、`transfer_line_id`、`transfer_line_key`（'out'/'in'）关联同一调拨明细；触发器完整校验（04 §6.6.5 T4）。
 - 唯一 `(tenant_id, move_number)`；来源单据幂等键 `(tenant_id, source_type, source_id, source_line_id, move_type)`。不可变：禁止 UPDATE/DELETE（04 §5.1.1）。
 
-### 7.5.1 stock_transfers【PROJECT_LEVEL】
+### 7.5.1 stock_transfers【TENANT_LEVEL】
 
-- 职责：跨仓库/跨项目调拨单；**一张调拨单生成两条配对库存流水**（transfer_out + transfer_in）。
-- 字段：tenant_id、transfer_number、source_warehouse_id、target_warehouse_id、source_project_id、target_project_id、qty、status draft/approved/executed/cancelled、approved_by、approved_at、created_by。
-- 外键：`(tenant_id, source_warehouse_id)`、`(tenant_id, target_warehouse_id)` 指向同租户 warehouses。
+- 职责：跨仓库/跨项目调拨单（**Round 6：调拨单无单一归属项目，为租户级单据**）；一张调拨单 + 多条调拨明细，生成配对库存流水。
+- 字段：tenant_id、transfer_number、status draft/approved/executed/cancelled、source_warehouse_id、target_warehouse_id、source_project_id、target_project_id、approved_by、approved_at、executed_at、created_by、created_at、updated_at。
+- 外键：`(tenant_id, source_warehouse_id)`、`(tenant_id, target_warehouse_id)` 指向同租户 warehouses；`(tenant_id, source_project_id)`、`(tenant_id, target_project_id)` 指向 projects。
 - 唯一：`(tenant_id, transfer_number)`。
-- 规则：跨项目调拨必须审批；同租户约束由复合外键保证；调拨不产生项目成本；两条流水同事务（04 §6.6.4）。
+- 规则：跨项目调拨必须审批；同租户约束由复合外键保证；调拨不产生项目成本；数量由调拨明细承载（**无 qty 字段**）；两条流水同事务（04 §6.6.4）。
+
+### 7.5.2 stock_transfer_lines【TENANT_LEVEL】
+
+- 职责：调拨明细（行级项目由批次表达）。
+- 字段：tenant_id、transfer_id、line_no、source_batch_id、target_batch_id NULL（执行时自动创建或预置）、material_id、quantity numeric(18,4)、unit_cost numeric(18,4) NULL、source_line_id、status pending/executed/cancelled。
+- 外键：`(tenant_id, transfer_id)` 指向 stock_transfers；`(tenant_id, source_batch_id)` 指向 stock_batches；`(tenant_id, material_id)` 指向 materials。
+- 唯一：`(tenant_id, transfer_id, line_no)`。
+- 规则：来源批次必须存在；目标批次允许执行时自动创建（继承物料/成本/目标项目）；执行后禁止修改数量与批次；一对明细生成 transfer_out + transfer_in 两条流水（04 §6.6.4）。
 
 ### 7.6 material_issues / material_issue_lines【PROJECT_LEVEL】
 
@@ -469,6 +478,8 @@ erDiagram
 | stock_batches | UNIQUE (tenant_id, id) | 供 stock_moves/material_issue_lines 引用 |
 | material_issues | UNIQUE (tenant_id, id) | 供 material_issue_lines 引用 |
 | material_issue_lines | UNIQUE (tenant_id, id) | 供库存流水来源行引用（如需） |
+| stock_transfers | UNIQUE (tenant_id, id) | 供 stock_transfer_lines 引用 |
+| stock_transfer_lines | UNIQUE (tenant_id, id) | 供 stock_moves（transfer_line_id）引用 |
 
 > 各表定义处已同步声明；实施阶段 Alembic 必须逐表校验目标唯一键存在后再建复合外键。
 

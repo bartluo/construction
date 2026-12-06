@@ -80,6 +80,19 @@
 | T-44 | **冲正幂等参数一致性（R5-B05）** | 同一 reversal_request_id 携带不同金额/原事实 ID → 409 拒绝；一致 → 返回既有事实 |
 | T-45 | **累计冲正含数量（R5-B05）** | 锁内 SUM(ABS(amount)) 与 SUM(ABS(qty)) 双上限校验 |
 
+### 1.7 Round 6 新增测试
+
+| 编号 | 测试 | 关键断言 |
+|---|---|---|
+| T-46 | **不可变事实权限逐表（R6-B01）** | cp_app/cp_worker 对 actual_costs、stock_moves、audit_logs 的 UPDATE/DELETE 均被拒（逐表验证，非抽样） |
+| T-47 | **事件表状态白名单（R6-B01）** | outbox_events：cp_worker 仅可改 status/retry_count/available_at；business_event_logs：仅可改 status/error_message/processed_at；事实字段修改失败 |
+| T-48 | **事件表状态转换（R6-B01）** | outbox pending→published/dead 允许；published→pending 拒绝；event_log pending→processed/failed 允许；非法转换拒绝 |
+| T-49 | **调拨明细与配对流水（R6-I01）** | 一张调拨明细生成恰好 transfer_out+transfer_in 两行；缺一、数量不一致、跨调拨单关联均被拒 |
+| T-50 | **调拨执行校验（R6-I01）** | 未审批执行被拒；来源批次/仓库/项目不匹配被拒；目标批次物料/仓库/项目不匹配被拒；目标批次自动创建成功且继承成本 |
+| T-51 | **调拨并发与回滚（R6-I01）** | 并发调拨不超卖；多明细部分失败整笔回滚；调拨失败无孤立 Outbox 事件；已执行调拨禁改历史 |
+| T-52 | **冲正幂等标识（R6-B05）** | 同一 reversal_request_id 推导同一 idempotency_key；normal 与 reversal 幂等键空间不重叠 |
+| T-53 | **多原事实冲正锁顺序（R6-B05）** | 多原事实冲正按原事实 id 升序加锁；并发无死锁 |
+
 ## 2. 测试分层
 
 1. 单元层：权限判断、幂等键生成、冲正金额校验（纯函数）。

@@ -77,6 +77,16 @@ CONSTRAINT chk_actual_costs_amount_sign CHECK (
 - `source_id`：来源单据主键；`source_line_id`：来源单据行 ID。
 - 原文档的 `{tenant_id}:...` 前缀已废弃——tenant_id 已作为唯一约束一部分。
 
+**两个幂等标识的生成与关系（Round 6，R6-B05）**：
+
+| 标识 | 生成规则 | 用途 | 关系 |
+|---|---|---|---|
+| `idempotency_key`（normal） | `{source_type}:{source_id}:{source_line_id}:normal` | 来源行归集幂等 | 与 reversal 无关 |
+| `reversal_request_id` | 每次冲正请求生成独立 UUID | 冲正请求幂等 | 是 `idempotency_key = reversal:{reversal_request_id}` 的唯一输入 |
+| `idempotency_key`（reversal） | `reversal:{reversal_request_id}` | 冲正事实幂等 | 由 reversal_request_id 推导，同一 request 只映射一个 idempotency_key |
+
+> 一个 reversal_request_id 在任何情况下都对应同一 idempotency_key（确定性映射），避免"同一请求在两个唯一键下代表不同业务操作"。normal 与 reversal 的幂等键空间互不重叠。
+
 ### 3.3 约束规则
 
 1. 同一来源单据可有多行，每行独立生成 normal 事实。
@@ -171,6 +181,8 @@ CREATE UNIQUE INDEX uq_actual_costs_reversal_request
 - **锁顺序**：所有事务按原事实 id 升序加锁，禁止在冲正事务内先锁其他来源行，避免死锁。
 - 两次并发冲正同一原事实：后提交者按步骤 4 在锁内重新读取累计值，超上限则拒绝。
 - 幂等冲突：重复提交同一 reversal_request_id 时，唯一索引兜底返回既有事实（详见 3.6.1）。
+
+**多原事实冲正（Round 6，R6-B05）**：一张冲正请求可能涉及多条原事实时，事务内按 `原事实 id 升序` 逐个 `SELECT ... FOR UPDATE` 加锁并校验各自剩余可冲余额；禁止按请求参数顺序或任意顺序加锁，保证全局锁顺序一致、无死锁。
 
 ### 3.6.1 幂等行为完整定义（Round 5，R5-B05）
 
