@@ -93,6 +93,18 @@
 | T-52 | **冲正幂等标识（R6-B05）** | 同一 reversal_request_id 推导同一 idempotency_key；normal 与 reversal 幂等键空间不重叠 |
 | T-53 | **多原事实冲正锁顺序（R6-B05）** | 多原事实冲正按原事实 id 升序加锁；并发无死锁 |
 
+### 1.8 Round 7 新增测试
+
+| 编号 | 测试 | 关键断言 |
+|---|---|---|
+| T-54 | **不可变事实操作全面拒绝（R7-B01）** | cp_app/cp_worker 对 A 类表 UPDATE/DELETE/TRUNCATE 被拒；REFERENCES/TRIGGER 仅 cp_migration；cp_audit_ro 只读 |
+| T-55 | **事件表主体字段与状态转换（R7-B01）** | outbox/business_event_logs 主体字段（id/tenant_id/aggregate_id/aggregate_type/event_type/payload/created_at/published_at）UPDATE 被拒；非法状态回退被拒；合法转换成功 |
+| T-56 | **调拨执行记录配对（R7-I01）** | 执行记录 completed 时必须同时有 source_move_id/target_move_id；缺一被拒；流水 transfer_execution_id 与 transfer_line_key 唯一（恰好 out/in 两行） |
+| T-57 | **调拨执行幂等（R7-I01）** | 同一 idempotency_key 重复提交返回既有执行记录，不重复扣减库存；目标批次不重复创建 |
+| T-58 | **调拨 RLS 可见性（R7-I01）** | 来源/目标项目成员可见；无关项目成员不可见；公司管理员可见；跨租户拒绝 |
+| T-59 | **调拨并发与 TOCTOU（R7-I01）** | 审批与执行并发、明细修改与执行并发、来源批次被其他业务扣减、目标批次并发创建、取消与执行竞争均按锁顺序安全 |
+| T-60 | **多原事实冲正请求模型（R7-B05）** | 一次请求多行、请求级/行级幂等、同一 request_id 参数不一致 409、并发超额冲正拒绝、整体回滚无孤立 Outbox |
+
 ## 2. 测试分层
 
 1. 单元层：权限判断、幂等键生成、冲正金额校验（纯函数）。

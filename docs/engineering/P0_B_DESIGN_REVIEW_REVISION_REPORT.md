@@ -255,3 +255,89 @@
 | 修改文件 | 9 份授权文件（04/05/08/14 + 4 份报告/矩阵 + 测试计划；06 本轮仅复核） |
 | 工作区 | 干净 |
 | 文件白名单 | 遵守（仅授权文件变化，`git diff --name-status` 核验） |
+
+---
+
+# Round 7 报告（2026-12-06）
+
+## 10.1 执行摘要
+
+| 项 | 值 |
+|---|---|
+| 阶段 | Stage 1 / P0-B Design Review Round 7 |
+| 基线 | `5fc31cc9fcabf0ea25c31dc37a3ff21078c48df6`（核验一致，工作区干净） |
+| 最终 HEAD | 本地文档提交（见 Git 交付；未推送） |
+| 本轮状态 | DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW |
+| 是否修改代码 | 否（仅 Markdown） |
+| 是否执行真实数据库 | 否 |
+| 是否推送 | 否 |
+
+## 10.2 R7-B01 结果（不可变事实与事件表保护闭环）
+
+- A 类事实表：actual_costs、stock_moves、audit_logs（禁 UPDATE/DELETE/TRUNCATE，更正追加事实）。
+- B 类事件表：business_event_logs、outbox_events（主体字段不可变，仅状态字段可更新）。
+- 完整权限矩阵：§5.1.1 扩展为 **7 操作列**（SELECT/INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER），20 行（5 表 × 4 角色）。
+- 触发器：A 类 3 个全拒触发器（fn_block_immutable_write 逐表注册）；B 类 2 个白名单触发器（fn_check_outbox_status_update / fn_check_event_log_status_update），含状态转换允许/非法拒绝。
+- 角色边界：TRUNCATE/REFERENCES/TRIGGER 仅 cp_migration（维护窗口）；cp_app/cp_worker 均无。
+- 测试覆盖：T-54/T-55。
+- 剩余问题：B 类状态转换的 Worker 并发语义需真实 PG 验证（NOT TESTED）。
+
+## 10.3 R7-I01 结果（库存调拨 out/in 配对完整性）
+
+- 方案比较：A（部分唯一索引+延迟约束）拒绝；B（执行记录实体）**采用**；C（单一执行实体）拒绝。
+- 调拨单/明细：保留 Round 6 结构；`stock_transfer_lines.target_batch_id` NULL 仅允许 pending（触发器 fn_check_transfer_line）。
+- **执行记录 `stock_transfer_executions`（新增）**：配对流水与执行状态的唯一权威；completed 时 source_move_id/target_move_id 必须同时非空（fn_check_execution_pair）。
+- out/in 配对：`UNIQUE (tenant_id, transfer_execution_id, transfer_line_key)` 保证同一执行记录恰好 out/in 两行。
+- 目标批次：执行时自动创建/回填，继承成本与目标项目；并发唯一索引防重复创建。
+- 并发锁：来源批次 id 升序 FOR UPDATE；调拨单审批/取消竞争有锁；幂等键唯一索引兜底。
+- RLS：调拨单/明细/执行记录按 tenant_id + 参与项目集合策略（可实施 SQL 已给出）。
+- 测试覆盖：T-56~T-59。
+- 剩余问题：跨项目调拨业务决策保持 OPEN（PD-11/12/13）。
+
+## 10.4 R7-B05 结果（ActualCost 多原事实冲正模型）
+
+- 方案比较：A（多 reversal 行）拒绝；**B（请求主表 + 请求明细表）采用**。
+- 新实体：`actual_cost_reversal_requests`（请求整体状态）+ `actual_cost_reversal_request_lines`（每行 original_fact_id/reversal_fact_id/金额/数量）。
+- 幂等：请求级 `reversal_request:{request_id}`、行级 `reversal:{request_id}:{line_no}`；同一 request_id 参数不一致 → 409。
+- 并发：多行按 original_fact_id 升序加锁；锁内金额/数量双上限。
+- Outbox：请求完成 + reversal 事实 + Outbox 同事务。
+- PD-06（数量与金额分离冲正）**保持 OPEN**。
+
+## 10.5 R7-I02 结果（全量外键审计）
+
+| 指标 | 值 |
+|---|---:|
+| FK 总数 | **56** |
+| PASS | 56 |
+| REVISE | 0 |
+| UNKNOWN | 0 |
+
+从 04 §6.5 全表定义重建清单（含新增：stock_moves.transfer_execution_id、stock_transfer_lines.target_batch_id、stock_transfer_executions 5 条、冲正请求/明细 4 条）；目标唯一键全部声明，列数一致，无失败项证据。
+
+## 10.6 跨文档一致性
+
+| 文件 | 同步内容 |
+|---|---|
+| 04 | §5.1.1 七列矩阵、§6.6.4/§6.6.5 调拨执行记录模型、§6.5 FK 56 条 |
+| 05 | §7.5.3 执行记录、§7.5.2 target_batch 语义、§5.5.1 冲正请求表、§10 唯一键总表 |
+| 06 | 本轮复核（业务 RBAC 与数据库权限分层），无冲突 |
+| 08 | §3.8 多原事实冲正请求模型 |
+| 14 | P3-MAT-07 执行记录模型 |
+| 一致性矩阵 | Round 7 增补 4 项 |
+| 测试计划 | T-54~T-60 |
+| Open Decisions | PD-11/12/13 保持 OPEN |
+
+## 10.7 静态验证
+
+`git diff --check` 通过；白名单仅 8 个授权文件变更（06 无内容变更）；56 条 FK 静态核验通过；触发器函数与注册一一对应（6 个调拨/库存 + 5 个不可变/事件）；美元引用全部 `$$`（修复 L716 单美元符缺陷）；GRANT/REVOKE 与矩阵一致；Backlog DAG 无环。
+
+## 10.8 未解决问题
+
+- OPEN 业务决策：PD-11（跨项目调拨审批层级）、PD-12（价值/成本转移）、PD-13（目标批次成本继承）、PD-06（分离冲正）及既有 PD-01~10。
+- NOT TESTED：权限矩阵、触发器、RLS、调拨并发、冲正并发（真实 PostgreSQL 未执行）。
+
+## 10.9 最终结论
+
+**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+
+本轮完成不代表 P0-B Design Gate 自动通过，不代表授权进入 P0-B 编码。

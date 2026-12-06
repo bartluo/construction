@@ -58,7 +58,7 @@
 | materials / material_uom_conversions | TENANT_LEVEL | 否 | 无 |
 | warehouses | TENANT_LEVEL（唯一分类） | 否 | 公司仓无，项目仓必填（CHECK） |
 | stock_batches / stock_moves / material_issues / issue_lines / waste_reports | PROJECT_LEVEL | 否 | 否 |
-| stock_transfers / stock_transfer_lines | TENANT_LEVEL（调拨单无单一归属项目） | 否 | 无（source/target_project_id 为业务字段） |
+| stock_transfers / stock_transfer_lines / stock_transfer_executions | TENANT_LEVEL（调拨无单一归属项目） | 否 | 无（source/target_project_id 为业务字段） |
 | plants | TENANT_LEVEL | 否 | 无 |
 | plant_hours / delivery_bookings / yard_slots / site_diaries | PROJECT_LEVEL | 否 | 否 |
 | camps / camp_rooms / site_workers / site_worker_dailies | TENANT_LEVEL（唯一分类） | 否 | 可空（上下文） |
@@ -271,6 +271,15 @@
 - **Round 5 补充（R5-B05）**：金额/数量方向 CHECK（normal≥0、reversal≤0）；`reversal_amount` 与 `reversed_amount` 为**派生值**（`ABS(amount)` / `SUM(ABS(amount))`），不是真实列；字段定义统一表见 08 §3.1.1。
 - 规则：只追加；冲正用负数事实；原事实与冲正事实均不可更新/删除（数据库保护见 04 §5.1.1）。
 
+### 5.5.1 actual_cost_reversal_requests / actual_cost_reversal_request_lines【PROJECT_LEVEL】
+
+- **请求主表**：字段 tenant_id、project_id、request_number、request_id uuid、status pending/completed/failed/cancelled、requested_by、approved_by、requested_at、idempotency_key（`reversal_request:{request_id}`）。
+  - 唯一：`(tenant_id, idempotency_key)`。
+- **请求明细表**：字段 tenant_id、project_id、request_id、line_no、original_fact_id、reversal_fact_id、reversal_amount numeric(18,2)、reversal_qty numeric(18,4)、idempotency_key（`reversal:{request_id}:{line_no}`）、status pending/completed/failed。
+  - 外键：`(tenant_id, request_id)` 指向请求主表；`(tenant_id, original_fact_id)` 指向 actual_costs；`(tenant_id, reversal_fact_id)` 指向 actual_costs。
+  - 唯一：`(tenant_id, request_id, line_no)`；`(tenant_id, idempotency_key)`。
+- 规则：一次请求多行、行级幂等、请求级幂等、并发按 original_fact_id 升序加锁、金额/数量锁内双上限（见 08 §3.8）；PD-06 保持 OPEN。
+
 ### 5.6 earned_values【PROJECT_LEVEL】
 
 - 职责：EVM 物化结果。字段 tenant_id、project_id、period、wbs_id、pv、ev、ac、sv、cv、spi、cpi、tcpi、calculation_version、calculated_at。
@@ -360,9 +369,9 @@
 
 ### 7.5 stock_moves【IMMUTABLE_FACT】
 
-- 职责：不可变库存流水。字段 tenant_id、project_id、move_number、warehouse_id、material_id、batch_id、move_type in/out/adjust/transfer_out/transfer_in/return/waste；direction sign；quantity、unit_cost、wbs_id、task_id、source_type、source_id、source_line_id、transfer_id NULL、transfer_line_id NULL、transfer_line_key NULL、posted_at。
+- 职责：不可变库存流水。字段 tenant_id、project_id、move_number、warehouse_id、material_id、batch_id、move_type in/out/adjust/transfer_out/transfer_in/return/waste；direction sign；quantity、unit_cost、wbs_id、task_id、source_type、source_id、source_line_id、transfer_execution_id NULL、transfer_line_key NULL、posted_at。
 - 外键：`(tenant_id, batch_id)` 指向 stock_batches `(tenant_id, id)`。
-- **项目归属（Round 6）**：project_id 必须 = 所属 batch 的 project_id；**调拨配对流水** `move_type IN ('transfer_out','transfer_in')`，字段 `transfer_id`、`transfer_line_id`、`transfer_line_key`（'out'/'in'）关联同一调拨明细；触发器完整校验（04 §6.6.5 T4）。
+- **项目归属（Round 7）**：project_id 必须 = 所属 batch 的 project_id；**调拨配对流水** `move_type IN ('transfer_out','transfer_in')`，字段 `transfer_execution_id`、`transfer_line_key`（'out'/'in'）关联同一执行记录；外键 `(tenant_id, transfer_execution_id)` 指向 stock_transfer_executions；触发器完整校验（04 §6.6.5 T4）。
 - 唯一 `(tenant_id, move_number)`；来源单据幂等键 `(tenant_id, source_type, source_id, source_line_id, move_type)`。不可变：禁止 UPDATE/DELETE（04 §5.1.1）。
 
 ### 7.5.1 stock_transfers【TENANT_LEVEL】
@@ -379,7 +388,15 @@
 - 字段：tenant_id、transfer_id、line_no、source_batch_id、target_batch_id NULL（执行时自动创建或预置）、material_id、quantity numeric(18,4)、unit_cost numeric(18,4) NULL、source_line_id、status pending/executed/cancelled。
 - 外键：`(tenant_id, transfer_id)` 指向 stock_transfers；`(tenant_id, source_batch_id)` 指向 stock_batches；`(tenant_id, material_id)` 指向 materials。
 - 唯一：`(tenant_id, transfer_id, line_no)`。
-- 规则：来源批次必须存在；目标批次允许执行时自动创建（继承物料/成本/目标项目）；执行后禁止修改数量与批次；一对明细生成 transfer_out + transfer_in 两条流水（04 §6.6.4）。
+- **Round 7 修正**：`target_batch_id` NULL 仅允许 pending 状态（触发器 `fn_check_transfer_line`）；执行时自动创建并回填（继承物料/成本/目标项目）；`(tenant_id, target_batch_id)` 外键在非空时生效；执行后禁止修改数量与批次；配对流水由执行记录保证（04 §6.6.4/§6.6.5）。
+
+### 7.5.3 stock_transfer_executions【TENANT_LEVEL】
+
+- 职责：调拨执行记录（**Round 7 方案 B**：配对流水与执行状态的唯一权威）。
+- 字段：tenant_id、transfer_id、transfer_line_id、idempotency_key、source_batch_id、target_batch_id、material_id、quantity、unit_cost、source_move_id、target_move_id、execution_status pending/completed/cancelled、executed_at、executed_by。
+- 外键：`(tenant_id, transfer_id)` 指向 stock_transfers；`(tenant_id, transfer_line_id)` 指向 stock_transfer_lines；`(tenant_id, source_move_id)`、`(tenant_id, target_move_id)` 指向 stock_moves。
+- 唯一：`(tenant_id, idempotency_key)`。
+- 规则：`execution_status=completed` 时 source_move_id/target_move_id 必须同时非空（触发器 `fn_check_execution_pair`）；已完成记录禁止修改关键字段；流水 `(tenant_id, transfer_execution_id, transfer_line_key)` 唯一保证 out/in 恰好一对（04 §6.6.5）。
 
 ### 7.6 material_issues / material_issue_lines【PROJECT_LEVEL】
 
@@ -480,6 +497,7 @@ erDiagram
 | material_issue_lines | UNIQUE (tenant_id, id) | 供库存流水来源行引用（如需） |
 | stock_transfers | UNIQUE (tenant_id, id) | 供 stock_transfer_lines 引用 |
 | stock_transfer_lines | UNIQUE (tenant_id, id) | 供 stock_moves（transfer_line_id）引用 |
+| stock_transfer_executions | UNIQUE (tenant_id, id) | 供 stock_moves（transfer_execution_id）引用 |
 
 > 各表定义处已同步声明；实施阶段 Alembic 必须逐表校验目标唯一键存在后再建复合外键。
 

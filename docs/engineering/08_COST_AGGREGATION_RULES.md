@@ -184,6 +184,51 @@ CREATE UNIQUE INDEX uq_actual_costs_reversal_request
 
 **多原事实冲正（Round 6，R6-B05）**：一张冲正请求可能涉及多条原事实时，事务内按 `原事实 id 升序` 逐个 `SELECT ... FOR UPDATE` 加锁并校验各自剩余可冲余额；禁止按请求参数顺序或任意顺序加锁，保证全局锁顺序一致、无死锁。
 
+### 3.8 多原事实冲正请求模型（Round 7，R7-B05）
+
+**方案比较**：
+
+| 方案 | request 幂等 | 一次请求多行 | 行级幂等 | 请求整体状态 | 审计追溯 | 结论 |
+|---|---|---|---|---|---|---|
+| A：一个 request 对应多个 reversal 行（每行 reversal_of_id） | 无法表达请求级整体状态；多行会撞 reversal 幂等键 | 难 | 难 | 无 | 中 | 拒绝 |
+| **B：请求主表 + 请求明细表** | ✓ | ✓ | ✓ | ✓ | ✓ | **采用** |
+
+**最终选择：方案 B**——新增两张表，一个冲正请求可含多行，每行生成一个 reversal ActualCost 事实。
+
+**请求主表 `actual_cost_reversal_requests`（PROJECT_LEVEL）**：
+
+| 字段 | 说明 |
+|---|---|
+| id、tenant_id、project_id | 项目级请求（请求本身归属发起项目） |
+| request_number / request_id | 业务编号 / UUID |
+| status | pending/completed/failed/cancelled（整体状态权威） |
+| requested_by / approved_by / requested_at | 审计 |
+| idempotency_key | `reversal_request:{request_id}`，`UNIQUE (tenant_id, idempotency_key)` |
+
+**请求明细表 `actual_cost_reversal_request_lines`（PROJECT_LEVEL）**：
+
+| 字段 | 说明 |
+|---|---|
+| id、tenant_id、project_id | 项目级 |
+| request_id | FK → 请求主表 |
+| line_no | 行号（UNIQUE (tenant_id, request_id, line_no)） |
+| original_fact_id | 原 normal 事实 ID（FK → actual_costs，跨行校验同租户/项目/币种/normal） |
+| reversal_fact_id | 生成的 reversal ActualCost 事实 ID（FK → actual_costs） |
+| reversal_amount | 冲正金额（正数，行级） |
+| reversal_qty | 冲正数量（正数，行级） |
+| idempotency_key | `reversal:{request_id}:{line_no}`，`UNIQUE (tenant_id, idempotency_key)` |
+| status | pending/completed/failed |
+
+**关系与约束**：
+- 请求整体状态 = 全部行 completed 后置 completed；任一行失败 → 整体回滚（请求保持 pending 或 failed）。
+- 请求级幂等：`reversal_request:{request_id}` 唯一；同一 request_id 重试返回既有结果。
+- 行级幂等：`reversal:{request_id}:{line_no}` 唯一；行重试不重复生成 reversal 事实。
+- 参数一致性：同一 request_id 重试时，若明细参数（original_fact_id/金额/数量）与既有不一致 → 409 拒绝。
+- 并发：多行按 `original_fact_id` 升序 `SELECT ... FOR UPDATE`；同一事实被多个请求并发冲正时，锁内校验累计。
+- 金额/数量上限：每行校验 `本次 + SUM(累计) <= 原事实 amount/qty`（锁内计算）。
+- Outbox：请求完成 + reversal 事实 + Outbox 事件同事务；失败回滚无孤立事件。
+- PD-06（数量与金额分离冲正）**保持 OPEN**；本模型每行同时携带金额与数量，是否允许分离由业务决策。
+
 ### 3.6.1 幂等行为完整定义（Round 5，R5-B05）
 
 **normal posting 幂等**：
