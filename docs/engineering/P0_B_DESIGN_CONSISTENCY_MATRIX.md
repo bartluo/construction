@@ -97,3 +97,23 @@ Round 3 已修订的全部矛盾项标记 REVISE→PASS；设计层一致。真�
 | 冲正项目一致性（R10-B05） | §6.5 补 request_lines.project_id FK | §10 | - | 新增 fn_check_reversal_fact_project + 注册 | P2-COST-05/06 | REVISE→PASS（设计层；NOT TESTED） |
 | Outbox 领取协议（R10-B01） | §5.1.2 claim_token/lease_until + SKIP LOCKED | §3.14 新字段 | - | - | P0-CORE-09 | REVISE→PASS（设计层；NOT TESTED） |
 | 全量 FK 审计（R10） | §6.5 **56 条** | §10 | - | - | P2/P3 | PASS（静态核验 56/56） |
+
+---
+
+## Round 11 增补（Critical Defect Closure）
+
+| 一致性项 | 04_DATABASE_DESIGN | 05_DATA_DICTIONARY | 06_RBAC | 08_COST | 14_BACKLOG | 状态 |
+|---|---|---|---|---|---|---|
+| Outbox claim 与触发器冲突（R11-B01） | §5.1.2 fn_check_outbox_status_update() 重写：区分领取/重试/终态 | §3.14 加 R11 触发器说明 | - | - | - | **DEFECT→FIXED**（设计层；NOT TESTED） |
+| Outbox 四种 SQL 并发安全 | §5.1.2 领取/成功/失败/过期重领 SQL + 并发时序表 | 同上 | - | - | - | **DEFECT→FIXED**（设计层；NOT TESTED） |
+| 调拨三表 RLS 修复（R11-I01） | §6.6.4 transfers INSERT/UPDATE/WITH CHECK/DELETE 全量补齐 + lines UPDATE 补项目范围 + executions 新增 UPDATE policy | - | - | - | P3-MAT-07 | **DEFECT→FIXED**（设计层；NOT TESTED） |
+| SECURITY DEFINER 信任边界 | §6.6.4 加强：GUC 可伪造但应用连接是可信服务端 + 连接池清理 + cp_app 不暴露 | - | - | - | - | **DEFECT→FIXED**（设计层；NOT TESTED） |
+| T7 延迟触发器修复（R11-I02） | §6.6.5 fn_check_execution_completion 改用数据库当前状态查询，不依赖 NEW 镜像 | - | - | - | P3-MAT-07 | **DEFECT→FIXED**（设计层；NOT TESTED） |
+| fn_check_move_project 项目链闭环 | §6.6.5 补 transfer_out/in 项目=source/target_project + 批次项目链四向校验 | - | - | - | P3-MAT-07 | **DEFECT→FIXED**（设计层；NOT TESTED） |
+| ActualCost 四层关系闭合（R11-B05） | §6.5 补 reversal_of_id 自引用 FK + 新增 fn_check_reversal_line_alignment 双向闭合触发器 + 事务顺序说明 | - | - | §3.3 引用 | P2-COST-05/06 | **DEFECT→FIXED**（设计层；NOT TESTED） |
+| 全量 FK 审计（R11） | §6.5 **57 条**（新增 reversal_of_id 自引用 FK） | §10 | - | - | P2/P3 | PASS（静态核验 57/57） |
+| Outbox 状态转换表 | §5.1.2 含领取操作的完整状态转换说明 | §3.14 | - | - | P0-CORE-09 | PASS |
+| 调拨 source/target 项目链 | §6.6.4 RLS + §6.6.5 fn_check_move_project 双重证明 | - | - | - | P3-MAT-07 | PASS |
+| FK↔唯一键总表 | §6.5 57 条与 §10 唯一键总表交叉核验 | §10 | - | - | - | PASS |
+| Backlog 无循环 | - | - | - | - | §1 | PASS |
+| PD-06/11/12/13 保持 OPEN | - | - | - | - | - | PASS |

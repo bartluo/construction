@@ -304,3 +304,74 @@
 | T-178 | 冲正整体回滚 Outbox 原子性 | 失败无孤立事件 |
 
 > T-151~T-178 均为测试设计，真实 PostgreSQL 未执行，状态 **NOT TESTED**。
+
+---
+
+### Round 11 新增测试（T-179 ~ T-222）
+
+#### Outbox 领取协议与触发器（T-179 ~ T-187）
+
+| 编号 | 场景 | 预期结果 | 层级 |
+|---|---|---|---|
+| T-179 | Worker 正常领取事件（claim_token 变化，retry_count 不变） | 触发器放行，领取 SQL 影响 1 行，retry_count 保持原值 | **真实 DB + 触发器** |
+| T-180 | Worker 投递失败重试（retry_count 原子 +1，claim 清空） | 触发器放行，retry_count 精确 +1，claim_token/lease_until 置 NULL | 真实 DB + 触发器 |
+| T-181 | Worker 领取时强制修改 retry_count | 触发器拒绝（claim 变化 + retry_count 变化不匹配领取/重试模式） | 真实 DB + 触发器 |
+| T-182 | 两 Worker 并发 FOR UPDATE SKIP LOCKED 领取同一事件 | 仅一个影响 1 行，另一个影响 0 行；成功领取者 claim_token 唯一 | 并发 + 真实 DB |
+| T-183 | Worker A 领取后 lease 过期，Worker B 重领 | Worker B 领取成功（claim_token 被覆盖，retry_count 不变） | 真实 DB + 时间推进 |
+| T-184 | 旧 Worker（lease 过期后）尝试投递成功 | SQL `lease_until > now()` 不匹配，影响 0 行 | 真实 DB + 时间推进 |
+| T-185 | 旧 Worker（lease 过期后）尝试投递失败 | SQL `lease_until > now()` 不匹配，影响 0 行；retry_count 不被非法 Worker 递增 | 真实 DB + 时间推进 |
+| T-186 | Worker A 领取后 Worker B 重领，Worker A 再尝试投递 | `claim_token` 不匹配（已被 B 覆盖），影响 0 行 | 并发 + 真实 DB |
+| T-187 | 已 published 事件被 Worker 再次 UPDATE 任何字段 | 触发器拒绝（终态禁止任何 UPDATE） | 真实 DB + 触发器 |
+| T-188 | claim_token 不匹配时 Worker 尝试投递（从未领过的 Worker） | `claim_token = :my_token` 不匹配，影响 0 行 | 真实 DB |
+
+#### 调拨 RLS（T-189 ~ T-202）
+
+| 编号 | 场景 | 预期结果 | 层级 |
+|---|---|---|---|
+| T-189 | 来源项目成员 INSERT 调拨单（source_project_id 在 scope） | RLS WITH CHECK 放行 | RLS + 真实 DB |
+| T-190 | 目标项目成员 INSERT 调拨单（target_project_id 在 scope） | RLS WITH CHECK 放行 | RLS + 真实 DB |
+| T-191 | 同租户无关项目成员 INSERT 调拨单（source/target 均不在 scope） | RLS WITH CHECK 拒绝 | RLS + 真实 DB |
+| T-192 | 公司管理员 INSERT 调拨单（跨任意项目） | RLS WITH CHECK 放行 | RLS + 真实 DB |
+| T-193 | 跨租户成员读写调拨单 | RLS USING/WITH CHECK tenant_id 条件拒绝 | RLS + 真实 DB |
+| T-194 | transfers UPDATE 时修改 source_project_id 为 scope 外值 | WITH CHECK 拒绝（新记录的 source 不在范围） | RLS + 真实 DB |
+| T-195 | transfers UPDATE 时修改 target_project_id 为 scope 外值 | WITH CHECK 拒绝 | RLS + 真实 DB |
+| T-196 | transfers DELETE 已存在 completed 执行记录的 draft | 子查询 EXISTS 拒绝 | RLS + 真实 DB |
+| T-197 | stock_transfer_lines UPDATE 修改 transfer_id 指向无关调拨单 | WITH CHECK + `transfer_id = OLD.transfer_id` 拒绝 | RLS + 真实 DB |
+| T-198 | executions INSERT 但 transfer 不在项目范围 | RLS WITH CHECK 拒绝 | RLS + 真实 DB |
+| T-199 | 无 cp_app 权限的普通角色直接 UPDATE execution pending→completed | 权限拒绝（cp_app 才有 executions 的 UPDATE） | 权限 |
+| T-200 | cp_app UPDATE execution pending→completed（项目范围校验） | RLS USING/WITH CHECK 放行，触发器校验终态合法性 | RLS + 真实 DB + 触发器 |
+| T-201 | cp_app UPDATE execution completed→pending | fn_check_execution_status 拒绝（终态不可回退） | 真实 DB + 触发器 |
+| T-202 | tenant_id GUC 未设置时 SELECT transfers | `fn_current_tenant_id()` 返回 NULL，RLS USING `tenant_id = NULL`（FALSE）→ 全拒绝 | RLS + 真实 DB |
+| T-203 | GUC 篡改威胁模型（攻击者 cp_app + SET app.tenant_id=X） | 连接层防护（pg_hba.conf + 连接池清理），威胁已在 §6.6.4 声明 | 安全审计 |
+
+#### T7 延迟触发器（R11-I02 修复验证）（T-204 ~ T-214）
+
+| 编号 | 场景 | 预期结果 | 层级 |
+|---|---|---|---|
+| T-204 | INSERT execution(pending) → 插两条流水(out/in) → UPDATE completed → COMMIT | **R11 修复后：成功！** 延迟触发器查询到 completed + 两条流水 → 放行 | DEFERRABLE + 真实 DB + 触发器 |
+| T-205 | INSERT execution(pending) → COMMIT（无 UPDATE completed） | 触发器查询到当前仍为 pending → 拒绝提交 | DEFERRABLE + 真实 DB |
+| T-206 | INSERT execution(pending) → 插两条流水 → UPDATE cancelled → COMMIT | 触发器查询到 cancelled → 放行，不要求流水配对 | DEFERRABLE + 真实 DB |
+| T-207 | INSERT execution(pending) → 插两条流水(out) → UPDATE cancelled → COMMIT | cancelled 无流水配对要求 → 放行（已取消的执行不应有库存流水） | DEFERRABLE + 真实 DB |
+| T-208 | INSERT execution(pending) → 插一条 out 流水 → UPDATE completed → COMMIT | completed 只有 out 没有 in → 拒绝提交 | DEFERRABLE + 真实 DB |
+| T-209 | INSERT execution(pending) → 插一条 in 流水 → UPDATE completed → COMMIT | completed 只有 in 没有 out → 拒绝提交 | DEFERRABLE + 真实 DB |
+| T-210 | INSERT execution(pending) → 插两条流水(out qty=100, in qty=90) → UPDATE completed → COMMIT | out_qty ≠ in_qty → 拒绝提交 | DEFERRABLE + 真实 DB |
+| T-211 | 同事务内 INSERT pending → UPDATE pending(改 available_at) → UPDATE completed → COMMIT | 多次 UPDATE 后延迟触发器查当前状态=completed → 放行（按最终状态判断） | DEFERRABLE + 真实 DB |
+| T-212 | 执行事务内 UPDATE completed 时一条流水 FAIL → 事务 ROLLBACK | 回滚后无孤立流水、execution 不存在 | 真实 DB + 事务 |
+| T-213 | 并发两事务各 INSERT execution 同 transfer_line 不同 id → 各自 UPDATE completed | 互不干扰，各自触发 T7 校验独立 | 并发 + DEFERRABLE |
+| T-214 | 执行事务内 UPDATE execution status=pending(其他字段变) → COMMIT | 触发器查询到 pending → 拒绝（孤立 pending） | DEFERRABLE + 真实 DB |
+
+#### ActualCost 冲正四层关系闭合（R11-B05 验证）（T-215 ~ T-222）
+
+| 编号 | 场景 | 预期结果 | 层级 |
+|---|---|---|---|
+| T-215 | request.project_id ≠ line.project_id | FK + 触发器拒绝（fn_check_reversal_fact_project） | 真实 DB + 触发器 |
+| T-216 | line.project_id ≠ original_fact.project_id | 触发器拒绝 | 真实 DB + 触发器 |
+| T-217 | reversal_fact.project_id ≠ request.project_id | 触发器拒绝 | 真实 DB + 触发器 |
+| T-218 | reversal_fact.reversal_of_id 指向 original_fact A，但 line 引用的是 original_fact B | **R11 新增触发器** fn_check_reversal_line_alignment 拒绝 | 真实 DB + 触发器 |
+| T-219 | line.reversal_fact_id 指向 reversal_fact X，但 X 的 reversal_request_id 不匹配该 line.request_id | fn_check_reversal_line_alignment 拒绝 | 真实 DB + 触发器 |
+| T-220 | 跨租户 FK 引用（reversal_fact 引用其他租户的 original_fact） | `(tenant_id, reversal_of_id)` 自引用 FK 拒绝 | 真实 DB + FK |
+| T-221 | 对 reversal 类型的 fact 再创建 reversal_fact（reversal_of_id 指向 reversal） | fn_check_reversal_target 拒绝 | 真实 DB + 触发器 |
+| T-222 | 建表缺失 reversal_of_id 自引用 FK（人为从 schema 中删掉该 FK） | 静态审计/建表脚本检查失败（§6.5 要求）；若不删 FK 则测试通过 | 静态审计 |
+
+> T-179~T-222 全部为 **设计层测试计划**，真实 PostgreSQL/RLS/触发器/并发 **未执行**，状态均为 **NOT TESTED**。
+> 全部测试执行后才能进入 P0-B Design Gate 验收；设计层修复完成 ≠ 功能层已验证。

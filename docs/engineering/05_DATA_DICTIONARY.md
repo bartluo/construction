@@ -173,7 +173,7 @@
 
 ### 3.14 outbox_events / business_event_logs【IMMUTABLE_FACT】
 
-- outbox_events：事件发件箱。字段 tenant_id、event_type、aggregate_type、aggregate_id、payload jsonb、status pending/published/dead、retry_count（默认 0，仅递增）、available_at（下次可投递时间）、last_error（最近一次失败原因，仅 pending 可写）、claim_token uuid NULL（Round 10 新增，Worker 领取令牌）、lease_until timestamptz NULL（Round 10 新增，领取租约到期时间）。无 published_at 字段——投递成功时间由 status=published 与 updated_at 表达。
+- outbox_events：事件发件箱。字段 tenant_id、event_type、aggregate_type、aggregate_id、payload jsonb、status pending/published/dead、retry_count（默认 0，仅递增）、available_at（下次可投递时间）、last_error（最近一次失败原因，仅 pending 可写）、claim_token uuid NULL（Round 10 新增，Worker 领取令牌）、lease_until timestamptz NULL（Round 10 新增，领取租约到期时间）。无 published_at 字段——投递成功时间由 status=published 与 updated_at 表达。**R11-B01 触发器修复**：`fn_check_outbox_status_update()` 不再强制所有 pending→pending 必须 retry_count+1，改为区分三类：领取（claim_token 变化、retry_count 不变）放行；投递失败重试（retry_count 递增 +1、claim 清空）放行；非法 pending→pending 拒绝。终态(published/dead)任何 UPDATE 均拒绝。
 - business_event_logs：已处理业务事件日志。字段 tenant_id、event_id、consumer、status pending/processed/failed/retrying、error_message、processed_at、retry_count（Round 9 新增，默认 0，仅递增）。
 - 唯一：`(event_id, consumer)` 保证消费幂等。
 
