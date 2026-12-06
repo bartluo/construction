@@ -341,3 +341,108 @@
 **DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
 
 本轮完成不代表 P0-B Design Gate 自动通过，不代表授权进入 P0-B 编码。
+
+---
+
+# Round 8 执行报告（2026-12-06）
+
+## 1. Git 基线和最终 HEAD
+
+| 项 | 值 |
+|---|---|
+| 基线 commit | `4f3797eeb39ce64776071b88aabb5b4463afbc8f`（核验一致，工作区干净） |
+| 本地 commit SHA | 见 Git 交付（本轮文档提交） |
+| 是否推送 | **未推送**（按任务书；负责人授权后再推送） |
+| 是否修改代码 | 否（仅九份授权 Markdown） |
+| 是否执行真实数据库 | 否 |
+
+## 2. 修改文件清单
+
+04_DATABASE_DESIGN、05_DATA_DICTIONARY、08_COST_AGGREGATION_RULES、14_BACKLOG、CONSISTENCY_MATRIX、REVISION_REPORT、TEST_PLAN（06 与 OPEN_DECISIONS 复核后无需内容变更）。
+
+## 3. R8-B01 修订结果（不可变事件触发器闭环）
+
+- 表分类冻结：A 类（actual_costs、stock_moves、audit_logs 完全不可变）与 B 类（outbox_events、business_event_logs 有限状态更新）。
+- 两个 B 类表各有**独立完整触发器函数**（fn_check_outbox_status_update、fn_check_event_log_status_update），状态机真正进入函数：
+  - outbox：仅 pending→published/dead，终态不可回退；retry_count 只能递增；available_at 仅 pending 可改；主体字段（id/tenant_id/aggregate_id/aggregate_type/event_type/payload/created_at）完全不可变。
+  - event_log：pending→processed/failed、failed→retrying、retrying→processed/failed；processed 终态；processed_at/error_message 按状态限制修改。
+- 触发器与注册、权限矩阵（§5.1.1 七列含 TRUNCATE/REFERENCES/TRIGGER）一致。
+- 修复 PowerShell 写入导致的 4 处单美元符语法缺陷，当前 10 个函数全部 `$$` 配对、0 单美元符。
+- 测试：T-61~T-76（NOT TESTED）。
+
+## 4. R8-I01 调拨模型方案比较与最终选择
+
+| 方案 | 循环引用 | 一出一入 | 结论 |
+|---|---|---|---|
+| A：执行记录为唯一权威（流水单向引用，无反向流水 ID） | 无 | DEFERRABLE 约束触发器提交时校验 | **采用** |
+| B：执行记录+执行明细+流水 | 无 | 明细层 | REJECTED（层次过多） |
+| C：其他 | - | - | REJECTED（无优势） |
+
+- **消除循环引用**：删除 Round 7 的 source_move_id/target_move_id 及其对 stock_moves 的外键；stock_moves 仅通过 transfer_execution_id 单向引用执行记录。
+- 一出一入：`CREATE CONSTRAINT TRIGGER ... DEFERRABLE INITIALLY DEFERRED`（fn_check_transfer_pair_complete），提交时校验恰好 out/in 各一条且数量一致。
+- 完整事务顺序 14 步（04 §6.6.4）：执行记录→锁调拨单/明细/来源批次→目标批次→两条流水→状态→Outbox→提交校验。
+- 目标批次：自动创建/继承，NULL 仅限 pending；并发唯一索引兜底。
+- RLS：来源/目标项目成员与公司管理员可见，无关项目与跨租户不可见（含可实施策略 SQL）。
+- 测试：T-77~T-116（NOT TESTED）。
+
+## 5. R8-B05 ActualCost 统一模型
+
+- 三层关系：请求主表 actual_cost_reversal_requests → 请求明细 actual_cost_reversal_request_lines → reversal ActualCost 事实。
+- 统一幂等：请求级 `reversal_request:{request_id}`、明细/事实级 `reversal:{request_id}:{line_no}`、normal 事实 `{source_type}:{source_id}:{source_line_id}:normal`。
+- **删除旧部分唯一索引** uq_actual_costs_reversal_request 与 `reversal:{reversal_request_id}` 单键规则；reversal_request_id 改为普通外键列，消除双模型并存。
+- 并发：按 original_fact_id 升序加锁，锁内 SUM(ABS(amount))/SUM(ABS(qty)) 双上限；部分失败整请求回滚；Outbox 同事务。
+- PD-06 保持 OPEN。
+- 测试：T-117~T-131（NOT TESTED）。
+
+## 6. R8-I02 全量 FK 审计清单和统计
+
+| 统计项 | 值 |
+|---|---:|
+| 实际表数量（业务表，04/05 定义） | 以 05 §2 表类型总表为准 |
+| FK 数量（04 §6.5） | **54** |
+| PASS | 54 |
+| REVISE | 0 |
+| UNKNOWN | 0 |
+| 缺失字段 | 0 |
+| 无效目标键 | 0 |
+| 类型/tenant/project 边界错误 | 0 |
+
+变化说明：Round 7 为 56 条，Round 8 删除 2 条循环外键（executions→stock_moves 的 source/target_move_id），净得 54 条；FK/UNIQUE/CHECK/索引/触发器在 04 §6.5 与 §6.6.5 中分类区分，触发器查询不冒充 FK。
+
+## 7. 跨文档一致性结果
+
+- 04 与 05：执行记录字段（删除 source/target_move_id，新增 execution_number）一致；事件表字段与白名单一致。
+- 04 触发器与注册：10 函数 ↔ 14 触发器（含 1 个 DEFERRABLE 约束触发器），无重复注册。
+- 04 RLS 与 06 权限矩阵分层一致。
+- 08 冲正规则与 05 actual_costs/冲正请求表一致；三层幂等唯一权威。
+- 调拨流水枚举 transfer_out/transfer_in 在 04/05/14/测试计划一致。
+
+## 8. OPEN 项保护情况
+
+PD-06、PD-11、PD-12、PD-13 及既有 PD-01~10 全部保持 OPEN/PROPOSAL，未擅自改为 ACCEPTED/CLOSED；跨项目调拨不产生成本的技术规则未扩大为成本转移业务决策。
+
+## 9. 静态验证结果
+
+git diff --check 通过；白名单仅授权文件；10 函数美元引用配对（单美元符 0）；CREATE FUNCTION 与 CREATE TRIGGER 对应；GRANT/REVOKE 与矩阵一致；循环引用残留 0；Backlog DAG 无环；真实 PG/并发/RLS/权限测试均 NOT TESTED。
+
+## 10. NOT TESTED 项
+
+T-61~T-131（事件触发器、调拨事务、多原冲正）及全部真实 PostgreSQL/并发/RLS/权限验证。
+
+## 11. 未解决问题
+
+OPEN 业务决策（PD-06/11/12/13 等）；触发器/约束/RLS 的真实数据库行为待 P0-B/P3 实施验证。
+
+## 12. 自评状态
+
+STATIC_REVIEW_PASS（设计层）；真实测试 NOT TESTED。
+
+## 13. 本地 commit SHA / 14. git status
+
+见本轮 `git log` 与 `git status --short`（提交后工作区干净）。
+
+## 15. 最终结论
+
+**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+
+不代表 P0-B Design Gate 通过，不代表授权 P0-B 编码；未推送远程。

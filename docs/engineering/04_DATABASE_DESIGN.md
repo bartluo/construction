@@ -193,13 +193,32 @@ GRANT UPDATE (status, error_message, processed_at) ON public.business_event_logs
 ```sql
 CREATE OR REPLACE FUNCTION fn_check_outbox_status_update() RETURNS trigger AS $$
 BEGIN
+  -- 1) 主体字段完全不变
   IF NEW.event_type IS DISTINCT FROM OLD.event_type
      OR NEW.aggregate_type IS DISTINCT FROM OLD.aggregate_type
      OR NEW.aggregate_id IS DISTINCT FROM OLD.aggregate_id
      OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
      OR NEW.payload IS DISTINCT FROM OLD.payload
-     OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
-    RAISE EXCEPTION 'outbox_events 事实字段禁止修改';
+     OR NEW.created_at IS DISTINCT FROM OLD.created_at
+     OR NEW.id IS DISTINCT FROM OLD.id THEN
+    RAISE EXCEPTION 'outbox_events 主体字段禁止修改';
+  END IF;
+  -- 2) 状态机（只允许 pending->published / pending->dead；不允许回退）
+  IF NOT (
+    OLD.status = 'pending' AND NEW.status IN ('published', 'dead')
+  ) THEN
+    RAISE EXCEPTION '非法 outbox 状态转换: % -> %', OLD.status, NEW.status;
+  END IF;
+  -- 3) retry_count 只能递增，且仅当状态仍为 pending 时允许
+  IF NEW.retry_count < OLD.retry_count THEN
+    RAISE EXCEPTION 'retry_count 只能递增';
+  END IF;
+  IF NEW.status = 'published' AND NEW.retry_count IS DISTINCT FROM OLD.retry_count THEN
+    RAISE EXCEPTION 'published 时禁止修改 retry_count';
+  END IF;
+  -- 4) available_at 仅允许在 pending 状态修改
+  IF NEW.available_at IS DISTINCT FROM OLD.available_at AND NEW.status <> 'pending' THEN
+    RAISE EXCEPTION 'available_at 仅允许在 pending 状态修改';
   END IF;
   RETURN NEW;
 END;
@@ -211,11 +230,33 @@ CREATE TRIGGER trg_outbox_status_update
 
 CREATE OR REPLACE FUNCTION fn_check_event_log_status_update() RETURNS trigger AS $$
 BEGIN
+  -- 1) 主体字段完全不变
   IF NEW.event_id IS DISTINCT FROM OLD.event_id
      OR NEW.consumer IS DISTINCT FROM OLD.consumer
      OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
-     OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
-    RAISE EXCEPTION 'business_event_logs 事实字段禁止修改';
+     OR NEW.created_at IS DISTINCT FROM OLD.created_at
+     OR NEW.id IS DISTINCT FROM OLD.id THEN
+    RAISE EXCEPTION 'business_event_logs 主体字段禁止修改';
+  END IF;
+  -- 2) 状态机：pending->processed / pending->failed / failed->retrying / retrying->processed / retrying->failed
+  IF NOT (
+    (OLD.status = 'pending' AND NEW.status IN ('processed', 'failed'))
+    OR (OLD.status = 'failed' AND NEW.status = 'retrying')
+    OR (OLD.status = 'retrying' AND NEW.status IN ('processed', 'failed'))
+  ) THEN
+    RAISE EXCEPTION '非法 business_event_logs 状态转换: % -> %', OLD.status, NEW.status;
+  END IF;
+  -- 3) 终态不可变
+  IF OLD.status = 'processed' AND NEW.status IS DISTINCT FROM OLD.status THEN
+    RAISE EXCEPTION 'processed 为终态，禁止再修改';
+  END IF;
+  -- 4) processed_at 仅允许在进入 processed 时设置/修改
+  IF NEW.processed_at IS DISTINCT FROM OLD.processed_at AND NEW.status <> 'processed' THEN
+    RAISE EXCEPTION 'processed_at 仅允许在 processed 状态设置';
+  END IF;
+  -- 5) error_message 仅允许在 failed 状态修改
+  IF NEW.error_message IS DISTINCT FROM OLD.error_message AND NEW.status <> 'failed' THEN
+    RAISE EXCEPTION 'error_message 仅允许在 failed 状态修改';
   END IF;
   RETURN NEW;
 END;
@@ -241,14 +282,9 @@ CREATE TRIGGER trg_event_log_status_update
 | pending | processed / failed | Worker 消费成功 → processed；异常 → failed |
 | processed | - | 终态 |
 | failed | retrying | 重试调度 |
+| retrying | processed / failed | 重试后成功/失败 |
 
-非法转换（如 published→pending、processed→pending）由上述触发器 `RAISE EXCEPTION` 拒绝；状态转换校验在触发器内追加：
-
-```sql
-IF NOT (OLD.status = 'pending' AND NEW.status IN ('published','dead')) THEN
-  RAISE EXCEPTION '非法 outbox 状态转换: % -> %', OLD.status, NEW.status;
-END IF;
-```
+非法转换（如 published→pending、processed→pending、pending→retrying）由上述触发器函数内的状态机校验 `RAISE EXCEPTION` 拒绝（状态机已完整并入 `fn_check_outbox_status_update` / `fn_check_event_log_status_update`，不再使用独立 IF 片段）。
 
 ### 5.1.3 迁移与绕过权限边界（R5-B01）
 
@@ -575,51 +611,19 @@ CREATE TABLE public.actual_costs (
 - 领料单项目必须与批次项目一致。
 - `wbs_id` 必须属于领料单项目。
 
-#### 6.6.4 库存调拨模型（Round 7 重建，R7-I01）
+#### 6.6.4 库存调拨事务模型（Round 8 重构，R8-I01）
 
-**方案比较（out/in 配对完整性）**：
+**方案比较**：
 
-| 方案 | 说明 | PostgreSQL 可实现性 | 事务原子性 | 并发安全 | 幂等性 | 审计追溯 | 数据库约束能力 | 实施复杂度 | 结论 |
-|---|---|---|---|---|---|---|---|---|---|
-| A：部分唯一索引 + 延迟约束触发器 | 用 UNIQUE(tenant_id, transfer_id, transfer_line_id, transfer_line_key) + DEFERRABLE 触发器校验成对 | 中 | 中 | 中 | 中 | 中 | 中 | 中 | 拒绝：提交时才校验，约束弱 |
-| B：调拨执行记录实体 + 配对流水引用执行记录 | 新增 stock_transfer_executions，回填 source_move_id/target_move_id | 高 | 高 | 高 | 高 | 高 | 高 | 中高 | **采用**：执行记录是成对性与状态唯一权威 |
-| C：单一执行实体记录两侧变化 | 执行实体直接记录两侧库存变化 | 高 | 高 | 高 | 高 | 高 | 中 | 高 | 拒绝：与现有 stock_moves 兼容性低于 B |
+| 方案 | 插入顺序/FK 方向 | 循环引用 | 一出一入完整性 | 并发安全 | 幂等 | 审计 | 实施复杂度 | 结论 |
+|---|---|---|---|---|---|---|---|---|
+| A：执行记录为唯一权威（流水单向引用，无反向流水 ID） | 执行记录先插入 → 流水后插入，单向 FK | **无** | DEFERRABLE 约束触发器提交时校验 | 高 | 高 | 高 | 中 | **采用** |
+| B：执行记录 + 执行明细 + 流水关联 | 三层实体，流水引用明细 | 无 | 明细层校验 | 高 | 高 | 高 | 高 | 拒绝：层次过多，与现有明细重复 |
+| C：其他模型 | 视设计 | 视设计 | 视设计 | - | - | - | - | 拒绝：无额外优势 |
 
-**最终选择：方案 B（执行记录实体）**——`stock_transfer_executions` 作为"已执行调拨明细 + 配对流水"的唯一权威，两条流水引用执行记录，从结构上保证 out/in 必然成对。
+**最终选择：方案 A（修正 Round 7 缺陷）**——`stock_transfer_executions` 作为执行唯一权威，**不持有流水 ID**（消除 Round 7 的 source_move_id/target_move_id 循环引用）；库存流水通过 `transfer_execution_id` 单向引用执行记录；一出一入完整性由 **DEFERRABLE INITIALLY DEFERRED 约束触发器**在事务提交时校验。
 
-**调拨单 `stock_transfers`（TENANT_LEVEL）**（保留 Round 6 结构）：
-
-| 字段 | 类型/NULL | 说明 |
-|---|---|---|
-| id | uuid NOT NULL | PK |
-| tenant_id | uuid NOT NULL | 租户 |
-| transfer_number | varchar NOT NULL | 同租户唯一（UNIQUE (tenant_id, transfer_number)） |
-| status | varchar NOT NULL | draft/approved/executed/cancelled |
-| source_warehouse_id | uuid NOT NULL | 来源仓库（FK warehouses） |
-| target_warehouse_id | uuid NOT NULL | 目标仓库（FK warehouses） |
-| source_project_id | uuid NOT NULL | 来源批次项目（FK projects） |
-| target_project_id | uuid NOT NULL | 目标批次项目（FK projects） |
-| approved_by / approved_at | uuid / timestamptz NULL | 审批（跨项目调拨必须审批） |
-| executed_at | timestamptz NULL | 执行时间 |
-| created_by / created_at / updated_at | - | 审计 |
-
-**调拨明细 `stock_transfer_lines`（TENANT_LEVEL）**（修正 target_batch_id 语义）：
-
-| 字段 | 类型/NULL | 说明 |
-|---|---|---|
-| id | uuid NOT NULL | PK |
-| tenant_id | uuid NOT NULL | 租户 |
-| transfer_id | uuid NOT NULL | FK → stock_transfers(tenant_id, id) |
-| line_no | int NOT NULL | 行号（UNIQUE (tenant_id, transfer_id, line_no)） |
-| source_batch_id | uuid NOT NULL | 来源批次（FK → stock_batches(tenant_id, id)） |
-| target_batch_id | uuid NULL | **NULL 只允许在 pending 状态**；执行时自动创建并回填；执行后必填（FK） |
-| material_id | uuid NOT NULL | 物料（FK → materials(tenant_id, id)） |
-| quantity | numeric(18,4) NOT NULL | 调拨数量（>0） |
-| unit_cost | numeric(18,4) NULL | 成本携带（来源批次成本快照） |
-| source_line_id | varchar NULL | 幂等辅助（外部请求行 ID） |
-| status | varchar NOT NULL | pending/executed/cancelled |
-
-**调拨执行记录 `stock_transfer_executions`（TENANT_LEVEL，方案 B 核心）**：
+**执行记录 `stock_transfer_executions`（TENANT_LEVEL）**：
 
 | 字段 | 类型/NULL | 说明 |
 |---|---|---|
@@ -627,57 +631,88 @@ CREATE TABLE public.actual_costs (
 | tenant_id | uuid NOT NULL | 租户 |
 | transfer_id | uuid NOT NULL | FK → stock_transfers(tenant_id, id) |
 | transfer_line_id | uuid NOT NULL | FK → stock_transfer_lines(tenant_id, id) |
+| execution_number | varchar NOT NULL | 执行编号（DocumentSequence 生成，同租户唯一） |
 | idempotency_key | varchar NOT NULL | 执行幂等键（UNIQUE (tenant_id, idempotency_key)） |
-| source_batch_id | uuid NOT NULL | 来源批次 |
-| target_batch_id | uuid NOT NULL | 目标批次（执行时已确定/创建） |
-| material_id | uuid NOT NULL | 物料 |
-| quantity | numeric(18,4) NOT NULL | 数量 |
-| unit_cost | numeric(18,4) NULL | 成本 |
-| source_move_id | uuid NULL | 调拨出库流水 ID（FK stock_moves），执行事务回填 |
-| target_move_id | uuid NULL | 调拨入库流水 ID（FK stock_moves），执行事务回填 |
-| execution_status | varchar NOT NULL | pending/completed/cancelled（状态唯一权威） |
-| executed_at / executed_by | - | 执行审计 |
+| status | varchar NOT NULL | pending/completed/cancelled |
+| executed_by | uuid NULL | 执行人 |
+| executed_at | timestamptz NULL | 执行时间 |
+| created_at / updated_at | - | 审计 |
 
-**成对性保证（方案 B）**：
-- 执行记录 `execution_status=completed` 时，触发器强制 `source_move_id` 与 `target_move_id` 均非空（缺一 → 拒绝）。
-- 两条流水均引用同一执行记录：`stock_moves.transfer_execution_id`（新增字段）指向执行记录 id。
-- `UNIQUE (tenant_id, transfer_execution_id, transfer_line_key)`：同一执行记录恰好 out/in 两行，不允许同一侧重复。
-- 幂等：`UNIQUE (tenant_id, idempotency_key)` 保证同一执行请求只生成一条执行记录；重试返回既有执行结果，不重复扣减库存。
-- 已执行记录与流水不可 UPDATE/DELETE（触发器保护）。
+> 删除的字段及原因：`source_move_id`、`target_move_id`（造成与 stock_moves 的循环引用，改为流水单向引用执行记录）；`source_batch_id`、`target_batch_id`、`material_id`、`quantity`、`unit_cost`、`source_warehouse_id`、`target_warehouse_id`、`source_project_id`、`target_project_id`（已在 stock_transfer_lines 与 stock_transfers 中定义，执行记录通过 transfer_line_id 读取，避免重复权威）。
 
-**目标批次完整性（R7-I01 §5.5）**：
-- `target_batch_id` NULL 只允许 `stock_transfer_lines.status='pending'`；执行事务内：存在则校验同租户/同物料/同目标仓库/同目标项目；不存在则自动创建并回填（批次编号由 DocumentSequence 生成，继承来源 unit_cost 与 target_project_id）。
-- 并发唯一：`UNIQUE (tenant_id, project_id, warehouse_id, material_id, batch_no)` 防止并发重复创建目标批次；创建失败整事务回滚。
-- 重试：执行记录幂等键已存在 → 返回既有执行结果，不重复创建目标批次。
-
-**RLS 与跨项目可见性（R7-I01 §5.7）**：
-- 调拨单/明细/执行记录均 TENANT_LEVEL；RLS 用 tenant_id + 参与项目集合：
+**库存流水关联（单向）**：
 
 ```sql
-CREATE POLICY stock_transfers_visible ON public.stock_transfers
-  FOR SELECT USING (
-    tenant_id = current_setting('app.tenant_id', true)::uuid
-    AND (
-      source_project_id = ANY(string_to_array(current_setting('app.project_scope', true), ',')::uuid[])
-      OR target_project_id = ANY(string_to_array(current_setting('app.project_scope', true), ',')::uuid[])
-      OR current_setting('app.role_scope', true) = 'company_admin'
-    )
-  );
+-- stock_moves 新增字段
+transfer_execution_id uuid NULL   -- FK → stock_transfer_executions(tenant_id, id)
+transfer_line_key   varchar NULL  -- 'out' / 'in'
 ```
 
-- 调拨明细与执行记录继承同一边界：`stock_transfer_lines`/`stock_transfer_executions` 均通过 `transfer_id` 关联到可见调拨单（策略条件同源）。
-- 跨租户调拨：来源/目标仓库复合外键同租户 + 流水/批次 FK 同租户，数据库层拒绝。
+**一出一入完整性（DEFERRABLE 约束触发器）**：
 
-**并发与 TOCTOU（R7-I01 §5.6）**：
-- 执行事务隔离级别 READ COMMITTED + 显式行锁：按来源批次 id 升序 `SELECT ... FOR UPDATE`。
-- 锁定对象：来源批次行（防超卖）、目标批次行（防并发创建）、执行记录幂等键唯一索引（防重复执行）。
-- 调拨单审批与执行并发：执行事务内校验 `stock_transfers.status='approved'` 并锁定调拨单行。
-- 调拨取消与执行竞争：取消操作锁定调拨单行并校验无已完成执行记录。
-- 死锁防护：全系统按（批次 id / 调拨单 id）稳定升序加锁。
-- 唯一约束兜底并发重复：idempotency_key、配对流水唯一索引、目标批次唯一索引。
-- 重试策略：唯一索引冲突 → 回滚 → 读取既有执行记录返回。
+```sql
+CREATE OR REPLACE FUNCTION fn_check_transfer_pair_complete() RETURNS trigger AS $$
+DECLARE out_cnt int; in_cnt int; out_qty numeric; in_qty numeric;
+BEGIN
+  SELECT count(*) FILTER (WHERE transfer_line_key = ''out''),
+         count(*) FILTER (WHERE transfer_line_key = ''in''),
+         COALESCE(sum(quantity) FILTER (WHERE transfer_line_key = ''out''), 0),
+         COALESCE(sum(quantity) FILTER (WHERE transfer_line_key = ''in''), 0)
+    INTO out_cnt, in_cnt, out_qty, in_qty
+    FROM public.stock_moves
+   WHERE tenant_id = NEW.tenant_id AND transfer_execution_id = NEW.transfer_execution_id;
+  IF out_cnt <> 1 OR in_cnt <> 1 THEN
+    RAISE EXCEPTION '每个调拨执行必须恰好一条 out 和一条 in 流水';
+  END IF;
+  IF out_qty <> in_qty THEN
+    RAISE EXCEPTION '调拨出库与入库数量必须一致';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
 
-**跨项目调拨业务决策保护**：跨项目调拨是否允许、审批权限、价值/成本转移、成本继承规则均保持 **OPEN**（见 P0_B_OPEN_DECISIONS PD-11/12/13），本轮只设计技术方案。
+-- 触发器注册统一见 §6.6.5（trg_transfer_pair_complete_reg），延迟到事务提交时校验
+```
+
+**完整事务操作顺序（R8-I01 §5.1）**：
+
+```text
+1. 插入执行记录（status=pending，idempotency_key 唯一）            -- 无对流水 FK，可立即插入
+2. 锁定调拨单行（SELECT ... FOR UPDATE）并校验 status='approved'
+3. 锁定调拨明细行（SELECT ... FOR UPDATE）并校验 status='pending'
+4. 校验调拨未取消（transfer.status <> 'cancelled'）
+5. 按来源批次 id 升序锁定来源批次（FOR UPDATE），校验余额充足
+6. 创建或锁定目标批次（同租户/同物料/同目标仓库/同目标项目；自动创建用 DocumentSequence 编号）
+7. 扣减来源批次、增加目标批次
+8. 插入 transfer_out 流水（transfer_execution_id、transfer_line_key='out'）
+9. 插入 transfer_in 流水（transfer_execution_id、transfer_line_key='in'）
+10. 更新执行记录 status='completed'
+11. 写 Outbox 事件（同事务）
+12. 提交事务 —— DEFERRABLE 约束触发器校验一出一入 + 数量一致
+```
+
+- FK 插入顺序：execution（无流水 FK）→ 流水（FK → execution）单向，**无循环依赖、无需关闭约束**。
+- 任一流水写入失败 → 整体回滚，无单边库存变化。
+- Outbox 与两条流水同事务；失败无孤立事件。
+
+**并发与 TOCTOU（R8-I01 §5.5）**：
+- 锁对象与锁顺序：调拨单 → 调拨明细 → 来源批次（按 id 升序）→ 目标批次；全系统一致。
+- 同一幂等键并发：`UNIQUE (tenant_id, idempotency_key)` 兜底，冲突回滚后读取既有执行记录返回。
+- 目标批次并发创建：`UNIQUE (tenant_id, project_id, warehouse_id, material_id, batch_no)` 兜底。
+- 审批与执行竞争：执行事务锁定调拨单行校验 approved。
+- 取消与执行竞争：取消锁定调拨单行并校验无 completed 执行记录。
+- 隔离级别：READ COMMITTED + 显式行锁；死锁由稳定锁顺序规避。
+
+**RLS（R8-I01 §5.6）**：
+- `stock_transfers` / `stock_transfer_lines` / `stock_transfer_executions` 均 TENANT_LEVEL；SELECT 策略：`tenant_id` 匹配且（source_project_id 或 target_project_id 在 project_scope 内，或 role_scope='company_admin'）。
+- 来源项目成员与目标项目成员可见；双方项目管理员可见；审批人可见；无关项目成员不可见；跨租户用户因 tenant_id 过滤不可见。
+- INSERT/UPDATE：仅 cp_app/经授权角色；跨项目调拨业务是否允许保持 OPEN（PD-11），RLS 不预设默认允许。
+- 已 completed 的执行记录与配对流水禁止 UPDATE/DELETE（不可变触发器 + 执行记录状态保护）。
+
+**目标批次（R8-I01 §5.4）**：
+- 自动创建（继承物料/成本 unit_cost/目标项目 target_project_id）；编号 DocumentSequence；并发唯一索引防重复；创建失败整体回滚。
+- 目标批次为空仅允许调拨明细 pending 状态；执行后必填（触发器 fn_check_transfer_line）。
+- 跨项目成本继承规则保持 OPEN（PD-13）。
 #### 6.6.5 数据库层实现（Round 7：复合外键 → CHECK → 部分唯一索引 → 触发器）
 
 **复合外键**：
@@ -710,11 +745,7 @@ CONSTRAINT fk_ste_transfer
 CONSTRAINT fk_ste_line
   FOREIGN KEY (tenant_id, transfer_line_id) REFERENCES stock_transfer_lines (tenant_id, id)
 
-CONSTRAINT fk_ste_source_move
-  FOREIGN KEY (tenant_id, source_move_id) REFERENCES stock_moves (tenant_id, id)
 
-CONSTRAINT fk_ste_target_move
-  FOREIGN KEY (tenant_id, target_move_id) REFERENCES stock_moves (tenant_id, id)
 
 -- 库存流水 → 执行记录（配对引用）
 CONSTRAINT fk_move_execution
@@ -786,12 +817,13 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- T4（Round 7 修复美元引用）：普通流水项目归属 + 调拨流水归属
+-- T4（Round 8）：普通流水项目归属 + 调拨流水归属（经执行记录→明细→调拨单链路）
 CREATE OR REPLACE FUNCTION fn_check_move_project() RETURNS trigger AS $$
 DECLARE
-  batch_project uuid; batch_wh uuid; batch_mat uuid;
-  tr_status varchar; tr_src_wh uuid; tr_tgt_wh uuid; tr_src_proj uuid; tr_tgt_proj uuid;
-  ex_status varchar; ex_src_move uuid; ex_tgt_move uuid; ex_mat uuid; ex_qty numeric; ex_tenant uuid;
+  batch_project uuid; batch_wh uuid;
+  ex_status varchar; ex_tenant uuid; ex_line uuid; ex_qty numeric;
+  ln_material uuid; ln_qty numeric; ln_src_batch uuid; ln_tgt_batch uuid; ln_status varchar;
+  tr_status varchar; tr_src_wh uuid; tr_tgt_wh uuid;
 BEGIN
   -- 普通流水：项目必须等于批次项目
   IF NEW.move_type NOT IN ('transfer_out','transfer_in') THEN
@@ -809,32 +841,42 @@ BEGIN
   END IF;
 
   -- 执行记录存在且同租户
-  SELECT execution_status, source_move_id, target_move_id, material_id, quantity, tenant_id
-    INTO ex_status, ex_src_move, ex_tgt_move, ex_mat, ex_qty, ex_tenant
-    FROM public.stock_transfer_executions
-   WHERE id = NEW.transfer_execution_id;
+  SELECT execution_status, tenant_id, transfer_line_id, quantity
+    INTO ex_status, ex_tenant, ex_line, ex_qty
+    FROM public.stock_transfer_executions WHERE id = NEW.transfer_execution_id;
   IF NOT FOUND THEN RAISE EXCEPTION '调拨执行记录不存在'; END IF;
   IF ex_tenant <> NEW.tenant_id THEN RAISE EXCEPTION '调拨执行记录跨租户'; END IF;
+  IF ex_status <> 'completed' THEN RAISE EXCEPTION '调拨执行记录未完成，禁止写入流水'; END IF;
+
+  -- 调拨明细（经执行记录）
+  SELECT material_id, quantity, source_batch_id, target_batch_id, status
+    INTO ln_material, ln_qty, ln_src_batch, ln_tgt_batch, ln_status
+    FROM public.stock_transfer_lines
+   WHERE id = ex_line AND tenant_id = NEW.tenant_id;
+  IF NOT FOUND THEN RAISE EXCEPTION '调拨明细不存在'; END IF;
+  IF ln_status <> 'executed' THEN RAISE EXCEPTION '调拨明细未执行'; END IF;
 
   -- 物料与数量一致
-  IF NEW.material_id IS DISTINCT FROM ex_mat THEN RAISE EXCEPTION '流水物料必须与执行记录一致'; END IF;
-  IF NEW.quantity <> ex_qty THEN RAISE EXCEPTION '流水数量必须与执行记录一致'; END IF;
+  IF NEW.material_id IS DISTINCT FROM ln_material THEN RAISE EXCEPTION '流水物料必须与调拨明细一致'; END IF;
+  IF NEW.quantity <> ln_qty THEN RAISE EXCEPTION '流水数量必须与调拨明细一致'; END IF;
 
-  -- 批次与仓库、项目归属（经执行记录/调拨单）
+  -- 批次与仓库、项目归属
   SELECT project_id, warehouse_id INTO batch_project, batch_wh
     FROM public.stock_batches WHERE id = NEW.batch_id AND tenant_id = NEW.tenant_id;
   IF NOT FOUND THEN RAISE EXCEPTION '批次不存在或跨租户'; END IF;
   IF NEW.project_id <> batch_project THEN RAISE EXCEPTION '流水项目必须等于批次项目'; END IF;
 
   IF NEW.transfer_line_key = 'out' THEN
-    IF NEW.id <> ex_src_move THEN RAISE EXCEPTION 'transfer_out 必须对应执行记录 source_move_id'; END IF;
+    IF NEW.batch_id <> ln_src_batch THEN RAISE EXCEPTION 'transfer_out 必须对应来源批次'; END IF;
     SELECT status, source_warehouse_id INTO tr_status, tr_src_wh
-      FROM public.stock_transfers WHERE id = (SELECT transfer_id FROM public.stock_transfer_executions WHERE id = NEW.transfer_execution_id);
+      FROM public.stock_transfers
+     WHERE id = (SELECT transfer_id FROM public.stock_transfer_executions WHERE id = NEW.transfer_execution_id);
     IF batch_wh <> tr_src_wh THEN RAISE EXCEPTION '出库批次必须属于来源仓库'; END IF;
   ELSIF NEW.transfer_line_key = 'in' THEN
-    IF NEW.id <> ex_tgt_move THEN RAISE EXCEPTION 'transfer_in 必须对应执行记录 target_move_id'; END IF;
+    IF NEW.batch_id IS DISTINCT FROM ln_tgt_batch THEN RAISE EXCEPTION 'transfer_in 必须对应目标批次'; END IF;
     SELECT status, target_warehouse_id INTO tr_status, tr_tgt_wh
-      FROM public.stock_transfers WHERE id = (SELECT transfer_id FROM public.stock_transfer_executions WHERE id = NEW.transfer_execution_id);
+      FROM public.stock_transfers
+     WHERE id = (SELECT transfer_id FROM public.stock_transfer_executions WHERE id = NEW.transfer_execution_id);
     IF batch_wh <> tr_tgt_wh THEN RAISE EXCEPTION '入库批次必须属于目标仓库'; END IF;
   ELSE
     RAISE EXCEPTION 'transfer_line_key 必须为 out 或 in';
@@ -845,20 +887,24 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- T5: 执行记录成对性（completed 时必须同时具备两侧流水）
-CREATE OR REPLACE FUNCTION fn_check_execution_pair() RETURNS trigger AS $$
+-- T5（Round 8）：执行记录状态保护（completed 由调拨执行事务置位）
+CREATE OR REPLACE FUNCTION fn_check_execution_status() RETURNS trigger AS $$
 BEGIN
-  IF NEW.execution_status = 'completed' THEN
-    IF NEW.source_move_id IS NULL OR NEW.target_move_id IS NULL THEN
-      RAISE EXCEPTION '调拨执行完成必须同时具备出库与入库流水';
+  -- pending/completed/cancelled 的状态迁移规则
+  IF OLD.status = 'completed' OR OLD.status = 'cancelled' THEN
+    IF NEW.status IS DISTINCT FROM OLD.status THEN
+      RAISE EXCEPTION '已完成/已取消的执行记录禁止变更状态';
     END IF;
   END IF;
-  -- 已完成的执行记录禁止修改关键字段
-  IF OLD.execution_status = 'completed' AND TG_OP = 'UPDATE' THEN
-    IF NEW.source_batch_id IS DISTINCT FROM OLD.source_batch_id
-       OR NEW.target_batch_id IS DISTINCT FROM OLD.target_batch_id
-       OR NEW.quantity IS DISTINCT FROM OLD.quantity THEN
-      RAISE EXCEPTION '已完成调拨执行记录禁止修改';
+  IF NEW.status = 'completed' AND OLD.status <> 'pending' THEN
+    RAISE EXCEPTION '执行记录只能从 pending 转为 completed';
+  END IF;
+  -- 关键字段不可变
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key
+       OR NEW.transfer_id IS DISTINCT FROM OLD.transfer_id
+       OR NEW.transfer_line_id IS DISTINCT FROM OLD.transfer_line_id THEN
+      RAISE EXCEPTION '执行记录关键字段禁止修改';
     END IF;
   END IF;
   RETURN NEW;
@@ -898,19 +944,27 @@ CREATE TRIGGER trg_stock_moves_project
   BEFORE INSERT OR UPDATE ON public.stock_moves FOR EACH ROW
   EXECUTE FUNCTION fn_check_move_project();
 
-CREATE TRIGGER trg_ste_pair
+CREATE TRIGGER trg_ste_status
   BEFORE INSERT OR UPDATE ON public.stock_transfer_executions FOR EACH ROW
-  EXECUTE FUNCTION fn_check_execution_pair();
+  EXECUTE FUNCTION fn_check_execution_status();
 
 CREATE TRIGGER trg_stl_target_batch
   BEFORE INSERT OR UPDATE ON public.stock_transfer_lines FOR EACH ROW
   EXECUTE FUNCTION fn_check_transfer_line();
+
+-- 延迟约束触发器：事务提交时校验一出一入（Round 8）
+CREATE CONSTRAINT TRIGGER trg_transfer_pair_complete_reg
+  AFTER INSERT OR UPDATE ON public.stock_moves
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW
+  WHEN (NEW.transfer_execution_id IS NOT NULL)
+  EXECUTE FUNCTION fn_check_transfer_pair_complete();
 ```
 
 **stock_moves 调拨流水的 INSERT/UPDATE/DELETE 保护**：
-- INSERT：受 `trg_stock_moves_project` 校验（含调拨配对校验）。
+- INSERT：受 `trg_stock_moves_project` 校验（执行记录/明细/调拨单归属）；提交时受 `trg_transfer_pair_complete_reg` 校验一出一入与数量一致。
 - UPDATE/DELETE：由不可变事实触发器 `trg_stock_moves_immutable` 拒绝（§5.1.1）。
-- 调拨执行事务：插入执行记录（pending）→ 扣减来源批次 → 创建/锁定目标批次 → 插入两条流水并回填 source_move_id/target_move_id → 执行记录置 completed → 同一事务提交；任一步失败整体回滚。
+- 调拨执行事务（Round 8，无循环引用）：插入执行记录（pending）→ 锁定调拨单/明细/来源批次 → 扣减来源批次 → 创建/锁定目标批次 → 插入两条流水（transfer_execution_id 单向引用执行记录） → 执行记录置 completed → 写 Outbox → 提交；DEFERRABLE 触发器在提交边界校验成对性；任一步失败整体回滚。
 
 **并发与 TOCTOU 防护（R7-I01 §5.6）**：
 - 隔离级别：READ COMMITTED + 显式行锁（来源批次、目标批次、调拨单按 id 升序 `FOR UPDATE`）。
@@ -971,8 +1025,6 @@ CREATE TRIGGER trg_stl_target_batch
 | stock_transfer_lines | (tenant_id, target_batch_id) | stock_batches | (tenant_id, id) | UNIQUE (tenant_id, id)（pending 可空） |
 | stock_transfer_executions | (tenant_id, transfer_id) | stock_transfers | (tenant_id, id) | UNIQUE (tenant_id, id) |
 | stock_transfer_executions | (tenant_id, transfer_line_id) | stock_transfer_lines | (tenant_id, id) | UNIQUE (tenant_id, id) |
-| stock_transfer_executions | (tenant_id, source_move_id) | stock_moves | (tenant_id, id) | UNIQUE (tenant_id, id)（completed 后必填） |
-| stock_transfer_executions | (tenant_id, target_move_id) | stock_moves | (tenant_id, id) | UNIQUE (tenant_id, id)（completed 后必填） |
 | actual_cost_reversal_requests | (tenant_id, project_id) | projects | (tenant_id, project_id) | UNIQUE (tenant_id, project_id) |
 | actual_cost_reversal_request_lines | (tenant_id, request_id) | actual_cost_reversal_requests | (tenant_id, id) | UNIQUE (tenant_id, id) |
 | actual_cost_reversal_request_lines | (tenant_id, original_fact_id) | actual_costs | (tenant_id, id) | UNIQUE (tenant_id, id) |

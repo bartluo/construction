@@ -119,3 +119,93 @@
 - T-22、T-15：P3 库存与编号并发门禁。
 - T-23~T-27：P2 月结与成员管理门禁。
 - 以上任何一项以 Mock 通过，不计为验收证据。
+
+### 1.9 Round 8 新增测试
+
+**事件触发器（R8-B01）**
+
+| 编号 | 测试 | 初始状态/角色 | 操作 | 预期 |
+|---|---|---|---|---|
+| T-61 | 修改 actual_costs | 已存在事实/cp_app | UPDATE | 拒绝（不可变触发器） |
+| T-62 | 删除 actual_costs | 已存在事实/cp_app | DELETE | 拒绝 |
+| T-63 | 修改 stock_moves | 已存在流水/cp_worker | UPDATE/DELETE | 拒绝 |
+| T-64 | 修改 audit_logs | 已存在审计/cp_app | UPDATE | 拒绝 |
+| T-65 | 修改 outbox_events.id | pending/cp_worker | 改 id | 拒绝（主体字段） |
+| T-66 | 修改 outbox_events.tenant_id | pending/cp_worker | 改 tenant_id | 拒绝 |
+| T-67 | 修改 outbox_events.payload | pending/cp_worker | 改 payload | 拒绝 |
+| T-68 | 修改 outbox_events.aggregate_id | pending/cp_worker | 改 aggregate_id | 拒绝 |
+| T-69 | outbox 非法状态回退 | published/cp_worker | 改回 pending | 拒绝 |
+| T-70 | outbox 非法 retry_count | pending/cp_worker | 递减 retry_count | 拒绝 |
+| T-71 | outbox 非法 published_at | - | 非 published 状态改时间 | 拒绝 |
+| T-72 | outbox 合法转换 | pending/cp_worker | →published | 成功 |
+| T-73 | event_log 主体字段修改 | pending/cp_worker | 改 event_id/consumer | 拒绝 |
+| T-74 | event_log 非法状态转换 | processed/cp_worker | →pending | 拒绝（终态） |
+| T-75 | event_log 合法重试 | failed/cp_worker | →retrying→processed | 成功 |
+| T-76 | 并发 Worker 状态竞争 | 同一事件/两 Worker | 并发 UPDATE | 状态机与行锁保证唯一终态 |
+
+**调拨事务模型（R8-I01，40 项场景 T-77~T-116）**
+
+| 编号 | 场景 | 预期 |
+|---|---|---|
+| T-77 | 完整 out/in | 一明细恰好 out+in 两条，提交通过 |
+| T-78 | 缺少 out | DEFERRABLE 触发器提交时拒绝 |
+| T-79 | 缺少 in | 提交时拒绝 |
+| T-80 | 两条 out | 唯一索引 (execution_id, transfer_line_key) 拒绝 |
+| T-81 | 两条 in | 唯一索引拒绝 |
+| T-82 | 数量不一致 | 配对触发器拒绝 |
+| T-83 | 物料不一致 | fn_check_move_project 拒绝 |
+| T-84 | 仓库不一致（out 批次非来源仓） | 拒绝 |
+| T-85 | 仓库不一致（in 批次非目标仓） | 拒绝 |
+| T-86 | 来源批次不一致 | 拒绝 |
+| T-87 | 目标批次不一致 | 拒绝 |
+| T-88 | 来源项目不一致 | 拒绝 |
+| T-89 | 目标项目不一致 | 拒绝 |
+| T-90 | tenant 不一致 | 复合外键/RLS 拒绝 |
+| T-91 | 错误 transfer_id | 流水挂错调拨单被拒 |
+| T-92 | 错误 transfer_line_id | 与执行记录不匹配被拒 |
+| T-93 | 错误 execution_id | 执行记录不存在被拒 |
+| T-94 | 重复执行同一调拨 | 幂等键返回既有执行，不重复扣减 |
+| T-95 | 幂等重放 | 返回既有结果，无新流水 |
+| T-96 | 并发超卖 | 来源批次行锁，后提交者余额不足回滚 |
+| T-97 | 目标批次并发创建 | 批次唯一索引兜底，不重复创建 |
+| T-98 | 审批与执行竞争 | 执行锁定调拨单校验 approved |
+| T-99 | 取消与执行竞争 | 取消校验无 completed 执行 |
+| T-100 | out 流水插入失败 | 整事务回滚，无单边库存变化 |
+| T-101 | in 流水插入失败 | 整事务回滚 |
+| T-102 | Outbox 原子性 | 事务失败无孤立事件 |
+| T-103 | 跨项目 RLS-来源成员可见 | SELECT 命中 |
+| T-104 | 跨项目 RLS-目标成员可见 | SELECT 命中 |
+| T-105 | 无关项目成员不可见 | SELECT 0 行 |
+| T-106 | 跨租户拒绝 | tenant_id 过滤 0 行 |
+| T-107 | completed 后改配对流水 | 不可变触发器拒绝 |
+| T-108 | completed 后删除流水 | 拒绝 |
+| T-109 | 循环引用检查 | 执行记录无对 stock_moves 的 FK（静态检查） |
+| T-110 | target_batch_id pending 为 NULL | 允许 |
+| T-111 | target_batch_id executed 为 NULL | fn_check_transfer_line 拒绝 |
+| T-112 | 目标批次物料不一致 | 拒绝 |
+| T-113 | 目标批次租户不一致 | 拒绝 |
+| T-114 | 目标批次项目不一致 | 拒绝 |
+| T-115 | 多明细部分失败 | 整事务回滚 |
+| T-116 | 多明细锁顺序 | 按来源批次 id 升序，无死锁 |
+
+**ActualCost 多原冲正（R8-B05，15 项 T-117~T-131）**
+
+| 编号 | 场景 | 预期 |
+|---|---|---|
+| T-117 | 单事实单次冲正 | 生成 1 条 reversal，请求 completed |
+| T-118 | 多事实同一请求 | 每事实 1 条 reversal，明细行齐全 |
+| T-119 | 同一原事实多次部分冲正 | 多次请求，累计不超余额 |
+| T-120 | 请求级幂等 | 同 request_id 重放返回既有请求 |
+| T-121 | 明细级幂等 | 同 (request_id,line_no) 不重复生成事实 |
+| T-122 | 参数不一致 | 同 request_id 不同参数 → 409 |
+| T-123 | 并发金额超额 | 锁内 SUM 校验，超限回滚 |
+| T-124 | 并发数量超额 | 锁内 SUM(qty) 校验，超限回滚 |
+| T-125 | 跨租户引用原事实 | 复合外键拒绝 |
+| T-126 | 冲正 reversal 事实 | fn_check_reversal_target 拒绝 |
+| T-127 | 修改原事实 | 不可变触发器拒绝 |
+| T-128 | 删除原事实 | 拒绝 |
+| T-129 | 明细关联事实不一致（项目/币种） | 触发器拒绝 |
+| T-130 | 整体回滚 | 任一明细失败，请求与全部 reversal 回滚 |
+| T-131 | Outbox 原子性 | reversal 事实与事件同事务，无孤立 |
+
+> 以上 T-61~T-131 均为测试设计，真实 PostgreSQL 未执行，状态 **NOT TESTED**。

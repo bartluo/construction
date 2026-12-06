@@ -265,9 +265,9 @@
 - 外键：`(tenant_id, project_id, wbs_id)` 指向 wbs；`(tenant_id, project_id, task_id)` 可空指向 tasks；`(tenant_id, category_id)` 指向 cost_categories；`reversal_of_id` 指向本表 `id`（同租户）。
 - **唯一与幂等（Round 3）**：
   - normal 幂等键：`idempotency_key = {source_type}:{source_id}:{source_line_id}:normal`，唯一约束 `UNIQUE (tenant_id, idempotency_key)`。
-  - reversal 幂等键：`idempotency_key = reversal:{reversal_request_id}`（每个冲正请求独立 request ID），唯一约束 `UNIQUE (tenant_id, idempotency_key)`；**同一冲正请求重复提交只生成一条 reversal 事实**。
+- reversal 幂等键（Round 8 三层模型）：`idempotency_key = reversal:{request_id}:{line_no}`，唯一约束 `UNIQUE (tenant_id, idempotency_key)`；同一请求同一明细重复提交只生成一条 reversal 事实。
   - 同一来源行可存在多条 reversal（多次部分冲正），各自有独立 `reversal_request_id`。
-- **Round 4 补充（B05）**：`reversal_of_id` 用复合外键 `(tenant_id, reversal_of_id)` → `actual_costs (tenant_id, id)`（保证存在且同租户）；同项目/同币种/目标为 normal/禁止冲正 reversal 由触发器 `fn_check_reversal_target` 校验（见 08 §3.3）；`reversal_request_id` 用部分唯一索引 `UNIQUE (tenant_id, reversal_request_id) WHERE posting_type='reversal'`。
+- **Round 8 统一（B05）**：`reversal_of_id` 用复合外键 `(tenant_id, reversal_of_id)` → `actual_costs (tenant_id, id)`（保证存在且同租户）；同项目/同币种/目标为 normal/禁止冲正 reversal 由触发器 `fn_check_reversal_target` 校验（见 08 §3.3）；`reversal_request_id` 为普通外键列 → `actual_cost_reversal_requests(tenant_id, id)`，**删除 Round 4 部分唯一索引**，幂等由冲正明细行 idempotency_key 承担。
 - **Round 5 补充（R5-B05）**：金额/数量方向 CHECK（normal≥0、reversal≤0）；`reversal_amount` 与 `reversed_amount` 为**派生值**（`ABS(amount)` / `SUM(ABS(amount))`），不是真实列；字段定义统一表见 08 §3.1.1。
 - 规则：只追加；冲正用负数事实；原事实与冲正事实均不可更新/删除（数据库保护见 04 §5.1.1）。
 
@@ -392,11 +392,11 @@
 
 ### 7.5.3 stock_transfer_executions【TENANT_LEVEL】
 
-- 职责：调拨执行记录（**Round 7 方案 B**：配对流水与执行状态的唯一权威）。
-- 字段：tenant_id、transfer_id、transfer_line_id、idempotency_key、source_batch_id、target_batch_id、material_id、quantity、unit_cost、source_move_id、target_move_id、execution_status pending/completed/cancelled、executed_at、executed_by。
-- 外键：`(tenant_id, transfer_id)` 指向 stock_transfers；`(tenant_id, transfer_line_id)` 指向 stock_transfer_lines；`(tenant_id, source_move_id)`、`(tenant_id, target_move_id)` 指向 stock_moves。
+- 职责：调拨执行记录（**Round 8 方案 A 修正版**：执行状态唯一权威，**不持有流水 ID**，消除与 stock_moves 的循环引用）。
+- 字段：tenant_id、transfer_id、transfer_line_id、execution_number、idempotency_key、status pending/completed/cancelled、executed_at、executed_by、created_at、updated_at。
+- 外键：`(tenant_id, transfer_id)` 指向 stock_transfers；`(tenant_id, transfer_line_id)` 指向 stock_transfer_lines。
 - 唯一：`(tenant_id, idempotency_key)`。
-- 规则：`execution_status=completed` 时 source_move_id/target_move_id 必须同时非空（触发器 `fn_check_execution_pair`）；已完成记录禁止修改关键字段；流水 `(tenant_id, transfer_execution_id, transfer_line_key)` 唯一保证 out/in 恰好一对（04 §6.6.5）。
+- 规则：completed 由调拨执行事务置位（触发器 `fn_check_execution_status`）；流水 `(tenant_id, transfer_execution_id, transfer_line_key)` 唯一 + DEFERRABLE 约束触发器保证 out/in 恰好一对（04 §6.6.4/§6.6.5）。
 
 ### 7.6 material_issues / material_issue_lines【PROJECT_LEVEL】
 

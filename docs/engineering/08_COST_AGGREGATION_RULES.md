@@ -50,7 +50,7 @@ UNIQUE (tenant_id, idempotency_key)
 | currency | 是 | varchar(3) | 否 | 'CNY' | - | - | - | 否 |
 | posting_type | 是 | varchar | 否 | - | CHECK in (normal, reversal) | - | - | 否 |
 | reversal_of_id | 是 | uuid | 可空（normal 为 NULL） | NULL | CHECK（见 3.3） | - | `(tenant_id, reversal_of_id)` → actual_costs(tenant_id, id) | 否 |
-| reversal_request_id | 是 | uuid | 可空（normal 为 NULL，reversal 必填） | NULL | - | `UNIQUE (tenant_id, reversal_request_id) WHERE posting_type='reversal'` | - | 否 |
+| reversal_request_id | 是 | uuid | 可空（normal 为 NULL，reversal 必填） | NULL | - | FK → actual_cost_reversal_requests(id)（Round 8：请求幂等由请求主表 idempotency_key 承担，无部分唯一索引） | - | 否 |
 | idempotency_key | 是 | varchar(255) | 否 | - | - | `UNIQUE (tenant_id, idempotency_key)` | - | 否 |
 | **reversal_amount** | **否（派生值）** | numeric(18,2) | - | - | - | - | - | **是：`ABS(amount)`（仅对 posting_type='reversal' 行有效）** |
 | reversed_amount（原事实累计已冲正） | 否（不落列） | numeric(18,2) | - | - | - | - | - | 是：`SUM(ABS(amount)) WHERE reversal_of_id=:原事实id`（锁内计算，禁止 UPDATE 原事实） |
@@ -71,21 +71,21 @@ CONSTRAINT chk_actual_costs_amount_sign CHECK (
 | 事实类型 | 幂等键格式 | 说明 |
 |---|---|---|
 | normal | `{source_type}:{source_id}:{source_line_id}:normal` | 每条来源行唯一；同一行重试/并发只生成一条 normal |
-| reversal | `reversal:{reversal_request_id}` | **每个冲正请求独立 request ID（UUID）**；同一冲正请求重复提交只生成一条 reversal；同一来源行可有多条 reversal（多次部分冲正，各自独立 request ID） |
+| reversal | `reversal:{request_id}:{line_no}`（Round 8） | 行级幂等：同一请求同一明细重复提交只生成一条 reversal；同一来源行可有多条 reversal（不同请求或不同行） |
 
 - `source_type`：labor/material/plant/subcontract/expense/adjustment。
 - `source_id`：来源单据主键；`source_line_id`：来源单据行 ID。
 - 原文档的 `{tenant_id}:...` 前缀已废弃——tenant_id 已作为唯一约束一部分。
 
-**两个幂等标识的生成与关系（Round 6，R6-B05）**：
+**幂等标识的统一模型（Round 8，R8-B05 三层模型）**：
 
-| 标识 | 生成规则 | 用途 | 关系 |
-|---|---|---|---|
-| `idempotency_key`（normal） | `{source_type}:{source_id}:{source_line_id}:normal` | 来源行归集幂等 | 与 reversal 无关 |
-| `reversal_request_id` | 每次冲正请求生成独立 UUID | 冲正请求幂等 | 是 `idempotency_key = reversal:{reversal_request_id}` 的唯一输入 |
-| `idempotency_key`（reversal） | `reversal:{reversal_request_id}` | 冲正事实幂等 | 由 reversal_request_id 推导，同一 request 只映射一个 idempotency_key |
+| 层级 | 标识 | 生成规则 | 唯一约束 | 用途 |
+|---|---|---|---|---|
+| 请求主表 | request_id（UUID） | 每次冲正请求生成 | `UNIQUE (tenant_id, idempotency_key)`，键=`reversal_request:{request_id}` | 请求级幂等 |
+| 请求明细 | 行级 idempotency_key | `reversal:{request_id}:{line_no}` | `UNIQUE (tenant_id, idempotency_key)` | 明细级幂等 |
+| ActualCost 事实 | 事实 idempotency_key | normal：`{source_type}:{source_id}:{source_line_id}:normal`；reversal：`reversal:{request_id}:{line_no}` | `UNIQUE (tenant_id, idempotency_key)` | 事实级幂等 |
 
-> 一个 reversal_request_id 在任何情况下都对应同一 idempotency_key（确定性映射），避免"同一请求在两个唯一键下代表不同业务操作"。normal 与 reversal 的幂等键空间互不重叠。
+> 旧的 `reversal:{reversal_request_id}` 单键规则（Round 4-6）已废弃；ActualCost 事实不再使用部分唯一索引 `uq_actual_costs_reversal_request`，改为与冲正明细行同键。normal 与 reversal 的幂等键空间互不重叠（前缀不同）。
 
 ### 3.3 约束规则
 
@@ -133,15 +133,18 @@ END;
 $$ LANGUAGE plpgsql;
 ```
 
-7. **reversal_request_id 唯一范围（Round 4）**：部分唯一索引，只约束 reversal 行：
+7. **reversal 事实幂等（Round 8 统一模型）**：删除 Round 4 的部分唯一索引 `uq_actual_costs_reversal_request`；reversal 事实的幂等由**冲正明细行**的 `UNIQUE (tenant_id, idempotency_key)`（键=`reversal:{request_id}:{line_no}`）承担；`reversal_request_id` 改为普通外键列，指向请求主表。
 
 ```sql
-CREATE UNIQUE INDEX uq_actual_costs_reversal_request
-  ON public.actual_costs (tenant_id, reversal_request_id)
-  WHERE posting_type = 'reversal';
+-- 请求主表幂等（请求级）
+UNIQUE (tenant_id, idempotency_key)  -- 键=reversal_request:{request_id}
+-- 请求明细行幂等（行级）
+UNIQUE (tenant_id, idempotency_key)  -- 键=reversal:{request_id}:{line_no}
+-- ActualCost reversal 事实幂等（事实级，键与明细行同键）
+UNIQUE (tenant_id, idempotency_key)
 ```
 
-同一冲正请求（同一 reversal_request_id）重复提交 → 唯一索引兜底，只生成一条 reversal；重试返回既有事实。
+同一冲正请求重复提交 → 命中请求主表 idempotency_key，返回既有请求结果；同一明细行重复提交 → 命中行级键，返回既有 reversal 事实；参数不一致 → 409 拒绝。
 8. 原事实与冲正事实均不可 UPDATE/DELETE；**禁止在原始 ActualCost 行更新 `reversed_amount`**（不落列，累计值由查询计算）。数据库级保护见 04 §5.1.1。
 
 ### 3.4 正常归集时序
@@ -156,24 +159,24 @@ CREATE UNIQUE INDEX uq_actual_costs_reversal_request
 ### 3.5 冲正时序（含并发控制）
 
 ```text
-1. 发起冲正请求（生成 reversal_request_id，附原因、金额、审批）
-2. 事务内：SELECT ... FOR UPDATE 锁定原 normal 事实行（锁定对象唯一：原事实 id）
-3. 锁内重新计算累计已冲正金额与数量：
+1. 发起冲正请求（生成 request_id，写入请求主表 actual_cost_reversal_requests，idempotency_key=reversal_request:{request_id}，status=pending）
+2. 按请求明细的 original_fact_id 升序，事务内 SELECT ... FOR UPDATE 锁定每个原 normal 事实行
+3. 对每个原事实，锁内重新计算累计已冲正金额与数量：
      SUM(ABS(amount)) FROM actual_costs WHERE reversal_of_id = :原事实id
      SUM(ABS(qty))   FROM actual_costs WHERE reversal_of_id = :原事实id
-4. 校验（同一事务内）：
-     - 本次冲正金额 + 累计已冲正金额 <= 原事实 amount（否则拒绝）
-     - 本次冲正数量 + 累计已冲正数量 <= 原事实 qty（否则拒绝）
-5. 插入 reversal 事实：
-     idempotency_key = reversal:{reversal_request_id}
+4. 校验（同一事务内，逐行）：
+     - 本次冲正金额 + 累计已冲正金额 <= 原事实 amount（否则整请求拒绝）
+     - 本次冲正数量 + 累计已冲正数量 <= 原事实 qty（否则整请求拒绝）
+5. 逐行插入请求明细 actual_cost_reversal_request_lines（idempotency_key=reversal:{request_id}:{line_no}）
+6. 逐行插入 reversal ActualCost 事实（事实 idempotency_key 与明细行同键）：
      posting_type = reversal，amount = -金额，qty = -数量（满足 3.1.2 CHECK）
-     reversal_of_id = 原事实 id
-6. 写 Outbox 事件（同事务）；提交
+     reversal_of_id = 原事实 id，reversal_request_id = 请求主表 id
+7. 请求主表 status=completed；写 Outbox 事件（同事务）；提交
 ```
 
-- 锁顺序：所有冲正事务按原事实 id 升序加锁，禁止先锁其他行。
-- 并发竞争：两个请求并发冲正同一原事实时，后提交者在锁内重新读取累计值，超限则拒绝并回滚。
-- 所有冲正事务对同一原事实使用同一锁定对象与同一锁顺序（避免死锁）。
+- 锁顺序：所有冲正事务按 original_fact_id 升序加锁，禁止按请求参数顺序或任意顺序加锁。
+- 并发竞争：两个请求并发冲正同一原事实时，后提交者在锁内重新读取累计值，超限则整请求拒绝并回滚。
+- 部分失败：任一明细行校验失败 → 整请求回滚（请求主表回 pending/failed，不产生部分 reversal 事实）。
 
 ### 3.6 并发冲正规则
 
@@ -235,16 +238,17 @@ CREATE UNIQUE INDEX uq_actual_costs_reversal_request
 - 重试同一来源行：按 `(tenant_id, idempotency_key)` 查存在 → 返回既有 normal 事实，不重复写入。
 - 并发重试：唯一约束冲突 → 事务回滚 → 重试读取既有事实。
 
-**reversal request 幂等**：
-- 重复提交同一 reversal_request_id：唯一索引 `uq_actual_costs_reversal_request` 兜底；应用先按 `(tenant_id, reversal_request_id)` 查询，命中则返回既有 reversal 事实。
-- **请求参数一致性校验**：命中既有 reversal 时，必须校验本次请求的 `reversal_of_id`、金额、数量与既有事实一致；不一致 → 拒绝并返回 409 CONFLICT（不能静默返回旧结果）。
-- 并发重复写入同一 request_id：唯一索引冲突 → 回滚 → 重试读取既有事实并校验参数。
+**reversal request 幂等（Round 8 三层模型）**：
+- 请求级：重复提交同一 request_id → 命中请求主表 `UNIQUE (tenant_id, idempotency_key)`（键=`reversal_request:{request_id}`），返回既有请求结果。
+- 明细级/事实级：同一请求同一行重复提交 → 命中明细行 `UNIQUE (tenant_id, idempotency_key)`（键=`reversal:{request_id}:{line_no}`），返回既有 reversal 事实，不重复生成。
+- **请求参数一致性校验**：命中既有请求时，校验明细参数（original_fact_id/金额/数量）与既有一致；不一致 → 409 CONFLICT（不能静默返回旧结果）。
+- 并发重复写入同一 request_id：唯一约束冲突 → 回滚 → 重试读取既有请求并校验参数。
 
-**不同 reversal_request_id 的多次部分冲正**：各自独立 request ID，生成多条 reversal；累计金额与数量不超过原事实可冲余额（3.5 步骤 4 锁内校验）。
+**不同 request_id 的多次部分冲正**：各自独立请求，生成多条 reversal 事实；累计金额与数量不超过原事实可冲余额（§3.5 步骤 4 锁内校验）。
 
 ### 3.7 部分冲正
 
-- 允许多次部分冲正（每次独立 reversal_request_id）。
+- 允许多次部分冲正（每次独立 request_id）。
 - 累计冲正金额上限由 3.5 步骤 4 保证。
 - 数量与金额分离冲正是否允许：**OPEN**（PD-06，待业务决策）。
 

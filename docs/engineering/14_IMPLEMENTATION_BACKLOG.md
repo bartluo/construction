@@ -125,7 +125,7 @@ P2 退出：月结自动完成；成本事实不可变；EVM 与手工账一致�
 | P3-MAT-03 | 实现 StockBatch 和 StockMove 入库 | 收货合格行 | P3-PROC-07 | material | 事务、余额、流水一致性测试 |
 | P3-MAT-04 | 实现领料审批、出库、退库 | 批次库存可用 | P3-MAT-03 | material | 行锁、负库存、FEFO、并发测试 |
 | P3-MAT-05 | 实现盘点、冻结、报损、冲正 | 库存事务稳定 | P3-MAT-04 | material | 调整审批、流水可追溯测试 |
-| P3-MAT-07 | 实现 StockTransfer 调拨模型（Round 7） | 调拨审批规则确认（跨项目调拨 OPEN 决策） | P3-MAT-04 | material、alembic | 新增 stock_transfers + stock_transfer_lines + **stock_transfer_executions**；执行记录保证 out/in 配对与幂等；目标批次自动创建并回填；并发/死锁/TOCTOU 防护；调拨不产生成本（04 §6.6.4/§6.6.5） |
+| P3-MAT-07 | 实现 StockTransfer 调拨模型（Round 8） | 调拨审批规则确认（跨项目调拨 OPEN 决策） | P3-MAT-04 | material、alembic | 新增 stock_transfers + stock_transfer_lines + stock_transfer_executions；执行记录无流水 ID（消除循环引用）；流水单向引用执行记录；DEFERRABLE 约束触发器提交时校验一出一入；目标批次自动创建；并发/死锁/TOCTOU 防护；调拨不产生成本（04 §6.6.4/§6.6.5） |
 | P3-MAT-08 | 实现仓库/采购/领料/库存归属触发器（Round 5） | 归属规则冻结 | P3-MAT-02/03/04、P3-PROC-06 | material/procurement、alembic | fn_check_batch_project / fn_check_po_warehouse / fn_check_issue_line / fn_check_move_project；跨租户/跨项目引用拒绝测试（04 §6.6.5） |
 | P3-COST-01 | 接入材料出库成本事件 | StockMove 过账 | P3-MAT-04/P2-COST-05 | material/cost | 幂等归集和冲正 E2E |
 | P3-PROC-08 | 实现 Settlement 三单匹配 | 合同/订单/收货完成 | P3-PROC-07 | procurement | 差异、发票字段、对账测试 |
