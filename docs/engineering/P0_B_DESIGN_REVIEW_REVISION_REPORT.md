@@ -1,7 +1,7 @@
-# P0-B Design Review 修订报告（Round 3）
+﻿# P0-B Design Review 修订报告（Round 3）
 
 > 阶段：Stage 1 / P0-B Design Review Round 3（Design Gate HOLD）
-> 日期：2026-12-06  
+> 日期：2026-12-06
 > 性质：纯 Markdown 定向修订 + DDL 静态核验 + 跨文档一致性修复
 > 最终状态：**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
 
@@ -629,8 +629,8 @@ PD-06、PD-11、PD-12、PD-13 及其余 PD-01~10 保持 OPEN/PROPOSAL；跨项�
 
 # Round 11 — Critical Defect Closure & Cross-Document Reconciliation
 
-> **执行日期**：2026-12-06  
-> **执行人**：数据库架构负责人 / PostgreSQL 安全审查负责人 / 技术审计负责人  
+> **执行日期**：2026-12-06
+> **执行人**：数据库架构负责人 / PostgreSQL 安全审查负责人 / 技术审计负责人
 > **目标**：修复 Round 10 独立审查发现的四个真实逻辑缺陷（B01/B05/I01/I02），确保 SQL、触发器、RLS、字段、状态机和事务顺序之间不存在自相矛盾
 
 ## 0. Git 基线与执行边界
@@ -771,7 +771,7 @@ END IF;
 | T3 | UPDATE execution SET status='completed' | pending→completed | completed | （未执行，延迟） |
 | COMMIT | 延迟触发器执行 | 查数据库 → completed | completed + 2 流水 | **放行** ✅ |
 
-Round 10 错误：延迟触发器用 T1 的 NEW(pending) → RAISE EXCEPTION ❌  
+Round 10 错误：延迟触发器用 T1 的 NEW(pending) → RAISE EXCEPTION ❌
 R11 修复：延迟触发器查数据库当前状态(completed) → 校验配对 → 放行 ✅
 
 ### 4.4 fn_check_move_project 项目链闭环（`04 §6.6.5`）
