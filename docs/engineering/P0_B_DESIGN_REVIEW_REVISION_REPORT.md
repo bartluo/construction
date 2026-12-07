@@ -1668,6 +1668,7 @@ PD-14（同请求多明细引用同一 original_fact_id）继续 OPEN——修�
 | `git status --short`（修订 commit 后） | 空输出（干净） |
 | `git diff --check` | exit 0（仅 CRLF→LF warning） |
 | 远程推送 | **未 push**；origin/main 停留在 `d421293294b947970f6a989149b9e186e5a66b61` |
+| 本补记提交完整 SHA | `2d1372e35acc9b1538cb42bbc3d24661438fb412`（parent = d1d88ab；最终 HEAD） |
 
 ## R14-11. 最终状态
 
