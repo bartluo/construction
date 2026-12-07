@@ -2044,19 +2044,21 @@ PD-06 / PD-11 / PD-12 / PD-13 / PD-14 / PD-15 / PD-16 / PD-17 / PD-18 / PD-19 **
 | 项 | 值 |
 |---|---|
 | R16 基线 | `10b0a83860b3db89e4a3f6c059ef5b425b7b66e2` |
-| 实质修订 commit | `__R16_COMMIT__`（提交后回填） |
+| 实质修订 commit | `15cbfea4bf9e1c1c3e052fef66ac2fb32c3e769b` |
 | 实质修订 parent | `10b0a83860b3db89e4a3f6c059ef5b425b7b66e2` |
 | 修改文件 | 九份白名单文档 |
-| `git diff --check` | 提交前执行（结果见提交后补记） |
-| `git status --short` | 提交后核验（结果见提交后补记） |
+| diff 统计 | `9 files changed, 1118 insertions(+), 174 deletions(-)` |
+| `git diff --check` | 提交前执行：退出码 0；仅 CRLF→LF 警告，无空白错误；`git diff HEAD~1 --check` 亦为 0 |
+| `git status --short` | 实质修订提交后为空（工作区 clean） |
 | push | **未执行（本轮禁止）** |
 | 远程 main | 保持 `10b0a83860b3db89e4a3f6c059ef5b425b7b66e2` |
 | 未执行测试 | T-404~T-448 全部 NOT TESTED |
 
 ### R16-8.3 提交后补记
 
-- 本报告的证据补记提交（parent = 实质修订 commit）仅修改本文件；其 SHA 以提交后 `git rev-parse HEAD` 为准。
-- 本地 HEAD 将是证据补记提交；远程 main 不变，等待负责人独立审查后再决定是否 push。
+- 本报告的证据补记提交（parent = `15cbfea4bf9e1c1c3e052fef66ac2fb32c3e769b`）仅修改本文件；其 SHA 以提交后 `git rev-parse HEAD` 为准。
+- 本地 HEAD 将是证据补记提交；远程 main 不变（`10b0a83860b3db89e4a3f6c059ef5b425b7b66e2`），等待负责人独立审查后再决定是否 push。
+- 本轮未执行 push；不得把本地 commit 描述为已进入远程 main。
 
 ## R16-9. 最终状态
 
