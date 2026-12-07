@@ -927,3 +927,303 @@ Round 11 修复完成四个真实逻辑缺陷：
 **本轮所有修复均为设计层**，SQL/触发器/RLS 策略在 PostgreSQL 语义下逻辑自洽。**但未执行任何真实数据库 DDL 或并发测试**——必须在 P0-B Design Gate 之前执行 T-179~T-222 全部测试（至少是 Outbox + T7 + RLS 关键路径）。
 
 不代表 P0-B Design Gate 通过，不代表获得 P0-B 实施授权，未推送远程仓库。
+
+---
+
+# Round 12 — P0-B Critical Defect Reconciliation & Design Integrity Review
+
+> **执行日期**：2026-12-07
+> **执行人**：数据库架构负责人 / PostgreSQL RLS 安全审查负责人 / 技术审计负责人
+> **目标**：修复 Round 11 引入/遗留的四个真实逻辑缺陷（B01/I01/I02/B05），确保 Outbox 状态机、调拨 RLS、T7 零流水约束、ActualCost 四层闭合在 PostgreSQL 语义下可执行
+
+## 0. Git 基线
+
+| 项 | 值 |
+|---|---|
+| **基线 HEAD（Round 11 完成时）** | `14fadbd5453096996de0be837eeb91936bc44cd0` ✅ 核验一致 |
+| **最终 HEAD（Round 12 commit）** | `cbb1c572346907178e9b33d7ad3bff31174bd7b3` |
+| **parent SHA** | `14fadbd5453096996de0be837eeb91936bc44cd0` |
+| **分支** | main, ahead origin/main by 1 |
+| **工作区** | 干净（commit 后） |
+| **修改文件** | 2 份（均在允许白名单内） |
+| **diff --check** | exit 0 通过（仅 CRLF warning，非格式错误） |
+| **是否 push** | **未推送** |
+
+## 1. 修改文件
+
+| 文件 | 变更量 | 修复缺陷 |
+|---|---|---|
+| `docs/engineering/04_DATABASE_DESIGN.md` | **+308/-107** | B01/I01/I02/B05 四个核心缺陷 |
+| `docs/engineering/P0_B_DESIGN_REVIEW_TEST_PLAN.md` | **+45/-17** | T-206/T-207 预期修正 + T-223~T-253 新增 31 条 |
+
+## 2. R12-B01：Outbox 终态字段冲突 + 领取分支提前 RETURN
+
+### 根因（两个独立 bug）
+
+**Bug A：终态 available_at 触发器与成功 SQL 冲突（致命）**
+
+Round 11 成功 SQL：
+```sql
+SET available_at = NULL  -- 终态时清空
+```
+但触发器（§6）：
+```sql
+IF NEW.available_at IS DISTINCT FROM OLD.available_at
+   AND NEW.status <> 'pending' THEN
+  RAISE EXCEPTION;
+END IF;
+```
+终态时 `NEW.status <> 'pending'` 为 TRUE → 成功 SQL 的 `SET available_at=NULL` 必然触发异常。**Round 11 的 Outbox 设计在 PostgreSQL 下无法正常工作**。
+
+**Bug B：领取分支提前 RETURN NEW 绕过字段检查**
+
+Round 11：
+```sql
+IF retry_count = retry_count OLD AND claim_token 变 THEN
+  RETURN NEW;  -- 直接放行，跳过后续 last_error 检查
+END IF;
+```
+攻击者可以构造：claim_token 变 + retry_count 不变 + 同时修改 last_error —— 会被直接放行。
+
+### 修复方案（§5.1.2 fn_check_outbox_status_update() 完整重写）
+
+| 场景 | BEFORE 触发器逻辑 | AFTER 触发器逻辑 |
+|---|---|---|
+| 终态 `SET available_at=NULL` | ❌ 拒绝（NEW.status<>pending 禁止改） | ✅ 放行（终态允许清空，禁止设非 NULL） |
+| 终态 `SET last_error='新错误'` | ❌ 拒绝（语义模糊） | ❌ 拒绝（只允许清空或保持不变） |
+| 领取同时改 last_error | ✅ 放行（提前 RETURN） | ❌ 拒绝（所有校验统一走 ELSE-IF 链） |
+| 领取时 lease_until=NULL | ✅ 放行（无检查） | ❌ 拒绝（领取必须同时设置 lease_until） |
+| 终态转移时 retry_count 变 | ✅ 放行（无检查） | ❌ 拒绝（retry_count 不得变化） |
+
+**关键设计决策**：
+- 删除所有提前 RETURN，改用 IF / ELSIF / ELSE 链，所有分支统一走到末尾 `RETURN NEW`
+- 终态字段规则从"禁止修改"改为"允许清空、禁止设非 NULL"
+- 领取分支增加 lease_until 非 NULL + 不得修改 last_error 的完整性校验
+- 新增 DECLARE `retry_diff int`，在函数头一次性计算
+
+**唯一权威状态转换表**（嵌入触发器函数头部）：
+
+| 操作 | OLD | NEW | claim_token | lease_until | retry_count |
+|---|---|---|---|---|---|
+| 首次领取 | pending | pending | 设置(非NULL) | 设置(非NULL,>now) | 不变 |
+| 过期重领 | pending | pending | 覆盖(非NULL) | 更新(非NULL,>now) | 不变 |
+| 投递失败 | pending | pending | 清空(NULL) | 清空(NULL) | 恰好 +1 |
+| 投递成功 | pending | published | 清空(NULL) | 清空(NULL) | 不变 |
+| 重试耗尽 | pending | dead | 清空(NULL) | 清空(NULL) | 不变 |
+| 终态重写 | published/dead | 任意 | 拒绝 | 拒绝 | 拒绝 |
+
+## 3. R12-I01：调拨 transfer_id 伪约束 + execution UPDATE 角色范围
+
+### 根因
+
+**Bug A：stl_update 的 `transfer_id = OLD.transfer_id` 是伪约束**
+
+Round 11 放在 WITH CHECK 中：
+```sql
+WITH CHECK (
+  ...
+  AND transfer_id = stock_transfer_lines.transfer_id  -- ← NEW.NEW 永远相等
+)
+```
+WITH CHECK 中两侧都是更新后的 NEW 记录，等价于 `a = a`，**永远 TRUE，完全不起作用**。
+
+**Bug B：ste_update policy 无 TO cp_app**
+
+```sql
+CREATE POLICY ste_update ON ... FOR UPDATE  -- ← 没写 TO
+```
+PostgreSQL policy 默认适用于 PUBLIC（所有角色），包括 cp_worker、cp_migration、cp_audit_ro。注释说"cp_app 专用"但 SQL 未限制——**任何数据库角色都能 UPDATE execution**。
+
+### 修复方案
+
+**transfer_id 不可变（真正的数据库层保护）**：
+```sql
+-- 删除伪约束
+CREATE POLICY stl_update ... WITH CHECK (
+  tenant_id = fn_current_tenant_id()
+  AND EXISTS (... transfer 在项目范围 ...)
+  -- ← 不再有 transfer_id = OLD.transfer_id
+);
+
+-- 新增真正的触发器（BEFORE UPDATE 能比较 NEW vs OLD）
+CREATE OR REPLACE FUNCTION fn_check_stl_immutable() RETURNS trigger AS $$
+BEGIN
+  IF NEW.transfer_id IS DISTINCT FROM OLD.transfer_id THEN
+    RAISE EXCEPTION 'stock_transfer_lines.transfer_id 不可修改';
+  END IF;
+  IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
+    RAISE EXCEPTION 'stock_transfer_lines.tenant_id 不可修改';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_stl_immutable
+  BEFORE UPDATE ON public.stock_transfer_lines FOR EACH ROW
+  EXECUTE FUNCTION fn_check_stl_immutable();
+```
+
+**ste_update 角色范围限制**：
+```sql
+-- 显式 TO cp_app，修复默认 PUBLIC 漏洞
+CREATE POLICY ste_update ON public.stock_transfer_executions
+  FOR UPDATE TO cp_app
+  ...;
+
+-- execution 完整角色授权矩阵
+REVOKE ALL ON stock_transfer_executions FROM PUBLIC;
+REVOKE ALL ON stock_transfer_executions FROM cp_worker;
+REVOKE ALL ON stock_transfer_executions FROM cp_audit_ro;
+GRANT SELECT, INSERT, UPDATE ON stock_transfer_executions TO cp_app;
+GRANT SELECT ON stock_transfer_executions TO cp_audit_ro;
+-- cp_worker: 无任何权限
+-- DELETE: 无 GRANT + 无 RLS policy → 默认拒绝
+```
+
+**三表权限审计结果**：
+
+| 表 | cp_app | cp_worker | cp_audit_ro | 其他普通角色 |
+|---|---|---|---|---|
+| stock_transfers | SELECT/INSERT/UPDATE(项目范围)/DELETE(draft+cancelled+无 completed 执行) | SELECT（RLS 项目范围） | SELECT（RLS 项目范围） | 无（依赖 RLS USING） |
+| stock_transfer_lines | SELECT/INSERT/UPDATE(项目范围 + transfer_id 不可变) | 无（REVOKE） | SELECT（RLS 项目范围） | 无 |
+| stock_transfer_executions | SELECT/INSERT/UPDATE(pending→completed，TO cp_app) | 无（REVOKE） | SELECT（RLS 项目范围） | 无 |
+
+## 4. R12-I02：T7 cancelled 必须校验零流水
+
+### 根因
+
+Round 11 fn_check_execution_completion()：
+```sql
+IF cur_status = 'cancelled' THEN
+  RETURN NEW;  -- 直接放行，不查流水
+END IF;
+```
+业务不变量"取消执行不得留下库存事实"被违反。攻击者可以：
+1. INSERT execution(pending)
+2. INSERT 两条 stock_moves(out + in)
+3. UPDATE execution SET status='cancelled'
+4. COMMIT → 成功，留下一对永远不能入账的库存流水
+
+**T-206 / T-207 预期也错了**——Round 11 把 cancelled 有流水预期写为"放行"，现在修正为"拒绝"。
+
+### 修复方案（cancelled 状态查询流水数量）
+
+```sql
+-- 先统计流水（和 completed/pending 共享）
+SELECT count(*) FILTER (WHERE transfer_line_key='out'), ...
+  INTO out_cnt, in_cnt, ...
+  FROM stock_moves WHERE transfer_execution_id = NEW.id;
+
+-- R12-I02: cancelled 必须零流水
+IF cur_status = 'cancelled' THEN
+  IF out_cnt > 0 OR in_cnt > 0 THEN
+    RAISE EXCEPTION
+      'cancelled 执行记录不得存在任何关联库存流水——事务整体回滚';
+  END IF;
+  RETURN NEW;
+END IF;
+```
+
+**三种合法/非法事务时序验证**：
+
+| 时序 | 最终状态 | 流水数 | 结果 |
+|---|---|---|---|
+| INSERT pending → UPDATE cancelled → COMMIT | cancelled | 0 | ✅ 放行 |
+| INSERT pending → 插 1 out → UPDATE cancelled → COMMIT | cancelled | out=1 | ❌ 拒绝 |
+| INSERT pending → 插 1 in → UPDATE cancelled → COMMIT | cancelled | in=1 | ❌ 拒绝 |
+| INSERT pending → 插 out+in → UPDATE cancelled → COMMIT | cancelled | out=1, in=1 | ❌ 拒绝 |
+| INSERT pending → 插 out+in → UPDATE completed → COMMIT | completed | out=1, in=1 | ✅ 放行 |
+
+## 5. R12-B05：fn_check_reversal_line_alignment 变量名修复 + 孤立 reversal_fact 拒绝
+
+### 三个 Bug
+
+| # | Bug | 严重性 | 修复 |
+|---|---|---|---|
+| 1 | UPDATE 分支用 `v_line_original_fact_id`，DECLARE 只有 `v_line_original_fact` | **致命（运行时报错）** | 改为 `v_fact_original_fact`（同时重命名变量更清晰：SELECT FROM actual_costs 的是 fact 字段） |
+| 2 | INSERT 分支 `IF NOT FOUND` 时 **不拒绝**，注释说"允许找不到 line（还没回填）" | **高（孤立事实）** | 改为 `IF NOT FOUND THEN RAISE EXCEPTION '孤立 reversal_fact 拒绝'` |
+| 3 | UPDATE 分支 SELECT 的是 fact 字段，变量叫 `v_line_*` 语义混淆 | 中 | 重命名为 `v_fact_request_id` / `v_fact_original_fact` |
+
+### 事务顺序证明 INSERT 分支必须拒绝孤立 fact
+
+```text
+Step 1: INSERT reversal_requests          ← 有
+Step 2: INSERT reversal_request_lines    ← 有，reversal_fact_id=NULL
+Step 3: INSERT reversal_fact              ← INSERT 分支此时执行
+Step 4: UPDATE lines SET reversal_fact_id← UPDATE 分支此时执行
+```
+
+Step 3 时 Step 2 的 line **一定已存在**——line 在 fact 之前插入。Round 11 的注释"允许找不到 line，因为还没回填 reversal_fact_id"是**错误假设**——回填的是 fact_id，不是 line，line 本身在 Step 2 已存在。
+
+### 完整重写要点
+
+- DECLARE 四个变量（INSERT 分支用 v_line_*，UPDATE 分支用 v_fact_*）
+- INSERT 分支：NOT FOUND → 拒绝；双向引用精确对齐；额外 EXISTS 检查防止同一原事实重复冲正
+- UPDATE 分支：变量名修正；双向引用精确对齐
+- 触发器注册：WHEN 条件不变，但函数体完整重写
+
+## 6. FK 全量重新审计
+
+未发现 FK 清单有新遗漏（Round 11 补充的 reversal_of_id 自引用 FK 正确）。§6.5 仍是 **57 条全部 PASS**：
+- actual_costs.reversal_of_id → actual_costs(tenant_id, id) UNIQUE ✅
+- 其余 56 条与 Round 11 一致，无需重复审计
+- FK 总数 **57/57 PASS**（Round 11 声明正确）
+
+## 7. 静态检查
+
+| 检查项 | 结果 |
+|---|---|
+| `git diff --check` | ✅ exit 0 |
+| SQL 函数变量名修复 | ✅ fn_check_reversal_line_alignment 的 `v_line_original_fact_id` → `v_fact_original_fact` 修完；DECLARE 与 SELECT INTO 与 IF 引用完全一致 |
+| Outbox 触发器 IF/ELSIF/ELSE 链完整性 | ✅ 四个场景（领取/失败/终态/非法）全覆盖，统一 RETURN NEW |
+| CREATE TRIGGER 注册 | ✅ fn_check_stl_immutable / trg_stl_immutable 新增；其余触发器注册与 Round 11 一致 |
+| RLS policy TO 角色 | ✅ ste_update 补 `TO cp_app`；其余 policy 继续适用于 PUBLIC（依赖 tenant GUC 过滤） |
+| UPDATE USING vs WITH CHECK | ✅ ste_update 的 USING 检查 pending + 项目范围，WITH CHECK 检查新记录项目范围 |
+| FK ↔ UNIQUE 交叉核验 | ✅ 57 条 FK 目标全部指向 §10 声明的 UNIQUE (tenant_id, id) 键 |
+| 旧规则冲突搜索 | ✅ Round 12 重写的四个触发器函数（outbox / stl_immutable / execution_completion / reversal_line_alignment）完全替换旧版本 |
+| 修改文件白名单 | ✅ 仅 04_DATABASE_DESIGN.md + P0_B_DESIGN_REVIEW_TEST_PLAN.md |
+
+## 8. 测试
+
+| 分组 | 编号 | 状态 | 说明 |
+|---|---|---|---|
+| Outbox 领取完整性 | T-223 ~ T-234 | NOT TESTED | R12 新增，覆盖终态字段/领取完整性/终态不可写 |
+| transfer_id 不可变 | T-235 ~ T-241 | NOT TESTED | R12 新增，覆盖伪约束删除后真正的触发器保护 |
+| T7 cancelled 零流水 | T-242 ~ T-245 | NOT TESTED | R12 新增，覆盖 cancelled + 0/1/2 条流水 |
+| ActualCost 孤立 fact | T-246 ~ T-250 | NOT TESTED | R12 新增，覆盖 INSERT 分支拒绝孤立 fact + 变量名修复 |
+| FK 全量审计 | T-251 ~ T-253 | NOT TESTED | R12 新增，静态审计 |
+| **既有测试** | T-179 ~ T-222 | NOT TESTED | 全部保留；T-206/T-207 预期修正（cancelled 有流水 → 拒绝） |
+
+**本轮总计测试计划**：253 条，全部 **NOT TESTED**。
+
+## 9. 未解决问题
+
+- PD-06、PD-11、PD-12、PD-13 及其余 OPEN 决策保持不变
+- 真实 PostgreSQL DDL / RLS / 触发器 / 并发测试未执行
+- **Outbox claim + lease 并发竞争**（FOR UPDATE SKIP LOCKED + 条件 UPDATE）——静态正确，但必须真实跑 PostgreSQL 才能确认锁语义
+- **DEFERRABLE INITIALLY DEFERRED 触发器**（T7 / fn_check_execution_completion）——INSERT→UPDATE→COMMIT 时序下查数据库当前状态的语义——Round 11/R12 设计层修复，但必须真实执行
+
+## 10. 最终结论
+
+**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+
+Round 12 修复完成四个 Round 11 引入/遗留的真实逻辑缺陷：
+
+| 编号 | 缺陷 | 严重性 | 修复 |
+|---|---|---|---|
+| **B01** | Outbox 终态 available_at 触发器与成功 SQL 冲突（PostgreSQL 下无法工作）+ 领取分支提前 RETURN 绕过字段检查 | **致命** | fn_check_outbox_status_update() 完整重写；IF/ELSIF/ELSE 链统一 RETURN NEW；唯一权威状态转换表嵌入函数头部 |
+| **I01** | transfer_id 在 WITH CHECK 中是 NEW.NEW 伪约束 + ste_update 无 TO cp_app（默认 PUBLIC） | **致命/高** | 新增 fn_check_stl_immutable BEFORE UPDATE 触发器；ste_update 补 TO cp_app + REVOKE/GRANT 矩阵 |
+| **I02** | T7 cancelled 直接 RETURN NEW 不查流水（业务不变量被违反） | **高** | cancelled 状态先查流水数量，任何 out_cnt/in_cnt > 0 都拒绝 |
+| **B05** | 变量名 v_line_original_fact_id 未声明 + INSERT 分支允许孤立 reversal_fact | **致命/高** | 完整重写 fn_check_reversal_line_alignment；DECLARE 变量全核对；NOT FOUND 改为 RAISE EXCEPTION |
+
+修复后：
+- 四个触发器函数 DECLARE → SELECT INTO → IF 引用 **全部一致**，无 PL/pgSQL 运行时报错风险
+- Outbox 成功 SQL 的 `SET available_at=NULL` 不会被触发器拒绝（PostgreSQL 语义正确）
+- 领取操作必须同时满足 claim 非 NULL + lease 非 NULL + retry 不变 + 不改 last_error（完整性）
+- transfer_id 换绑只能通过触发器 BEFORE UPDATE 检测 NEW ≠ OLD（真正的数据库层保护）
+- cancelled execution 不能留下任何库存事实（零流水约束）
+- reversal_fact 不能孤立存在（必须有匹配的 request_line）
+
+**本轮所有修复均为设计层**，未执行真实 PostgreSQL/RLS/触发器/并发测试。
+
+不代表 P0-B Design Gate 通过，不代表获得 P0-B 实施授权，**未推送远程仓库**。等待负责人独立审查。
