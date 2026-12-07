@@ -76,6 +76,8 @@
 - 唯一：`name` 全局唯一；`tax_no` 可空唯一（PostgreSQL 允许 NULL 多行，同一税号不可重复）。**不再使用 `uk_companies_tax_no(tenant_id?)` 歧义写法**。
 - 审计：创建和停用入 AuditLog。生命周期：active/suspended/closed，不物理删除。
 
+> **R16-I01 上下文真实性**：`companies.id` 仍是租户根；但会话的 tenant/project/role/supplier 上下文**不再来自 `app.*` GUC**，而来自 `security.app_contexts` 中由 `fn_context_open` 签发的 token 登记行（绑定 backend_pid + xact_id + session_user + TTL）。RLS 通过 `fn_current_tenant_id()` 等辅助函数读取已验证上下文；直接 `SET app.tenant_id` 不构成授权。详见 04 §5.3。
+
 ### 3.2 users【TENANT_LEVEL】
 
 - 职责：内部用户账号，按创建公司归租户。
@@ -279,10 +281,12 @@
   - 外键：`(tenant_id, request_id)` 指向请求主表；`(tenant_id, original_fact_id)` 指向 actual_costs；`(tenant_id, reversal_fact_id)` 指向 actual_costs。
   - 唯一：`(tenant_id, request_id, line_no)`；`(tenant_id, idempotency_key)`。
 - 规则：一次请求多行、行级幂等、请求级幂等、并发按 original_fact_id 升序加锁、金额/数量锁内双上限（见 08 §3.8）；PD-06 保持 OPEN。
-- **R14-B05 / R15-B05 不可变、列级授权与幂等参数一致性**：明细表 tenant_id/request_id/line_no/original_fact_id/idempotency_key/project_id 任何 UPDATE 不可变；reversal_fact_id 只允许 NULL→非 NULL 一次回填，回填后禁止改向/清空。对象层 cp_app 仅 `GRANT UPDATE (reversal_fact_id, status)`，cp_worker/cp_audit_ro/PUBLIC 无写权；触发器 `fn_check_reversal_line_alignment` 去掉 WHEN 过滤对全部 UPDATE 生效。
-  - **R15-B05 状态机**：status ∈ pending/completed/cancelled/failed。pending→completed 必须已有 reversal_fact_id；pending→cancelled / pending→failed 必须无 reversal_fact_id；completed/cancelled/failed 为终态，状态、事实指针、reversal_amount、reversal_qty 全部冻结。completed ⇔ reversal_fact_id 非空。
+- **R14-B05 / R15-B05 / R16-B01·B02 不可变、列级授权与双向闭合**：明细表 tenant_id/request_id/line_no/original_fact_id/idempotency_key/project_id 任何 UPDATE 不可变；reversal_fact_id 只允许 NULL→非 NULL 一次回填，回填后禁止改向/清空。对象层 cp_app 仅 `GRANT UPDATE (reversal_fact_id, status)`，cp_worker/cp_audit_ro/PUBLIC 无写权；触发器 `fn_check_reversal_line_alignment` 对全部 UPDATE 生效。
+  - **R16-B01 四层双向闭合**：line 与 reversal fact 共享 `idempotency_key`；同一 line 至多一条 fact，同一 fact 只对应一条 line。fact INSERT 时 line 必须存在、`status='pending'`、`reversal_fact_id IS NULL`；line 回填指针时 fact 必须存在且 `reversal_request_id=line.request_id`、`reversal_of_id=line.original_fact_id`、`idempotency_key` 同值、`project_id` 同值。事务 COMMIT 由延迟触发器 `fn_check_reversal_closure()` 重新读取持久化行：fact 存在 ⇔ line 存在、`status='completed'`、`line.reversal_fact_id=fact.id`；pending 且无 fact 合法；pending 已有 fact、completed 无指针、cancelled/failed 持有 fact 均 fail-closed。
+  - **R16-B02 金额/数量**：`reversal_amount numeric(18,2)`、`reversal_qty numeric(18,4)` 为正数口径（`CHECK (>0)`）；fact.amount / fact.qty 为负数（沿用 `chk_actual_costs_amount_sign`）；`ABS(fact.amount)=line.reversal_amount`、`ABS(fact.qty)=line.reversal_qty` 在 fact INSERT、line 回填、状态转 completed、COMMIT 四个事件均由触发器校验。已生成 fact 后禁止修改 line 金额/数量；pending→completed 同一语句禁止改金额/数量；终态冻结。
+  - **R15-B05 状态机（R16 保留）**：status ∈ pending/completed/cancelled/failed。pending→completed 必须已有 reversal_fact_id 且金额/数量不变；pending→cancelled / pending→failed 必须无 reversal_fact_id；completed/cancelled/failed 为终态，状态、事实指针、reversal_amount、reversal_qty 全部冻结。completed ⇔ reversal_fact_id 非空。
   - **已回填事实的取消**：pending→cancelled 且 reversal_fact_id 非空时 fail-closed 拒绝；取消已生成冲正事实是否必须自动生成反向冲销由业务决定（**PD-18 OPEN**）。
-  - **R15-B05 正确性更正**：Round 14 声称"九参数幂等比较已由 SQL 充分证明"是错误结论——R14 读回 SQL 未读取 `line.reversal_amount/reversal_qty`，也未绑定本次请求的 request_id/line_no/amount/qty。R15 改为单条 SQL 同时读取 line+fact 并绑定本次全部输入，逐项输出布尔值（见 04 §6.5 R15-B05 / 08 §3.2），同键同参返回既有结果，同键异参 409 拒绝，并发唯一性仅由 `UNIQUE (tenant_id, idempotency_key)` 承担。
+  - **R16-B03 十六项幂等读回**：Round 14 的"九参数已由 SQL 充分证明"与 R15 的"line/fact 读取即充分"均不成立。R16 读回 SQL（04 §6.5）显式绑定本次全部输入，并读取 line、fact、request、original fact；成功必须同时满足 line 存在、fact 存在、`line.status='completed'`、`line.reversal_fact_id=fact.id`、request_id/line_no/original_fact_id/project_id/amount/qty/idempotency_key 一致、fact 的 reversal_request_id/reversal_of_id 一致、fact 金额数量为负且 ABS 一致、posting_type='reversal'、原事实为 normal。任一不成立 → 409，不覆盖、不静默返回；并发唯一性仅由 `UNIQUE (tenant_id, idempotency_key)` 承担。
 
 ### 5.6 earned_values【PROJECT_LEVEL】
 
@@ -386,7 +390,7 @@
 - 唯一：`(tenant_id, transfer_number)`。
 - 规则：跨项目调拨必须审批；同租户约束由复合外键保证；调拨不产生项目成本；数量由调拨明细承载（**无 qty 字段**）；两条流水同事务（04 §6.6.4）。
 - **R14-I02 / R15-I01 字段冻结与端点变更授权**：tenant_id、transfer_number 全状态不可变；source_project_id/target_project_id/source_warehouse_id/target_warehouse_id 仅 `draft→draft` 的纯草稿更新可改，进入 approved 即冻结，executed/cancelled 终态整行业务字段冻结（触发器 `fn_check_transfer_header_freeze`）；状态机 draft→approved→executed、任意非终态→cancelled，禁止回退/互跳。
-  - **R15-I01 更正**：Round 14 声称"RLS WITH CHECK 可阻止第三项目改写"是错误结论。`stock_transfers_update` 的 USING/WITH CHECK 是 OR（来源或目标任一在范围），且 WITH CHECK 看不到 OLD；U1 仅属 P1 时把 P1→P2 的 target_project_id 改成 P3，NEW.source_project_id 仍为 P1，OR 条件仍成立。端点变更必须由触发器独立判定：变更前后两端项目必须全部落入调用者 `app.project_scope`（或公司管理员），且只允许 draft→draft、且该调拨不存在任何执行记录；项目仓必须属于对应项目。
+  - **R15-I01 更正**：Round 14 声称"RLS WITH CHECK 可阻止第三项目改写"是错误结论。`stock_transfers_update` 的 USING/WITH CHECK 是 OR（来源或目标任一在范围），且 WITH CHECK 看不到 OLD；U1 仅属 P1 时把 P1→P2 的 target_project_id 改成 P3，NEW.source_project_id 仍为 P1，OR 条件仍成立。端点变更必须由触发器独立判定：变更前后两端项目必须全部落入调用者已验证项目范围（`fn_current_project_scope()`，R16 起不再读 `app.project_scope`；或公司管理员），且只允许 draft→draft、且该调拨不存在任何执行记录；项目仓必须属于对应项目。
   - 单侧成员可在 INSERT 发起跨项目调拨（发起申请），但不能修改已存在单据的任一端点；状态推进/取消（不改端点）仍按 RLS 参与方 OR 放行。单侧成员修改本端字段是否允许，PD-16 OPEN（当前 fail-closed 禁止）。
 
 ### 7.5.2 stock_transfer_lines【TENANT_LEVEL】

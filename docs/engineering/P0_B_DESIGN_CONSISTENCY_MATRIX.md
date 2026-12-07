@@ -215,3 +215,26 @@ Round 3 已修订的全部矛盾项标记 REVISE→PASS；设计层一致。真�
 - 06_RBAC 本轮同步：新增 `material:transfer:*` 原子权限点与角色引用，并明确端点修改需双端范围；06 不再声称"无数据库/调拨内容"。
 - 未决决策：PD-06/11/12/13/14/15 继续 OPEN；新增 PD-16（单侧编辑本端）、PD-17（表头 executed 推进时机）、PD-18（取消已回填 fact 的明细）、PD-19（跨项目单侧执行）均 OPEN，未替业务决策。
 - 本矩阵不替代修订报告；Git 基线、修改清单与未执行测试以 `P0_B_DESIGN_REVIEW_REVISION_REPORT.md` Round 15 章节为准。
+
+---
+
+## Round 16 校准（基线 10b0a83；实质修订基线 d3f6482；本轮修订，待负责人审查）
+
+| 一致性项 | 04_DATABASE_DESIGN | 05_DATA_DICTIONARY | 06_RBAC | 08_COST | 14_BACKLOG | 状态 |
+|---|---|---|---|---|---|---|
+| 上下文真实性 / GUC 伪造（R16-I01） | §5.2/§5.3 重写：`security.app_contexts` + `app_context_secrets` + `fn_context_open` + `fn_current_context` + 五个 helper；token 绑定 backend/xact/session_user/TTL；§5.3.4 注册清单；§5.2.4 权限边界 | §3.1 增加 R16-I01 说明：上下文来自 registry，不来自 app.* GUC | §6 增加“数据库权限边界（不得扩大）” | - | R16-C01/C02；R15-C02 更新 | DESIGN_REVISED + NOT TESTED |
+| 四层双向闭合（R16-B01） | §6.5 扩展 `fn_check_reversal_line_alignment`；新增 `fn_check_reversal_closure` + 三个延迟约束触发器；事务时序/闭合事件表更新 | §5.5.1 增加双向闭合、pending+fact 禁止提交、终态规则 | - | §3.2/§3.6 增加 R16-B01 补充 | R16-C03/C05 | DESIGN_REVISED + NOT TESTED |
+| 金额/数量一致性（R16-B02） | §6.5 fact INSERT/回填/状态迁移/COMMIT 四事件校验 ABS；line 正数 CHECK；已生成 fact 禁止改金额/数量 | §5.5.1 增加正数口径与四事件校验 | - | §3.1.1/§4 明确 line 真实列与 fact 负方向；§3.2 R16 补充 | R16-C04/C06 | DESIGN_REVISED + NOT TESTED |
+| 16 项幂等读回（R16-B03） | §6.5 重写 SQL：join request/original，输出 `line_fact_pointer_eq`、`line_is_completed`、`is_idempotent_success` 等 16 项 | §5.5.1 同步 16 项成功条件 | - | §3.2 同步 | R16-C07 | DESIGN_REVISED + NOT TESTED |
+| Round15 Git 证据更正 | - | - | - | - | - | 报告 Round 16 章节记录远程 main=10b0a83、R15 已 push；历史章节保留 |
+| 测试编号与状态 | - | - | - | - | 测试计划 T-404~T-448 全部 NOT TESTED | NOT TESTED |
+| PD-06/11/12/13/14/15/16/17/18/19 | 全部保持 OPEN；本轮未关闭任何业务决策 | - | - | - | OPEN_DECISIONS Round 16 补充 | **OPEN** |
+
+### Round 16 矩阵结论
+
+- R16-I01/B01/B02/B03 四项修订统一为 DESIGN_REVISED + NOT TESTED；**没有任何一项被宣布为真实 PostgreSQL PASS**，静态 SQL 复核不冒充真实测试。
+- R16-I01 不再接受“GUC 由后端设置”“只返回 boolean”“cp_app 内部账号”“仅凭据泄露才会伪造”等解释；信任锚改为“数据库凭据 + 仅服务端持有的引导密钥”。
+- R16-B01/B02 的闭合由即时触发器 + COMMIT 延迟约束触发器共同保证；B03 的 16 项条件必须全部为真才允许幂等成功。
+- 58 条 FK 静态清单未新增/未删除；R16 新增的是 CHECK 约束、函数与延迟约束触发器，不是循环外键。
+- 未决决策：PD-06/11/12/13/14/15/16/17/18/19 全部 OPEN；本轮未替业务做决定。
+- 本矩阵不替代修订报告；Git 基线、修改清单、逐文件变更与未执行测试以 `P0_B_DESIGN_REVIEW_REVISION_REPORT.md` Round 16 章节为准。

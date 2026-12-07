@@ -399,7 +399,8 @@ $$ LANGUAGE plpgsql;
 --     (a) Worker 投递 SQL 的 WHERE claim_token = :my_token —— 只有持令牌的会话能命中行；
 --     (b) cp_worker 数据库凭据仅发放给 ARQ Worker 进程（pg_hba + 连接池 RESET ALL）。
 --   若攻击者已获得 cp_worker 凭据并能读取 claim_token 列，则可伪造该令牌——这属于凭据
---   泄露威胁，超出 RLS/触发器防护范围，与 §6.6.4 GUC 信任边界同一威胁模型。
+--   泄露威胁；它与 §5.3 的上下文 token 是两种独立令牌：claim_token 绑定行，上下文 token
+--   绑定 backend/xact/session_user；两者都不把 app.* GUC 当作身份依据。
 
 CREATE TRIGGER trg_outbox_status_update
   BEFORE UPDATE ON public.outbox_events FOR EACH ROW
@@ -631,18 +632,15 @@ PostgreSQL 中，同一命令类型的**多个 PERMISSIVE 策略之间是 OR 组
 
 ```sql
 -- PROJECT_LEVEL 表（方案 A）
+-- R16-I01：策略只信任 fn_current_* 验证函数，不直接读取任何 app.* GUC。
 CREATE POLICY project_scope_all ON public.actual_costs
   FOR ALL USING (
-    tenant_id = current_setting('app.tenant_id', true)::uuid
-    AND project_id = ANY(
-      string_to_array(current_setting('app.project_scope', true), ',')::uuid[]
-    )
+    tenant_id = fn_current_tenant_id()
+    AND project_id = ANY(fn_current_project_scope())
   )
   WITH CHECK (
-    tenant_id = current_setting('app.tenant_id', true)::uuid
-    AND project_id = ANY(
-      string_to_array(current_setting('app.project_scope', true), ',')::uuid[]
-    )
+    tenant_id = fn_current_tenant_id()
+    AND project_id = ANY(fn_current_project_scope())
   );
 ```
 
@@ -652,12 +650,12 @@ CREATE POLICY project_scope_all ON public.actual_costs
 
 | 表类型 | SELECT / UPDATE / DELETE USING | INSERT / UPDATE WITH CHECK | 说明 |
 |---|---|---|---|
-| TENANT_ROOT（companies） | `id = current_setting('app.tenant_id')::uuid` | 禁止 cp_app INSERT/UPDATE（由迁移/管理员维护） | 公司只能看到自己 |
-| TENANT_LEVEL | `tenant_id = app.tenant_id` | `tenant_id = app.tenant_id` | 单租户隔离 |
-| PROJECT_LEVEL | `tenant_id = app.tenant_id AND project_id = ANY(app.project_scope)` | 同左（写入项目必须在 scope 内） | 方案 A 单策略 |
+| TENANT_ROOT（companies） | `id = fn_current_tenant_id()` | 禁止 cp_app INSERT/UPDATE（由迁移/管理员维护） | 公司只能看到自己 |
+| TENANT_LEVEL | `tenant_id = fn_current_tenant_id()` | 同左 | 单租户隔离 |
+| PROJECT_LEVEL | `tenant_id = fn_current_tenant_id() AND project_id = ANY(fn_current_project_scope())` | 同左（写入项目必须在 scope 内） | 方案 A 单策略 |
 | CONNECTION_TABLE | 按连接语义：租户 + 相关项目（如 project_teams 按 project_scope；user_roles 按租户 + 角色项目） | 同左 | 连接表策略由语义决定 |
 | IMMUTABLE_FACT（项目事实） | 同 PROJECT_LEVEL | 同 PROJECT_LEVEL | actual_costs、stock_moves |
-| IMMUTABLE_FACT（租户事件） | `tenant_id = app.tenant_id`（cp_worker 专用队列读取） | 同左 | outbox_events、business_event_logs |
+| IMMUTABLE_FACT（租户事件） | `tenant_id = fn_current_tenant_id()`（cp_worker 专用队列读取） | 同左 | outbox_events、business_event_logs |
 | GLOBAL_REFERENCE（permissions） | 所有已认证连接可 SELECT（`true`） | 禁止 cp_app 写 | 权限点全局共享，只读 |
 
 示例（TENANT_LEVEL）：
@@ -667,8 +665,8 @@ ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.users FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY users_tenant_scope ON public.users
-  FOR ALL USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
-  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+  FOR ALL USING (tenant_id = fn_current_tenant_id())
+  WITH CHECK (tenant_id = fn_current_tenant_id());
 ```
 
 示例（CONNECTION_TABLE：project_teams）：
@@ -676,36 +674,32 @@ CREATE POLICY users_tenant_scope ON public.users
 ```sql
 CREATE POLICY project_teams_scope ON public.project_teams
   FOR ALL USING (
-    tenant_id = current_setting('app.tenant_id', true)::uuid
-    AND project_id = ANY(
-      string_to_array(current_setting('app.project_scope', true), ',')::uuid[]
-    )
+    tenant_id = fn_current_tenant_id()
+    AND project_id = ANY(fn_current_project_scope())
   )
   WITH CHECK (
-    tenant_id = current_setting('app.tenant_id', true)::uuid
-    AND project_id = ANY(
-      string_to_array(current_setting('app.project_scope', true), ',')::uuid[]
-    )
+    tenant_id = fn_current_tenant_id()
+    AND project_id = ANY(fn_current_project_scope())
   );
 ```
 
 #### 5.2.2 供应商范围策略（明确 SQL）
 
-供应商会话上下文：`app.tenant_id` + `app.supplier_id`（**无** `app.project_scope`，供应商默认无项目浏览权）。
+供应商会话上下文由 `security.app_contexts` 的 `supplier_id` 字段承载（R16-I01），供应商默认无项目浏览权；策略通过 `fn_current_supplier_id()` 读取，不直接读 GUC：
 
 ```sql
 -- 供应商只能看到与本供应商相关的已发布单据
 CREATE POLICY supplier_po_scope ON public.purchase_orders
   FOR SELECT USING (
-    tenant_id = current_setting('app.tenant_id', true)::uuid
-    AND supplier_id = current_setting('app.supplier_id', true)::uuid
+    tenant_id = fn_current_tenant_id()
+    AND supplier_id = fn_current_supplier_id()
     AND status IN ('sent', 'partially_received', 'received')
   );
 
 CREATE POLICY supplier_quote_scope ON public.inquiry_quotes
   FOR SELECT USING (
-    tenant_id = current_setting('app.tenant_id', true)::uuid
-    AND supplier_id = current_setting('app.supplier_id', true)::uuid
+    tenant_id = fn_current_tenant_id()
+    AND supplier_id = fn_current_supplier_id()
   );
 
 -- 供应商无任何策略允许读取 projects / wbs / budgets 等
@@ -717,9 +711,11 @@ CREATE POLICY supplier_quote_scope ON public.inquiry_quotes
 
 | 场景 | 上下文 | 行为 | 结果 |
 |---|---|---|---|
-| 缺失 tenant_id | `app.tenant_id` 未设置 | `current_setting(..., true)` 返回 NULL，所有策略条件为假 | SELECT 0 行；写入被拒；**失败关闭** |
-| 缺失 project_scope（PROJECT_LEVEL 表） | `app.project_scope` 未设置 | `string_to_array(NULL,...)` 为 NULL，`ANY(NULL)` 为假 | 0 行 / 写入被拒 |
-| 空 project_scope（无项目授权） | `app.project_scope=''` | 空数组，ANY 为假 | 0 行 / 写入被拒 |
+| 缺失/无效上下文 token | `app.context_token` 未设置、非 UUID、或 registry 无匹配行 | `fn_current_*` 返回 NULL/false | SELECT 0 行；写入被拒；**失败关闭** |
+| 上下文过期 | registry `expires_at <= now()` | `fn_current_*` 返回 NULL/false | 0 行 / 写入被拒 |
+| 上下文跨事务重放 | registry `xact_id <> txid_current()` | `fn_current_*` 返回 NULL/false | 0 行 / 写入被拒 |
+| 上下文跨连接重放 | registry `backend_pid <> pg_backend_pid()` | `fn_current_*` 返回 NULL/false | 0 行 / 写入被拒 |
+| 空 project_scope（无项目授权） | registry 中 `project_scope='{}'` | 空数组，ANY 为假 | 0 行 / 写入被拒 |
 | 项目范围越权（写入项目 B） | scope 只含 A | WITH CHECK 拒绝项目 B 行 | 写入被拒 |
 | 供应商范围越权（读他人单据） | supplier_id 不匹配 | 策略不匹配 | 0 行 |
 | UPDATE 修改 tenant_id/project_id | 新值不在上下文 | WITH CHECK 拒绝 | 更新失败；另加触发器禁止改写（见 5.4） |
@@ -732,6 +728,7 @@ CREATE POLICY supplier_quote_scope ON public.inquiry_quotes
 - `cp_app`：业务表按表授权（默认 SELECT/INSERT，UPDATE/DELETE 仅授予可变主数据与单据表）；**不可变事实表无 UPDATE/DELETE**（见 §5.1.1 逐表矩阵）；无 DDL、无 `BYPASSRLS`、不是表 owner。
 - `cp_worker`：与 cp_app 相同业务表授权；对 `outbox_events`/`business_event_logs` 仅有状态字段列级 UPDATE（白名单见 §5.1.2）；无 DDL。
 - `cp_audit_ro`：仅 SELECT；`BYPASSRLS` 允许但只读，用于审计导出。
+- 上下文权限（R16-I01）：cp_app / cp_worker / cp_audit_ro 仅获得 `public.fn_context_open / fn_context_close / fn_current_*` 的 EXECUTE；对 `security` schema 与 `security.app_contexts / app_context_secrets` **无 USAGE、无 SELECT、无 DML**。`cp_admin` 与 `PUBLIC` 无上下文函数 EXECUTE。`cp_migration` 拥有 `security` schema 与函数，但不调用业务上下文打开。
 
 > 通用原则：**不存在"所有业务表完整 DML"的笼统授权**；每张表的 DML 范围以 §5.1.1/§5.1.2 逐表矩阵为准，可变表（主数据、单据、连接表）的 UPDATE/DELETE 由对应业务规则约束。
 
@@ -739,39 +736,281 @@ CREATE POLICY supplier_quote_scope ON public.inquiry_quotes
 
 所有带 `tenant_id` / `project_id` 的业务表增加触发器，拒绝 UPDATE 修改 `tenant_id`、`project_id`（数据迁移除外，由 cp_migration 执行）；RLS `WITH CHECK` 是第二道防线。
 
-### 5.3 请求上下文生命周期（ACCEPTED）
+### 5.3 请求上下文生命周期与数据库层真实性（R16-I01 重写）
 
-上下文变量（事务级，`set_config(..., true)` / `SET LOCAL`）：
+R15 之前的设计把 `app.tenant_id / app.project_scope / app.role_scope` 当成可信上下文，并把伪造归入“cp_app 凭据泄露”信任边界。R16 独立审查认定该解释不成立：**持有 cp_app 数据库连接的调用者可以直接 `SET`/`set_config` 任意自定义 GUC，数据库无法区分可信服务端与直接 SQL 调用者**。因此 R16 不再接受“GUC 由后端设置即可信”“只返回 boolean 所以安全”“只有凭据泄露才会伪造”等解释。
 
-| 变量 | 内容 | 来源 |
-|---|---|---|
-| `app.tenant_id` | 租户 ID | 可信服务端身份解析结果 |
-| `app.user_id` | 用户 ID | 可信服务端身份解析结果 |
-| `app.project_scope` | 项目 ID 列表（逗号分隔） | 授权服务计算结果 |
-| `app.supplier_id` | 供应商 ID（供应商会话） | 供应商身份解析结果 |
-| `app.request_id` | 请求 ID | 服务端生成，用于日志关联 |
+#### 5.3.1 真实性方案：受保护的上下文登记表 + 引导密钥
 
-**不得直接信任浏览器或客户端提交的 tenant_id / project_scope**；上下文必须由服务端身份与授权逻辑建立。
+信任锚是一个**只由可信服务端持有、数据库内只存哈希的引导密钥**。数据库通过 `SECURITY DEFINER` 函数校验引导密钥，签发一次性上下文 token；token 绑定 `backend_pid + xact_id + session_user + expires_at`。RLS 与 SECURITY DEFINER 业务函数只读登记表，不读任何身份类 GUC。
 
-事务生命周期（每请求固定顺序）：
+```sql
+-- 仅迁移/owner 可访问的私有 schema；应用角色无 USAGE
+CREATE SCHEMA IF NOT EXISTS security AUTHORIZATION cp_migration;
+REVOKE ALL ON SCHEMA security FROM PUBLIC;
 
-```text
-1. 从连接池获取连接
-2. 开始事务（BEGIN）
-3. SELECT set_config('app.tenant_id', :tenant_id, true)   -- 事务级，提交/回滚自动失效
-4. SELECT set_config('app.project_scope', :scope, true)
-5. 执行业务 SQL（受 RLS 约束）
-6. COMMIT 或 ROLLBACK
-7. 归还连接（上下文已随事务结束失效，不存在污染）
+-- 每个可信连接角色一条引导密钥哈希（明文只存在于服务端 secret manager）
+CREATE TABLE security.app_context_secrets (
+  role_name   name PRIMARY KEY,
+  secret_hash bytea NOT NULL,
+  rotated_at  timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON security.app_context_secrets FROM PUBLIC;
+ALTER TABLE security.app_context_secrets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE security.app_context_secrets FORCE ROW LEVEL SECURITY;
+-- 不创建任何 policy：仅 owner(cp_migration, BYPASSRLS) 的 SECURITY DEFINER 函数可读
+
+-- 上下文登记表：token 是唯一身份凭据；其余字段全部由数据库在 open 时写入
+CREATE TABLE security.app_contexts (
+  token             uuid PRIMARY KEY,
+  tenant_id         uuid NOT NULL,
+  user_id           uuid,
+  project_scope     uuid[] NOT NULL DEFAULT '{}',
+  role_scope        text NOT NULL CHECK (role_scope IN ('member','company_admin','supplier','worker')),
+  supplier_id       uuid,
+  backend_pid       int NOT NULL,
+  xact_id           bigint NOT NULL,
+  session_user_name name NOT NULL,
+  issued_at         timestamptz NOT NULL DEFAULT clock_timestamp(),
+  expires_at        timestamptz NOT NULL,
+  CHECK (expires_at > issued_at),
+  CHECK (role_scope <> 'supplier' OR (supplier_id IS NOT NULL AND project_scope = '{}')),
+  CHECK (role_scope <> 'company_admin' OR user_id IS NOT NULL)
+);
+CREATE INDEX ix_app_contexts_backend ON security.app_contexts (backend_pid);
+CREATE INDEX ix_app_contexts_expiry ON security.app_contexts (expires_at);
+REVOKE ALL ON security.app_contexts FROM PUBLIC;
+ALTER TABLE security.app_contexts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE security.app_contexts FORCE ROW LEVEL SECURITY;
+-- 不创建 policy：应用角色既无表权限也无 policy；owner(cp_migration, BYPASSRLS) 绕过
 ```
 
-规则：
-- 正常提交后上下文随事务失效；异常回滚同样失效；连接复用隔离由事务级上下文天然保证。
-- **嵌套事务**：SAVEPOINT 不改变外层事务上下文；禁止在嵌套事务中改写 `app.*`。
-- **Worker 任务**：每个任务独立开启事务并设置上下文；任务上下文必须包含 `app.tenant_id` 与 `app.user_id`（系统任务使用专用系统用户 ID）。
-- **没有上下文时必须失败关闭**：RLS 策略要求 `tenant_id` 匹配，未设置上下文时 `current_setting(..., true)` 返回 NULL，任何查询返回 0 行、写入被 WITH CHECK 拒绝；**不允许静默退化为全租户查询**。
+**打开上下文（唯一签发入口）**：
 
-安全边界说明：自定义 GUC 不是身份认证机制。能直接执行 SQL 的角色可自行设置 GUC，因此数据库连接必须限制为可信服务端使用；RLS 只作为纵深防御的最后一道防线，不能替代 API 层认证与授权。
+```sql
+CREATE OR REPLACE FUNCTION public.fn_context_open(
+  p_bootstrap_secret text,
+  p_tenant_id        uuid,
+  p_user_id          uuid,
+  p_project_scope    uuid[],
+  p_role_scope       text,
+  p_supplier_id      uuid DEFAULT NULL,
+  p_ttl_seconds      int  DEFAULT 300
+) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, security
+AS $$
+DECLARE
+  v_hash   bytea;
+  v_stored bytea;
+  v_token  uuid;
+BEGIN
+  IF p_tenant_id IS NULL OR p_user_id IS NULL OR p_role_scope IS NULL THEN
+    RAISE EXCEPTION '上下文参数不完整' USING ERRCODE = '22023';
+  END IF;
+  IF p_role_scope NOT IN ('member','company_admin','supplier','worker') THEN
+    RAISE EXCEPTION '非法 role_scope: %', p_role_scope USING ERRCODE = '22023';
+  END IF;
+  IF p_ttl_seconds IS NULL OR p_ttl_seconds <= 0 OR p_ttl_seconds > 3600 THEN
+    RAISE EXCEPTION '上下文 TTL 必须在 1..3600 秒' USING ERRCODE = '22023';
+  END IF;
+
+  -- 以 session_user（登录角色）定位引导密钥；SECURITY DEFINER 内 current_user 是 owner，不能用
+  SELECT s.secret_hash INTO v_stored
+    FROM security.app_context_secrets s
+   WHERE s.role_name = session_user::name;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION '当前连接角色不允许打开上下文' USING ERRCODE = '42501';
+  END IF;
+
+  v_hash := digest(p_bootstrap_secret, 'sha256');  -- 依赖 pgcrypto
+  IF v_hash IS DISTINCT FROM v_stored THEN
+    RAISE EXCEPTION '上下文引导密钥无效' USING ERRCODE = '28P01';
+  END IF;
+
+  -- 清理本 backend 旧上下文与全库过期上下文（owner 权限）
+  DELETE FROM security.app_contexts c
+   WHERE c.backend_pid = pg_backend_pid()
+      OR c.expires_at <= clock_timestamp();
+
+  v_token := gen_random_uuid();
+  INSERT INTO security.app_contexts
+    (token, tenant_id, user_id, project_scope, role_scope, supplier_id,
+     backend_pid, xact_id, session_user_name, expires_at)
+  VALUES
+    (v_token, p_tenant_id, p_user_id, COALESCE(p_project_scope, '{}'), p_role_scope, p_supplier_id,
+     pg_backend_pid(), txid_current(), session_user::name,
+     clock_timestamp() + make_interval(secs => p_ttl_seconds));
+  RETURN v_token;
+END;
+$$;
+
+ALTER FUNCTION public.fn_context_open(text, uuid, uuid, uuid[], text, uuid, int) OWNER TO cp_migration;
+REVOKE ALL ON FUNCTION public.fn_context_open(text, uuid, uuid, uuid[], text, uuid, int) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.fn_context_open(text, uuid, uuid, uuid[], text, uuid, int)
+  TO cp_app, cp_worker, cp_audit_ro;
+-- cp_admin / cp_migration 不授予业务上下文打开能力
+```
+
+**验证当前上下文（唯一读取入口）**：
+
+```sql
+-- 私有：安全解析 app.context_token；非法/缺失返回 NULL，绝不抛 22P02
+CREATE OR REPLACE FUNCTION security.fn_context_token() RETURNS uuid
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, security
+AS $$
+DECLARE v_text text;
+BEGIN
+  v_text := current_setting('app.context_token', true);
+  IF v_text IS NULL
+     OR v_text !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+    RETURN NULL;
+  END IF;
+  RETURN v_text::uuid;
+EXCEPTION WHEN invalid_text_representation THEN
+  RETURN NULL;
+END;
+$$;
+REVOKE ALL ON FUNCTION security.fn_context_token() FROM PUBLIC;
+
+-- 私有：按 token 读取登记行，并校验 backend/xact/session_user/过期
+CREATE OR REPLACE FUNCTION security.fn_current_context()
+RETURNS TABLE (tenant_id uuid, user_id uuid, project_scope uuid[], role_scope text, supplier_id uuid)
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, security
+AS $$
+DECLARE v_token uuid;
+BEGIN
+  v_token := security.fn_context_token();
+  IF v_token IS NULL THEN
+    RETURN;  -- 空结果 = 无有效上下文，调用方 fail-closed
+  END IF;
+  RETURN QUERY
+    SELECT c.tenant_id, c.user_id, c.project_scope, c.role_scope, c.supplier_id
+      FROM security.app_contexts c
+     WHERE c.token             = v_token
+       AND c.backend_pid       = pg_backend_pid()
+       AND c.xact_id           = txid_current()
+       AND c.session_user_name = session_user::name
+       AND c.expires_at        > now();
+END;
+$$;
+REVOKE ALL ON FUNCTION security.fn_current_context() FROM PUBLIC;
+
+-- 公开辅助函数：策略与业务函数只调用它们，不直接读 GUC
+CREATE OR REPLACE FUNCTION public.fn_current_tenant_id() RETURNS uuid
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, security AS $$
+  SELECT tenant_id FROM security.fn_current_context();
+$$;
+
+CREATE OR REPLACE FUNCTION public.fn_current_user_id() RETURNS uuid
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, security AS $$
+  SELECT user_id FROM security.fn_current_context();
+$$;
+
+CREATE OR REPLACE FUNCTION public.fn_current_project_scope() RETURNS uuid[]
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, security AS $$
+  SELECT project_scope FROM security.fn_current_context();
+$$;
+
+CREATE OR REPLACE FUNCTION public.fn_is_company_admin() RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, security AS $$
+  SELECT COALESCE((SELECT role_scope = 'company_admin' FROM security.fn_current_context()), false);
+$$;
+
+CREATE OR REPLACE FUNCTION public.fn_current_supplier_id() RETURNS uuid
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, security AS $$
+  SELECT supplier_id FROM security.fn_current_context();
+$$;
+
+-- 显式关闭（可选；xact 绑定已保证提交后失效）
+CREATE OR REPLACE FUNCTION public.fn_context_close(p_token uuid) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, security AS $$
+  DELETE FROM security.app_contexts
+   WHERE token = p_token
+     AND backend_pid = pg_backend_pid()
+     AND session_user_name = session_user::name;
+$$;
+
+ALTER FUNCTION public.fn_current_tenant_id() OWNER TO cp_migration;
+ALTER FUNCTION public.fn_current_user_id() OWNER TO cp_migration;
+ALTER FUNCTION public.fn_current_project_scope() OWNER TO cp_migration;
+ALTER FUNCTION public.fn_is_company_admin() OWNER TO cp_migration;
+ALTER FUNCTION public.fn_current_supplier_id() OWNER TO cp_migration;
+ALTER FUNCTION public.fn_context_close(uuid) OWNER TO cp_migration;
+
+REVOKE ALL ON FUNCTION public.fn_current_tenant_id() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_current_user_id() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_current_project_scope() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_is_company_admin() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_current_supplier_id() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_context_close(uuid) FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION public.fn_current_tenant_id(),
+  public.fn_current_user_id(), public.fn_current_project_scope(),
+  public.fn_is_company_admin(), public.fn_current_supplier_id()
+  TO cp_app, cp_worker, cp_audit_ro;
+GRANT EXECUTE ON FUNCTION public.fn_context_close(uuid) TO cp_app, cp_worker, cp_audit_ro;
+-- cp_admin / PUBLIC 无任何 EXECUTE
+```
+
+#### 5.3.2 生命周期（必须在同一事务）
+
+```text
+1. BEGIN
+2. token := public.fn_context_open(:bootstrap_secret, :tenant, :user, :scope, :role, :supplier, 300)
+3. SELECT set_config('app.context_token', token::text, true)   -- 事务级；仅 bearer token
+4. 业务 SQL（RLS 策略调用 fn_current_* → 查 registry）
+5. COMMIT / ROLLBACK
+6. （可选）public.fn_context_close(token)；连接归还前 RESET ALL
+```
+
+- **同一事务**：`fn_context_open` 会插入一行并记录 `txid_current()`；业务事务必须与 open 在同一事务。提交后 xact_id 变化，token 自动失效；回滚会撤销 open 插入，token 不存在。
+- **连接池**：token 绑定 backend_pid + xact_id + session_user；换事务、换连接、换登录角色都无法复用。`RESET ALL` 是纵深防御，不是唯一保障。
+- **一事务一 token**：禁止在同一事务内更换 token；`security.fn_current_context()` 标记 STABLE 的前提是 token 在事务内固定。
+- **Worker**：`cp_worker` 使用自己的引导密钥打开上下文；不得使用 cp_app 密钥。
+- **审计只读**：`cp_audit_ro` 使用自己的引导密钥打开只读上下文；仍受 RLS 策略约束，不因 `BYPASSRLS` 跳过审计范围。
+
+#### 5.3.3 权限与威胁边界
+
+| 角色 | 业务 DML | context_open | fn_current_* | 真相表 | 说明 |
+|---|---|---|---|---|---|
+| cp_app | 按表授权 | 是（自己的密钥） | 是 | 无 | 业务服务 |
+| cp_worker | 按表授权 | 是（自己的密钥） | 是 | 无 | 异步任务 |
+| cp_audit_ro | 仅 SELECT | 是（自己的密钥） | 是 | 无 | 审计只读 |
+| cp_admin | 无业务 DML | 否 | 否 | 无 | 维护/BYPASSRLS，不参与业务 |
+| cp_migration | 迁移 DDL | 否 | 否 | owner | 拥有 schema/表/函数 |
+| PUBLIC | 无 | 无 | 无 | 无 | - |
+
+**不可接受的解释（R16 明确拒绝）**：只返回 boolean、GUC 由后端设置、cp_app 是内部账号、只有数据库凭据泄露、只校验 tenant、继续增加普通 GUC 字段——这些都不构成真实性证明。R16 的信任锚是“数据库凭据 + 仅服务端持有的引导密钥”双因素；只有数据库凭据不足以签发上下文。
+
+**残余风险（必须记录）**：
+1. 引导密钥通过数据库参数传给 `fn_context_open`，必须使用 TLS、关闭参数日志（`log_parameter_max_length=0`），并由 secret manager 注入。
+2. `pgcrypto` 必须可用（`digest`）；不可用时方案 BLOCKED，不得退回明文比较或 GUC 信任。
+3. 每行策略调用 `fn_current_context()` 有一次主键查找开销；P0-B 实施期可评估合并为单次上下文快照，但不得以性能为由退回 GUC。
+4. 拥有 superuser/表 owner 的主体可读登记表/密钥哈希，属于数据库平台信任边界；不得把 superuser 当成普通应用调用者。
+5. 引导密钥轮换需要双密钥窗口（旧 token 到期前保留旧哈希）；轮换策略由运维决定，不影响“无密钥不能签发”的结论。
+
+#### 5.3.4 R16-I01 对象注册清单
+
+| 对象 | 类型 | owner | 权限/用途 |
+|---|---|---|---|
+| `security.app_context_secrets` | table | cp_migration | 无应用角色授权；存引导密钥 SHA-256 |
+| `security.app_contexts` | table | cp_migration | 无应用角色授权；存 token 登记行 |
+| `ix_app_contexts_backend` | index | cp_migration | `(backend_pid)`，清理/定位 |
+| `ix_app_contexts_expiry` | index | cp_migration | `(expires_at)`，过期清理 |
+| `public.fn_context_open(...)` | SECURITY DEFINER function | cp_migration | EXECUTE: cp_app, cp_worker, cp_audit_ro |
+| `public.fn_context_close(uuid)` | SECURITY DEFINER function | cp_migration | EXECUTE: cp_app, cp_worker, cp_audit_ro |
+| `public.fn_current_tenant_id()` | SECURITY DEFINER function | cp_migration | EXECUTE: cp_app, cp_worker, cp_audit_ro |
+| `public.fn_current_user_id()` | SECURITY DEFINER function | cp_migration | EXECUTE: cp_app, cp_worker, cp_audit_ro |
+| `public.fn_current_project_scope()` | SECURITY DEFINER function | cp_migration | EXECUTE: cp_app, cp_worker, cp_audit_ro |
+| `public.fn_is_company_admin()` | SECURITY DEFINER function | cp_migration | EXECUTE: cp_app, cp_worker, cp_audit_ro |
+| `public.fn_current_supplier_id()` | SECURITY DEFINER function | cp_migration | EXECUTE: cp_app, cp_worker, cp_audit_ro |
+| `security.fn_context_token()` | SECURITY DEFINER function | cp_migration | 仅 definer 内部调用；无应用授权 |
+| `security.fn_current_context()` | SECURITY DEFINER function | cp_migration | 仅 definer 内部调用；无应用授权 |
+
+> 注意：`fn_context_open` 的第一个参数是引导密钥，实施时必须使用 TLS、关闭 SQL 参数日志，并由 secret manager 注入；不得把密钥写入 `app.*` GUC 或业务表。
 
 ## 6. 跨租户外键一致性
 
@@ -1042,45 +1281,26 @@ $$ LANGUAGE plpgsql;
 
 **RLS（R10-I01-B 完整可执行策略）**：
 
-先定义安全辅助函数（避免策略内重复表达式、避免 RLS 递归）：
+策略只调用 §5.3.1 定义的已验证上下文辅助函数（`public.fn_current_tenant_id / fn_current_user_id / fn_current_project_scope / fn_is_company_admin / fn_current_supplier_id`），定义不在本节重复。
 
-```sql
--- SECURITY DEFINER：绕过调用者 RLS 读取 GUC 上下文；owner=cp_migration，固定 search_path
-CREATE OR REPLACE FUNCTION fn_current_tenant_id() RETURNS uuid
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
-  SELECT NULLIF(current_setting('app.tenant_id', true), '')::uuid;
-$$;
+**信任边界（R16-I01 重写）**：
 
-CREATE OR REPLACE FUNCTION fn_current_project_scope() RETURNS uuid[]
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
-  SELECT string_to_array(current_setting('app.project_scope', true), ',')::uuid[];
-$$;
+PostgreSQL 自定义 GUC 可以被任何拥有 `SET` 能力的会话设置，因此 `app.tenant_id / app.project_scope / app.role_scope` **不再是授权依据**。唯一授权来源是：
 
-CREATE OR REPLACE FUNCTION fn_is_company_admin() RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
-  SELECT current_setting('app.role_scope', true) = 'company_admin';
-$$;
-
-REVOKE ALL ON FUNCTION fn_current_tenant_id() FROM PUBLIC;
-REVOKE ALL ON FUNCTION fn_current_project_scope() FROM PUBLIC;
-REVOKE ALL ON FUNCTION fn_is_company_admin() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION fn_current_tenant_id(),
-  fn_current_project_scope(), fn_is_company_admin() TO cp_app, cp_worker, cp_audit_ro;
-```
-
-**SECURITY DEFINER 辅助函数信任边界（R11-I01 加强）**：
-
-PostgreSQL 自定义 GUC (`app.tenant_id` 等) 可以被任何拥有 `SET` 权限的会话设置。信任边界不是 GUC 本身，而是**谁有权连接到数据库并执行 SET**：
+1. `security.app_contexts` 中由 `public.fn_context_open()` 签发的 token 行；
+2. 该行绑定 `backend_pid + xact_id + session_user + expires_at`；
+3. 签发前必须通过 `security.app_context_secrets` 的引导密钥哈希校验。
 
 | 信任边界层 | 机制 |
 |---|---|
-| 数据库连接 | cp_app / cp_worker 角色仅允许来自可信服务端 IP（pg_hba.conf 限定） |
-| 应用初始化 | 应用后端认证用户后，在每个请求开始时 `SET app.tenant_id=?, app.project_scope=?, app.role_scope=?` |
-| 连接池清理 | 应用使用连接池（PgBouncer 或 psycopg），每次归还连接时执行 `RESET ALL` 清理 GUC |
-| 角色权限 | cp_app 不授予 `SET ON ROLE` 给任何外部用户；仅应用后端进程拥有 cp_app 凭据 |
-| SECURITY DEFINER | 辅助函数 owner = cp_migration，固定 `SET search_path = public`，不查询任何业务表，仅读 GUC |
+| 数据库连接 | cp_app / cp_worker / cp_audit_ro 仅允许来自可信服务端（pg_hba.conf + TLS） |
+| 上下文签发 | 服务端持有引导密钥，调用 `fn_context_open`；密钥只存哈希于 `security.app_context_secrets` |
+| 上下文传递 | 只传随机 token（`app.context_token`，事务级）；tenant/scope/role 不通过 GUC 传递 |
+| 上下文验证 | 每次策略调用经 `security.fn_current_context()` 校验 token、backend、xact、session_user、过期 |
+| 连接池清理 | 事务结束自动失效；归还连接执行 `RESET ALL` 作为纵深防御 |
+| 角色权限 | 应用角色对 `security.*` 无 USAGE/SELECT/INSERT/UPDATE/DELETE；只能 EXECUTE 公开函数 |
 
-> 威胁模型：如果攻击者拿到 cp_app 凭据 + 直连数据库，确实可以 `SET app.tenant_id` 伪造身份。但这是**连接凭据泄露**问题，已超出 RLS 能防护的范围——此时攻击者等于拥有应用的全部权限。RLS 防护的是"已认证的应用后端"发出的 SQL 请求，而不是恶意数据库连接。
+> 威胁模型（R16 更正）：攻击者仅拿到 cp_app 数据库凭据、但没有引导密钥时，**不能**签发上下文：设置 `app.tenant_id` 无效，设置随机 `app.context_token` 查不到登记行，直接 INSERT `security.app_contexts` 无表权限，调用 `fn_context_open` 因密钥哈希不匹配被拒。只有“数据库凭据 + 引导密钥”同时泄露，攻击者才能伪造上下文；这比 R15 的“仅凭据泄露即可伪造”显著收窄。RLS 仍不替代 API 认证，但已不再把直接 SQL 调用者默认为可信。
 
 ---
 
@@ -1125,7 +1345,7 @@ WITH CHECK (
 --   迁移授权不能由 RLS 表达（见下方 R15-I01 专节）。
 --   本策略保留其唯一可靠职责：租户边界 + 调用者是该行的参与方（行可见/可改的入口）。
 --   端点（两端 project_id / warehouse_id）变更授权由 BEFORE UPDATE 触发器
---   fn_check_transfer_header_freeze() 独立判定（同时比较 OLD/NEW 两端 + GUC 项目范围），
+--   fn_check_transfer_header_freeze() 独立判定（同时比较 OLD/NEW 两端 + 已验证项目范围），
 --   触发器不可被 cp_app 关闭，是与 RLS 并列的第二道（也是决定性的）防线。
 CREATE POLICY stock_transfers_update ON public.stock_transfers FOR UPDATE TO cp_app
 USING (
@@ -1452,13 +1672,15 @@ GRANT SELECT ON public.stock_transfer_executions TO cp_audit_ro;
 
 ```sql
 -- 辅助函数：判断某租户下某调拨是否存在 completed execution。
--- R15-I02 更正（Round 14 结论被独立审查证伪）：
---   R14 版本只按入参 tenant_id/transfer_id 查询，cp_app 可直接传入任意租户/调拨 ID，
+-- R15-I02 更正：R14 版本只按入参 tenant_id/transfer_id 查询，cp_app 可直接传入任意租户/调拨 ID，
 --   通过布尔返回值探测"其他租户/无权项目是否存在 completed execution"。只返回 boolean
---   不等于没有信息泄露。R15 在函数内部强制执行调用者上下文校验：
---   ① 调用者当前租户（app.tenant_id）必须存在且等于 p_tenant_id；
---   ② 调拨单必须存在，且调用者是该调拨的参与方（source/target 在 app.project_scope）
---      或数据面公司管理员（app.role_scope='company_admin'）；
+--   不等于没有信息泄露。R15 在函数内部强制执行调用者上下文校验。
+-- R16-I01 再更正：调用者上下文不再来自可伪造的 app.* GUC，而是来自
+--   security.app_contexts 的 token 登记行（backend_pid + xact_id + session_user + TTL 校验）。
+--   校验链：
+--   ① 调用者当前租户（fn_current_tenant_id）必须存在且等于 p_tenant_id；
+--   ② 调拨单必须存在，且调用者是该调拨的参与方（source/target 在 fn_current_project_scope）
+--      或数据面公司管理员（fn_is_company_admin，来自已验证登记的 role_scope）；
 --   ③ 只有通过 ①② 才返回真实 EXISTS；校验失败一律返回 TRUE（fail-closed 哨兵：
 --      "无法证明不存在 completed execution"）。这样 DELETE policy 的 NOT fn(...) 恒为假，
 --      删除被拒；直接调用也无法区分"真有 completed"与"无权"，杜绝跨租户/跨项目探测。
@@ -1466,13 +1688,12 @@ GRANT SELECT ON public.stock_transfer_executions TO cp_audit_ro;
 --      stock_transfers/stock_transfer_executions 的 RLS 以避免 delete↔ste_select 递归，
 --      不授予 cp_app 任何 BYPASSRLS，也不是通用 RLS 绕过通道。
 -- 上下文来源与生命周期：
---   app.tenant_id / app.project_scope / app.role_scope 由可信服务端在事务内
---   set_config(..., true) 设置；提交/回滚自动失效，连接池归还再执行 RESET ALL 兜底。
---   缺失 tenant GUC → fn_current_tenant_id() 为 NULL → 返回 TRUE；缺失/空 project_scope
---   且非管理员 → 返回 TRUE。GUC 可被拥有 SET 权限的会话伪造，这属于 cp_app 凭据泄露的
---   信任边界（与 §6.6.4 GUC 威胁模型一致），函数层不额外放大该风险。
+--   服务端在同一事务内调用 fn_context_open 取得 token，set_config('app.context_token', ..., true)；
+--   提交后 xact_id 变化自动失效；回滚撤销登记行；连接池换事务/换连接无法复用；
+--   缺失/过期/伪造 token → fn_current_* 为 NULL/false → 返回 TRUE。
+--   直接 SET app.tenant_id/app.project_scope/app.role_scope 不影响本函数。
 -- 调用路径一致性：
---   直接 SQL 调用与 stock_transfers_delete policy 内部调用执行同一函数体、同一 GUC 上下文，
+--   直接 SQL 调用与 stock_transfers_delete policy 内部调用执行同一函数体、同一已验证上下文，
 --   安全约束完全相同；policy 外层仍有 tenant + 项目 OR + status 条件，函数内部再校验一次，
 --   两层都不会因为函数返回 TRUE 而放行删除。
 CREATE OR REPLACE FUNCTION public.fn_transfer_has_completed_execution(
@@ -1535,7 +1756,7 @@ GRANT EXECUTE ON FUNCTION public.fn_transfer_has_completed_execution(uuid, uuid)
 
 > 为什么不用 SECURITY INVOKER：INVOKER 函数内查询仍以 cp_app 身份叠加 executions 的 RLS，递归依旧存在。DEFINER 是切断"policy 表达式内 RLS 再展开"的标准手段；R15 通过"调用者租户一致性 + 项目参与方校验 + 无权返回 fail-closed TRUE + 只返回布尔 + 最小 EXECUTE 授权"把它收敛为单一用途函数，而不是通用 RLS 绕过通道。函数的 BYPASSRLS 来自 owner `cp_migration`，不改变 cp_app 的角色属性。
 >
-> 公司管理员的两条路径必须区分：应用层公司管理员使用 `cp_app` 连接 + GUC `app.role_scope='company_admin'`（函数放行，按 tenant 边界判定）；数据库角色 `cp_admin` 不参与业务 DML、无 EXECUTE，二者不得混用。PD-11（跨项目调拨审批层级）仍 OPEN，本函数只回答"是否存在 completed execution"，不判断审批权限。
+> 公司管理员的两条路径必须区分：应用层公司管理员使用 `cp_app` 连接，并持有 `fn_context_open(..., role_scope='company_admin')` 签发的已验证 token（函数放行，按 tenant 边界判定）；数据库角色 `cp_admin` 不参与业务 DML、无 EXECUTE，二者不得混用。PD-11（跨项目调拨审批层级）仍 OPEN，本函数只回答"是否存在 completed execution"，不判断审批权限。
 
 修复后 DELETE 的两层判定（不变量一条不少）：
 1. 对象层：cp_app 持 `GRANT DELETE ON stock_transfers`，cp_worker/cp_audit_ro/cp_admin/PUBLIC 无 DELETE（GRANT/REVOKE 矩阵不变）。
@@ -1545,9 +1766,9 @@ R14 对三表全部 10 条 policy 的递归复核结论：
 
 | # | Policy | 表 | 命令 | TO | 引用关系 | R14 递归结论 |
 |---|---|---|---|---|---|---|
-| 1 | stock_transfers_select | transfers | SELECT | cp_app, cp_audit_ro | 仅 GUC，无表子查询 | 无递归，保留 |
-| 2 | stock_transfers_insert | transfers | INSERT | cp_app | 仅 GUC | 无递归，保留 |
-| 3 | stock_transfers_update | transfers | UPDATE | cp_app | 仅 GUC | 无递归，保留；**R15-I01**：WITH CHECK 的 OR 不证明双端授权，端点变更由 `fn_check_transfer_header_freeze` 独立判定 |
+| 1 | stock_transfers_select | transfers | SELECT | cp_app, cp_audit_ro | 仅已验证上下文辅助函数，无表子查询 | 无递归，保留 |
+| 2 | stock_transfers_insert | transfers | INSERT | cp_app | 仅已验证上下文辅助函数 | 无递归，保留 |
+| 3 | stock_transfers_update | transfers | UPDATE | cp_app | 仅已验证上下文辅助函数 | 无递归，保留；**R15-I01**：WITH CHECK 的 OR 不证明双端授权，端点变更由 `fn_check_transfer_header_freeze` 独立判定 |
 | 4 | stock_transfers_delete | transfers | DELETE | cp_app | 改为 DEFINER 布尔函数 | **R14 已切断递归**；**R15-I02** 函数内增加调用者租户/项目范围校验，无权返回 fail-closed TRUE |
 | 5 | stl_select | lines | SELECT | cp_app, cp_audit_ro | 单向引用 transfers | 单向，无环，保留 |
 | 6 | stl_insert | lines | INSERT | cp_app | 单向引用 transfers | 单向，无环，保留 |
@@ -1557,7 +1778,7 @@ R14 对三表全部 10 条 policy 的递归复核结论：
 | 10 | ste_update | executions | UPDATE | cp_app | 单向引用 transfers | 单向，无环，保留 |
 
 失败关闭与边界：
-- 缺失 tenant/project_scope 上下文：`fn_current_tenant_id()` 返回 NULL → 所有 USING 不匹配，SELECT 返回 0 行、INSERT WITH CHECK 拒绝；空项目范围（非管理员）仅可见无项目关联记录（调拨场景为 0 行）。
+- 缺失/无效/过期/伪造上下文 token：`fn_current_tenant_id()` 返回 NULL → 所有 USING 不匹配，SELECT 返回 0 行、INSERT WITH CHECK 拒绝；空项目范围（非管理员）仅可见无项目关联记录（调拨场景为 0 行）。直接设置 `app.tenant_id/app.project_scope` 不影响判定。
 - 无关项目成员：source/target 均不在 scope 且非管理员 → 不可见；跨租户：tenant_id 不匹配 → 拒绝。
 - 全部为 PERMISSIVE 策略，项目条件用 AND/OR 限定在同一 USING 内，不新增会放宽租户边界的独立 PERMISSIVE 策略；租户隔离（tenant_id=...）作为必要 AND 条件，不会被项目 OR 放宽。
 
@@ -1600,7 +1821,7 @@ R14 对三表全部 10 条 policy 的递归复核结论：
 事实基线（逐条 grep 核验）：
 1. 当前设计文档中 `ENABLE ROW LEVEL SECURITY` 的业务表只有 users 与调拨三表；`stock_moves`、`stock_batches` **没有任何 RLS POLICY**（仅有 §5.2.1 表类型策略表的分类声明，不等于已启用 RLS）。
 2. `fn_check_move_project()`、`fn_check_execution_completion()`、`fn_check_transfer_pair_complete()` 均未声明 SECURITY DEFINER，即默认 **SECURITY INVOKER**，触发器函数内对其他表的查询以触发语句的调用者（cp_app）权限与 RLS 上下文执行。
-3. 三个 GUC 辅助函数（fn_current_tenant_id 等）是 SECURITY DEFINER，但只读 GUC、不查业务表，不构成可见性放大。
+3. 三个上下文辅助函数（fn_current_tenant_id 等）是 SECURITY DEFINER，但只读 `security.app_contexts` 的已验证登记行、不查业务表，不构成可见性放大。
 
 触发器内逐查询的 RLS 过滤分析（调用者 = cp_app）：
 
@@ -1627,7 +1848,7 @@ R14 对三表全部 10 条 policy 的递归复核结论：
 - **缺口 G2（条件性风险）**：若未来给 stock_moves 启用项目级 RLS（按 NEW.project_id 单项目 USING），则跨项目调拨事务中：transfer_out 行的触发器去 count transfer_in 流水时，调用者若仅持来源项目 scope，将看不到 target 项目的 in 流水 → count 恒为 0 → 合法调拨被误拒。同理 fn_check_move_project 查目标批次可能 NOT FOUND。
 - **安全的数据库层解决方案（不扩大普通用户权限，作为 PD-15 的预选方案记录）**：将不变量校验触发器函数改造为受控 SECURITY DEFINER——
   1. 函数 owner = cp_migration（BYPASSRLS），`SET search_path = public`，`REVOKE ALL ON FUNCTION ... FROM PUBLIC`，仅由触发器调用（不授予 EXECUTE 给业务角色也可，触发器以 owner 身份执行）；
-  2. 函数内**不使用**调用者 GUC 做放行判断，只做结构化不变量校验（项目链闭环、一出一入、数量一致、租户一致），所有查询仍带 `tenant_id = NEW.tenant_id` 谓词，租户边界不放松；
+  2. 函数内**不使用**调用者上下文做放行判断，只做结构化不变量校验（项目链闭环、一出一入、数量一致、租户一致），所有查询仍带 `tenant_id = NEW.tenant_id` 谓词，租户边界不放松；
   3. 业务"谁能执行调拨"的授权仍由 cp_app 上下文下的 RLS policy 在 INSERT/UPDATE 入口把关，DEFINER 函数不承担授权判断，只保证可见性不影响不变量校验；
   4. 普通角色（cp_app/cp_worker）不新增任何表级权限，不满足"扩大普通用户权限"的反模式。
 - 当前状态：在 G1 落地前，现有 SECURITY INVOKER 触发器对跨项目调拨**可正常工作**（证据：被查询的批次/流水表无 RLS，调拨三表 OR 策略单侧命中）；G2 仅在 G1 实施时触发，故本项标记 **DESIGN_REVISED（分析与预案完成）+ NOT TESTED（真实 PostgreSQL 行为未执行）**，不宣称数据库实测 PASS。
@@ -2219,7 +2440,7 @@ $$ LANGUAGE plpgsql;
 
 ```sql
 -- R15-I01：调拨单表头冻结 + 端点变更授权。
--- SECURITY INVOKER（默认）：只做 OLD/NEW 行内比较 + 读取 GUC 项目范围辅助函数；
+-- SECURITY INVOKER（默认）：只做 OLD/NEW 行内比较 + 读取已验证上下文辅助函数；
 -- 对 executions/lines/moves/warehouses 的查询均在调用者 RLS 上下文内，不提升任何角色权限。
 -- 关键：OLD/NEW 双端比较是 RLS WITH CHECK 无法表达的，必须由触发器承担。
 CREATE OR REPLACE FUNCTION fn_check_transfer_header_freeze() RETURNS trigger AS $$
@@ -2649,9 +2870,18 @@ DECLARE
   v_line_request_id       uuid;     -- INSERT 分支: 来自 request_line.request_id
   v_line_original_fact    uuid;     -- INSERT 分支: 来自 request_line.original_fact_id
   v_line_no               integer;  -- R13-B05: 来自 request_line.line_no
+  v_line_project          uuid;     -- R16-B01: 来自 request_line.project_id
+  v_line_amount           numeric(18,2); -- R16-B02: line.reversal_amount
+  v_line_qty              numeric(18,4); -- R16-B02: line.reversal_qty
+  v_line_status           varchar(20);   -- R16-B01: line.status
+  v_line_fact_id          uuid;     -- R16-B01: line.reversal_fact_id
   v_fact_request_id       uuid;     -- UPDATE 分支: 来自 actual_costs.reversal_request_id
   v_fact_original_fact    uuid;     -- UPDATE 分支: 来自 actual_costs.reversal_of_id
   v_fact_idempotency_key  varchar(255); -- R13-B05: 来自 actual_costs.idempotency_key
+  v_fact_project          uuid;     -- R16-B01: 来自 actual_costs.project_id
+  v_fact_amount           numeric(18,2); -- R16-B02
+  v_fact_qty              numeric(18,4); -- R16-B02
+  v_fact_posting          varchar(20);   -- R16-B02
 BEGIN
   -- ================================================================
   -- 场景 1: BEFORE INSERT actual_costs (新插入 reversal_fact)
@@ -2669,8 +2899,10 @@ BEGIN
     -- Round 12 旧写法按 (request_id, original_fact_id) 定位，但该组合无 UNIQUE 约束：
     --   若同一请求内两行引用同一 original_fact（PD-14 OPEN，业务未决），旧写法会抛
     --   too_many_rows 使整个事务失败；新写法在 PD-14 任一结论下都正确。
-    SELECT request_id, original_fact_id, line_no
-      INTO v_line_request_id, v_line_original_fact, v_line_no
+    SELECT request_id, original_fact_id, line_no, project_id,
+           reversal_amount, reversal_qty, status, reversal_fact_id
+      INTO v_line_request_id, v_line_original_fact, v_line_no, v_line_project,
+           v_line_amount, v_line_qty, v_line_status, v_line_fact_id
       FROM public.actual_cost_reversal_request_lines
      WHERE tenant_id      = NEW.tenant_id
        AND idempotency_key = NEW.idempotency_key;
@@ -2680,6 +2912,18 @@ BEGIN
       -- 这违反四层关系闭合原则。事务顺序 line 在 fact 前插入 → 找不到就是非法
       RAISE EXCEPTION '孤立 reversal_fact 拒绝: 找不到 idempotency_key=% 的 request_line (tenant=%)——请先插入 request 和 request_line',
         NEW.idempotency_key, NEW.tenant_id;
+    END IF;
+
+    -- R16-B01：事实插入时 line 必须是 pending 且尚未绑定事实。
+    -- 防止已完成/已绑定事实的 line 被第二条事实"补插"，也防止 pending→completed 后重放。
+    IF v_line_status <> 'pending' THEN
+      RAISE EXCEPTION 'R16-B01: reversal_fact 插入要求 request_line.status=pending，当前=%', v_line_status;
+    END IF;
+    IF v_line_fact_id IS NOT NULL THEN
+      RAISE EXCEPTION 'R16-B01: request_line 已绑定 reversal_fact_id=%，禁止再插入事实', v_line_fact_id;
+    END IF;
+    IF NEW.posting_type <> 'reversal' THEN
+      RAISE EXCEPTION 'R16-B02: 冲正事实 posting_type 必须为 reversal';
     END IF;
 
     -- 双向引用必须精确对齐
@@ -2694,6 +2938,29 @@ BEGIN
     IF NEW.idempotency_key <> ('reversal:' || NEW.reversal_request_id::text || ':' || v_line_no::text) THEN
       RAISE EXCEPTION 'reversal_fact 幂等键与 request_line.line_no 不一致: fact=%, line_no=%',
         NEW.idempotency_key, v_line_no;
+    END IF;
+
+    -- R16-B01/B02：项目归属与金额/数量必须在事实首次生成时就一致，不能等幂等重试才发现
+    IF NEW.project_id IS DISTINCT FROM v_line_project THEN
+      RAISE EXCEPTION 'R16-B01: reversal_fact.project_id(%) <> request_line.project_id(%)',
+        NEW.project_id, v_line_project;
+    END IF;
+    IF v_line_amount IS NULL OR v_line_qty IS NULL
+       OR v_line_amount <= 0 OR v_line_qty <= 0 THEN
+      RAISE EXCEPTION 'R16-B02: request_line 金额/数量必须为正数口径 (amount=%, qty=%)',
+        v_line_amount, v_line_qty;
+    END IF;
+    IF NEW.amount >= 0 OR NEW.qty >= 0 THEN
+      RAISE EXCEPTION 'R16-B02: reversal_fact 金额/数量必须为负数 (amount=%, qty=%)',
+        NEW.amount, NEW.qty;
+    END IF;
+    IF ABS(NEW.amount) <> v_line_amount THEN
+      RAISE EXCEPTION 'R16-B02: ABS(fact.amount)=% <> line.reversal_amount=%',
+        ABS(NEW.amount), v_line_amount;
+    END IF;
+    IF ABS(NEW.qty) <> v_line_qty THEN
+      RAISE EXCEPTION 'R16-B02: ABS(fact.qty)=% <> line.reversal_qty=%',
+        ABS(NEW.qty), v_line_qty;
     END IF;
 
     -- 同一 request_line 只能有一个 reversal_fact：
@@ -2738,6 +3005,21 @@ BEGIN
       RAISE EXCEPTION 'request_line 关键关联列(tenant/request/line_no/original_fact/idempotency_key/project)不可修改(R14-B05)';
     END IF;
 
+    -- R16-B02：已生成 reversal_fact 后（无论指针是否已回填）禁止改金额/数量；
+    -- 防止"先插事实、后改 line 金额/数量"绕过首次生成时的一致性校验。
+    IF NEW.reversal_amount IS DISTINCT FROM OLD.reversal_amount
+       OR NEW.reversal_qty IS DISTINCT FROM OLD.reversal_qty THEN
+      IF OLD.reversal_fact_id IS NOT NULL
+         OR EXISTS (
+           SELECT 1 FROM public.actual_costs f
+            WHERE f.tenant_id = NEW.tenant_id
+              AND f.idempotency_key = NEW.idempotency_key
+              AND f.posting_type = 'reversal'
+         ) THEN
+        RAISE EXCEPTION 'R16-B02: 已生成 reversal_fact 后禁止修改 line.reversal_amount/reversal_qty';
+      END IF;
+    END IF;
+
     -- (b) reversal_fact_id 单向、一次性回填
     IF OLD.reversal_fact_id IS NOT NULL
        AND NEW.reversal_fact_id IS DISTINCT FROM OLD.reversal_fact_id THEN
@@ -2747,8 +3029,10 @@ BEGIN
     -- (c) 仅 NULL→非 NULL 的首次回填做四层对齐校验
     IF OLD.reversal_fact_id IS NULL AND NEW.reversal_fact_id IS NOT NULL THEN
       -- 检查 reversal_fact 是否真实存在、同租户（PK 定位，天然唯一）
-      SELECT reversal_request_id, reversal_of_id, idempotency_key
-        INTO v_fact_request_id, v_fact_original_fact, v_fact_idempotency_key
+      SELECT reversal_request_id, reversal_of_id, idempotency_key,
+             project_id, amount, qty, posting_type
+        INTO v_fact_request_id, v_fact_original_fact, v_fact_idempotency_key,
+             v_fact_project, v_fact_amount, v_fact_qty, v_fact_posting
         FROM public.actual_costs
        WHERE id = NEW.reversal_fact_id AND tenant_id = NEW.tenant_id;
 
@@ -2767,6 +3051,32 @@ BEGIN
       IF v_fact_idempotency_key IS DISTINCT FROM NEW.idempotency_key THEN
         RAISE EXCEPTION 'reversal_fact.idempotency_key(%) 必须等于 request_line.idempotency_key(%)',
           v_fact_idempotency_key, NEW.idempotency_key;
+      END IF;
+
+      -- R16-B01/B02：回填时再次校验项目、方向与金额/数量，防止指针指向另一条"字段对齐但金额不符"的事实
+      IF v_fact_posting <> 'reversal' THEN
+        RAISE EXCEPTION 'R16-B02: 回填目标 fact.posting_type=%（必须 reversal）', v_fact_posting;
+      END IF;
+      IF v_fact_project IS DISTINCT FROM NEW.project_id THEN
+        RAISE EXCEPTION 'R16-B01: fact.project_id(%) <> line.project_id(%)',
+          v_fact_project, NEW.project_id;
+      END IF;
+      IF v_fact_amount >= 0 OR v_fact_qty >= 0 THEN
+        RAISE EXCEPTION 'R16-B02: 回填目标 fact 金额/数量必须为负数 (amount=%, qty=%)',
+          v_fact_amount, v_fact_qty;
+      END IF;
+      IF NEW.reversal_amount IS NULL OR NEW.reversal_qty IS NULL
+         OR NEW.reversal_amount <= 0 OR NEW.reversal_qty <= 0 THEN
+        RAISE EXCEPTION 'R16-B02: line.reversal_amount/reversal_qty 必须为正数 (amount=%, qty=%)',
+          NEW.reversal_amount, NEW.reversal_qty;
+      END IF;
+      IF ABS(v_fact_amount) <> NEW.reversal_amount THEN
+        RAISE EXCEPTION 'R16-B02: ABS(fact.amount)=% <> line.reversal_amount=%',
+          ABS(v_fact_amount), NEW.reversal_amount;
+      END IF;
+      IF ABS(v_fact_qty) <> NEW.reversal_qty THEN
+        RAISE EXCEPTION 'R16-B02: ABS(fact.qty)=% <> line.reversal_qty=%',
+          ABS(v_fact_qty), NEW.reversal_qty;
       END IF;
     END IF;
 
@@ -2788,6 +3098,137 @@ CREATE TRIGGER trg_reversal_fact_line_alignment
 CREATE TRIGGER trg_reversal_line_fact_alignment
   BEFORE UPDATE ON public.actual_cost_reversal_request_lines FOR EACH ROW
   EXECUTE FUNCTION fn_check_reversal_line_alignment();
+
+-- R16-B01/B02：事务提交时的双向闭合验证（DEFERRABLE INITIALLY DEFERRED）。
+-- 即时触发器无法看到"同一事务稍后才回填 line"的最终状态，因此必须增加延迟闭合：
+--   line 侧：line 存在时，fact 必须同时存在且 line 为 completed + 指针回填 + 全字段一致；
+--   fact 侧：reversal fact 存在时，line 必须存在且已完成闭合。
+-- 延迟触发器在 COMMIT 时重新查询持久化行（不是 NEW 快照），部分闭合的事务整体失败。
+CREATE OR REPLACE FUNCTION fn_check_reversal_closure() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_line record;
+  v_fact record;
+BEGIN
+  SELECT l.id, l.tenant_id, l.request_id, l.line_no, l.original_fact_id,
+         l.reversal_fact_id, l.project_id, l.idempotency_key,
+         l.reversal_amount, l.reversal_qty, l.status
+    INTO v_line
+    FROM public.actual_cost_reversal_request_lines l
+   WHERE l.tenant_id = NEW.tenant_id
+     AND l.idempotency_key = NEW.idempotency_key;
+
+  SELECT f.id, f.tenant_id, f.project_id, f.amount, f.qty, f.posting_type,
+         f.reversal_request_id, f.reversal_of_id, f.idempotency_key
+    INTO v_fact
+    FROM public.actual_costs f
+   WHERE f.tenant_id = NEW.tenant_id
+     AND f.idempotency_key = NEW.idempotency_key
+     AND f.posting_type = 'reversal';
+
+  -- 两者都不存在：本事务没有产生任何闭合对象
+  IF v_line.id IS NULL AND v_fact.id IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  -- line 存在、fact 不存在：仅 pending / cancelled / failed 且指针为空时合法
+  IF v_line.id IS NOT NULL AND v_fact.id IS NULL THEN
+    IF v_line.reversal_fact_id IS NOT NULL THEN
+      RAISE EXCEPTION 'R16-B01 闭合失败: line.reversal_fact_id=% 但 fact 不存在 (key=%)',
+        v_line.reversal_fact_id, NEW.idempotency_key;
+    END IF;
+    IF v_line.status NOT IN ('pending', 'cancelled', 'failed') THEN
+      RAISE EXCEPTION 'R16-B01 闭合失败: line.status=% 但 fact 不存在 (key=%)',
+        v_line.status, NEW.idempotency_key;
+    END IF;
+    RETURN NULL;
+  END IF;
+
+  -- fact 存在、line 不存在：非法孤立事实
+  IF v_line.id IS NULL AND v_fact.id IS NOT NULL THEN
+    RAISE EXCEPTION 'R16-B01 闭合失败: reversal_fact=% 没有对应 request_line (key=%)',
+      v_fact.id, NEW.idempotency_key;
+  END IF;
+
+  -- 两者都存在：必须 completed + 指针一致 + 全字段一致
+  IF v_line.status <> 'completed' THEN
+    RAISE EXCEPTION 'R16-B01 闭合失败: 存在 fact 但 line.status=%，必须 completed',
+      v_line.status;
+  END IF;
+  IF v_line.reversal_fact_id IS DISTINCT FROM v_fact.id THEN
+    RAISE EXCEPTION 'R16-B01 闭合失败: line.reversal_fact_id(%) <> fact.id(%)',
+      v_line.reversal_fact_id, v_fact.id;
+  END IF;
+  IF v_fact.posting_type <> 'reversal' THEN
+    RAISE EXCEPTION 'R16-B02 闭合失败: fact.posting_type=%（必须 reversal）', v_fact.posting_type;
+  END IF;
+  IF v_fact.reversal_request_id IS DISTINCT FROM v_line.request_id THEN
+    RAISE EXCEPTION 'R16-B01 闭合失败: fact.reversal_request_id(%) <> line.request_id(%)',
+      v_fact.reversal_request_id, v_line.request_id;
+  END IF;
+  IF v_fact.reversal_of_id IS DISTINCT FROM v_line.original_fact_id THEN
+    RAISE EXCEPTION 'R16-B01 闭合失败: fact.reversal_of_id(%) <> line.original_fact_id(%)',
+      v_fact.reversal_of_id, v_line.original_fact_id;
+  END IF;
+  IF v_fact.idempotency_key IS DISTINCT FROM v_line.idempotency_key THEN
+    RAISE EXCEPTION 'R16-B01 闭合失败: fact.idempotency_key(%) <> line.idempotency_key(%)',
+      v_fact.idempotency_key, v_line.idempotency_key;
+  END IF;
+  IF v_fact.project_id IS DISTINCT FROM v_line.project_id THEN
+    RAISE EXCEPTION 'R16-B01 闭合失败: fact.project_id(%) <> line.project_id(%)',
+      v_fact.project_id, v_line.project_id;
+  END IF;
+  IF v_fact.amount >= 0 OR v_fact.qty >= 0 THEN
+    RAISE EXCEPTION 'R16-B02 闭合失败: fact 金额/数量必须为负 (amount=%, qty=%)',
+      v_fact.amount, v_fact.qty;
+  END IF;
+  IF v_line.reversal_amount IS NULL OR v_line.reversal_qty IS NULL
+     OR v_line.reversal_amount <= 0 OR v_line.reversal_qty <= 0 THEN
+    RAISE EXCEPTION 'R16-B02 闭合失败: line 金额/数量必须为正 (amount=%, qty=%)',
+      v_line.reversal_amount, v_line.reversal_qty;
+  END IF;
+  IF ABS(v_fact.amount) <> v_line.reversal_amount THEN
+    RAISE EXCEPTION 'R16-B02 闭合失败: ABS(fact.amount)=% <> line.reversal_amount=%',
+      ABS(v_fact.amount), v_line.reversal_amount;
+  END IF;
+  IF ABS(v_fact.qty) <> v_line.reversal_qty THEN
+    RAISE EXCEPTION 'R16-B02 闭合失败: ABS(fact.qty)=% <> line.reversal_qty=%',
+      ABS(v_fact.qty), v_line.reversal_qty;
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
+
+ALTER FUNCTION public.fn_check_reversal_closure() OWNER TO cp_migration;
+REVOKE ALL ON FUNCTION public.fn_check_reversal_closure() FROM PUBLIC;
+-- 触发器函数不直接暴露给业务角色；触发器以 owner 身份执行
+
+CREATE CONSTRAINT TRIGGER trg_reversal_line_closure
+  AFTER INSERT OR UPDATE ON public.actual_cost_reversal_request_lines
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION public.fn_check_reversal_closure();
+
+CREATE CONSTRAINT TRIGGER trg_reversal_fact_closure_insert
+  AFTER INSERT ON public.actual_costs
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW
+  WHEN (NEW.posting_type = 'reversal')
+  EXECUTE FUNCTION public.fn_check_reversal_closure();
+
+CREATE CONSTRAINT TRIGGER trg_reversal_fact_closure_update
+  AFTER UPDATE ON public.actual_costs
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW
+  WHEN (NEW.posting_type = 'reversal' OR OLD.posting_type = 'reversal')
+  EXECUTE FUNCTION public.fn_check_reversal_closure();
+
+-- R16-B02：line 金额/数量正数口径（数据库层 CHECK，不依赖应用层）
+ALTER TABLE public.actual_cost_reversal_request_lines
+  ADD CONSTRAINT chk_reversal_line_amount_positive CHECK (reversal_amount > 0),
+  ADD CONSTRAINT chk_reversal_line_qty_positive    CHECK (reversal_qty > 0);
 
 -- R15-B05：request_line 状态机（R14 只有列级 UPDATE(status) 授权，没有状态转换定义）
 -- 状态全集：pending / completed / cancelled / failed（与 05 §5.5.1、08 §3.8 对齐）
@@ -2823,6 +3264,11 @@ BEGIN
     IF OLD.status = 'pending' AND NEW.status = 'completed' THEN
       IF NEW.reversal_fact_id IS NULL THEN
         RAISE EXCEPTION 'pending→completed 必须先回填 reversal_fact_id(R15-B05)';
+      END IF;
+      -- R16-B02：回填事实指针的同一语句禁止篡改金额/数量，确保首次生成时的一致性不被绕过
+      IF NEW.reversal_amount IS DISTINCT FROM OLD.reversal_amount
+         OR NEW.reversal_qty IS DISTINCT FROM OLD.reversal_qty THEN
+        RAISE EXCEPTION 'R16-B02: pending→completed 同一语句禁止修改 reversal_amount/reversal_qty';
       END IF;
     ELSIF OLD.status = 'pending' AND NEW.status = 'cancelled' THEN
       IF NEW.reversal_fact_id IS NOT NULL THEN
@@ -2869,7 +3315,7 @@ CREATE TRIGGER trg_reversal_line_status
 > 不替业务决定"取消已生成冲正事实"的语义：PD-18 决策前，数据库拒绝该路径，避免出现"事实已生成但明细被取消"的不一致。PD-06（数量/金额分离）、PD-14（同请求重复原事实）继续 OPEN。
 ```
 
-**事务插入顺序（无循环 FK、无需 DEFERRABLE）**：
+**事务插入顺序（无循环 FK；使用延迟闭合触发器，不使用可延迟外键）**：
 
 ```text
 Step 1: INSERT actual_cost_reversal_requests (status='pending')
@@ -2883,11 +3329,25 @@ Step 4: UPDATE actual_cost_reversal_request_lines
            SET reversal_fact_id = reversal_fact.id, status='completed'
          WHERE idempotency_key = :reversal:{request_id}:{line_no}
          ↑ reversal_fact_id 是普通 FK（可空 → 现在被 UPDATE 为非空，指向 Step 3 已存在的 fact）
+         ↑ R16-B02：本语句不得同时修改 reversal_amount/reversal_qty；
+           金额/数量必须在 Step 2 前定稿，Step 3 事实插入时已按 ABS 对齐
 Step 5: UPDATE actual_cost_reversal_requests SET status='completed'
 Step 6: INSERT outbox_events (reversal_request:{request_id}:completed, ...)
+COMMIT → 延迟闭合触发器重新读取持久化行，验证 line/fact 双向闭合与金额/数量
 ```
 
-**为什么无循环 FK**：line.reversal_fact_id 是 **可空 FK**，先以 NULL 插入 Step 2，Step 3 生成 reversal_fact.id，Step 4 再 UPDATE 回填。所有 FK 都是单向引用已存在数据，**不关闭、不 DEFERRABLE**。
+**为什么无循环 FK**：line.reversal_fact_id 是 **可空 FK**，先以 NULL 插入 Step 2，Step 3 生成 reversal_fact.id，Step 4 再 UPDATE 回填。所有 FK 都是单向引用已存在数据，**不新增可延迟外键、不关闭现有 FK**。R16 增加的是 `DEFERRABLE INITIALLY DEFERRED` **约束触发器**（`trg_reversal_line_closure` / `trg_reversal_fact_closure_*`），用于在 COMMIT 时重新读取持久化状态做双向闭合；它不是外键，不改变插入顺序。
+
+**R16-B01/B02 闭合事件（数据库层，不依赖应用层）**：
+
+| 事件 | 触发器/约束 | 校验 |
+|---|---|---|
+| reversal fact INSERT | `trg_reversal_fact_line_alignment`（BEFORE） | line 存在且 pending、未绑定事实；请求/原事实/项目/幂等键一致；fact 金额/数量为负且 ABS = line 正数 |
+| line 回填 `reversal_fact_id` | `trg_reversal_line_fact_alignment`（BEFORE） | 指针 fact 存在且同租户；全字段一致；金额/数量 ABS 一致；指针一次性 |
+| line 状态转 completed | `trg_reversal_line_status`（BEFORE） | 必须已有指针；同一语句不得改金额/数量；终态冻结 |
+| 已生成 fact 后改 line 金额/数量 | `trg_reversal_line_fact_alignment`（BEFORE） | 拒绝（无论指针是否已回填） |
+| 事务提交 | `trg_reversal_line_closure` / `trg_reversal_fact_closure_*`（AFTER DEFERRED） | 重新查询持久化 line + fact；line 存在但 fact 缺失仅允许 pending/cancelled/failed 且无指针；fact 存在则 line 必须 completed + 指针回填 + 全字段/金额/数量一致 |
+| 并发重复 fact | `UNIQUE (tenant_id, idempotency_key)` | 23505，唯一可靠并发信号 |
 
 **三层并发保护**：
 1. **业务层锁**：按 `original_fact_id` 升序 `FOR UPDATE` 锁定原事实行，防止多请求并发冲正同一原事实
@@ -2912,8 +3372,8 @@ Step 6: INSERT outbox_events (reversal_request:{request_id}:completed, ...)
 
 3. line_no / idempotency_key 关系论证：
    - line_no 在 request 内唯一（复合 UNIQUE 含 tenant_id），但单独的 line_no 不是全局定位符；idempotency_key 把 request_id 与 line_no 编码进键字符串，租户内唯一，是 fact↔line 的天然共享定位符。
-   - 一个 request_line 至多对应一个 reversal_fact：actual_costs 的 UNIQUE(tenant_id, idempotency_key) 与共享键规则保证（同键只能有一条 fact）；line.reversal_fact_id 回填为单值 FK，不可能指向多条。
-   - 一个 reversal_fact 只属于一个 request_line：fact 的幂等键唯一，且触发器 INSERT 分支按该键查到唯一 line；fact 不保存 line_id 外键，归属关系通过"同键 + reversal_request_id + reversal_of_id"三重对齐证明。
+   - 一个 request_line 至多对应一个 reversal_fact：actual_costs 的 UNIQUE(tenant_id, idempotency_key) 与共享键规则保证（同键只能有一条 fact）；line.reversal_fact_id 回填为单值 FK，且 R16 延迟闭合触发器要求 fact 与 line 唯一同键，不可能指向多条。
+   - 一个 reversal_fact 只属于一个 request_line：fact 的幂等键唯一，且即时/延迟触发器均按该键定位唯一 line；fact 不保存 line_id 外键，归属关系通过"同键 + reversal_request_id + reversal_of_id + project_id + 金额/数量"对齐证明，并在 COMMIT 时由 `fn_check_reversal_closure()` 再次读取持久化行确认。
    - 一个请求允许多个原事实（08 §3.8 多原事实冲正模型，按原事实 id 升序加锁）；同一请求重复引用同一原事实 → PD-14 OPEN。
 
 4. 并发保护（锁对象、锁顺序、冲突后路径，全部给出实际 SQL）：
@@ -2979,8 +3439,12 @@ GRANT SELECT ON public.actual_cost_reversal_request_lines TO cp_audit_ro;
 | 保护层 | 职责 | 对关键关联列（tenant/request/line_no/original_fact/idempotency_key/project） |
 |---|---|---|
 | 对象层列级 GRANT | cp_app 仅能 UPDATE reversal_fact_id/status 两列 | 未授权列在权限检查阶段即被拒（SQLSTATE 42501） |
-| 触发器 fn_check_reversal_line_alignment（R14 重写） | 行内不变量：关键列 IS DISTINCT FROM 即拒、fact 指针一次性回填、四层对齐 | 即使 owner/DEFINER 路径绕过列 GRANT，触发器仍二次拒绝 |
+| 触发器 fn_check_reversal_line_alignment（R16 扩展） | 行内不变量：关键列 IS DISTINCT FROM 即拒、fact 指针一次性回填、四层对齐、金额/数量 ABS 一致 | 即使 owner/DEFINER 路径绕过列 GRANT，触发器仍二次拒绝 |
+| 触发器 fn_check_reversal_line_status（R16 扩展） | 状态机；pending→completed 同语句禁止改金额/数量；终态冻结 | 同上 |
+| 约束触发器 fn_check_reversal_closure（R16 新增） | COMMIT 时重新读取 line+fact，双向闭合 + 金额/数量 | 部分闭合事务整体回滚 |
 | 唯一约束 | 并发唯一性 | 两条 UNIQUE(tenant_id,idempotency_key) 独立保证，EXISTS 不承担 |
+
+> R16-B02：`reversal_amount / reversal_qty` **不在 cp_app 的 UPDATE 列授权内**，业务路径只能在 INSERT 时写入，之后由触发器冻结；cp_app 若尝试 `UPDATE ... SET reversal_amount=...` 会在对象层直接 42501。owner/迁移路径仍可能改列，因此触发器与延迟闭合仍必须保留。R16-B03 把 R14 的 9 参数扩展为 16 项成功条件（见 §6.5）。
 
 **R14-B05：幂等冲突的参数一致性校验（同键不同参必须拒绝，不得静默返回旧数据）**
 
@@ -2998,9 +3462,9 @@ GRANT SELECT ON public.actual_cost_reversal_request_lines TO cp_audit_ro;
 | 8 | reversal_request_id | line.request_id（=请求主表 id） | fact.reversal_request_id | 拒绝 |
 | 9 | reversal_of_id | line.original_fact_id | fact.reversal_of_id | 拒绝 |
 
-**R15-B05：九参数幂等读回完整 SQL（更正 R14 的"SQL 已充分证明"结论）**
+**R16-B03：十六项幂等读回完整 SQL（在 R15-B05 九参数基础上补齐指针/状态/项目/方向）**
 
-R14 的读回 SQL 只取出了 line 的 request_id/line_no/original_fact_id/project_id/idempotency_key 与 fact 的字段，**没有读取 line.reversal_amount / line.reversal_qty，也没有绑定本次请求的 amount/qty/request_id/line_no**，因此仅凭该 SQL 无法完成报告声称的九参数比较。R15 改为单条 SQL 同时读取 line、fact 并绑定本次请求的全部输入，直接产出逐项布尔结果：
+R14 的读回 SQL 没有读取 line.reversal_amount / line.reversal_qty，也没有绑定本次请求输入；R15 做了单条 SQL 绑定，但**仍未把 `line.reversal_fact_id = fact.id`、`line.status='completed'`、request/original 项目一致性纳入成功判定**。R16-B03 重写为 16 项条件，并由 `is_idempotent_success` 汇总；任何一项为假都必须 fail-closed（409），不得静默返回旧事实。R15 的字段对应表保留在下方，作为参数来源说明。
 
 ```sql
 -- 本次请求输入参数（全部由服务端从已认证请求与上下文显式绑定，不在应用层"自行比对"）：
@@ -3025,6 +3489,11 @@ WITH persisted AS (
          l.reversal_amount   AS line_amount,
          l.reversal_qty      AS line_qty,
          l.status            AS line_status,
+         r.id                AS request_pk,
+         r.project_id        AS request_project_id,
+         o.id                AS original_pk,
+         o.project_id        AS original_project_id,
+         o.posting_type      AS original_posting_type,
          f.id                AS fact_id,
          f.project_id        AS fact_project_id,
          f.reversal_request_id,
@@ -3034,9 +3503,14 @@ WITH persisted AS (
          f.idempotency_key   AS fact_key,
          f.posting_type      AS fact_posting_type
     FROM public.actual_cost_reversal_request_lines l
+    JOIN public.actual_cost_reversal_requests r
+      ON r.tenant_id = l.tenant_id AND r.id = l.request_id
+    LEFT JOIN public.actual_costs o
+      ON o.tenant_id = l.tenant_id AND o.id = l.original_fact_id
     LEFT JOIN public.actual_costs f
       ON f.tenant_id = l.tenant_id
      AND f.idempotency_key = l.idempotency_key
+     AND f.posting_type = 'reversal'
    WHERE l.tenant_id = :tenant_id
      AND l.idempotency_key = :in_idempotency_key
 )
@@ -3045,52 +3519,126 @@ SELECT p.line_pk,
        p.line_status,
        (p.line_pk IS NOT NULL) AS line_exists,
        (p.fact_id IS NOT NULL) AS fact_exists,
-       -- 1-4、7：本次输入 vs line
-       (p.line_request_id       = :in_request_id)         AS eq_request_id,
-       (p.line_line_no          = :in_line_no)            AS eq_line_no,
-       (p.line_original_fact_id = :in_original_fact_id)   AS eq_original_fact_id,
-       (p.line_project_id       = :in_project_id)         AS eq_project_id,
-       (p.line_key              = :in_idempotency_key)    AS eq_key,
-       -- 5-6：本次输入 vs line 金额/数量（正数口径）
-       (p.line_amount = :in_amount)                       AS eq_amount,
-       (p.line_qty    = :in_qty)                          AS eq_qty,
-       -- fact ↔ line 双向对齐（8、9 及事实侧补充）
-       (p.fact_key             = p.line_key)              AS eq_fact_key,
-       (p.reversal_request_id  = p.line_request_id)       AS eq_fact_reversal_request_id,
-       (p.reversal_of_id       = p.line_original_fact_id) AS eq_fact_reversal_of_id,
-       (p.fact_project_id      = p.line_project_id)       AS eq_fact_project_id,
-       -- 方向与 ABS：reversal 事实为负，line/本次输入为正
-       (p.fact_posting_type = 'reversal')                 AS fact_is_reversal,
-       (p.fact_amount < 0)                                AS fact_amount_negative,
-       (p.fact_qty    < 0)                                AS fact_qty_negative,
-       (ABS(p.fact_amount) = p.line_amount)               AS eq_fact_amount_abs,
-       (ABS(p.fact_qty)    = p.line_qty)                  AS eq_fact_qty_abs,
-       -- 本次输入 vs fact（防止 line 与 fact 被同时篡改成另一组"自洽"参数）
-       (p.reversal_request_id = :in_reversal_request_id)  AS eq_in_reversal_request_id,
-       (p.reversal_of_id      = :in_reversal_of_id)       AS eq_in_reversal_of_id,
-       (ABS(p.fact_amount)    = :in_amount)               AS eq_in_fact_amount_abs,
-       (ABS(p.fact_qty)       = :in_qty)                  AS eq_in_fact_qty_abs
+       (p.request_pk IS NOT NULL) AS request_exists,
+       (p.original_pk IS NOT NULL) AS original_fact_exists,
+       -- 1、2：line / fact 存在
+       -- 3：line 必须是 completed
+       (p.line_status = 'completed')                       AS line_is_completed,
+       -- 4：line 指针必须等于 fact.id（R16-B01 核心条件）
+       (p.line_reversal_fact_id = p.fact_id)               AS line_fact_pointer_eq,
+       -- 5：request_id 三方一致（line / fact / 本次输入）
+       (p.line_request_id = :in_request_id
+        AND p.reversal_request_id = :in_reversal_request_id
+        AND p.reversal_request_id = p.line_request_id)     AS eq_request_id,
+       -- 6：line_no 一致
+       (p.line_line_no = :in_line_no)                      AS eq_line_no,
+       -- 7：original_fact_id 一致（line / fact / 本次输入）
+       (p.line_original_fact_id = :in_original_fact_id
+        AND p.reversal_of_id = :in_reversal_of_id
+        AND p.reversal_of_id = p.line_original_fact_id)    AS eq_original_fact_id,
+       -- 8：project_id 五方一致（line / request / original / fact / 本次输入）
+       (p.line_project_id = :in_project_id
+        AND p.request_project_id = :in_project_id
+        AND p.original_project_id = :in_project_id
+        AND p.fact_project_id = :in_project_id
+        AND p.line_project_id = p.request_project_id
+        AND p.line_project_id = p.original_project_id
+        AND p.line_project_id = p.fact_project_id)         AS eq_project_id,
+       -- 9、10：金额/数量一致（line / fact ABS / 本次输入；line 正数口径）
+       (p.line_amount > 0
+        AND p.line_amount = :in_amount
+        AND ABS(p.fact_amount) = :in_amount
+        AND ABS(p.fact_amount) = p.line_amount)             AS eq_amount,
+       (p.line_qty > 0
+        AND p.line_qty = :in_qty
+        AND ABS(p.fact_qty) = :in_qty
+        AND ABS(p.fact_qty) = p.line_qty)                   AS eq_qty,
+       -- 11：idempotency_key 一致（line / fact / 本次输入）
+       (p.line_key = :in_idempotency_key
+        AND p.fact_key = :in_idempotency_key
+        AND p.line_key = p.fact_key)                        AS eq_key,
+       -- 12、13：事实侧 request / original 字段一致
+       (p.reversal_request_id = :in_reversal_request_id)    AS eq_fact_reversal_request_id,
+       (p.reversal_of_id = :in_reversal_of_id)              AS eq_fact_reversal_of_id,
+       -- 14、15：事实方向为负 + ABS 一致
+       (p.fact_amount < 0 AND ABS(p.fact_amount) = :in_amount) AS fact_amount_negative_abs,
+       (p.fact_qty    < 0 AND ABS(p.fact_qty)    = :in_qty)    AS fact_qty_negative_abs,
+       -- 16：posting_type = reversal；原事实必须为 normal
+       (p.fact_posting_type = 'reversal')                   AS fact_is_reversal,
+       (p.original_posting_type = 'normal')                 AS original_is_normal,
+       -- 汇总：16 项成功条件 + 支撑条件全部为真；COALESCE 保证缺行/空值时为 false（fail-closed）
+       COALESCE((p.line_pk IS NOT NULL
+        AND p.fact_id IS NOT NULL
+        AND p.request_pk IS NOT NULL
+        AND p.original_pk IS NOT NULL
+        AND p.line_status = 'completed'
+        AND p.line_reversal_fact_id = p.fact_id
+        AND p.line_request_id = :in_request_id
+        AND p.reversal_request_id = :in_reversal_request_id
+        AND p.reversal_request_id = p.line_request_id
+        AND p.line_line_no = :in_line_no
+        AND p.line_original_fact_id = :in_original_fact_id
+        AND p.reversal_of_id = :in_reversal_of_id
+        AND p.reversal_of_id = p.line_original_fact_id
+        AND p.line_project_id = :in_project_id
+        AND p.request_project_id = :in_project_id
+        AND p.original_project_id = :in_project_id
+        AND p.fact_project_id = :in_project_id
+        AND p.line_project_id = p.request_project_id
+        AND p.line_project_id = p.original_project_id
+        AND p.line_project_id = p.fact_project_id
+        AND p.line_amount > 0 AND p.line_amount = :in_amount
+        AND ABS(p.fact_amount) = :in_amount
+        AND ABS(p.fact_amount) = p.line_amount
+        AND p.line_qty > 0 AND p.line_qty = :in_qty
+        AND ABS(p.fact_qty) = :in_qty
+        AND ABS(p.fact_qty) = p.line_qty
+        AND p.line_key = :in_idempotency_key
+        AND p.fact_key = :in_idempotency_key
+        AND p.line_key = p.fact_key
+        AND p.fact_amount < 0
+        AND p.fact_qty < 0
+        AND p.fact_posting_type = 'reversal'
+        AND p.original_posting_type = 'normal'), false)    AS is_idempotent_success
   FROM persisted p;
 ```
 
 判定规则（数据库返回后应用只做确定性分支，不再"自行比对"）：
 
 1. `line_exists = false`：没有既有行。若本次 INSERT 已成功，应重读；否则说明插入失败，不得当作幂等成功。
-2. `fact_exists = false`：存在既有 line 但缺 fact，属于异常/未完成状态 → fail-closed 冲突错误，不继续写入。
-3. 九参数全部为真（`eq_request_id`、`eq_line_no`、`eq_original_fact_id`、`eq_project_id`、`eq_amount`、`eq_qty`、`eq_key`、`eq_fact_reversal_request_id`、`eq_fact_reversal_of_id` 及对应 fact 侧布尔），且 `fact_is_reversal`、`fact_amount_negative`、`fact_qty_negative`、`eq_fact_amount_abs`、`eq_fact_qty_abs` 全部为真 → **幂等成功**，返回既有 `fact_id`（200 语义）。
-4. 任一为假 → **409 冲突**，拒绝本次请求；不得覆盖既有 line/fact，不得静默返回旧结果。
-5. 并发唯一性仍只由 line 与 fact 各自的 `UNIQUE (tenant_id, idempotency_key)` 承担（23505），本 SQL 不承担并发互斥，只承担冲突后的参数一致性判定。
+2. `fact_exists = false`：存在既有 line 但缺 fact。只有 `line_status IN ('pending','cancelled','failed')` 且 `line_fact_pointer_eq` 为空时才可能是合法中间态；对于"已完成请求的幂等读回"必须 fail-closed 冲突，不继续写入。
+3. **幂等成功必须 `is_idempotent_success = true`**，即同时满足 R16-B03 的 16 项：
+   1. `line_exists`；
+   2. `fact_exists`；
+   3. `line_is_completed`；
+   4. `line_fact_pointer_eq`（`line.reversal_fact_id = fact.id`）；
+   5. `eq_request_id`（line/fact/本次输入）；
+   6. `eq_line_no`；
+   7. `eq_original_fact_id`（line/fact/本次输入）；
+   8. `eq_project_id`（line/request/original/fact/本次输入）；
+   9. `eq_amount`（line 正数 = 本次输入 = `ABS(fact.amount)`）；
+   10. `eq_qty`（line 正数 = 本次输入 = `ABS(fact.qty)`）；
+   11. `eq_key`（line/fact/本次输入）；
+   12. `eq_fact_reversal_request_id`；
+   13. `eq_fact_reversal_of_id`；
+   14. `fact_amount_negative_abs`（<0 且 ABS 一致）；
+   15. `fact_qty_negative_abs`（<0 且 ABS 一致）；
+   16. `fact_is_reversal`；
+   支撑条件：`request_exists`、`original_fact_exists`、`original_is_normal`。
+4. 任一为假 → **409 冲突**，拒绝本次请求；不得覆盖既有 line/fact，不得静默返回旧结果，不得把 `pending + fact 已存在` 当作成功。单个布尔在缺行/空值时可能为 NULL，应用必须以 `IS TRUE` 判定（NULL 视为 false），不得把 NULL 当成功。
+5. 并发唯一性仍只由 line 与 fact 各自的 `UNIQUE (tenant_id, idempotency_key)` 承担（23505），本 SQL 不承担并发互斥，只承担冲突后的参数一致性判定；`EXISTS` 预检查不得描述为并发保护。
+6. 该 SQL 是**冲突后的读回判定**，不能替代首次事实创建时的触发器/延迟闭合；首次生成的一致性由 `fn_check_reversal_line_alignment` + `fn_check_reversal_closure` 保证。
 
-原始 R14 的 9 参数表（上方）保留作为字段对应关系说明，但"SQL 已充分证明九参数比较"的结论已在本节更正为：必须使用上述绑定完整输入的 SQL 或等价实现。
+原始 R14 的 9 参数表保留作为字段对应关系说明；R15 已更正为"必须绑定完整输入"，R16-B03 进一步把成功条件扩展为 16 项并要求 `is_idempotent_success` 汇总为真，任何单项为假都不得返回幂等成功。
 
-并发职责边界（R14 明确，回应任务书 6.3）：
+并发职责边界：
 1. **并发唯一性**只由 `UNIQUE (tenant_id, idempotency_key)`（line 与 fact 各一条）负责，SQLSTATE 23505 是唯一可靠的并发冲突信号。
-2. **业务一致性**（四层对齐、关键列不可变、状态机）由触发器负责。
-3. **幂等返回与参数比对**由 R15-B05 的单条读回 SQL 负责：显式绑定本次全部输入 + 读取 line/fact 全字段 + 逐项布尔判定；不得退化为"应用层自行比对"。
+2. **业务一致性**（四层对齐、关键列不可变、状态机、金额/数量 ABS、COMMIT 闭合）由即时触发器 + 延迟约束触发器负责。
+3. **幂等返回与参数比对**由 R16-B03 的单条读回 SQL 负责：显式绑定本次全部输入 + 读取 line/fact/request/original 全字段 + 16 项布尔判定 + `is_idempotent_success`；不得退化为"应用层自行比对"。
 4. 参数不一致 → 冲突拒绝，不覆盖、不静默返回。
 5. 触发器内 EXISTS 预检查仅是串行友好报错，**不是**并发唯一性保障，不得在文档或实现中把它描述为并发保护。
 
-5. 双向闭合证明（R13 最终态）：
+5. 双向闭合证明（R16 最终态）：
 
 ```text
 reversal_requests
@@ -3099,14 +3647,18 @@ reversal_requests
         └── reversal_fact：(tenant_id, reversal_fact_id) FK → actual_costs(tenant_id, id)，可空→回填
 ```
 
-| 闭合条件 | 保证机制 |
+| 闭合条件 | 保证机制（R16 最终态） |
 |---|---|
 | tenant_id 四实体一致 | 复合 FK 均含 tenant_id；触发器按 NEW.tenant_id 同租户查询 |
-| project_id 一致 | fn_check_reversal_fact_project（08 §3.3）跨表校验 |
-| request_id 一致 | INSERT/UPDATE 两分支均断言 fact.reversal_request_id = line.request_id |
+| project_id 一致 | `fn_check_reversal_fact_project` + R16 即时对齐 + 延迟闭合五方一致 |
+| request_id 一致 | INSERT/UPDATE 两分支均断言 fact.reversal_request_id = line.request_id；延迟闭合再次查询持久化行 |
 | original_fact_id = reversal_of_id | 两分支均断言对齐；fact 侧复合 FK 保证原事实存在且同租户 |
-| reversal_fact_id 双向回指 | line 回填 FK 指向 fact；fact 经共享 idempotency_key 反查唯一 line，UPDATE 分支增加键同值断言 |
+| reversal_fact_id 双向回指 | line 回填 FK 指向 fact；延迟闭合要求 `line.reversal_fact_id = fact.id` 且 line.status='completed' |
+| 一 line 一 fact / 一 fact 一 line | 共享键 + 双方 UNIQUE；延迟闭合按同键重新查询，两侧必须同时存在或同时不存在 |
 | line_no / idempotency_key 无歧义 | 共享键 + 双方 UNIQUE；line_no 键内编码并做防御性格式断言 |
+| 金额/数量一致 | 即时触发器与延迟闭合均校验 `ABS(fact.amount)=line.reversal_amount`、`ABS(fact.qty)=line.reversal_qty`；fact 为负、line 为正 |
+| pending + fact 不得提交成功 | 延迟闭合：fact 存在时 line 必须 completed + 指针回填；否则 COMMIT 失败 |
+| cancelled/failed 不得有 fact/指针 | 状态机即时校验 + 延迟闭合 |
 | posting_type 正确 | fn_check_reversal_target：源 normal、目标 reversal、禁止冲正 reversal |
 | currency 一致 | 08 §3.3 触发器同币种校验 |
 

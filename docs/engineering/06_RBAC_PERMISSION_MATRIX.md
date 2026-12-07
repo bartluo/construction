@@ -37,7 +37,7 @@
 2. **项目成员必须拥有项目角色**：是——项目角色授权是成员可执行项目内操作的来源；但成员身份（能否看到项目）由 project_teams 决定。
 3. **一致性约束**：user_roles 的项目角色行，其 `(tenant_id, user_id, project_id)` 必须存在于 project_teams；由应用服务在授权变更时校验，数据库用复合外键 + 触发器辅助。
 4. **用户离开项目**：project_teams.left_at 置为非空，同时终止该项目下全部项目角色（user_roles.revoked_at 置为当前时间，历史保留）。
-5. **公司级角色覆盖项目范围**：公司级角色（scope_type=company）不受项目任职限制，其项目范围 = 全部项目（服务端注入 `app.project_scope` 全量）。
+5. **公司级角色覆盖项目范围**：公司级角色（scope_type=company）不受项目任职限制，其项目范围 = 全部项目（服务端签发全量 `project_scope` 的已验证上下文 token，而非直接注入 `app.project_scope` GUC）。
 6. **临时授权**：user_roles.scope_start/scope_end 定义有效期；到期自动失效，授权检查时过滤过期行。
 7. **供应商角色**：user_roles.supplier_id 绑定供应商；供应商用户默认**不能**浏览项目，只能访问与 supplier_id 匹配的询价/订单/对账/收货范围。
 
@@ -200,10 +200,11 @@
 
 ## 6. 数据范围与业务约束分离
 
-- **Data Scope**：决定"能看/能改哪些行"（tenant/project/warehouse/supplier/document 范围），由 user_roles 范围字段 + 服务端注入 `app.project_scope` 表达。
+- **Data Scope**：决定"能看/能改哪些行"（tenant/project/warehouse/supplier/document 范围），由 user_roles 范围字段 + 服务端签发的已验证上下文（`security.app_contexts` token）表达，**不再由 `app.project_scope` GUC 直接表达**。
 - **Business Constraint**：决定"在什么状态下允许该动作"，如已冻结不可改、closing 期间禁止过账、已关账禁止冲正直改（只能下期调整）、负库存禁止出库、金额阈值触发审批。
 - **分离原则**：权限点只管"动作类型 + 数据范围"，业务状态规则写在服务层，不在权限点里混入状态条件。
 - **R15-I01 跨项目调拨职责分离**：`material:transfer:create` 允许单侧成员发起（对应数据库 INSERT 的 OR 项目范围）；`material:transfer:approve` 与 `material:transfer:execute` 分离（审批层级 PD-11 OPEN）；修改已存在调拨单的两端项目/仓库不是普通 `update` 权限即可完成——数据库触发器要求调用者同时具备变更前后两端项目范围（或公司管理员），单侧成员即使拥有 `material:transfer:update` 也会被数据库拒绝。**跨项目调拨的 execute（最终库存变更）同样要求调用者同时具备来源与目标项目范围或公司管理员**，防止单侧成员"发起→自行审批→自行执行"；单侧成员仍可发起、查看与推进状态。单侧修改本端字段是否允许为 PD-16 OPEN（当前 fail-closed）。
+- **R16-I01 数据库权限边界（不得扩大）**：本节权限点是**应用层**权限，不改变数据库对象授权。cp_app / cp_worker / cp_audit_ro 仅获得 `public.fn_context_open / fn_context_close / fn_current_*` 的 EXECUTE；对 `security.app_contexts / app_context_secrets` 无任何表权限；cp_admin 与 PUBLIC 无上下文函数 EXECUTE；cp_migration 拥有 `security` schema 但不参与业务上下文签发。任何角色都不会因上下文方案获得额外业务表 DML，RLS 策略仍按表级 GRANT 收敛。
 
 ## 7. 职责分离规则（ACCEPTED）
 

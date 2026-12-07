@@ -99,6 +99,12 @@ CONSTRAINT chk_actual_costs_amount_sign CHECK (
 > 2. **request_line 状态机**（04 §6.5 `fn_check_reversal_line_status`）：pending→completed（必须已有 reversal_fact_id）；pending→cancelled / pending→failed（必须无 reversal_fact_id）；completed/cancelled/failed 终态，状态/事实指针/金额/数量冻结；completed ⇔ reversal_fact_id 非空。
 > 3. **取消已回填事实的明细**：pending→cancelled 且 reversal_fact_id 非空时 fail-closed 拒绝；是否必须自动生成反向冲销事实由业务决定（**PD-18 OPEN**）。PD-06、PD-14 继续 OPEN。
 
+> **R16-B01/B02/B03 补充（实际成本冲正闭合）**：
+> 1. **双向闭合**：`line.reversal_fact_id = fact.id` 与 `line.status='completed'` 必须同时成立；fact 存在但 line 仍 pending、completed 但指针为空、cancelled/failed 仍持有 fact 均不得提交成功。延迟触发器 `fn_check_reversal_closure()` 在 COMMIT 重新读取持久化行，部分闭合事务整体失败。
+> 2. **金额/数量**：`ABS(fact.amount)=line.reversal_amount`、`ABS(fact.qty)=line.reversal_qty`；fact 为负、line 为正；首次 fact INSERT、line 回填、状态转 completed、COMMIT 四个事件都校验；已生成 fact 后禁止修改 line 金额/数量，pending→completed 同语句也不得改。
+> 3. **幂等读回**：04 §6.5 的 16 项条件全部为真才可 `is_idempotent_success=true`；任何一项为假 → 409，不静默返回旧事实。九参数比较必须覆盖本次输入与持久化 line/fact，不能只证明 line 与 fact 彼此自洽。
+> 4. PD-06、PD-11、PD-12、PD-13、PD-14、PD-15、PD-16、PD-17、PD-18、PD-19 全部保持 OPEN。
+
 ### 3.3 约束规则
 
 1. 同一来源单据可有多行，每行独立生成 normal 事实。
@@ -294,10 +300,22 @@ UNIQUE (tenant_id, idempotency_key)
 | line_no | 行号（UNIQUE (tenant_id, request_id, line_no)） |
 | original_fact_id | 原 normal 事实 ID（FK → actual_costs，跨行校验同租户/项目/币种/normal） |
 | reversal_fact_id | 生成的 reversal ActualCost 事实 ID（FK → actual_costs） |
-| reversal_amount | 冲正金额（正数，行级） |
-| reversal_qty | 冲正数量（正数，行级） |
+| reversal_amount | 冲正金额（正数，行级；**真实列**，与 actual_costs 的派生值同名但不同对象） |
+| reversal_qty | 冲正数量（正数，行级；**真实列**） |
 | idempotency_key | `reversal:{request_id}:{line_no}`，`UNIQUE (tenant_id, idempotency_key)` |
-| status | pending/completed/cancelled/failed；状态机见 04 §6.5 `fn_check_reversal_line_status`（pending→completed 需已回填 fact；pending→cancelled/failed 需无 fact；终态冻结；PD-18 OPEN） |
+| status | pending/completed/cancelled/failed；状态机见 04 §6.5 `fn_check_reversal_line_status`（pending→completed 需已回填 fact 且不得同语句改金额/数量；pending→cancelled/failed 需无 fact；终态冻结；PD-18 OPEN） |
+
+> **R16-B02 列约束**：`reversal_amount > 0`、`reversal_qty > 0`（04 §6.5 `chk_reversal_line_amount_positive` / `chk_reversal_line_qty_positive`）。actual_costs 的 `reversal_amount` 仍是派生值 `ABS(amount)`，不是列；两者不得混用。
+
+**R16-B01/B02：四层双向闭合与金额/数量一致性（数据库层）**：
+
+1. **即时校验**：reversal fact INSERT 时，line 必须存在、`status='pending'`、`reversal_fact_id IS NULL`；fact 的 `reversal_request_id`、`reversal_of_id`、`idempotency_key`、`project_id` 与 line 一致；fact.amount/qty 为负，且 `ABS(fact.amount)=line.reversal_amount`、`ABS(fact.qty)=line.reversal_qty`。
+2. **回填校验**：line 回填 `reversal_fact_id` 时，指针 fact 必须存在、同租户、同项目、同键、同请求/原事实，且金额/数量 ABS 一致；指针只能 NULL→非 NULL 一次。
+3. **状态迁移**：pending→completed 必须已有指针；同一 UPDATE 语句禁止同时修改 `reversal_amount/reversal_qty`；已生成 fact 后任何路径都禁止改 line 金额/数量；终态冻结。
+4. **COMMIT 闭合**：`fn_check_reversal_closure()` 延迟触发器重新读取持久化 line+fact；fact 存在 ⇔ line 存在且 `status='completed'`、`line.reversal_fact_id=fact.id`；pending 且无 fact 合法；pending 已有 fact、completed 无指针、cancelled/failed 持有 fact 均使事务整体失败。
+5. **不依赖应用层**：上述一致性不能只靠"应用先比较再插入"，也不能只靠幂等重试读回 SQL；首次事实创建时就由数据库拒绝不一致。
+
+**R16-B03 幂等读回（16 项）**：见 04 §6.5。成功必须同时满足 line 存在、fact 存在、line.status=completed、line.reversal_fact_id=fact.id、request_id/line_no/original_fact_id/project_id/amount/qty/idempotency_key 一致、fact.reversal_request_id/reversal_of_id 一致、fact 金额数量为负且 ABS 一致、posting_type='reversal'、原事实为 normal；任一不成立 → 409，不覆盖、不静默返回旧事实。并发唯一性仅由 `UNIQUE (tenant_id, idempotency_key)` 承担。
 
 **关系与约束**：
 - 请求整体状态 = 全部行 completed 后置 completed；任一行失败 → 整体回滚（请求保持 pending 或 failed）。
@@ -335,9 +353,10 @@ UNIQUE (tenant_id, idempotency_key)
 |---|---|---|
 | amount（normal） | 正数 | 归集金额 |
 | amount（reversal） | 负数 | -冲正金额 |
-| reversal_amount | 正数（绝对值） | 本次冲正金额，用于累计计算 |
+| reversal_amount | 正数（绝对值） | 本次冲正金额，用于累计计算；**request_line.reversal_amount 是真实列**，actual_costs 侧同名量是派生值 |
 | qty（normal） | 正数 | 归集数量 |
 | qty（reversal） | 负数 | -冲正数量 |
+| reversal_qty | 正数 | `request_line.reversal_qty` 真实列，与 `ABS(fact.qty)` 必须相等 |
 
 - 原事实与冲正事实数量关系：reversal.qty 绝对值 ≤ 原事实剩余可冲数量；金额同理。
 - 金额舍入：ROUND_HALF_UP，numeric(18,2)；单价 numeric(18,4)。

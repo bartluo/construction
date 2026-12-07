@@ -179,7 +179,7 @@ P3 退出：完整业务闭环可演示，同一单据链可从驾驶舱指标�
 | 约束 ID | 关联任务 | 实施动作 | 来源缺陷 |
 |---|---|---|---|
 | R14-C01 | P0-CORE-09 | 全部租约/available_at 判断使用 `clock_timestamp()`，禁止 now()/transaction_timestamp() 出现在租约路径；`fn_set_outbox_updated_at` 同步用 clock_timestamp()；保留 now() 仅用于 created_at 列默认值；新增"等待行锁期间租约过期"并发测试（见 T-288 等） | R14-B01 |
-| R14-C02 | P0-CORE-08 | 创建 SECURITY DEFINER 函数 `fn_transfer_has_completed_execution(uuid,uuid)`：owner=cp_migration、SET search_path=public、REVOKE PUBLIC/cp_worker/cp_audit_ro/cp_admin EXECUTE、仅 GRANT EXECUTE TO cp_app；**R15-I02 版**必须校验调用者 `app.tenant_id` 与 p_tenant_id 一致、且调用者为调拨参与方或公司管理员，任一不满足返回 TRUE（fail-closed）；只返回布尔；stock_transfers_delete 调用该函数，不得内联回引 executions 表；实施期用真实 PG 验证 delete↔ste_select 不再 infinite recursion，以及跨租户/无权项目探测只得到常量 TRUE | R14-I01 / R15-I02 |
+| R14-C02 | P0-CORE-08 | 创建 SECURITY DEFINER 函数 `fn_transfer_has_completed_execution(uuid,uuid)`：owner=cp_migration、SET search_path=public、REVOKE PUBLIC/cp_worker/cp_audit_ro/cp_admin EXECUTE、仅 GRANT EXECUTE TO cp_app；**R15-I02 版**必须校验调用者 `fn_current_tenant_id()` 与 p_tenant_id 一致、且调用者为调拨参与方或公司管理员，任一不满足返回 TRUE（fail-closed）；**R16 起上下文来自 `security.app_contexts`，不读 app.* GUC**；只返回布尔；stock_transfers_delete 调用该函数，不得内联回引 executions 表；实施期用真实 PG 验证 delete↔ste_select 不再 infinite recursion，以及跨租户/无权项目探测只得到常量 TRUE | R14-I01 / R15-I02 / R16-I01 |
 | R14-C03 | P0-CORE-08 | `fn_check_stl_immutable` 按 R14 状态化版实现：全状态冻结 tenant_id/transfer_id/idempotency_key；executed 行冻结 source_batch_id/target_batch_id/material_id/quantity/status；cancelled 整行冻结；status 仅 pending→executed/cancelled 单向 | R14-I02 |
 | R14-C04 | P0-CORE-08 | 新建并注册 `fn_check_transfer_header_freeze` + `trg_transfer_header_freeze`：tenant_id/transfer_number 全状态不可变；**R15-I01 版**端点变更只允许 draft→draft、无任何执行记录、调用者同时具备 OLD/NEW 两端项目范围（或公司管理员），并校验项目仓-项目归属；离开 draft 后两端 project_id/warehouse_id 冻结；终态整行冻结；状态机 draft→approved→executed、非终态→cancelled；取消/置 executed 增加执行事实边界；实施期真实验证 U1 第三项目改写被拒 | R14-I02 / R15-I01 |
 | R14-C05 | P0-CORE-08 | `fn_check_execution_status` 按 R14 版区分 TG_OP：INSERT 必须 status='pending' 且四关联列非空，禁止直插 completed/cancelled；UPDATE 冻结 tenant_id/transfer_id/transfer_line_id/idempotency_key，终态整行冻结，仅允许 pending→completed/cancelled | R14-I02 |
@@ -193,7 +193,7 @@ P3 退出：完整业务闭环可演示，同一单据链可从驾驶舱指标�
 | 约束 ID | 关联任务 | 实施动作 | 来源缺陷 |
 |---|---|---|---|
 | R15-C01 | P0-CORE-08 | 调拨表头端点变更授权：`fn_check_transfer_header_freeze` 在 OLD/NEW 任一 project/warehouse 变化时，要求 OLD.status=NEW.status='draft'、无任何 execution、调用者具备 OLD/NEW 双端项目范围（或公司管理员）、项目仓属于对应项目；拒绝 U1 把 P1→P2 改成 P1→P3、P2→P1 等路径。RLS UPDATE 的 OR 仅保留"参与方行可见/状态推进"，不得再声称其可证明双端授权 | R15-I01 |
-| R15-C02 | P0-CORE-08 | `fn_transfer_has_completed_execution` 按 R15-I02 版安装：plpgsql、SECURITY DEFINER、owner=cp_migration、SET search_path=public；校验 app.tenant_id=p_tenant_id；校验调用者为 source/target 参与方或 GUC 公司管理员；无权/无上下文返回 TRUE（fail-closed）；仅 cp_app EXECUTE；不得依赖 BYPASSRLS 扩大 cp_app | R15-I02 |
+| R15-C02 | P0-CORE-08 | `fn_transfer_has_completed_execution` 按 R15-I02 版安装：plpgsql、SECURITY DEFINER、owner=cp_migration、SET search_path=public；校验 `fn_current_tenant_id()=p_tenant_id`；校验调用者为 source/target 参与方或已验证公司管理员；无权/无上下文返回 TRUE（fail-closed）；仅 cp_app EXECUTE；不得依赖 BYPASSRLS 扩大 cp_app。**R16 起上下文来源改为 `security.app_contexts` token（见 R16-C01），不得再读 app.* GUC** | R15-I02 / R16-I01 |
 | R15-C03 | P3-MAT-07 | `fn_check_stl_immutable` 按 R15-I03 版：BEFORE INSERT OR UPDATE；INSERT 必须 pending 且表头必须 draft；状态迁移语句不得同时修改 business 字段；executed/cancelled 终行业务字段整行冻结 | R15-I03 |
 | R15-C04 | P3-MAT-07 | 新增 `fn_check_stl_execution_consistency` + `trg_stl_execution_consistency_reg`（AFTER INSERT OR UPDATE ON stock_transfer_lines，DEFERRABLE INITIALLY DEFERRED）：pending 明细零 execution/流水；executed 明细恰好一条 completed execution + 一出一入 + target_batch 非空；cancelled 明细零流水 | R15-I03 |
 | R15-C05 | P3-MAT-07 | 扩展 T7 `fn_check_execution_completion`：completed execution 必须对应 executed 明细，且 out/in 的 batch/material/quantity/project 与明细及表头最终值一致；`fn_check_move_project` 要求 execution=pending 且 line=pending；`fn_check_execution_status` INSERT 要求 line=pending 且 transfer=approved；新增部分唯一索引 `uq_ste_completed_per_line` | R15-I03 |
@@ -201,6 +201,21 @@ P3 退出：完整业务闭环可演示，同一单据链可从驾驶舱指标�
 | R15-C07 | P2-COST-06 | 幂等读回按 R15-B05 完整 SQL 实现：显式绑定本次 request_id/line_no/original_fact_id/project_id/amount/qty/idempotency_key/reversal_request_id/reversal_of_id，读取 line.reversal_amount/reversal_qty 与 fact 全字段，逐项布尔判定；无 line→按插入结果，有 line 无 fact→fail-closed，九参数全等→200，任一不等→409；并发唯一性仅由 UNIQUE 承担 | R15-B05 |
 | R15-C08 | P2-COST-06 | 新增 `fn_check_reversal_line_status` + `trg_reversal_line_status`（BEFORE INSERT OR UPDATE）：pending→completed 需 fact；pending→cancelled/failed 需无 fact；终态冻结；已回填 fact 的取消 fail-closed（PD-18 OPEN） | R15-B05 |
 | R15-C09 | P0-CORE-08 | 跨项目调拨执行授权：`fn_check_execution_status` INSERT 在 source_project_id≠target_project_id 时，要求调用者同时具备两端项目范围或公司管理员；单侧成员可发起/查看/状态推进，但不能独立执行跨项目调拨（防止发起→自行审批→自行执行）；审批层级 PD-11 与单侧执行 PD-19 继续 OPEN | R15-I01 / R15-I03 |
+
+## 6D. Round 16 设计修订的实施约束（仅文档，不改变任务状态）
+
+以下为 R16 闭合后实施期必须落实的数据库动作（全部 NOT TESTED，待真实 PostgreSQL 16 验证）：
+
+| 约束 ID | 关联任务 | 实施动作 | 来源缺陷 |
+|---|---|---|---|
+| R16-C01 | P0-CORE-08 | 新建 `security` schema、`security.app_context_secrets`、`security.app_contexts`、索引 `ix_app_contexts_backend` / `ix_app_contexts_expiry`；安装 `public.fn_context_open / fn_context_close / fn_current_tenant_id / fn_current_user_id / fn_current_project_scope / fn_is_company_admin / fn_current_supplier_id` 与私有 `security.fn_context_token / fn_current_context`；GRANT/REVOKE 严格按 04 §5.3.4；准备 `pgcrypto`；引导密钥由 secret manager 注入，禁止写入 GUC/业务表 | R16-I01 |
+| R16-C02 | P0-CORE-08 | 把所有 RLS policy 与 SECURITY DEFINER 业务函数中的 `current_setting('app.tenant_id'/'app.project_scope'/'app.role_scope'/'app.supplier_id')` 替换为已验证上下文辅助函数；`app.context_token` 是唯一上下文 GUC；直接 SET 其他 app.* 不产生授权效果 | R16-I01 |
+| R16-C03 | P2-COST-06 | 扩展 `fn_check_reversal_line_alignment`：fact INSERT 要求 line 存在、pending、指针为空、项目/请求/原事实/幂等键一致、金额/数量 ABS 一致；line 回填时同样校验项目/方向/金额/数量；已生成 fact 后禁止改 line 金额/数量 | R16-B01 / R16-B02 |
+| R16-C04 | P2-COST-06 | 扩展 `fn_check_reversal_line_status`：pending→completed 同一语句禁止修改 reversal_amount/reversal_qty；保留终态冻结与 cancelled/failed 无指针规则 | R16-B02 |
+| R16-C05 | P2-COST-06 | 新增 `fn_check_reversal_closure` + `trg_reversal_line_closure` / `trg_reversal_fact_closure_insert` / `trg_reversal_fact_closure_update`（AFTER INSERT OR UPDATE，DEFERRABLE INITIALLY DEFERRED）：COMMIT 时重新读取持久化 line+fact，验证双向存在、completed、指针、四层字段与金额/数量 | R16-B01 / R16-B02 |
+| R16-C06 | P2-COST-06 | 新增 line 表 CHECK `chk_reversal_line_amount_positive` / `chk_reversal_line_qty_positive`（>0）；保留 actual_costs 的 `chk_actual_costs_amount_sign`（reversal≤0） | R16-B02 |
+| R16-C07 | P2-COST-06 | 按 R16-B03 实现读回 SQL：绑定本次全部输入，读取 line/fact/request/original，输出 16 项布尔 + `is_idempotent_success`；任一为假 409，不覆盖、不静默返回；并发唯一性仅由 UNIQUE 承担 | R16-B01 / R16-B02 / R16-B03 |
+| R16-C08 | P2-COST-06 | 实施验收必须覆盖 T-404~T-448；真实 PG 未执行前统一 NOT TESTED，不得用静态 SQL 复核冒充 PASS | R16-I01 / R16-B01 / R16-B02 / R16-B03 |
 
 ## 7. 任务管理规则
 
@@ -216,3 +231,4 @@ P3 退出：完整业务闭环可演示，同一单据链可从驾驶舱指标�
 |---|---|---|---|---|
 | 2026-12-06 | P0-B Design Review | P0 任务增加状态列；P0-CORE-01/02/03/13/14 标 DONE 并引用 P0-A；P0-CORE-04~12 补充前置/依赖/迁移边界/RLS/敏感数据/验收；CORE-08 依赖扩展为 04+06+07；供应商账号 P0/P3 依赖明确 | ISSUE-05/06 | ACCEPTED（P0-A PASS 事实）；PROPOSAL（实施顺序建议） |
 | 2026-12-06 | P0-B Design Review Round 3 | P0-CORE-04/06/07 验收更新（P0 仅 internal 用户、project_id 生成列、任职历史、原子权限点、期间权限拆分）；供应商 P0→P3 三步迁移依赖明确（B04）；新增 Backlog 依赖 DAG（I08，无循环） | R3-B04；R3-I08 | ACCEPTED（依赖关系明确） |
+| 2026-12-07 | P0-B Design Review Round 16 | 新增 R16-C01~C08：受保护上下文登记/token、RLS helper 替换、四层双向闭合、金额数量 ABS、延迟闭合触发器、16 项幂等读回；全部 NOT TESTED；PD-06/11/12/13/14/15/16/17/18/19 保持 OPEN | R16-I01 / R16-B01 / R16-B02 / R16-B03 | PROPOSAL（待负责人审查） |

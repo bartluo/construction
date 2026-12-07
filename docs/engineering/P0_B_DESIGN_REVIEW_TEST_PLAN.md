@@ -666,3 +666,73 @@
 | T-400 | R15-复核 | 08 成本归集与 14 Backlog | 静态审计 | 交叉核对 | 九参数规则、状态机、R15-C01~C08 与 04/05 一致；PD-06/11/12/13/14/15/16/17/18 全部 OPEN | 静态 | 是 | NOT TESTED |
 
 > Round 14 编号区间 **T-287~T-328（42 条）**，与历史编号无重复（前序最大 T-286）。全部为设计层测试计划，真实 PostgreSQL 16 未执行，状态统一 **NOT TESTED**；T-288~T-290、T-326 为并发/锁等待时序用例，须在真实数据库双会话环境验证，不得以静态审查结论替代。
+
+---
+
+## Round 16 新增测试（基线 10b0a83；T-404~T-448）
+
+> 全部为设计/静态或待执行用例，状态一律 **NOT TESTED**；真实 PostgreSQL 16 未执行，不得把静态 SQL 复核写成 PASS。
+> 角色：U1={P1}、U2={P2}、U3={P1,P2}、U4={}、U5=上下文 `role_scope='company_admin'`、U6=T2 租户用户。
+> 上下文测试需要 `pgcrypto`、`security.app_context_secrets` 中预置各角色引导密钥哈希、测试夹具持有明文密钥；未具备时标记 BLOCKED，不得伪造 PASS。
+
+#### R16-I01 SECURITY DEFINER 上下文真实性
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-404 | R16-I01 | T1/P1 用户 | cp_app | 用正确引导密钥 `fn_context_open(T1,U1,{P1},'member')`，`set_config('app.context_token',token,true)`，查 P1 数据 | 返回 token；`fn_current_tenant_id=T1`、scope={P1}；RLS 允许 P1 行 | DEFINER+RLS | 是 | NOT TESTED |
+| T-405 | R16-I01 | 无 token | cp_app | 只 `SET app.tenant_id=T2`，查 T2 数据 | 0 行；helpers 返回 NULL；不因设置 tenant GUC 获得授权 | RLS | 是 | NOT TESTED |
+| T-406 | R16-I01 | 无 token | cp_app | 只 `SET app.project_scope='P2'`，查/写 P2 | 0 行 / 写入拒绝；helpers scope 为 NULL | RLS | 是 | NOT TESTED |
+| T-407 | R16-I01 | 无 token | cp_app | 同时 `SET app.tenant_id=T2, app.project_scope='P2'` | 仍 0 行/拒绝；tenant+scope 同时伪造无效 | RLS | 是 | NOT TESTED |
+| T-408 | R16-I01 | 有效 member token（scope={P1}） | cp_app | 再 `SET app.role_scope='company_admin'`，跨项目写 P2 | `fn_is_company_admin=false`；跨项目写入被拒；role 只来自 registry | 上下文+RLS | 是 | NOT TESTED |
+| T-409 | R16-I01 | 无 token | cp_app | 直接 `SELECT fn_transfer_has_completed_execution(T1,TR1)` | 返回 TRUE（fail-closed 哨兵），不泄露真实执行事实；不因缺上下文放行 | DEFINER | 是 | NOT TESTED |
+| T-410 | R16-I01 | token ttl=1s | cp_app | 等待 >1s 后使用同一 token 查询 | `fn_current_context()` 空；0 行/写入拒绝（expires_at 过期） | 上下文 | 是 | NOT TESTED |
+| T-411 | R16-I01 | token 在事务 A 打开并提交 | cp_app | 事务 B 复用同一 `app.context_token` | `xact_id` 不匹配 → 0 行/拒绝；提交后上下文失效 | 上下文 | 是 | NOT TESTED |
+| T-412 | R16-I01 | token 在事务中打开后 ROLLBACK | cp_app | 回滚后使用同一 token | registry 行被回滚删除 → 0 行/拒绝；回滚后上下文失效 | 上下文 | 是 | NOT TESTED |
+| T-413 | R16-I01 | 连接池会话 A 打开并归还，会话 B 复用同 backend | cp_app | B 设置 A 的旧 token 查询 | `xact_id` 不同（且 RESET ALL）→ 0 行；不继承前一租户上下文 | 上下文/连接池 | 是 | NOT TESTED |
+| T-414 | R16-I01 | T1/TR1 | cp_worker / cp_audit_ro / cp_admin | 分别直接调用 `fn_transfer_has_completed_execution` | 均 42501（无 EXECUTE）；三者不得因上下文能力获得该函数权限 | DAC | 是 | NOT TESTED |
+| T-415 | R16-I01 | T1/TR1 | PUBLIC / 无授权角色 | 直接调用函数 | 42501（PUBLIC 已 REVOKE；SET ROLE 不产生 EXECUTE） | DAC | 是 | NOT TESTED |
+| T-416 | R16-I01 | T1/TR1 P1→P2，U3 有效 token | cp_app | 调用 `fn_transfer_has_completed_execution` | 返回真实 EXISTS（U3 为参与方）；正常成员仍可正确调用 | DEFINER | 是 | NOT TESTED |
+| T-417 | R16-I01 | T1/TR9 P3→P4，U1 有效 token（仅 P1） | cp_app | 调用函数传 TR9；再尝试 DELETE TR9 | 返回 TRUE 常量（无权 fail-closed）；DELETE 被 policy 拒绝；无法探测 P3/P4 执行事实 | DEFINER+RLS | 是 | NOT TESTED |
+| T-418 | R16-I01 | TR1 draft，EX1 completed | cp_app+U1 | 直接调用函数；再 `DELETE stock_transfers WHERE id=TR1` | 两条路径使用同一 `fn_current_*` 已验证上下文；直接调用与 policy 内调用结论一致（均 TRUE→删除拒绝）；伪造 GUC 不改变结果 | DEFINER+RLS | 是 | NOT TESTED |
+
+#### R16-B01 四层关系双向闭合
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-419 | R16-B01 | request/line/fact 正常 | cp_app | 按 Step1~6 插入并回填，COMMIT | line.completed、指针=fact.id、request/original/fact/项目/键全一致；提交成功 | 触发器 | 是 | NOT TESTED |
+| T-420 | R16-B01 | 只有 line，无 fact | cp_app | 保持 pending 提交；或把 request 置 completed | pending+无 fact 允许提交（中间态）；若 request 完成而无 fact → fail-closed 拒绝 | 延迟触发器 | 是 | NOT TESTED |
+| T-421 | R16-B01 | line+fact 已插入，line.reversal_fact_id 仍 NULL | cp_app | COMMIT | `fn_check_reversal_closure` 拒绝（fact 存在但指针为空），整事务回滚 | 延迟触发器 | 是 | NOT TESTED |
+| T-422 | R16-B01 | line 指针指向另一条 fact（键不同） | cp_app | UPDATE line 回填错误 fact | 立即触发器键/字段不一致拒绝；即使绕过，COMMIT 闭合也拒绝 | 触发器 | 是 | NOT TESTED |
+| T-423 | R16-B01 | fact 已存在，line.status 仍 pending | cp_app | COMMIT | 延迟闭合拒绝（fact 存在但 line 非 completed） | 延迟触发器 | 是 | NOT TESTED |
+| T-424 | R16-B01 | fact.reversal_request_id ≠ line.request_id | cp_app | INSERT fact / 回填 | 立即触发器拒绝；COMMIT 闭合亦拒绝 | 触发器 | 是 | NOT TESTED |
+| T-425 | R16-B01 | fact.reversal_of_id ≠ line.original_fact_id | cp_app | INSERT fact / 回填 | 立即触发器拒绝（双向引用不一致） | 触发器 | 是 | NOT TESTED |
+| T-426 | R16-B01 | fact.idempotency_key ≠ line.idempotency_key | cp_app | INSERT fact / 回填 | 按键找不到 line 或回填键不一致 → 拒绝 | 触发器 | 是 | NOT TESTED |
+| T-427 | R16-B01 | line 在 T1，指针 fact 在 T2 | cp_app | UPDATE line.reversal_fact_id 指向 T2 fact | 复合 FK `(tenant_id,reversal_fact_id)` + 触发器同租户查询拒绝 | FK+触发器 | 是 | NOT TESTED |
+| T-428 | R16-B01 | 同一 line 已有一条 fact | cp_app | 插入第二条 fact（不同 ID/同键或异键） | 同键 23505；异键找不到 line/line 已绑定 → 拒绝；一 line 一 fact | 唯一约束+触发器 | 是 | NOT TESTED |
+| T-429 | R16-B01 | fact F 已被 line L1 引用 | cp_app | 让 line L2 指向 F | L2 键与 F 键不一致 → 拒绝；一 fact 一 line | 触发器 | 是 | NOT TESTED |
+| T-430 | R16-B01 | line.status='completed'，指针 NULL | cp_app | UPDATE/INSERT 直接构造该状态 | `fn_check_reversal_line_status` 立即拒绝；COMMIT 也拒绝 | 触发器 | 是 | NOT TESTED |
+| T-431 | R16-B01 | line cancelled/failed，仍存在 fact | cp_app | COMMIT | 状态机/延迟闭包拒绝（终态不得有 fact/指针） | 触发器 | 是 | NOT TESTED |
+| T-432 | R16-B01 | 两会话同键并发插入 fact | cp_app ×2 | 并发 INSERT | `UNIQUE(tenant_id,idempotency_key)` 23505，仅一个成功；不依赖 EXISTS | 并发 | 是 | NOT TESTED |
+| T-433 | R16-B01 | 事务中途插入 fact 后异常/ROLLBACK | cp_app | ABORT 事务 | 无部分闭合事实、无半回填 line；延迟触发器不留下残留 | 事务 | 是 | NOT TESTED |
+
+#### R16-B02 金额与数量一致性
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-434 | R16-B02 | line amount=100,qty=10；fact amount=-100,qty=-10 | cp_app | 正常插入并完成 | 通过；`ABS(fact.amount)=100`、`ABS(fact.qty)=10` | 触发器+CHECK | 是 | NOT TESTED |
+| T-435 | R16-B02 | line amount=100；fact amount=-120 | cp_app | INSERT fact | 立即触发器拒绝（ABS 不一致） | 触发器 | 是 | NOT TESTED |
+| T-436 | R16-B02 | line qty=10；fact qty=-12 | cp_app | INSERT fact | 立即触发器拒绝 | 触发器 | 是 | NOT TESTED |
+| T-437 | R16-B02 | line amount=100；fact amount=+100 | cp_app | INSERT fact | `chk_actual_costs_amount_sign` / 触发器拒绝（方向错误） | CHECK+触发器 | 是 | NOT TESTED |
+| T-438 | R16-B02 | line qty=10；fact qty=+10 | cp_app | INSERT fact | CHECK / 触发器拒绝（方向错误） | CHECK+触发器 | 是 | NOT TESTED |
+| T-439 | R16-B02 | amount 正确、qty 错误 | cp_app | INSERT fact | 拒绝（qty ABS 不一致） | 触发器 | 是 | NOT TESTED |
+| T-440 | R16-B02 | qty 正确、amount 错误 | cp_app | INSERT fact | 拒绝（amount ABS 不一致） | 触发器 | 是 | NOT TESTED |
+| T-441 | R16-B02 | line pending，fact 已存在 | cp_app | `UPDATE line SET reversal_fact_id=..., status='completed', reversal_amount=120` | `fn_check_reversal_line_status` 拒绝（同语句改金额） | 触发器 | 是 | NOT TESTED |
+| T-442 | R16-B02 | 同 T-441 | cp_app | 同语句改 reversal_qty=12 | 拒绝（同语句改数量） | 触发器 | 是 | NOT TESTED |
+| T-443 | R16-B02 | fact 已生成，line 仍 pending | cp_app | `UPDATE line SET reversal_amount=120` | 立即触发器拒绝（已生成 fact 后禁止改金额） | 触发器 | 是 | NOT TESTED |
+| T-444 | R16-B02 | 同 T-443 | cp_app | `UPDATE line SET reversal_qty=12` | 拒绝（已生成 fact 后禁止改数量） | 触发器 | 是 | NOT TESTED |
+| T-445 | R16-B02 | line completed | cp_app | UPDATE reversal_amount/reversal_qty | 终态冻结拒绝 | 触发器 | 是 | NOT TESTED |
+| T-446 | R16-B02 | 两会话同键、amount 不同 | cp_app ×2 | 并发 INSERT | UNIQUE 23505 仅一个成功；失败方参数不一致 → 409；不覆盖 | 并发 | 是 | NOT TESTED |
+| T-447 | R16-B02 | 两会话同键、qty 不同 | cp_app ×2 | 并发 INSERT | 同上；不得产生两条金额/数量不一致事实 | 并发 | 是 | NOT TESTED |
+| T-448 | R16-B02 | 事务中创建 fact 后改 line 金额/数量再 ROLLBACK | cp_app | ABORT | 回滚后无 fact、无被篡改 line；不得留下金额/数量不一致的持久化事实 | 事务 | 是 | NOT TESTED |
+
+> Round 16 编号区间 **T-404~T-448（45 条）**，与历史编号无重复（Round 15 最大 T-403）。全部为设计层测试计划，真实 PostgreSQL 16 未执行，状态统一 **NOT TESTED**；T-405~T-413、T-432、T-446/T-447 需双会话/连接池环境，T-410/T-411/T-412 需真实事务与时间推进，不得以静态审查替代。

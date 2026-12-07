@@ -1719,14 +1719,14 @@ PD-14（同请求多明细引用同一 original_fact_id）继续 OPEN——修�
 
 `fn_transfer_has_completed_execution(uuid,uuid)` 重写为 plpgsql SECURITY DEFINER：
 - ① `fn_current_tenant_id()` 必须非 NULL 且等于 `p_tenant_id`；
-- ② 调拨单必须存在，且调用者为 source/target 参与方或 GUC 公司管理员；
+- ② 调拨单必须存在，且调用者为 source/target 参与方或公司管理员（R15 原文为 GUC 公司管理员；**R16 更正：改为 `security.app_contexts` 已验证上下文的 role_scope**）；
 - ③ ①② 任一失败返回 **TRUE**（fail-closed 哨兵），使 DELETE policy 的 `NOT fn(...)` 恒假、删除被拒；直接调用无法区分"真实 completed"与"无权"，杜绝探测；
 - ④ 通过后才返回真实 EXISTS；只返回 boolean，不返回行/列；
 - ⑤ owner=cp_migration、SET search_path=public、全部对象 schema 限定；REVOKE PUBLIC/cp_worker/cp_audit_ro/cp_admin，仅 GRANT cp_app；
-- ⑥ GUC 来源为服务端事务内 `set_config(..., true)`，提交/回滚失效，连接池 RESET ALL 兜底；NULL/空 scope 一律 fail-closed；GUC 伪造归入 cp_app 凭据泄露信任边界，不因本函数放大；
+- ⑥ GUC 来源为服务端事务内 `set_config(..., true)`，提交/回滚失效，连接池 RESET ALL 兜底；NULL/空 scope 一律 fail-closed；GUC 伪造归入 cp_app 凭据泄露信任边界，不因本函数放大；**R16 更正：该 GUC 信任边界被独立审查证伪，R16-I01 改为受保护登记表 + 引导密钥 + 事务绑定 token，见 R16-1**；
 - ⑦ 递归边界：DEFINER + owner BYPASSRLS 仅绕过 stock_transfers/stock_transfer_executions 以避免 delete↔ste_select 递归；cp_app 不获 BYPASSRLS；函数不做通用授权放行；
 - ⑧ 直接调用与 policy 内调用同一函数体、同一 GUC，约束相同；policy 外层条件仍保留。
-- 公司管理员两条路径明确区分：应用层 `cp_app + app.role_scope='company_admin'`；DB 角色 `cp_admin` 无表级 DML/无 EXECUTE。
+- 公司管理员两条路径明确区分：应用层 `cp_app + app.role_scope='company_admin'`；DB 角色 `cp_admin` 无表级 DML/无 EXECUTE。**R16 更正：应用层改为 `cp_app + fn_context_open(..., role_scope='company_admin')` 签发的已验证 token，不再使用 app.role_scope GUC**。
 
 ## R15-4. R15-I03：调拨明细状态迁移与库存事实原子一致性
 
@@ -1807,9 +1807,261 @@ PD-14（同请求多明细引用同一 original_fact_id）继续 OPEN——修�
 | push | 未执行（禁止） |
 | 未执行测试 | T-329~T-403 全部 NOT TESTED |
 
+### R15-9.1 R16 对 Round 15 Git 证据的更正（保留 R15 原文，不删除历史）
+
+Round 15 当时的 R15-9 记录不完整：它把最终 HEAD 停在 `c8e74bb`，并写“push 未执行”。R16 在远程 main 实际核验后更正如下：
+
+| 项 | R15 原文 | R16 核验事实 |
+|---|---|---|
+| 最终 HEAD | `c8e74bb8459bd975cb750ce1a391d7de78e24e16` | 远程 main 与本地 main 均为 `10b0a83860b3db89e4a3f6c059ef5b425b7b66e2` |
+| push | 未执行（禁止） | **已执行 `git push origin main`，输出 `27a51b8..10b0a83 main -> main`** |
+| 提交链 | 仅记录修订 commit | `27a51b8`（R15 基线）→ `d3f6482`（R15 实质修订）→ `c8e74bb`（记录修订 SHA）→ `10b0a83`（最终证据补记） |
+| parent | 仅记录 d3f6482 的 parent | `d3f6482.parent=27a51b8`；`c8e74bb.parent=d3f6482`；`10b0a83.parent=c8e74bb` |
+
+> 事实澄清：Round 15 的实质修订提交 `d3f6482`、报告补记 `c8e74bb`、最终证据补记 `10b0a83` **均已进入远程 main**。R15 原文“未 push”是报告写作时点的陈述，不是最终事实；R16 以远程实际 HEAD 为准。R15 历史章节保留不改写，冲突以 R16 章节为准。
+
 ## R15-10. 最终状态
 
 **DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
 
 - 不宣布 P0-B Design Gate PASS；不授权 P0-B Implementation；不宣称真实 PostgreSQL 测试通过。
 - Round 15 完成后停止，等待独立审查。若独立审查发现任何关键权限或事实一致性缺陷，状态应降级为 `DESIGN_REVISION_INCOMPLETE`。
+
+---
+
+# Round 16 — SECURITY CONTEXT AUTHENTICITY & ACTUAL COST REVERSAL CLOSURE
+
+## R16-0. 基线与范围
+
+| 项 | 值 |
+|---|---|
+| 远程仓库/分支 | `https://github.com/bartluo/construction.git` / `main` |
+| Round 16 基线 HEAD | `10b0a83860b3db89e4a3f6c059ef5b425b7b66e2`（远程 main = 本地 main） |
+| Round 15 实质修订基线 | `d3f6482f2f9552d0fd479b7d7109d5769eb7ab3d` |
+| R15 独立审查结论 | `DESIGN_REVISION_INCOMPLETE` |
+| 本轮范围 | 仅 R16-I01、R16-B01、R16-B02、R16-B03 + Round 15 Git 证据更正 |
+| 白名单 | 04、05、06、08、14、一致性矩阵、测试计划、OPEN、本报告（九份） |
+| 禁止 | 业务代码、迁移、DDL、依赖、Docker/Compose/CI、数据库连接/修改、P0-B 实施、push |
+
+Round 15 已进入远程 main 的事实与本轮基线见 R16-8；R15 历史章节保留。
+
+## R16-1. R16-I01：SECURITY DEFINER 上下文真实性
+
+### R16-1.1 被拒绝的解释
+
+R16 明确不接受以下任一作为修复：只返回 boolean、GUC 由后端设置、cp_app 是内部账号、只有数据库凭据泄露才会伪造、只校验 tenant、继续增加普通 GUC 字段。直接持有 cp_app 连接的调用者可以 `SET`/`set_config` 任意自定义 GUC；数据库无法从 GUC 本身区分可信服务端与直接 SQL。
+
+### R16-1.2 方案：受保护登记表 + 引导密钥 + 事务绑定 token
+
+信任锚是“数据库凭据 + 仅服务端持有的引导密钥”。数据库内只存引导密钥的 SHA-256，不存明文。
+
+| 对象 | 作用 |
+|---|---|
+| `security.app_context_secrets(role_name, secret_hash, rotated_at)` | 每个可信连接角色的引导密钥哈希；应用角色无表权限 |
+| `security.app_contexts(token, tenant_id, user_id, project_scope, role_scope, supplier_id, backend_pid, xact_id, session_user_name, issued_at, expires_at)` | 上下文登记行；token 是唯一凭据 |
+| `public.fn_context_open(secret, tenant, user, scope, role, supplier, ttl)` | 校验 `session_user` 对应密钥哈希 + `digest(secret,'sha256')`；签发随机 UUID token；写入 registry |
+| `security.fn_context_token()` | 安全解析 `app.context_token`；缺失/非法/非 UUID 返回 NULL，不抛 22P02 |
+| `security.fn_current_context()` | 校验 token + `backend_pid=pg_backend_pid()` + `xact_id=txid_current()` + `session_user` + `expires_at>now()`；失败返回空结果 |
+| `public.fn_current_tenant_id / fn_current_user_id / fn_current_project_scope / fn_is_company_admin / fn_current_supplier_id` | 唯一授权读取入口；RLS 与业务函数只调用它们 |
+| `public.fn_context_close(token)` | 可选显式清理；只删本 backend + 本 session_user 的 token 行 |
+
+### R16-1.3 生命周期与失效
+
+```text
+BEGIN
+token := public.fn_context_open(:bootstrap_secret, :tenant, :user, :scope, :role, :supplier, 300)
+SELECT set_config('app.context_token', token::text, true)
+业务 SQL（RLS → fn_current_* → registry）
+COMMIT / ROLLBACK
+RESET ALL（连接归还前，纵深防御）
+```
+
+- **提交后**：`xact_id` 变化，旧 token 不匹配新事务 → 失效（T-411）。
+- **回滚后**：open 的 INSERT 被回滚，registry 无行 → 失效（T-412）。
+- **连接池复用**：token 绑定 backend_pid + xact_id + session_user；换事务/换连接/换登录角色均不能继承（T-413）。
+- **过期**：`expires_at` 到期即失效（T-410）。
+- **一事务一 token**：禁止同一事务内更换 token；这是 `fn_current_context()` 可标记 STABLE 的前提。
+
+### R16-1.4 威胁边界与残余风险
+
+- 只拿到 cp_app 凭据、没有引导密钥：不能打开上下文；`SET app.tenant_id` 无效；随机 `app.context_token` 查不到行；直接 INSERT registry 无表权限；调用 `fn_context_open` 因哈希不匹配被拒。
+- 只有“数据库凭据 + 引导密钥”同时泄露，攻击者才能伪造上下文；比 R15 的“仅凭据泄露即可伪造”显著收窄。
+- 残余风险：引导密钥必须 TLS 传输、关闭 SQL 参数日志、由 secret manager 注入；`pgcrypto` 必须可用；每行策略有一次 registry 主键查找开销；superuser/表 owner 属于数据库平台信任边界；密钥轮换需双密钥窗口。以上均为实施前置或运维约束，不构成“无法实现真实性”的架构限制。
+
+### R16-1.5 角色权限矩阵
+
+| 角色 | 业务 DML | fn_context_open/close | fn_current_* | security 表 | 说明 |
+|---|---|---|---|---|---|
+| cp_app | 按表授权 | 是（自己的密钥） | 是 | 无 | 业务服务 |
+| cp_worker | 按表授权 | 是（自己的密钥） | 是 | 无 | 异步任务 |
+| cp_audit_ro | 仅 SELECT | 是（自己的密钥） | 是 | 无 | 审计只读 |
+| cp_admin | 无业务 DML | 否 | 否 | 无 | 维护/BYPASSRLS，不参与业务 |
+| cp_migration | 迁移 DDL | 否 | 否 | owner | 拥有 schema/表/函数 |
+| PUBLIC | 无 | 无 | 无 | 无 | - |
+
+### R16-1.6 对象注册清单（R16-I01）
+
+| 对象 | 类型 | owner | 权限 |
+|---|---|---|---|
+| `security.app_context_secrets` | table | cp_migration | 无应用角色授权 |
+| `security.app_contexts` | table | cp_migration | 无应用角色授权 |
+| `ix_app_contexts_backend` | index | cp_migration | `(backend_pid)` |
+| `ix_app_contexts_expiry` | index | cp_migration | `(expires_at)` |
+| `public.fn_context_open(...)` | DEFINER function | cp_migration | EXECUTE: cp_app/cp_worker/cp_audit_ro |
+| `public.fn_context_close(uuid)` | DEFINER function | cp_migration | EXECUTE: cp_app/cp_worker/cp_audit_ro |
+| `public.fn_current_tenant_id()` | DEFINER function | cp_migration | EXECUTE: cp_app/cp_worker/cp_audit_ro |
+| `public.fn_current_user_id()` | DEFINER function | cp_migration | EXECUTE: cp_app/cp_worker/cp_audit_ro |
+| `public.fn_current_project_scope()` | DEFINER function | cp_migration | EXECUTE: cp_app/cp_worker/cp_audit_ro |
+| `public.fn_is_company_admin()` | DEFINER function | cp_migration | EXECUTE: cp_app/cp_worker/cp_audit_ro |
+| `public.fn_current_supplier_id()` | DEFINER function | cp_migration | EXECUTE: cp_app/cp_worker/cp_audit_ro |
+| `security.fn_context_token()` | DEFINER function | cp_migration | 无应用授权（仅 definer 内部） |
+| `security.fn_current_context()` | DEFINER function | cp_migration | 无应用授权（仅 definer 内部） |
+
+## R16-2. R16-B01：ActualCost 四层关系双向闭合
+
+### R16-2.1 规则（全部数据库层）
+
+1. 一个 request_line 至多对应一个 reversal fact。
+2. 一个 reversal fact 必须唯一对应一个 request_line。
+3. `line.reversal_fact_id = fact.id`。
+4. fact 必须与 line 同 tenant。
+5. `fact.reversal_request_id = line.request_id`。
+6. `fact.reversal_of_id = line.original_fact_id`。
+7. `fact.idempotency_key = line.idempotency_key`。
+8. `line.project_id = request.project_id = original_fact.project_id = reversal_fact.project_id`。
+9. pending 且没有 fact 可以正常存在。
+10. pending 但已有 fact 时，禁止作为完整成功状态提交。
+11. completed 必须同时满足：fact 存在、指针回填、所有关联一致。
+12. cancelled / failed 必须没有 fact 和事实指针。
+13. completed / cancelled / failed 终态不得修改。
+
+### R16-2.2 触发事件
+
+| 事件 | 机制 | 校验 |
+|---|---|---|
+| reversal fact INSERT | `trg_reversal_fact_line_alignment` BEFORE | line 存在且 pending、指针为空；请求/原事实/项目/键一致；金额/数量 ABS 一致 |
+| line 回填指针 | `trg_reversal_line_fact_alignment` BEFORE | fact 存在同租户；全字段一致；金额/数量 ABS 一致；指针一次性 |
+| line 状态转 completed | `trg_reversal_line_status` BEFORE | 必须已有指针；同语句不得改金额/数量；终态冻结 |
+| 已生成 fact 后改 line 金额/数量 | `trg_reversal_line_fact_alignment` BEFORE | 拒绝 |
+| COMMIT | `trg_reversal_line_closure` / `trg_reversal_fact_closure_insert` / `trg_reversal_fact_closure_update` AFTER DEFERRED | 重新读取持久化 line+fact；双向存在/完成/指针/四层/金额数量闭合 |
+| 并发重复 fact | `UNIQUE (tenant_id, idempotency_key)` | 23505，唯一可靠并发信号 |
+
+### R16-2.3 事务顺序（保持不变）
+
+```text
+request → request_line(pending, fact_id NULL) → reversal_fact
+→ line 回填 fact_id + status='completed' → request completed
+→ COMMIT（延迟闭合触发器重新读取持久化行）
+```
+
+不新增循环外键，不关闭现有 FK；新增的是延迟约束触发器，不是可延迟外键。
+
+## R16-3. R16-B02：金额与数量一致性
+
+### R16-3.1 数据库规则
+
+```text
+ABS(reversal_fact.amount) = request_line.reversal_amount
+ABS(reversal_fact.qty)    = request_line.reversal_qty
+reversal_fact.amount <= 0
+reversal_fact.qty    <= 0
+request_line.reversal_amount > 0
+request_line.reversal_qty    > 0
+```
+
+- fact 方向由既有 `chk_actual_costs_amount_sign` 保证（reversal ≤ 0）。
+- line 正数口径由新增 `chk_reversal_line_amount_positive` / `chk_reversal_line_qty_positive` 保证。
+- 精度沿用 `numeric(18,2)` / `numeric(18,4)`。
+
+### R16-3.2 校验发生的四个事件
+
+1. **reversal fact INSERT**：即时触发器比较 line 金额/数量与 `ABS(fact.amount/qty)`；不一致拒绝。
+2. **line 回填 `reversal_fact_id`**：即时触发器再次比较指针 fact 的金额/数量；不一致拒绝。
+3. **line 状态转 completed**：同一 UPDATE 语句禁止修改 `reversal_amount/reversal_qty`。
+4. **任何其他修改金额/数量路径**：已生成 fact（无论指针是否回填）后拒绝；终态冻结；COMMIT 延迟闭合再次校验。
+
+不依赖应用层先比较再插入，也不只依赖幂等重试读回 SQL。
+
+## R16-4. R16-B03：十六项幂等读回
+
+04 §6.5 的读回 SQL 现已 join request 主表与原事实，并输出 `is_idempotent_success`。成功必须同时满足：
+
+| # | 条件 | SQL 布尔 |
+|---|---|---|
+| 1 | line 存在 | `line_exists` |
+| 2 | fact 存在 | `fact_exists` |
+| 3 | line completed | `line_is_completed` |
+| 4 | 指针一致 | `line_fact_pointer_eq`（`line.reversal_fact_id = fact.id`） |
+| 5 | request_id 一致 | `eq_request_id` |
+| 6 | line_no 一致 | `eq_line_no` |
+| 7 | original_fact_id 一致 | `eq_original_fact_id` |
+| 8 | project_id 五方一致 | `eq_project_id` |
+| 9 | amount 一致 | `eq_amount` |
+| 10 | qty 一致 | `eq_qty` |
+| 11 | idempotency_key 一致 | `eq_key` |
+| 12 | fact.reversal_request_id 一致 | `eq_fact_reversal_request_id` |
+| 13 | fact.reversal_of_id 一致 | `eq_fact_reversal_of_id` |
+| 14 | fact.amount 为负且 ABS 一致 | `fact_amount_negative_abs` |
+| 15 | fact.qty 为负且 ABS 一致 | `fact_qty_negative_abs` |
+| 16 | posting_type=reversal | `fact_is_reversal` |
+
+支撑条件：`request_exists`、`original_fact_exists`、`original_is_normal`。任一为假 → 409 冲突；不静默返回旧事实、不覆盖；并发唯一性仍由 UNIQUE 承担。
+
+## R16-5. 跨文档同步
+
+| 文档 | 修改 |
+|---|---|
+| 04_DATABASE_DESIGN | §5.2/§5.3/§5.3.4 上下文真实性；§6.5 扩展对齐/状态机 + 新增延迟闭合 + 金额数量 CHECK + 16 项读回；事务顺序/闭合表更新 |
+| 05_DATA_DICTIONARY | §3.1 上下文来源；§5.5.1 双向闭合、金额/数量、16 项幂等 |
+| 06_RBAC_PERMISSION_MATRIX | §6 数据范围改为已验证上下文；新增数据库权限边界（不扩大） |
+| 08_COST_AGGREGATION_RULES | §3.1.1/§3.2/§4 增加 R16-B01/B02/B03；line 真实列与 fact 派生值区分 |
+| 14_IMPLEMENTATION_BACKLOG | 新增 §6D R16-C01~C08；更新 R15-C02 |
+| P0_B_DESIGN_CONSISTENCY_MATRIX | 新增 Round 16 校准；全部 DESIGN_REVISED + NOT TESTED |
+| P0_B_DESIGN_REVIEW_TEST_PLAN | 新增 T-404~T-448（45 条），全部 NOT TESTED |
+| P0_B_OPEN_DECISIONS | Round 16 补充；PD-06/11/12/13/14/15/16/17/18/19 全部 OPEN |
+| 本报告 | R15 Git 证据更正 + Round 16 全章 |
+
+## R16-6. 测试
+
+- 新增 **T-404~T-448（45 条）**：R16-I01 15 条（T-404~T-418）、R16-B01 15 条（T-419~T-433）、R16-B02 15 条（T-434~T-448）。
+- 全部 **NOT TESTED**；真实 PostgreSQL 16 未执行，静态 SQL 复核不冒充 PASS。
+- T-407（tenant + project 同时伪造）、T-421/T-423/T-430/T-431（闭合）、T-441/T-442（同语句篡改）、T-446/T-447（并发异参）为本轮关键用例。
+
+## R16-7. OPEN 决策
+
+PD-06 / PD-11 / PD-12 / PD-13 / PD-14 / PD-15 / PD-16 / PD-17 / PD-18 / PD-19 **全部保持 OPEN**；本轮未新增、未关闭任何业务决策。R16-I01/B01/B02/B03 都是 fail-closed 技术约束，不替业务决定金额/数量分离、同请求重复原事实、取消已生成事实等语义。
+
+## R16-8. Git 证据
+
+### R16-8.1 Round 15 事实更正
+
+- 远程 main 实际 HEAD：`10b0a83860b3db89e4a3f6c059ef5b425b7b66e2`。
+- Round 15 的 `d3f6482`、`c8e74bb`、`10b0a83` 均已进入远程 main；`git push origin main` 输出 `27a51b8..10b0a83 main -> main`。
+- R15 原文“最终 HEAD=c8e74bb、未 push”是写作时点陈述，不是最终事实；R15 历史章节保留，R16 以远程实际 HEAD 为准。
+
+### R16-8.2 Round 16 提交
+
+| 项 | 值 |
+|---|---|
+| R16 基线 | `10b0a83860b3db89e4a3f6c059ef5b425b7b66e2` |
+| 实质修订 commit | `__R16_COMMIT__`（提交后回填） |
+| 实质修订 parent | `10b0a83860b3db89e4a3f6c059ef5b425b7b66e2` |
+| 修改文件 | 九份白名单文档 |
+| `git diff --check` | 提交前执行（结果见提交后补记） |
+| `git status --short` | 提交后核验（结果见提交后补记） |
+| push | **未执行（本轮禁止）** |
+| 远程 main | 保持 `10b0a83860b3db89e4a3f6c059ef5b425b7b66e2` |
+| 未执行测试 | T-404~T-448 全部 NOT TESTED |
+
+### R16-8.3 提交后补记
+
+- 本报告的证据补记提交（parent = 实质修订 commit）仅修改本文件；其 SHA 以提交后 `git rev-parse HEAD` 为准。
+- 本地 HEAD 将是证据补记提交；远程 main 不变，等待负责人独立审查后再决定是否 push。
+
+## R16-9. 最终状态
+
+**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+
+- 不宣布 P0-B Design Gate PASS；不授权 P0-B Implementation；不宣称真实 PostgreSQL 测试通过。
+- 本轮完成 R16-I01/B01/B02/B03 的文档级修订与 Round 15 Git 证据更正，停止并等待 ChatGPT 项目负责人独立审查。
+- 若独立审查认为上下文真实性方案仍不可执行、四层闭合仍有漏洞、金额数量仍可绕过或 Git 证据不准确，状态应降级为 `DESIGN_REVISION_INCOMPLETE`；若 `pgcrypto`/secret manager 等实施前置无法满足，实施阶段标记 `BLOCKED`。
