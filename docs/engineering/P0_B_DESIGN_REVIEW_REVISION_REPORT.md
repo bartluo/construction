@@ -1650,15 +1650,24 @@ PD-14（同请求多明细引用同一 original_fact_id）继续 OPEN——修�
 | 项 | 值 |
 |---|---|
 | 基线完整 SHA | `d421293294b947970f6a989149b9e186e5a66b61` |
-| 修订 commit 完整 SHA | 见提交后补充 |
+| 修订 commit 完整 SHA | `d1d88abb1eda9c3900e825750d1317c6cbb15e44`（8 文件，含本报告 Round 14 章节初稿） |
 | parent 完整 SHA | `d421293294b947970f6a989149b9e186e5a66b61` |
-| 最终 HEAD | 修订 commit |
+| 最终 HEAD | 本补记提交（见下表），内容 HEAD 与 R13 惯例一致 |
 | 修改文件清单 | 8 份（04/05/08/14/矩阵/测试/OPEN/报告；06 未改） |
 | `git diff --check` | exit 0（预期仅 CRLF warning） |
-| 工作区 | 提交后干净 |
-| 推送 | **未推送（任务书禁止）** |
+| 工作区 | 修订 commit 后干净；本补记提交后干净 |
+| 推送 | **未推送（任务书禁止）**；origin/main 仍为 d421293 |
 | 未执行测试 | T-287~T-328（42 条）+ R14-C01~C07 全部 NOT TESTED |
 | 未关闭 OPEN | PD-06/11/12/13/14/15 全部 OPEN |
+
+### R14-10a. 提交后核验补充
+
+| 项 | 值 |
+|---|---|
+| 设计修订 commit | `d1d88abb1eda9c3900e825750d1317c6cbb15e44`（parent = d421293） |
+| `git status --short`（修订 commit 后） | 空输出（干净） |
+| `git diff --check` | exit 0（仅 CRLF→LF warning） |
+| 远程推送 | **未 push**；origin/main 停留在 `d421293294b947970f6a989149b9e186e5a66b61` |
 
 ## R14-11. 最终状态
 
