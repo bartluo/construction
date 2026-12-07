@@ -310,7 +310,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 开始条件 | **G0 书面 PASS** + **G1 B1 实施授权记录** + B 类前置确认（B-01、B-02a、B-03~B-07、B-08a、B-09a/B-10a/B-11a）。**PD-15 不作为 B1 条件**，但任何库存表/调拨/不变量函数实施前必须完成 PD-15 决策。B-02 实际安装、B-08 实际建角色属于 B1 实施，不是启动前置 |
+| 开始条件 | **G0 书面 PASS** + **G1 B1 实施授权记录** + B 类前置确认（B-01、B-02a、B-03~B-07、B-08a、B-09a/B-10a/B-11a）。**PD-15 不作为 B1 条件**；PD-15 技术决定已作出（库存表项目级 RLS），项目负责人签署待定，任何库存表/调拨/不变量函数实施前必须完成独立设计及测试审查。B-02 实际安装、B-08 实际建角色属于 B1 实施，不是启动前置 |
 | 允许修改 | `apps/api/app/infrastructure/db/`、`apps/api/app/modules/core/`（仅模型/迁移相关）、`apps/api/alembic/versions/`、`apps/api/tests/`、必要的 `docs/engineering` 记录 |
 | 禁止修改 | P1-P4 业务表/API；库存/调拨表；前端业务页面；生产配置 |
 | 交付物 | `0001_security_context.py`、`0002_core_identity.py`、`0003_core_rls.py`；9 张表；RLS；30+ 真实测试 |

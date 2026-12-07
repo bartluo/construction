@@ -5,6 +5,8 @@
 **校准对象：** `docs/audit/20261207/` 六份审计报告  
 **执行模式：** 审计报告校准；未修改业务代码、数据库设计原文、ORM、迁移或 API
 
+> **后续状态说明（2026-12-07）：** 本报告是发布后校准的历史快照（基线 `f1d040d`），保留原状。技术负责人已随后在唯一主决策文件 `docs/decision/20261207/CONSTRUCTION_G0_FORMAL_OWNER_DECISION_REVIEW_001.md` 第 4 节对 PD-15 作出正式技术决定（`TECHNICAL_DECISION_MADE`：库存表项目级 RLS），项目负责人签署待定，PD-15 非 CLOSED；本报告中“PD-15 未决策/未决”为当时状态，当前状态以主决策文件与 2026-12-07 同步后的审计文档为准。
+
 ---
 
 ## CURRENT BASELINE UPDATE / 最终基线（2026-12-07）

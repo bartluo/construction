@@ -1323,7 +1323,7 @@ ALTER TABLE public.stock_transfers FORCE ROW LEVEL SECURITY;
 
 -- 读取：来源项目成员、目标项目成员、公司管理员可见
 -- HOLD-001：以下 `TO cp_audit_ro` 策略按 AUDIT-D1 方案 A（无 BYPASSRLS、受 RLS 约束）编写；
--- 方案 B 未批准；PD-15 仍待决，库存/调拨相关实施前必须决策；AUDIT-D4 未授权 DDL。
+-- 方案 B 未批准；PD-15 技术决定已作出（库存表项目级 RLS，2026-12-07），项目负责人签署待定；库存/调拨相关实施前必须完成独立设计及测试审查；AUDIT-D4 未授权 DDL。
 -- R13-I01：显式 TO cp_app, cp_audit_ro（写角色 + 只读审计角色）；cp_worker 不含
 CREATE POLICY stock_transfers_select ON public.stock_transfers FOR SELECT TO cp_app, cp_audit_ro
 USING (
@@ -1857,7 +1857,7 @@ R14 对三表全部 10 条 policy 的递归复核结论：
 | 跨租户 | 不能 | 所有 policy 的 tenant_id 必要 AND 条件不匹配；触发器内查询也带 tenant_id 谓词 |
 
 识别出的设计缺口（HOLD，不在本轮擅自扩大权限或改安全模型）：
-- **缺口 G1**：stock_moves、stock_batches 当前无 RLS POLICY。项目级 IMMUTABLE_FACT/PROJECT_LEVEL 表长期裸奔依赖 cp_app 表级 SELECT，同租户内应用后端可读取任意项目批次与流水（应用层 API 授权之外无数据库第二道防线）。是否在 P0-B 实施期为这两张表补 RLS，属于实施范围决策，立 **PD-15 OPEN**。
+- **缺口 G1**：stock_moves、stock_batches 当前无 RLS POLICY。项目级 IMMUTABLE_FACT/PROJECT_LEVEL 表长期裸奔依赖 cp_app 表级 SELECT，同租户内应用后端可读取任意项目批次与流水（应用层 API 授权之外无数据库第二道防线）。是否在 P0-B 实施期为这两张表补 RLS，属于实施范围决策，立 **PD-15 OPEN**（历史记录；2026-12-07 技术决定为启用项目级 RLS，项目负责人签署待定，详见主决策文件第 4 节）。
 - **缺口 G2（条件性风险）**：若未来给 stock_moves 启用项目级 RLS（按 NEW.project_id 单项目 USING），则跨项目调拨事务中：transfer_out 行的触发器去 count transfer_in 流水时，调用者若仅持来源项目 scope，将看不到 target 项目的 in 流水 → count 恒为 0 → 合法调拨被误拒。同理 fn_check_move_project 查目标批次可能 NOT FOUND。
 - **安全的数据库层解决方案（不扩大普通用户权限，作为 PD-15 的预选方案记录）**：将不变量校验触发器函数改造为受控 SECURITY DEFINER——
   1. 函数 owner = cp_migration（BYPASSRLS），`SET search_path = public`，`REVOKE ALL ON FUNCTION ... FROM PUBLIC`，仅由触发器调用（不授予 EXECUTE 给业务角色也可，触发器以 owner 身份执行）；

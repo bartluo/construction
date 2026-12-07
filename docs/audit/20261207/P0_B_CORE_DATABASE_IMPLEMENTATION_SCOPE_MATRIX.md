@@ -139,7 +139,7 @@ P0-B 数据库实施分为三批，**P0-B 业务表合计 17 张**：
 | `cost_categories`、`norm_items`、`boq_items`、`budgets`、`actual_costs`、`earned_values` | P2 成本域 | P2-COST-* |
 | `period_closes`、`cash_flow_plans`、`payment_records`、`change_orders` | P2 成本/财务域 | P2 |
 | `suppliers`、`purchase_*`、`inquiries`、`contracts` | P3 采购域；P0 不建供应商主体 | P3 |
-| `materials`、`warehouses`、`stock_*`、`material_issues`、`stock_transfers` | P3 物料/库存域；PD-15 未决 | P3 |
+| `materials`、`warehouses`、`stock_*`、`material_issues`、`stock_transfers` | P3 物料/库存域；PD-15 技术决定已作出（项目级 RLS），项目负责人签署待定；不授权库存/调拨实施 | P3 |
 | `plants`、`plant_hours`、`delivery_bookings`、`camps`、`site_workers`、`site_diaries` | P4 后勤域 | P4 |
 | `notices`、`notifications`、`approval_instances`、`approval_records` | 非 P0 Backlog；依赖通知/审批框架 | P1/P2 |
 | `security.app_context_secrets`、`security.app_contexts` | 安全基础设施对象，不计业务表 | B1-02 |

@@ -6,7 +6,7 @@
 **对应主文件：** `docs/decision/20261207/CONSTRUCTION_G0_FORMAL_OWNER_DECISION_REVIEW_001.md`
 **性质：** 编制与证据核对报告；不是批准记录，不是实施授权
 
-> **后续状态更新（2026-12-07，任务 G0-OWNER-TECHNICAL-DECISIONS-001）：** 本报告记录的是 R1 定点修订轮次，保留历史。技术负责人已于 2026-12-07 在唯一主决策文件 `CONSTRUCTION_G0_FORMAL_OWNER_DECISION_REVIEW_001.md` 中对 GD-01~GD-07、SCOPE-OPEN-01~05、PD-15 作出正式技术决定（`TECHNICAL_DECISION_MADE`）；项目负责人签署仍待定，SCOPE/PD-15 均未 CLOSED，GD-06 为 DEFER，GD-07 维持 HOLD，B1/B2/B3 仍为 NOT AUTHORIZED。本报告第 6 节所列“仍为 OPEN”的状态描述不再代表当前技术决定状态，以主文件与 2026-12-07 同步后的审计文档为准。
+> **后续状态更新（2026-12-07，任务 G0-OWNER-TECHNICAL-DECISIONS-001）：** 本报告记录的是 R1 定点修订轮次，保留历史。技术负责人已于 2026-12-07 在唯一主决策文件 `CONSTRUCTION_G0_FORMAL_OWNER_DECISION_REVIEW_001.md` 中对 GD-01~GD-07、SCOPE-OPEN-01~05、PD-15 作出正式技术决定（`TECHNICAL_DECISION_MADE`）；项目负责人签署仍待定，SCOPE/PD-15 均未 CLOSED，GD-06 为 DEFER，GD-07 维持 HOLD，B1/B2/B3 仍为 NOT AUTHORIZED。本报告第 3、6 节所列“仍为 OPEN”的状态描述不再代表当前技术决定状态，以主文件与 2026-12-07 同步后的审计文档为准。
 
 ---
 
@@ -56,7 +56,7 @@
 | AUDIT-D4 | IMPLEMENTATION BLOCKED | 同上 |
 | 方案 B | NOT APPROVED / DEFERRED | 同上 |
 | PD-06/11/12/13/14/16/17/18/19 | 全部 OPEN | `P0_B_OPEN_DECISIONS.md` |
-| PD-15 | OPEN，不阻断第一批 9 表 | `P0_B_OPEN_DECISIONS.md`、开放问题台账 P0-05 |
+| PD-15 | **OPEN（R1 时点历史记录）**；不阻断第一批 9 表 | `P0_B_OPEN_DECISIONS.md`、开放问题台账 P0-05 |
 
 ---
 
@@ -105,7 +105,7 @@
 
 ---
 
-## 6. 尚未解决的问题（保持 OPEN）
+## 6. 历史快照：原审议包编制时尚未解决的问题
 
 1. 全部 GD-01~GD-07 仍待项目负责人逐项决定与签署。
 2. 全部 SCOPE-OPEN-01~05 仍为 OPEN。
