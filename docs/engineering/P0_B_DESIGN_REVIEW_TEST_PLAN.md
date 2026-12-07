@@ -350,8 +350,8 @@
 |---|---|---|---|
 | T-204 | INSERT execution(pending) → 插两条流水(out/in) → UPDATE completed → COMMIT | **R11 修复后：成功！** 延迟触发器查询到 completed + 两条流水 → 放行 | DEFERRABLE + 真实 DB + 触发器 |
 | T-205 | INSERT execution(pending) → COMMIT（无 UPDATE completed） | 触发器查询到当前仍为 pending → 拒绝提交 | DEFERRABLE + 真实 DB |
-| T-206 | INSERT execution(pending) → 插两条流水 → UPDATE cancelled → COMMIT | 触发器查询到 cancelled → 放行，不要求流水配对 | DEFERRABLE + 真实 DB |
-| T-207 | INSERT execution(pending) → 插两条流水(out) → UPDATE cancelled → COMMIT | cancelled 无流水配对要求 → 放行（已取消的执行不应有库存流水） | DEFERRABLE + 真实 DB |
+| T-206 | INSERT execution(pending) → 插两条流水(out+in) → UPDATE cancelled → COMMIT | **R12-I02 修正**: cancelled 有流水(out_cnt=1, in_cnt=1) → 拒绝提交(业务不变量:取消执行不得留下库存事实) | DEFERRABLE + 真实 DB |
+| T-207 | INSERT execution(pending) → 插一条 out 流水 → UPDATE cancelled → COMMIT | **R12-I02 修正**: cancelled 有流水(out_cnt=1) → 拒绝提交 | DEFERRABLE + 真实 DB |
 | T-208 | INSERT execution(pending) → 插一条 out 流水 → UPDATE completed → COMMIT | completed 只有 out 没有 in → 拒绝提交 | DEFERRABLE + 真实 DB |
 | T-209 | INSERT execution(pending) → 插一条 in 流水 → UPDATE completed → COMMIT | completed 只有 in 没有 out → 拒绝提交 | DEFERRABLE + 真实 DB |
 | T-210 | INSERT execution(pending) → 插两条流水(out qty=100, in qty=90) → UPDATE completed → COMMIT | out_qty ≠ in_qty → 拒绝提交 | DEFERRABLE + 真实 DB |
@@ -373,5 +373,65 @@
 | T-221 | 对 reversal 类型的 fact 再创建 reversal_fact（reversal_of_id 指向 reversal） | fn_check_reversal_target 拒绝 | 真实 DB + 触发器 |
 | T-222 | 建表缺失 reversal_of_id 自引用 FK（人为从 schema 中删掉该 FK） | 静态审计/建表脚本检查失败（§6.5 要求）；若不删 FK 则测试通过 | 静态审计 |
 
-> T-179~T-222 全部为 **设计层测试计划**，真实 PostgreSQL/RLS/触发器/并发 **未执行**，状态均为 **NOT TESTED**。
+---
+
+### Round 12 新增测试（T-223 ~ T-250）
+
+#### Outbox 终态字段与领取完整性（R12-B01）
+
+| 编号 | 场景 | 预期结果 | 层级 |
+|---|---|---|---|
+| T-223 | 正常领取后触发器放行（claim 变 + retry 不变 + lease 非 NULL） | 触发器识别为合法领取，放行 | 真实 DB + 触发器 |
+| T-224 | 领取时 claim_token 设为 NULL | 触发器拒绝（领取必须有非 NULL claim） | 真实 DB + 触发器 |
+| T-225 | 领取时 lease_until 设为 NULL | 触发器拒绝（领取必须同时设置 lease_until） | 真实 DB + 触发器 |
+| T-226 | 领取时同时修改 last_error | 触发器拒绝（领取不得修改 last_error） | 真实 DB + 触发器 |
+| T-227 | 领取时同时修改 retry_count（claim 变 + retry 变） | 触发器拒绝（既不是领取也不是失败重试） | 真实 DB + 触发器 |
+| T-228 | 投递成功时 available_at 清空（SET available_at=NULL） | 触发器放行（终态允许 available_at 设 NULL） | 真实 DB + 触发器 |
+| T-229 | 投递成功时 available_at 设非 NULL | 触发器拒绝（终态必须清空 available_at） | 真实 DB + 触发器 |
+| T-230 | 投递成功时 claim_token 未清空 | 触发器拒绝（终态必须清空 claim_token） | 真实 DB + 触发器 |
+| T-231 | 正常转 dead（claim 清空 + lease 清空 + available_at 清空） | 触发器放行 | 真实 DB + 触发器 |
+| T-232 | 转 dead 时 claim_token 非 NULL | 触发器拒绝 | 真实 DB + 触发器 |
+| T-233 | 已 published 事件被 Worker UPDATE 任何字段 | 触发器拒绝（终态禁止任何更新） | 真实 DB + 触发器 |
+| T-234 | 已 dead 事件被 UPDATE 任何字段 | 触发器拒绝 | 真实 DB + 触发器 |
+
+#### transfer_id 不可变（R12-I01）
+
+| 编号 | 场景 | 预期结果 | 层级 |
+|---|---|---|---|
+| T-235 | UPDATE stock_transfer_lines SET transfer_id = 其他调拨单 | **R12-I01**: fn_check_stl_immutable BEFORE UPDATE 触发器拒绝 | 真实 DB + 触发器 |
+| T-236 | UPDATE stock_transfer_lines SET tenant_id = 其他租户 | fn_check_stl_immutable 触发器拒绝 | 真实 DB + 触发器 |
+| T-237 | cp_worker 尝试 UPDATE stock_transfer_executions | REVOKE ALL FROM cp_worker → 无 UPDATE 权限 | 权限 |
+| T-238 | cp_audit_ro 尝试 UPDATE stock_transfer_executions | REVOKE ALL FROM cp_audit_ro → 无 UPDATE 权限 | 权限 |
+| T-239 | 普通 cp_app 在项目范围外 UPDATE execution | RLS USING/WITH CHECK 拒绝 | RLS + 真实 DB |
+| T-240 | cp_app 合法 UPDATE execution pending→completed（项目范围已验证） | ste_update policy TO cp_app 放行 + fn_check_execution_status 放行 | RLS + 真实 DB + 触发器 |
+| T-241 | stock_transfer_executions UPDATE policy 未指定 TO cp_app 时的默认行为 | **R12 修复前伪问题**: 原 policy 适用于 PUBLIC，cp_worker 也能执行；修复后 TO cp_app 正确限制 | 安全审计 |
+
+#### T7 cancelled 零流水（R12-I02 验证补充）
+
+| 编号 | 场景 | 预期结果 | 层级 |
+|---|---|---|---|
+| T-242 | INSERT execution(pending) → 零流水 → UPDATE cancelled → COMMIT | cancelled + 零流水 → 放行 | DEFERRABLE + 真实 DB |
+| T-243 | INSERT execution(pending) → 一条 out → UPDATE cancelled → COMMIT | cancelled + out_cnt=1 → 拒绝 | DEFERRABLE + 真实 DB |
+| T-244 | INSERT execution(pending) → 一条 in → UPDATE cancelled → COMMIT | cancelled + in_cnt=1 → 拒绝 | DEFERRABLE + 真实 DB |
+| T-245 | INSERT execution(pending) → out+in → UPDATE cancelled → COMMIT | cancelled + out_cnt=1, in_cnt=1 → 拒绝 | DEFERRABLE + 真实 DB |
+
+#### ActualCost 孤立 reversal_fact + 变量名修复验证（R12-B05）
+
+| 编号 | 场景 | 预期结果 | 层级 |
+|---|---|---|---|
+| T-246 | INSERT reversal_fact 但找不到匹配的 request_line（孤立 reversal_fact） | **R12-B05**: fn_check_reversal_line_alignment INSERT 分支 NOT FOUND → 拒绝（Round 11 这里错误地允许继续） | 真实 DB + 触发器 |
+| T-247 | fn_check_reversal_line_alignment UPDATE 分支中 v_line_original_fact_id（未声明变量）被引用 | **R12-B05 已修复**: 变量名修正为 v_fact_original_fact，不再有运行时 "column does not exist" 错误 | PL/pgSQL 静态验证 |
+| T-248 | 同一 request_line 被两次 INSERT reversal_fact（重复冲正） | INSERT 分支 EXISTS 检查拒绝 | 真实 DB + 触发器 |
+| T-249 | UPDATE line 回填 reversal_fact_id，但 fact 的 reversal_request_id 与 line.request_id 不匹配 | UPDATE 分支拒绝（双向引用必须精确对齐） | 真实 DB + 触发器 |
+| T-250 | UPDATE line 回填 reversal_fact_id，但 fact 不存在或跨租户 | UPDATE 分支拒绝（找不到 fact） | 真实 DB + 触发器 |
+
+#### FK 全量审计
+
+| 编号 | 场景 | 预期结果 | 层级 |
+|---|---|---|---|
+| T-251 | §6.5 FK 逐条核对：源字段存在、目标字段存在、目标唯一键列序匹配 | 57 条全部通过；不能证明的条目标记 UNKNOWN | 静态审计 |
+| T-252 | reversal_of_id 自引用 FK：源 actual_costs 表存在 reversal_of_id 列 | 字段存在 + 引用 actual_costs(tenant_id,id) UNIQUE 键 | 静态审计 + 真实 DB FK |
+| T-253 | reversal_request_lines 三条 FK(request_id, original_fact_id, reversal_fact_id) 全部有唯一键支持 | 全部 PASS | 静态审计 |
+
+> T-179~T-253 全部为 **设计层测试计划**，真实 PostgreSQL/RLS/触发器/并发 **未执行**，状态均为 **NOT TESTED**。
 > 全部测试执行后才能进入 P0-B Design Gate 验收；设计层修复完成 ≠ 功能层已验证。
