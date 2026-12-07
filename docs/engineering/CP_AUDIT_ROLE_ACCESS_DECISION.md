@@ -131,10 +131,10 @@
 | AUDIT-D3 | 若选 B，独立凭据/部署/告警方案 | 批准 / 打回 | **DEFERRED**（当前不实施特权导出账号） |
 | AUDIT-D4 | 是否允许进入实现 | 允许 / 不允许 | **设计批准；实施 BLOCKED**（不授权 DDL/DML/角色/表/ORM/迁移） |
 
-**在 AUDIT-D1 书面决定前：** 该时点已结束；当前以方案 A 为权威设计。仍需遵守：
+**AUDIT-D1 已批准；当前实施约束：**
 
 - 不把方案 A 的设计批准等同于数据库实施授权；
-- 不创建 `cp_audit_ro` 的 BYPASSRLS/NOBYPASSRLS；
+- 不执行任何 `cp_audit_ro` 角色 DDL；未来若获得独立实施授权，必须明确设置 **NOBYPASSRLS**，严禁 **BYPASSRLS**；
 - 不执行任何审计角色 DDL；
 - 不把方案 B 写成已批准；
 - 实施保持 `AUDIT-D4 BLOCKED`。
