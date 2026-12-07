@@ -240,5 +240,6 @@ Round 3 已修订的全部矛盾项标记 REVISE→PASS；设计层一致。真�
 - 58 条 FK 静态清单未新增/未删除；R16 新增的是 CHECK 约束、函数与延迟约束触发器，不是循环外键。
 - 未决决策：PD-06/11/12/13/14/15/16/17/18/19 全部 OPEN；本轮未替业务做决定。
 - **HOLD-001**：TTL 语义已改为 `statement_timestamp()`（DESIGN_REVISED + NOT TESTED）；`cp_audit_ro` 已由负责人批准 **方案 A**（无 BYPASSRLS、RLS 限 tenant/project），04/06/R16 已同步；实施仍 BLOCKED（AUDIT-D4），T-451 必测、T-452 未来条件测试，均 NOT TESTED。
+- **测试期望校正（2026-12-07）：** T-272 已由“BYPASSRLS 可读全部行”改为方案 A（同租户跨项目/跨租户 0 行、合法项目内可读、写 42501）；T-451 扩充为 A~E 五个子场景（跨租户、同租户跨项目、无上下文、写权限、合法读取），仍为一个主编号且 `NOT TESTED`。T-238/T-303/T-353/T-414 的只读拒绝预期不变。
 - **测试总量（当前）：** T-001~T-452 共 **452 条**；已执行 **0**；`NOT TESTED` **452**；真实 PostgreSQL 16 测试 **0**；GitHub Actions **0 次运行（UNVERIFIED / NOT RUN）**。不得写成通过。
 - 本矩阵不替代修订报告；Git 基线、修改清单、逐文件变更与未执行测试以 `P0_B_DESIGN_REVIEW_REVISION_REPORT.md` Round 16 章节为准。

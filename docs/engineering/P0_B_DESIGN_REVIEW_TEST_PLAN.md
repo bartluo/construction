@@ -467,7 +467,7 @@
 | T-269 | R13-I01 | TR1 draft/cancelled 无 completed execution | cp_app | DELETE stock_transfers；DELETE lines/executions | transfers：policy+GRANT 双层通过时可删；lines/executions：无 DELETE GRANT，权限拒绝 | DAC+RLS | 是 | NOT TESTED |
 | T-270 | R13-I01 | 任意 | PUBLIC（未授权角色） | 三表各四命令 | 全部权限错误（REVOKE ALL FROM PUBLIC 生效） | DAC | 是 | NOT TESTED |
 | T-271 | R13-I01 | 任意 | cp_worker | 三表 SELECT/INSERT/UPDATE/DELETE | 全部拒绝（REVOKE ALL FROM cp_worker；且 policy TO 不含 cp_worker） | DAC+RLS | 是 | NOT TESTED |
-| T-272 | R13-I01 | 任意 | cp_audit_ro | INSERT/UPDATE/DELETE 三表；SELECT 跨项目行 | 写：权限拒绝；SELECT：BYPASSRLS 可读全部行用于审计 | DAC+RLS | 是 | NOT TESTED |
+| T-272 | R13-I01 / HOLD-001 | 任意 | cp_audit_ro | INSERT/UPDATE/DELETE 三表；以租户 A/项目 P1 上下文 SELECT 同租户 P2、其他租户、P1 | 写：全部 42501；同租户跨项目 0 行；跨租户 0 行；P1 合法 SELECT 成功；审计只读不得绕过项目 RLS | DAC+RLS | 是 | NOT TESTED |
 | T-273 | R13-I01 | TR1 | cp_app（不设 app.tenant_id GUC） | 三表任意写 | fn_current_tenant_id 取 NULL → 所有 USING/WITH CHECK 失败（fail-closed） | RLS | 是 | NOT TESTED |
 | T-274 | R13-I01 | TR1 | cp_app（有租户、无 app.project_ids） | 三表任意写 | 项目 scope 为空 → 拒绝（fail-closed） | RLS | 是 | NOT TESTED |
 | T-275 | R13-I01 | TR1 P1→P2 | cp_app + U1（仅 P1 成员） | 执行调拨全事务（execution + out/in moves） | OR 策略单侧命中：三调拨表可见可写；批次/流水表当前无 RLS，触发器读目标批次成功 | RLS+触发器 | 是 | NOT TESTED |
@@ -736,8 +736,18 @@
 | T-448 | R16-B02 | 事务中创建 fact 后改 line 金额/数量再 ROLLBACK | cp_app | ABORT | 回滚后无 fact、无被篡改 line；不得留下金额/数量不一致的持久化事实 | 事务 | 是 | NOT TESTED |
 | T-449 | HOLD-001 TTL-01 | 事务 A 内 token ttl=1s；`now()` vs `statement_timestamp()` | cp_app | 同一事务等待 >1s 后比较两个时间函数并查询上下文 | `now()` 仍为事务开始时间；`statement_timestamp()` 已推进；token 判定过期；证明修复点在语句时钟 | 上下文/时间 | 是 | NOT TESTED |
 | T-450 | HOLD-001 TTL-01 | `clock_timestamp()` volatility 对照 | cp_app / 设计审查 | 同一事务内连续调用 `clock_timestamp()`、`statement_timestamp()`、`now()` | `clock_timestamp()` 实时变化且为 VOLATILE；`statement_timestamp()` 语句内稳定；说明若改用 clock_timestamp 必须把函数改 VOLATILE | 上下文/时间 | 是 | NOT TESTED |
-| T-451 | HOLD-001 AUDIT-01 | 方案 A：cp_audit_ro 无 BYPASSRLS | cp_audit_ro | 以租户 A 上下文 SELECT 租户 B 行；尝试 INSERT/UPDATE/DELETE | 跨租户 0 行；写操作 42501；仅 SELECT 生效；证明 RLS 行过滤 | 权限/RLS | 是 | NOT TESTED |
+| T-451 | HOLD-001 AUDIT-01 | 方案 A：cp_audit_ro 无 BYPASSRLS | cp_audit_ro | A 跨租户；B 同租户跨项目；C 无上下文；D 写权限；E 合法项目读取（子场景见下） | A/B/C 0 行且上下文 helper fail-closed；D 全部 42501；E 允许读取 P1；审计只读不得绕过 RLS | 权限/RLS | 是 | NOT TESTED |
 | T-452 | HOLD-001 AUDIT-01 | 方案 B：BYPASSRLS 审计导出（未批准，条件测试） | cp_audit_ro-export | 使用独立凭据跨租户 SELECT 授权范围；检查导出授权、使用记录、异常告警 | 仅授权范围可读；无写权限；使用记录/告警存在；证明独立凭据与审计边界；方案 B 未批准前仅作设计验证 | 权限/审计 | 是 | NOT TESTED |
+
+**T-451 子场景（同一主编号 T-451，全部 NOT TESTED）：**
+
+- **T-451-A 跨租户隔离**：租户 A 有效审计上下文 SELECT 租户 B 业务数据 → **0 行**。
+- **T-451-B 同租户跨项目隔离**：租户 A、项目 P1 有效审计上下文 SELECT 同租户项目 P2 数据 → **0 行**。
+- **T-451-C 无有效上下文**：cp_audit_ro 不带有效上下文 token SELECT 业务数据 → **0 行**，所有上下文 helper fail-closed。
+- **T-451-D 写权限隔离**：INSERT/UPDATE/DELETE → 数据库权限层拒绝，**SQLSTATE 42501**。
+- **T-451-E 合法项目读取**：租户 A、项目 P1 有效审计上下文 SELECT 项目 P1 数据 → **允许读取**。
+
+**T-272 修订说明（2026-12-07）：** 原预期“SELECT 跨项目行：BYPASSRLS 可读全部行用于审计”随负责人 AUDIT-D1 批准方案 A 而失效；现改为无 BYPASSRLS、RLS 限 tenant/project、同租户跨项目与跨租户均 0 行、合法项目内 SELECT 允许。T-238（UPDATE 拒绝）、T-303（函数/DELETE 拒绝）、T-353/T-414（EXECUTE 拒绝）等只读权限拒绝预期仍然正确，未改。历史旧预期保留于审计证据中，不删除。
 
 > Round 16 编号区间 **T-404~T-448（45 条）**，与历史编号无重复（Round 15 最大 T-403）。全部为设计层测试计划，真实 PostgreSQL 16 未执行，状态统一 **NOT TESTED**；T-405~T-413、T-432、T-446/T-447 需双会话/连接池环境，T-410/T-411/T-412 需真实事务与时间推进，不得以静态审查替代。
 >

@@ -3,8 +3,9 @@
 **任务编号：** CONSTRUCTION-DG-OWNER-DECISION-RECORD-001
 **记录日期：** 2026-12-07
 **审议基线 SHA：** `e0dba40d820beaf8621b8fbaff9472b50c56872d`
-**本轮提交 SHA：** 见 `git log -1`（本记录所在提交）
-**本轮提交父 SHA：** `e0dba40d820beaf8621b8fbaff9472b50c56872d`
+**决策记录首次引入提交 SHA：** `bc2cfa48996c0bb8c34afb2eb45e1d2269f4d12a`
+**该提交 parent SHA：** `e0dba40d820beaf8621b8fbaff9472b50c56872d`
+**本轮后续校正提交 SHA：** 由后续审计记录登记；本文件不写入尚未产生的 SHA，避免循环引用。
 **性质：** 负责人决策落档；**不是实施授权，不是 Design Gate PASS**
 
 ---
