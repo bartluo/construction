@@ -176,7 +176,7 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 
 ### 9.5 下一阶段目标（未来计划，不是当前授权）
 
-> **当前 B1/B2/B3 均未授权。** 以下仅为未来目标；只有负责人完成 Design Gate 书面审议、明确批准范围、签发独立 B1 实施授权并确认前置条件后，才允许开始 B1。
+> **当前 B1/B2/B3 均未授权。** 负责人已作出 Design Gate **HOLD**；HOLD 不是有条件通过。未来只有重新审议并书面 **PASS**，才进入 G1 B1 实施授权审查；PASS 不自动产生实施授权。B1 必须有独立实施授权，B2/B3 必须分别另行授权。当前只允许审计、复核和文档修正。
 
 在 Gate PASS 且签发独立 B1 实施授权后，进入 **P0-B 实施**：
 
