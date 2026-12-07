@@ -80,7 +80,7 @@
 
 | 编号 | 当前状态 | 复核结论 |
 |---|---|---|
-| P0-01 | OPEN / `PENDING_OWNER_REVIEW` | R16 已在远程，但负责人审查/Design Gate 结论未完成；B1/B2/B3 均未授权；不得 PASS |
+| P0-01 | OPEN / `HOLD` | R16 已在远程；负责人已作出 Design Gate HOLD；B1/B2/B3 均未授权；不得 PASS |
 | P0-02 | OPEN | 真实 PG 仍 0 张业务表；448 条测试 0 执行 |
 | P0-03 | OPEN | 0 ORM、0 迁移；04 仍只有 9 个 `CREATE TABLE` 示例 |
 | P0-04 | **OPEN / BLOCKED** | `pgcrypto`、引导密钥、secret manager、TLS、SQL 参数日志均无落地证据 |
@@ -118,7 +118,7 @@
 
 | 字段 | 内容 |
 |---|---|
-| 问题描述 | R16 状态为 `DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW`；R15 独立审查曾判定 `DESIGN_REVISION_INCOMPLETE`。**R16 已于报告发布后推送远程**，当前阻断原因只剩“负责人尚未审查并给出 Design Gate 结论”。 |
+| 问题描述 | R16 状态为 `DESIGN_GATE_HOLD`（负责人已作出 HOLD；此前为 `DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW`）；R15 独立审查曾判定 `DESIGN_REVISION_INCOMPLETE`。**R16 已于报告发布后推送远程**，当前阻断原因为 HOLD 及未关闭的设计/前置项。 |
 | 发现依据 | `P0_B_DESIGN_REVIEW_REVISION_REPORT.md:1832-2073`（R16-9）；远程 main 已包含 `b998785`（`0d7ba5d` 的父提交） |
 | 涉及文件 | `docs/engineering/P0_B_DESIGN_REVIEW_REVISION_REPORT.md`、`P0_B_OPEN_DECISIONS.md`、`P0_B_DESIGN_CONSISTENCY_MATRIX.md` |
 | 影响模块 | 全项目 |

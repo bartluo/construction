@@ -1861,7 +1861,7 @@ R16 明确不接受以下任一作为修复：只返回 boolean、GUC 由后端�
 | `security.app_contexts(token, tenant_id, user_id, project_scope, role_scope, supplier_id, backend_pid, xact_id, session_user_name, issued_at, expires_at)` | 上下文登记行；token 是唯一凭据 |
 | `public.fn_context_open(secret, tenant, user, scope, role, supplier, ttl)` | 校验 `session_user` 对应密钥哈希 + `digest(secret,'sha256')`；签发随机 UUID token；写入 registry |
 | `security.fn_context_token()` | 安全解析 `app.context_token`；缺失/非法/非 UUID 返回 NULL，不抛 22P02 |
-| `security.fn_current_context()` | 校验 token + `backend_pid=pg_backend_pid()` + `xact_id=txid_current()` + `session_user` + `expires_at>now()`；失败返回空结果 |
+| `security.fn_current_context()` | 校验 token + `backend_pid=pg_backend_pid()` + `xact_id=txid_current()` + `session_user` + `expires_at>statement_timestamp()`；失败返回空结果 |
 | `public.fn_current_tenant_id / fn_current_user_id / fn_current_project_scope / fn_is_company_admin / fn_current_supplier_id` | 唯一授权读取入口；RLS 与业务函数只调用它们 |
 | `public.fn_context_close(token)` | 可选显式清理；只删本 backend + 本 session_user 的 token 行 |
 
@@ -1879,14 +1879,14 @@ RESET ALL（连接归还前，纵深防御）
 - **提交后**：`xact_id` 变化，旧 token 不匹配新事务 → 失效（T-411）。
 - **回滚后**：open 的 INSERT 被回滚，registry 无行 → 失效（T-412）。
 - **连接池复用**：token 绑定 backend_pid + xact_id + session_user；换事务/换连接/换登录角色均不能继承（T-413）。
-- **过期**：`expires_at` 到期即失效（T-410）。
+- **过期**：`expires_at` 到期即失效（T-410）；HOLD-001 起使用 `statement_timestamp()`（当前语句开始时刻），不再使用事务开始时刻 `now()`。
 - **一事务一 token**：禁止同一事务内更换 token；这是 `fn_current_context()` 可标记 STABLE 的前提。
 
 ### R16-1.4 威胁边界与残余风险
 
 - 只拿到 cp_app 凭据、没有引导密钥：不能打开上下文；`SET app.tenant_id` 无效；随机 `app.context_token` 查不到行；直接 INSERT registry 无表权限；调用 `fn_context_open` 因哈希不匹配被拒。
 - 只有“数据库凭据 + 引导密钥”同时泄露，攻击者才能伪造上下文；比 R15 的“仅凭据泄露即可伪造”显著收窄。
-- 残余风险：引导密钥必须 TLS 传输、关闭 SQL 参数日志、由 secret manager 注入；`pgcrypto` 必须安装于 `security` schema 并用 `security.digest` 全限定调用；每行策略有一次 registry 主键查找开销；superuser/表 owner 属于数据库平台信任边界；密钥轮换需双密钥窗口；连接池必须使用 session/transaction 模式；`cp_audit_ro` 的 BYPASSRLS 是既有审计边界。
+- 残余风险：引导密钥必须 TLS 传输、关闭 SQL 参数日志、由 secret manager 注入；`pgcrypto` 必须安装于 `security` schema 并用 `security.digest` 全限定调用；每行策略有一次 registry 主键查找开销；superuser/表 owner 属于数据库平台信任边界；密钥轮换需双密钥窗口；连接池必须使用 session/transaction 模式；`cp_audit_ro` 的 BYPASSRLS 与 RLS 行过滤语义已统一标记为 **OPEN / BLOCKED FOR IMPLEMENTATION**（方案 A/B 待负责人书面决定），不再作为“既有审计边界”直接实施。
 - **明确架构边界（不伪称已修复）**：数据库不独立证明 `user_id` 属于 `tenant_id` 或用户确有 `project_scope`；这些由可信服务端在签发前从已认证会话与 `users / user_roles / project_teams` 计算。数据库保证的是“上下文由持有引导密钥的服务端签发，token 不可伪造、不可重放、不可跨连接复用”。若负责人要求数据库独立验证用户-租户/项目归属，需在 `fn_context_open` 内增加成员校验，或引入签名上下文/外部 IdP；这是后续架构扩展，不是本轮已实现的能力。
 
 ### R16-1.5 角色权限矩阵
@@ -2061,6 +2061,56 @@ PD-06 / PD-11 / PD-12 / PD-13 / PD-14 / PD-15 / PD-16 / PD-17 / PD-18 / PD-19 **
 
 - 提交链：`10b0a83`（R16 基线）→ `15cbfea`（实质修订，9 份文档）→ `2e543a5`（Git 证据补记）→ `1ea31ce`（上下文边界/审计角色收紧）→ `f9a0944`（直接登录角色说明）→ 本报告所在的最后一次证据提交。
 - 每个提交的 parent 已在 R16-8.2 表中逐条记录；最后一次证据提交仅修改本文件，其 SHA 以提交后 `git rev-parse HEAD` 为准。
+
+## R16-9. HOLD-001 定向修正（2026-12-07）
+
+> 触发：项目负责人独立审议 R16 后作出 **DESIGN GATE HOLD**，指出两项设计缺陷。本节是定向设计修正，不是实施授权，也不宣布 Gate PASS。
+
+### R16-9.1 TTL 语义修复（TTL-01）
+
+**原文证据：**
+
+- `security.fn_current_context()` 使用 `AND c.expires_at > now();`。
+- `now()` / `transaction_timestamp()` 固定于事务开始时刻；事务 A 内等待超过 TTL 后，同一事务中的下一条 SQL 仍会得到旧时间，过期 token 被错误放行。
+- 失败关闭矩阵同样写作 `expires_at <= now()`。
+
+**修复：**
+
+- 统一改为 `expires_at > statement_timestamp()`（语句开始时刻）。
+- `statement_timestamp()` 为 STABLE，与 `fn_current_context()` 的 STABLE 声明相容；每条新 SQL 语句开始时推进。
+- 不采用 `clock_timestamp()`：它是 VOLATILE，放入 STABLE 函数会破坏 volatility 契约，并可能使同一语句内结果漂移；若未来要求语句执行中即时失效，必须改为 VOLATILE 并另行评审。
+- 保持 `backend_pid + xact_id + session_user` 三重绑定；保持提交/回滚后失效；保持一事务一 token。
+- 语义边界：token 在语句开始时仍有效，则该语句可执行完成；TTL 以语句为判定边界，不以语句内部墙上时钟为边界。
+
+**测试：** T-410 重写为“同一事务 A 内，TTL=1s，等待 >1s，下一条独立 SQL 必须判定过期并 fail-closed”；新增 T-449（statement vs transaction 时钟差异）与 T-450（clock_timestamp 对照说明）。全部 `NOT TESTED`。
+
+### R16-9.2 cp_audit_ro 行可见性模型（AUDIT-01）
+
+**原文矛盾：**
+
+- 04 §5.1 角色表：`cp_audit_ro` “RLS 绕过 = 允许但只读”。
+- 04 §5.2.3：`cp_audit_ro` “只读账号、可绕过但仅 SELECT”。
+- 04 §5.3.2：`cp_audit_ro` “仍受 RLS 策略约束，不因 BYPASSRLS 跳过审计范围”。
+- 04 §5.3.3：`cp_audit_ro` “行可见性由既有 BYPASSRLS 决定”。
+- 06 §6 与 R16 报告：把 BYPASSRLS 当作既有审计边界。
+
+以上不能并存。两种候选模型：
+
+- **方案 A（推荐）**：无 BYPASSRLS；使用已验证上下文；RLS 限 tenant/project；仅 SELECT；审计范围由服务端授权并签发。符合最小权限。
+- **方案 B**：保留 BYPASSRLS；跨租户读取授权范围内全部数据；独立部署/独立凭据/Secret Manager；审计导出授权、使用记录、访问控制、异常告警；token 仅作身份/操作关联，不承担行过滤；明确攻破后存在跨租户泄露风险。
+
+**本轮处理：**
+
+- 不把任一方案写成既定事实；不修改最终权威角色权限矩阵的实质授权值。
+- 04/06/本报告统一标记为 **OPEN / BLOCKED FOR IMPLEMENTATION**，并指向 `docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md`。
+- 推荐方案 A；若负责人选择方案 B，必须提交充分理由与风险控制并书面批准。
+- 新增测试 T-451（方案 A 的租户/项目 RLS 隔离）与 T-452（方案 B 的跨租户导出边界、独立凭据与告警）；全部 `NOT TESTED`。
+
+### R16-9.3 状态
+
+- TTL-01：`DESIGN_REVISED + NOT TESTED`。
+- AUDIT-01：`OPEN / BLOCKED FOR IMPLEMENTATION`。
+- Design Gate：`HOLD`（负责人已作出）；B1/B2/B3 均未授权。
 - 工作区 clean；未执行 push；远程 main 保持 `10b0a83`。不得把本地 commit 描述为已进入远程 main。
 - 本轮所有测试仍为 NOT TESTED；本文档的 Git 证据不改变测试状态。
 

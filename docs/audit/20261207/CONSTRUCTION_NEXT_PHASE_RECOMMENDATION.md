@@ -52,7 +52,7 @@
 
 ## 2. 是否应该进入实际编码？
 
-**当前不应该。当前没有任何 B1/B2/B3 实施授权，Design Gate 仍为 `PENDING_OWNER_REVIEW`。**
+**当前不应该。当前没有任何 B1/B2/B3 实施授权，Design Gate 为 `HOLD`。**
 
 - **只有在负责人书面 Gate 结论 + 独立 B1 实施授权 + B-02~B-08 前置确认后**，才允许开始 B1 的数据库安全基础设施与第一批 9 张表。
 - **当前不允许**：B1/B2/B3 任何编码；P1-P4 任何业务功能；任何业务表 DDL/DML。
@@ -71,7 +71,7 @@
 
 | 阶段 | Design Gate | 实施授权 | 状态 |
 |---|---|---|---|
-| B1 安全基础设施 + 第一批 9 表 | `PENDING_OWNER_REVIEW` | 未签发 | **NOT AUTHORIZED** |
+| B1 安全基础设施 + 第一批 9 表 | `HOLD` | 未签发 | **NOT AUTHORIZED** |
 | B2 P0 核心功能 | 未审议 | 未签发 | **NOT AUTHORIZED** |
 | B3 P1 纵向切片 | 未审议 | 未签发 | **NOT AUTHORIZED** |
 
@@ -252,7 +252,7 @@ Gate PASS 不自动等于实施授权；每一阶段都必须单独签发授权�
 
 必须同时满足：
 
-1. 负责人书面 Design Gate 结论（`PASS` 或 `HOLD`）；当前为 `PENDING_OWNER_REVIEW`。
+1. 负责人书面 Design Gate 结论（已作出 `HOLD`；未来若改 PASS，仍需独立 B1 实施授权）。
 2. R16 修订在远程 main（已满足）。
 3. **B1 实施授权记录**：明确允许目录、ORM/迁移、数据库角色、业务表、测试环境、验收标准、禁止范围。
 4. B-02~B-08 前置确认（`pgcrypto`、引导密钥、secret manager、TLS、SQL 参数日志、连接池、数据库角色）；B-01 PG16 部分满足。
@@ -313,4 +313,4 @@ Gate PASS 不自动等于实施授权；每一阶段都必须单独签发授权�
 - B1 的进入条件：负责人书面 Gate 结论 + 独立 B1 实施授权 + B-02~B-08 前置确认；PD-15 不作为 B1 条件，仅在任何库存相关工作前决策。
 - B1 计划交付：核心 9 表迁移、RLS、上下文函数、30 条真实 PG 测试。
 - B2/B3 必须分别等待 B1/B2 验收通过并另行签发授权；P1-P4 在此之前一律不启动。
-- Design Gate 仍为 `PENDING_OWNER_REVIEW`；`HOLD` 不是“有条件通过”；`PASS` 不自动授权 B2/B3。
+- Design Gate 为 `HOLD`；`HOLD` 不是“有条件通过”；即使未来 PASS 也不自动授权 B2/B3。

@@ -16,7 +16,7 @@
 | 上一轮决策包基线 | `f22f8329316c9ed73e90e382f3cd58d9da280410`（37 / 133） |
 | 本轮修复前远程 main | `f1d040d905d46064b07520f505c6667c45c695d7`（38 / 134） |
 | 真实 PG 业务表 | 0（未改变） |
-| Design Gate | `PENDING_OWNER_REVIEW`（未 PASS） |
+| Design Gate | `HOLD`（未 PASS） |
 | B1/B2/B3 授权 | 均未授权 |
 
 ---

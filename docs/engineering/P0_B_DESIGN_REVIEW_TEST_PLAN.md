@@ -685,7 +685,7 @@
 | T-407 | R16-I01 | 无 token | cp_app | 同时 `SET app.tenant_id=T2, app.project_scope='P2'` | 仍 0 行/拒绝；tenant+scope 同时伪造无效 | RLS | 是 | NOT TESTED |
 | T-408 | R16-I01 | 有效 member token（scope={P1}） | cp_app | 再 `SET app.role_scope='company_admin'`，跨项目写 P2 | `fn_is_company_admin=false`；跨项目写入被拒；role 只来自 registry | 上下文+RLS | 是 | NOT TESTED |
 | T-409 | R16-I01 | 无 token | cp_app | 直接 `SELECT fn_transfer_has_completed_execution(T1,TR1)` | 返回 TRUE（fail-closed 哨兵），不泄露真实执行事实；不因缺上下文放行 | DEFINER | 是 | NOT TESTED |
-| T-410 | R16-I01 | token ttl=1s | cp_app | 等待 >1s 后使用同一 token 查询 | `fn_current_context()` 空；0 行/写入拒绝（expires_at 过期） | 上下文 | 是 | NOT TESTED |
+| T-410 | R16-I01 / HOLD-001 | 事务 A 内 token ttl=1s | cp_app | 1) 在事务 A 内打开 TTL=1s token；2) 等待 >1s；3) **不结束事务 A**；4) 在事务 A 内执行下一条独立 SQL 查询 | `fn_current_context()` 返回空；RLS 0 行或写入拒绝（fail-closed）；证明 TTL 使用 `statement_timestamp()` 而非事务开始的 `now()` | 上下文/时间 | 是 | NOT TESTED |
 | T-411 | R16-I01 | token 在事务 A 打开并提交 | cp_app | 事务 B 复用同一 `app.context_token` | `xact_id` 不匹配 → 0 行/拒绝；提交后上下文失效 | 上下文 | 是 | NOT TESTED |
 | T-412 | R16-I01 | token 在事务中打开后 ROLLBACK | cp_app | 回滚后使用同一 token | registry 行被回滚删除 → 0 行/拒绝；回滚后上下文失效 | 上下文 | 是 | NOT TESTED |
 | T-413 | R16-I01 | 连接池会话 A 打开并归还，会话 B 复用同 backend | cp_app | B 设置 A 的旧 token 查询 | `xact_id` 不同（且 RESET ALL）→ 0 行；不继承前一租户上下文 | 上下文/连接池 | 是 | NOT TESTED |
@@ -734,5 +734,11 @@
 | T-446 | R16-B02 | 两会话同键、amount 不同 | cp_app ×2 | 并发 INSERT | UNIQUE 23505 仅一个成功；失败方参数不一致 → 409；不覆盖 | 并发 | 是 | NOT TESTED |
 | T-447 | R16-B02 | 两会话同键、qty 不同 | cp_app ×2 | 并发 INSERT | 同上；不得产生两条金额/数量不一致事实 | 并发 | 是 | NOT TESTED |
 | T-448 | R16-B02 | 事务中创建 fact 后改 line 金额/数量再 ROLLBACK | cp_app | ABORT | 回滚后无 fact、无被篡改 line；不得留下金额/数量不一致的持久化事实 | 事务 | 是 | NOT TESTED |
+| T-449 | HOLD-001 TTL-01 | 事务 A 内 token ttl=1s；`now()` vs `statement_timestamp()` | cp_app | 同一事务等待 >1s 后比较两个时间函数并查询上下文 | `now()` 仍为事务开始时间；`statement_timestamp()` 已推进；token 判定过期；证明修复点在语句时钟 | 上下文/时间 | 是 | NOT TESTED |
+| T-450 | HOLD-001 TTL-01 | `clock_timestamp()` volatility 对照 | cp_app / 设计审查 | 同一事务内连续调用 `clock_timestamp()`、`statement_timestamp()`、`now()` | `clock_timestamp()` 实时变化且为 VOLATILE；`statement_timestamp()` 语句内稳定；说明若改用 clock_timestamp 必须把函数改 VOLATILE | 上下文/时间 | 是 | NOT TESTED |
+| T-451 | HOLD-001 AUDIT-01 | 方案 A：cp_audit_ro 无 BYPASSRLS | cp_audit_ro | 以租户 A 上下文 SELECT 租户 B 行；尝试 INSERT/UPDATE/DELETE | 跨租户 0 行；写操作 42501；仅 SELECT 生效；证明 RLS 行过滤 | 权限/RLS | 是 | NOT TESTED |
+| T-452 | HOLD-001 AUDIT-01 | 方案 B：BYPASSRLS 审计导出（未批准，条件测试） | cp_audit_ro-export | 使用独立凭据跨租户 SELECT 授权范围；检查导出授权、使用记录、异常告警 | 仅授权范围可读；无写权限；使用记录/告警存在；证明独立凭据与审计边界；方案 B 未批准前仅作设计验证 | 权限/审计 | 是 | NOT TESTED |
 
 > Round 16 编号区间 **T-404~T-448（45 条）**，与历史编号无重复（Round 15 最大 T-403）。全部为设计层测试计划，真实 PostgreSQL 16 未执行，状态统一 **NOT TESTED**；T-405~T-413、T-432、T-446/T-447 需双会话/连接池环境，T-410/T-411/T-412 需真实事务与时间推进，不得以静态审查替代。
+>
+> **HOLD-001 增补 T-449~T-452（4 条）**：T-449/T-450 验证 TTL 语句时钟与 volatility；T-451 验证方案 A 的 RLS 隔离；T-452 为方案 B 的条件设计测试（未批准前不得实施）。全部 **NOT TESTED**。

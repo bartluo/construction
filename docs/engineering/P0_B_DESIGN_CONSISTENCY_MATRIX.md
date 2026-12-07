@@ -228,6 +228,8 @@ Round 3 已修订的全部矛盾项标记 REVISE→PASS；设计层一致。真�
 | 16 项幂等读回（R16-B03） | §6.5 重写 SQL：join request/original，输出 `line_fact_pointer_eq`、`line_is_completed`、`is_idempotent_success` 等 16 项 | §5.5.1 同步 16 项成功条件 | - | §3.2 同步 | R16-C07 | DESIGN_REVISED + NOT TESTED |
 | Round15 Git 证据更正 | - | - | - | - | - | 报告 Round 16 章节记录远程 main=10b0a83、R15 已 push；历史章节保留 |
 | 测试编号与状态 | - | - | - | - | 测试计划 T-404~T-448 全部 NOT TESTED | NOT TESTED |
+| HOLD-001 TTL-01 | §5.3.1/§5.3.2：`expires_at > statement_timestamp()`；失败关闭矩阵同步；STABLE 兼容性说明；绑定规则不变 | §3.1 上下文说明同步 | - | - | - | DESIGN_REVISED + NOT TESTED（T-410/T-449/T-450） |
+| HOLD-001 AUDIT-01 | §5.1/§5.2.3/§5.2.4/§5.3.2/§5.3.3 统一标记 cp_audit_ro 行可见性 **OPEN**；不改变最终授权值 | - | §6 增加 OPEN/BLOCKED 说明；应用层权限点不变 | - | - | **OPEN / BLOCKED FOR IMPLEMENTATION**（T-451/T-452） |
 | PD-06/11/12/13/14/15/16/17/18/19 | 全部保持 OPEN；本轮未关闭任何业务决策 | - | - | - | OPEN_DECISIONS Round 16 补充 | **OPEN** |
 
 ### Round 16 矩阵结论
@@ -237,4 +239,5 @@ Round 3 已修订的全部矛盾项标记 REVISE→PASS；设计层一致。真�
 - R16-B01/B02 的闭合由即时触发器 + COMMIT 延迟约束触发器共同保证；B03 的 16 项条件必须全部为真才允许幂等成功。
 - 58 条 FK 静态清单未新增/未删除；R16 新增的是 CHECK 约束、函数与延迟约束触发器，不是循环外键。
 - 未决决策：PD-06/11/12/13/14/15/16/17/18/19 全部 OPEN；本轮未替业务做决定。
+- **HOLD-001**：TTL 语义已改为 `statement_timestamp()`（DESIGN_REVISED + NOT TESTED）；`cp_audit_ro` 行可见性模型为 **OPEN / BLOCKED FOR IMPLEMENTATION**，方案 A/B 待负责人书面决定，最终授权矩阵未被改写。
 - 本矩阵不替代修订报告；Git 基线、修改清单、逐文件变更与未执行测试以 `P0_B_DESIGN_REVIEW_REVISION_REPORT.md` Round 16 章节为准。

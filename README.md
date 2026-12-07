@@ -1,6 +1,6 @@
 # Construction PM 工程建设项目管理系统
 
-面向施工企业的多项目工程建设管理系统。当前状态：**P0-A 工程基础设施已完成并测试；P0-B 数据库/权限/安全设计已完成多轮修订；Design Gate 尚待负责人审查；业务程序尚未开始实现**。已完成的是“可运行的工程骨架 + 设计文档”，不是业务功能。
+面向施工企业的多项目工程建设管理系统。当前状态：**P0-A 工程基础设施已完成并测试；P0-B 数据库/权限/安全设计已完成多轮修订，Design Gate 为 HOLD；业务程序尚未开始实现**。已完成的是“可运行的工程骨架 + 设计文档”，不是业务功能。
 
 ## 1. 技术栈
 
@@ -160,7 +160,7 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 
 ### 9.3 尚未通过
 
-- **Design Gate 未 PASS**：R16 状态为 `DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW`；R15 独立审查曾判定 `DESIGN_REVISION_INCOMPLETE`。
+- **Design Gate HOLD**：R16 已进入远程；负责人独立审议后作出 HOLD，R15 曾判不完整；当前未 PASS。
 - 设计尚未在真实 PostgreSQL 执行：0 张业务表、0 个 ORM 模型、0 个 Alembic 迁移。
 - 所有 RLS、复合外键、触发器、成本/库存规则均未真实验证。
 
@@ -188,7 +188,7 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 
 > 设计完成不等于程序功能完成；448 条测试计划不等于测试通过；本地测试不等同于远程 CI 通过。详见 `docs/audit/20261207/`。
 >
-> 审计最终基线：本轮修复前远程 `main` @ `f1d040d`（2026-12-07）；R16 已入库，Design Gate 为 `PENDING_OWNER_REVIEW`（未 PASS），真实 PG 仍 0 张业务表。
+> 审计最终基线：本轮复核基线 `2d4d3f2`（2026-12-07）；R16 已入库，Design Gate 为 **HOLD**（未 PASS），真实 PG 仍 0 张业务表。
 
 ### 9.6 审计基线时点（CURRENT BASELINE UPDATE）
 
@@ -197,9 +197,10 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 - 发布后校准时：`82a4598`。
 - 决策包提交时：`f22f832`（37 提交 / 133 文件）。
 - FINAL-003 修复前远程 `main`：`f1d040d`（38 提交 / 134 文件 / 49 Markdown / 31 Python / 15 TS+TSX）。
-- FINAL-003 完成后的复核基线：`15296e36b9ac55a53a09501a34d47a2974cc193e`（39 提交 / 135 文件 / 50 Markdown / 31 Python / 15 TS+TSX）。
-- 本次 FINAL-004 文档收尾提交：见 `git log -1`（仅文档，不改变 Gate 结论）。
-- 当前状态：真实 PG 0 张业务表；设计测试 448 条 0 执行；Design Gate `PENDING_OWNER_REVIEW`。
+- FINAL-003 完成后的复核基线：`15296e3`（39 提交 / 135 文件 / 50 Markdown / 31 Python / 15 TS+TSX）。
+- FINAL-004 完成后的复核基线：`2d4d3f2`（40 提交 / 136 文件 / 51 Markdown / 31 Python / 15 TS+TSX）。
+- 本次 HOLD 定向修订提交：见 `git log -1`（仅设计/审计文档，不改变 Gate 为 PASS）。
+- 当前状态：真实 PG 0 张业务表；设计测试 448+4 条 0 执行；Design Gate **HOLD**（负责人已作出，未 PASS）。
 - **B1/B2/B3 均未授权**；HOLD 不等于“有条件通过”，PASS 也不自动授权 B2/B3。
 - PD-15：只影响 P3 库存/调拨；不阻塞 B1 第一批 9 表，但在任何库存相关工作前必须决策。
 - 远程 GitHub Actions：0 次运行，状态为 `UNVERIFIED / NOT RUN`，不得写成 CI PASS。

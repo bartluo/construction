@@ -205,6 +205,7 @@
 - **分离原则**：权限点只管"动作类型 + 数据范围"，业务状态规则写在服务层，不在权限点里混入状态条件。
 - **R15-I01 跨项目调拨职责分离**：`material:transfer:create` 允许单侧成员发起（对应数据库 INSERT 的 OR 项目范围）；`material:transfer:approve` 与 `material:transfer:execute` 分离（审批层级 PD-11 OPEN）；修改已存在调拨单的两端项目/仓库不是普通 `update` 权限即可完成——数据库触发器要求调用者同时具备变更前后两端项目范围（或公司管理员），单侧成员即使拥有 `material:transfer:update` 也会被数据库拒绝。**跨项目调拨的 execute（最终库存变更）同样要求调用者同时具备来源与目标项目范围或公司管理员**，防止单侧成员"发起→自行审批→自行执行"；单侧成员仍可发起、查看与推进状态。单侧修改本端字段是否允许为 PD-16 OPEN（当前 fail-closed）。
 - **R16-I01 数据库权限边界（不得扩大）**：本节权限点是**应用层**权限，不改变数据库对象授权。cp_app / cp_worker / cp_audit_ro 仅获得 `public.fn_context_open / fn_context_close / fn_current_*` 的 EXECUTE；对 `security.app_contexts / app_context_secrets` 无任何表权限；cp_admin 与 PUBLIC 无上下文函数 EXECUTE；cp_migration 拥有 `security` schema 但不参与业务上下文签发。任何角色都不会因上下文方案获得额外业务表 DML，RLS 策略仍按表级 GRANT 收敛。
+- **HOLD-001 AUDIT-01（cp_audit_ro 行可见性 OPEN）**：`cp_audit_ro` 的 BYPASSRLS 与 RLS 行过滤语义尚未决定（方案 A：无 BYPASSRLS、RLS 限租户/项目；方案 B：BYPASSRLS 跨租户导出）。本节应用层权限点不变；数据库实现 **BLOCKED FOR IMPLEMENTATION**，必须由负责人书面批准后按 `docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md` 执行。不得把任一方案视为已批准。
 
 ## 7. 职责分离规则（ACCEPTED）
 
