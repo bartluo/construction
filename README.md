@@ -174,9 +174,11 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 - 审计日志、Outbox、导入、通知、报表。
 - 前端业务页面与生产部署。
 
-### 9.5 下一阶段目标
+### 9.5 下一阶段目标（未来计划，不是当前授权）
 
-在 Design Gate 关闭后，进入 **P0-B 实施**：
+> **当前 B1/B2/B3 均未授权。** 以下仅为未来目标；只有负责人完成 Design Gate 书面审议、明确批准范围、签发独立 B1 实施授权并确认前置条件后，才允许开始 B1。
+
+在 Gate PASS 且签发独立 B1 实施授权后，进入 **P0-B 实施**：
 
 1. 建立真实 PostgreSQL 安全基线（数据库角色、`pgcrypto`、上下文表/函数）。
 2. 第一批 9 张身份与组织核心表 + RLS + Alembic 迁移。
@@ -186,15 +188,17 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 
 > 设计完成不等于程序功能完成；448 条测试计划不等于测试通过；本地测试不等同于远程 CI 通过。详见 `docs/audit/20261207/`。
 >
-> 审计最终基线：本任务基线远程 `main` @ `f22f832`（2026-12-07）；R16 已入库，Design Gate 为 `PENDING_OWNER_REVIEW`（未 PASS），真实 PG 仍 0 张业务表。
+> 审计最终基线：本轮修复前远程 `main` @ `f1d040d`（2026-12-07）；R16 已入库，Design Gate 为 `PENDING_OWNER_REVIEW`（未 PASS），真实 PG 仍 0 张业务表。
 
 ### 9.6 审计基线时点（CURRENT BASELINE UPDATE）
 
 - 审计执行时：`10b0a83`（R16 尚未推送）。
 - 审计报告提交时：`0d7ba5d`（父提交 `b998785`）。
 - 发布后校准时：`82a4598`。
-- 决策包提交时（本任务基线）：`f22f832`（父提交 `82a4598`）；本轮一致性修复提交见 `git log -1`。
-- 当前状态：37 个提交、133 个受控文件（Markdown 48、Python 31、TS/TSX 15）；真实 PG 0 张业务表；设计测试 448 条 0 执行。
-- Design Gate：`PENDING_OWNER_REVIEW`；**B1/B2/B3 均未授权**；HOLD 不等于“有条件通过”，PASS 也不自动授权 B2/B3。
+- 决策包提交时：`f22f832`（37 提交 / 133 文件）。
+- 本轮修复前远程 `main`：`f1d040d`（38 提交 / 134 文件 / 49 Markdown / 31 Python / 15 TS+TSX）。
+- 本轮最终修复提交：见 `git log -1`（仅文档，不改变 Gate 结论）。
+- 当前状态：真实 PG 0 张业务表；设计测试 448 条 0 执行；Design Gate `PENDING_OWNER_REVIEW`。
+- **B1/B2/B3 均未授权**；HOLD 不等于“有条件通过”，PASS 也不自动授权 B2/B3。
 - PD-15：只影响 P3 库存/调拨；不阻塞 B1 第一批 9 表，但在任何库存相关工作前必须决策。
 - 远程 GitHub Actions：0 次运行，状态为 `UNVERIFIED / NOT RUN`，不得写成 CI PASS。
