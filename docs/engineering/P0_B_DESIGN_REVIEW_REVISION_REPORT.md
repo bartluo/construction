@@ -2045,22 +2045,24 @@ PD-06 / PD-11 / PD-12 / PD-13 / PD-14 / PD-15 / PD-16 / PD-17 / PD-18 / PD-19 **
 | 项 | 值 |
 |---|---|
 | R16 基线 | `10b0a83860b3db89e4a3f6c059ef5b425b7b66e2` |
-| 实质修订 commit | `15cbfea4bf9e1c1c3e052fef66ac2fb32c3e769b` |
-| 实质修订 parent | `10b0a83860b3db89e4a3f6c059ef5b425b7b66e2` |
-| 修改文件 | 九份白名单文档 |
-| diff 统计 | `9 files changed, 1118 insertions(+), 174 deletions(-)` |
-| `git diff --check` | 提交前执行：退出码 0；仅 CRLF→LF 警告，无空白错误；`git diff HEAD~1 --check` 亦为 0 |
-| `git status --short` | 实质修订提交后为空（工作区 clean） |
+| 实质修订 commit | `15cbfea4bf9e1c1c3e052fef66ac2fb32c3e769b`（parent=`10b0a83`；9 files, +1118/-174） |
+| 证据补记 commit | `2e543a59754787db2d7fa74ca62c0a5556f3cb2f`（parent=`15cbfea`；本报告 +7/-5） |
+| 边界收紧 commit | `1ea31ce38d26ff1c16410692f38c96fad7e3a685`（parent=`2e543a5`；04/14/本报告 +18/-8） |
+| 登录角色说明 commit | `f9a0944ab782a8a2d5372fb89ae73d52fa34b856`（parent=`1ea31ce`；04 +1） |
+| 总 diff（基线→当前 HEAD） | `9 files changed, 1131 insertions(+), 174 deletions(-)` |
+| `git diff --check` | 基线→当前 HEAD：退出码 0；仅 CRLF→LF 警告，无空白错误 |
+| `git status --short` | 当前工作区为空（clean） |
 | push | **未执行（本轮禁止）** |
 | 远程 main | 保持 `10b0a83860b3db89e4a3f6c059ef5b425b7b66e2` |
+| 最终 HEAD | 本报告所在的最后一次证据提交；以 `git rev-parse HEAD` 为准 |
 | 未执行测试 | T-404~T-448 全部 NOT TESTED |
 
-### R16-8.3 提交后补记
+### R16-8.3 提交链与最终 HEAD
 
-- 本报告的证据补记提交（parent = `15cbfea4bf9e1c1c3e052fef66ac2fb32c3e769b`）仅修改本文件；其 SHA 以提交后 `git rev-parse HEAD` 为准。
-- 证据补记后又追加一次 **trust-boundary refinement** 提交（parent = `2e543a59754787db2d7fa74ca62c0a5556f3cb2f`），修改 04/14/本报告：pgcrypto 安装于 `security` schema、search_path/连接池/审计边界说明、明确“数据库不独立证明用户-租户归属”的架构边界；其 SHA 见最终报告。
-- 本地 HEAD 将是该 refinement 提交；远程 main 不变（`10b0a83860b3db89e4a3f6c059ef5b425b7b66e2`），等待负责人独立审查后再决定是否 push。
-- 本轮未执行 push；不得把本地 commit 描述为已进入远程 main。
+- 提交链：`10b0a83`（R16 基线）→ `15cbfea`（实质修订，9 份文档）→ `2e543a5`（Git 证据补记）→ `1ea31ce`（上下文边界/审计角色收紧）→ `f9a0944`（直接登录角色说明）→ 本报告所在的最后一次证据提交。
+- 每个提交的 parent 已在 R16-8.2 表中逐条记录；最后一次证据提交仅修改本文件，其 SHA 以提交后 `git rev-parse HEAD` 为准。
+- 工作区 clean；未执行 push；远程 main 保持 `10b0a83`。不得把本地 commit 描述为已进入远程 main。
+- 本轮所有测试仍为 NOT TESTED；本文档的 Git 证据不改变测试状态。
 
 ## R16-9. 最终状态
 
