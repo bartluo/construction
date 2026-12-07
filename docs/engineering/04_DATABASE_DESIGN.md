@@ -973,6 +973,7 @@ GRANT EXECUTE ON FUNCTION public.fn_context_close(uuid) TO cp_app, cp_worker, cp
 - **同一事务**：`fn_context_open` 会插入一行并记录 `txid_current()`；业务事务必须与 open 在同一事务。提交后 xact_id 变化，token 自动失效；回滚会撤销 open 插入，token 不存在。
 - **连接池**：token 绑定 backend_pid + xact_id + session_user；换事务、换连接、换登录角色都无法复用。`RESET ALL` 是纵深防御，不是唯一保障。
 - **一事务一 token**：禁止在同一事务内更换 token；`security.fn_current_context()` 标记 STABLE 的前提是 token 在事务内固定。
+- **登录角色**：必须直接以 cp_app / cp_worker / cp_audit_ro 登录并持有对应引导密钥；不得用 `SET ROLE` 从其他登录角色切换来调用 `fn_context_open`，否则 `session_user` 不匹配（这是有意的防提权设计）。
 - **Worker**：`cp_worker` 使用自己的引导密钥打开上下文；不得使用 cp_app 密钥。
 - **审计只读**：`cp_audit_ro` 使用自己的引导密钥打开只读上下文；仍受 RLS 策略约束，不因 `BYPASSRLS` 跳过审计范围。
 
