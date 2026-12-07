@@ -186,11 +186,15 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 
 > 设计完成不等于程序功能完成；448 条测试计划不等于测试通过；本地测试不等同于远程 CI 通过。详见 `docs/audit/20261207/`。
 >
-> 审计最终基线：远程 `main` @ `82a4598`（2026-12-07）；R16 已入库，Design Gate 未 PASS，真实 PG 仍 0 张业务表。
+> 审计最终基线：本任务基线远程 `main` @ `f22f832`（2026-12-07）；R16 已入库，Design Gate 为 `PENDING_OWNER_REVIEW`（未 PASS），真实 PG 仍 0 张业务表。
 
 ### 9.6 审计基线时点（CURRENT BASELINE UPDATE）
 
 - 审计执行时：`10b0a83`（R16 尚未推送）。
 - 审计报告提交时：`0d7ba5d`（父提交 `b998785`）。
-- 本轮任务基线（修改前远程 `main`）：`82a4598`；本轮校准提交见 `git log -1`。
-- 当前状态：36 个提交、132 个受控文件；真实 PG 0 张业务表；设计测试 448 条 0 执行；Design Gate 未 PASS。
+- 发布后校准时：`82a4598`。
+- 决策包提交时（本任务基线）：`f22f832`（父提交 `82a4598`）；本轮一致性修复提交见 `git log -1`。
+- 当前状态：37 个提交、133 个受控文件（Markdown 48、Python 31、TS/TSX 15）；真实 PG 0 张业务表；设计测试 448 条 0 执行。
+- Design Gate：`PENDING_OWNER_REVIEW`；**B1/B2/B3 均未授权**；HOLD 不等于“有条件通过”，PASS 也不自动授权 B2/B3。
+- PD-15：只影响 P3 库存/调拨；不阻塞 B1 第一批 9 表，但在任何库存相关工作前必须决策。
+- 远程 GitHub Actions：0 次运行，状态为 `UNVERIFIED / NOT RUN`，不得写成 CI PASS。
