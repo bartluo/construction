@@ -1,6 +1,6 @@
 # Construction PM 工程建设项目管理系统
 
-面向施工企业的多项目工程建设管理系统。当前处于 **P0-A 工程基线阶段**：只搭建可运行的工程骨架与基础设施，尚未包含任何业务功能（登录、RBAC、WBS、成本等都在后续阶段）。
+面向施工企业的多项目工程建设管理系统。当前状态：**P0-A 工程基础设施已完成并测试；P0-B 数据库/权限/安全设计已完成多轮修订；Design Gate 尚待负责人审查；业务程序尚未开始实现**。已完成的是“可运行的工程骨架 + 设计文档”，不是业务功能。
 
 ## 1. 技术栈
 
@@ -142,7 +142,46 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 4. **健康检查返回 503**：表示 PostgreSQL 或 Redis 未就绪，先 `docker compose ps` 看依赖健康状态。
 5. **控制台中文乱码**：执行 `$env:PYTHONIOENCODING='utf-8'` 后再运行 Python 命令。
 
-## 9. 当前阶段边界
+## 9. 当前阶段状态
 
-P0-A 只提供工程基线：应用骨架、健康检查、真实 PG/Redis 连接、ARQ 验证任务、本地附件存储抽象、CI。
-**没有**认证、RBAC、多租户、业务表或任何业务 API；这些属于 P0-B 及以后，需单独授权。
+### 9.1 已完成（工程基础设施，P0-A）
+
+- Monorepo、FastAPI、Next.js、ARQ Worker、PostgreSQL 16、Redis 7、Docker Compose。
+- `/health` 存活探测与 `/health/ready` 真实依赖探测。
+- 统一错误结构、请求 ID、日志脱敏、本地附件存储抽象。
+- 28 个自动化测试（后端 21、Worker 3、前端 4）。
+
+### 9.2 已完成（设计，P0-B）
+
+- 数据库设计（57 个实体小节、58 条复合外键、RLS/触发器/函数设计）。
+- 数据字典、RBAC 矩阵（168 个原子权限点、13 类角色）、业务流程、成本规则、CPM、API/前端规范。
+- R3~R16 共 14 轮设计评审修订，含第三项目越权、DEFINER 探测、ActualCost 四层闭合、上下文真实性等修复。
+- 448 条设计测试计划（**全部 NOT TESTED，仅为计划**）。
+
+### 9.3 尚未通过
+
+- **Design Gate 未 PASS**：R16 状态为 `DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW`；R15 独立审查曾判定 `DESIGN_REVISION_INCOMPLETE`。
+- 设计尚未在真实 PostgreSQL 执行：0 张业务表、0 个 ORM 模型、0 个 Alembic 迁移。
+- 所有 RLS、复合外键、触发器、成本/库存规则均未真实验证。
+
+### 9.4 尚未开始（业务程序）
+
+- 认证/JWT/验证码、RBAC、多租户上下文。
+- 项目管理、WBS/CPM/周计划。
+- 成本归集、ActualCost、EVM、月结。
+- 采购、物料、仓库、库存、调拨。
+- 机械台班、营地、实名制、施工日志。
+- 审计日志、Outbox、导入、通知、报表。
+- 前端业务页面与生产部署。
+
+### 9.5 下一阶段目标
+
+在 Design Gate 关闭后，进入 **P0-B 实施**：
+
+1. 建立真实 PostgreSQL 安全基线（数据库角色、`pgcrypto`、上下文表/函数）。
+2. 第一批 9 张身份与组织核心表 + RLS + Alembic 迁移。
+3. 第二批 5 张审计/事件/编号/幂等表；第三批 3 张附件/导入表。
+4. 至少 30 条真实 PG 隔离/越权/外键测试通过。
+5. 再做认证、RBAC、项目/成员、审计、Outbox；P0 验收后才进入 P1。
+
+> 设计完成不等于程序功能完成；448 条测试计划不等于测试通过；本地测试不等同于远程 CI 通过。详见 `docs/audit/20261207/`。

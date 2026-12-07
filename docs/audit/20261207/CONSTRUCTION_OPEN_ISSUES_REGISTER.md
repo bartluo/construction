@@ -10,8 +10,42 @@
 - **P2 一般**：不影响当前核心流程，但需在后续阶段解决。
 - **P3 优化**：性能、体验、维护性、文档一致性。
 
-**统计：** P0 = 5，P1 = 12，P2 = 13，P3 = 4，合计 34 项。  
+**统计（审计执行时点）：** P0 = 5，P1 = 12，P2 = 13，P3 = 4，合计 34 项。
 **已解决（设计层）= 20 组**；**真实数据库验证通过 = 0 项**。
+
+---
+
+## POST-AUDIT UPDATE / 问题状态复核（2026-12-07）
+
+> 原编号全部保留，不重新编号。本节给出当前状态；原正文中的历史描述保留。
+
+**当前 Git 基线：** 远程 `main` = `0d7ba5d4982a48431ea98f333ac2eb342ed91b09`；R16 已进入远程；审计报告以 `b998785` 为父提交。
+
+| 状态 | 数量 | 明细 |
+|---|---:|---|
+| P0 OPEN | 5 | P0-01~P0-05；均未被真实环境验证 |
+| P1 OPEN | 11 | P1-01~P1-09、P1-11、P1-12 |
+| P1 CLOSED | 1 | P1-10（R16 已推送，本地 = 远程） |
+| P2 OPEN | 11 | 除 P2-01、P2-03 外的 11 项 |
+| P2 CLOSED | 1 | P2-01（README 已更新） |
+| P2 SUPERSEDED | 1 | P2-03（由校准报告记录最终 SHA） |
+| P3 OPEN | 4 | P3-01~P3-04 |
+| **台账合计** | **34** | 当前 **OPEN 31 / CLOSED 2 / SUPERSEDED 1** |
+| 补充项 N-01 | CLOSED | 本地已不再领先远程（0/0） |
+| 补充项 N-02 | SUPERSEDED | 由 `CONSTRUCTION_POST_AUDIT_RECONCILIATION.md` 记录最终 SHA |
+| BLOCKED | 1 | P0-04 的 R16 上下文实施（依赖 pgcrypto/secret 前置） |
+| NOT TESTED | 448 | P0-B 设计测试计划全部未执行 |
+| UNVERIFIED | 2 | 远程 CI 无运行记录；真实 PG 行为无法确认 |
+
+**状态变化说明：**
+
+- `P1-10`：**CLOSED**。`origin/main` 已为 `0d7ba5d`，与本地 HEAD 一致。
+- `P2-01`：**CLOSED**。`README.md` 已更新为“P0-A 完成 / P0-B 设计待审查 / 业务未开始”的三段式状态。
+- `P2-03`：**SUPERSEDED**。R16 设计原文仍未补 SHA（不修改设计原文），但校准报告已记录 `b998785` 与 `0d7ba5d`；与 N-02 合并。
+- `N-01`：**CLOSED**。`git rev-list --left-right --count origin/main...HEAD` = `0 0`。
+- `P0-01`：**仍 OPEN**。R16 已推送，但负责人审查与 Design Gate 结论仍未完成；不得宣布 PASS。
+- `P1-09`：**仍 OPEN / NOT RUN**。`gh run list -R bartluo/construction -L 10` 返回空数组，远程没有任何工作流运行记录。
+- `P0-02`：**仍 OPEN**。真实 PostgreSQL 仍为 0 张业务表，448 条测试仍为 0 执行。
 
 ---
 
@@ -21,15 +55,15 @@
 
 | 字段 | 内容 |
 |---|---|
-| 问题描述 | R16 状态为 `DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW`；R15 独立审查曾判定 `DESIGN_REVISION_INCOMPLETE`；R16 的 5 个提交未推送远程，负责人无法在远程基线审查最新设计。 |
-| 发现依据 | `P0_B_DESIGN_REVIEW_REVISION_REPORT.md:1832-2073`（R16-9）；`git log origin/main..HEAD`（5 个未推送提交） |
+| 问题描述 | R16 状态为 `DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW`；R15 独立审查曾判定 `DESIGN_REVISION_INCOMPLETE`。**R16 已于报告发布后推送远程**，当前阻断原因只剩“负责人尚未审查并给出 Design Gate 结论”。 |
+| 发现依据 | `P0_B_DESIGN_REVIEW_REVISION_REPORT.md:1832-2073`（R16-9）；远程 main 已包含 `b998785`（`0d7ba5d` 的父提交） |
 | 涉及文件 | `docs/engineering/P0_B_DESIGN_REVIEW_REVISION_REPORT.md`、`P0_B_OPEN_DECISIONS.md`、`P0_B_DESIGN_CONSISTENCY_MATRIX.md` |
 | 影响模块 | 全项目 |
 | 风险等级 | P0 |
 | 是否阻断后续 | **是** |
-| 解决建议 | 1) 负责人审查 R16；2) 通过后 push 到 `origin/main`；3) 明确 Design Gate 结论（PASS/HOLD）；4) 未通过前不得开始 P0-B 编码。 |
+| 解决建议 | 1) 负责人审查 R16（已在远程可读）；2) 书面给出 Design Gate 结论（PASS/HOLD）；3) PASS 前不得开始 P0-B 编码。**不得因远程同步而视为 PASS。** |
 | 前置依赖 | 无 |
-| 验收标准 | 远程 main 包含 R16 全部修订；负责人书面确认 Design Gate 结论；工作区 clean。 |
+| 验收标准 | 负责人书面确认 Design Gate 结论；远程 main 包含 R16；工作区 clean。 |
 
 ### P0-02 真实 PostgreSQL 验证为零
 
@@ -43,7 +77,7 @@
 | 是否阻断后续 | **是** |
 | 解决建议 | 建立真实 PostgreSQL 16 测试基线：创建数据库角色、安全 schema、首批表与 RLS；按 T-01~T-30 先跑通隔离与复合 FK；再逐步扩展。 |
 | 前置依赖 | P0-03（可执行 DDL）、P0-04（上下文方案） |
-| 验收标准 | 至少 P0 核心表（companies/users/roles/projects/project_teams/audit_logs/outbox_events）在真实 PG 建表成功；RLS 越权用例真实通过；有可追溯测试输出。 |
+| 验收标准 | 第一批 9 张身份与组织表（companies/users/roles/permissions/role_permissions/project_groups/projects/project_teams/user_roles）在真实 PG 建表成功；第二批 5 张审计/事件/编号/幂等表（audit_logs/outbox_events/business_event_logs/document_sequences/idempotency_records）完成迁移；RLS 越权用例真实通过；有可追溯测试输出。详见 `P0_B_CORE_DATABASE_IMPLEMENTATION_SCOPE_MATRIX.md`。 |
 
 ### P0-03 无完整可执行 DDL / Alembic 迁移
 
@@ -55,7 +89,7 @@
 | 影响模块 | 全部业务模块 |
 | 风险等级 | P0 |
 | 是否阻断后续 | **是** |
-| 解决建议 | 按 14 Backlog 的 P0-CORE-04/06/07/08 顺序，把设计转换为 ORM + Alembic 迁移；先做核心 7 张表，再逐域扩展；每个迁移必须可 up/down。 |
+| 解决建议 | 按 14 Backlog 的 P0-CORE-04/06/07/08 顺序，把设计转换为 ORM + Alembic 迁移；先做第一批 9 张身份与组织核心表，再扩展审计/事件/编号/幂等与附件导入；每个迁移必须可 up/down。 |
 | 前置依赖 | P0-01 设计门禁通过 |
 | 验收标准 | `alembic upgrade head` 在空库成功；`alembic downgrade base` 成功；表/约束/索引数量与 04/05 一致；迁移脚本进入 CI。 |
 
@@ -89,7 +123,7 @@
 
 ---
 
-## 二、P1 高风险问题（12 项）
+## 二、P1 高风险问题（12 项，其中 P1-10 已 CLOSED）
 
 | ID | 问题 | 依据 | 影响 | 解决建议 | 验收标准 |
 |---|---|---|---|---|---|
@@ -101,20 +135,20 @@
 | P1-06 | 调拨三表复杂逻辑未验证 | R11-R16 反复修订；T-329~T-403 NOT TESTED | 跨项目越权/库存不一致 | 先跑 U1-U6 判定矩阵与 out/in 配对测试 | 全部关键用例真实 PG 通过 |
 | P1-07 | ActualCost 四层/16 项幂等未验证 | R16-B01/B02/B03；T-404~T-448 NOT TESTED | 重复记账/冲正不一致 | 实现四层闭合与延迟触发器 | 16 项幂等用例 + 并发用例通过 |
 | P1-08 | 58 条 FK 未创建；U-01 索引未建 | 04 §6.5 静态清单；05 §10 | 跨租户/项目引用风险 | 迁移中逐条建复合 FK；先建目标唯一键 | 空库建表成功；跨租户插入被拒 |
-| P1-09 | 远程 CI 运行无证据 | `.github/workflows/*.yml`；报告称 UNKNOWN | 质量门禁不可信 | 首次 push 后核对 Actions 结果 | 远程 CI 全绿截图/日志 |
-| P1-10 | 本地 5 提交未推送，证据链分裂 | `origin/main..HEAD` = 5 | 审查/CI 基于旧基线 | 审查通过后 push | 远程 main = 本地 HEAD |
+| P1-09 | 远程 CI 运行无证据 | `gh run list -R bartluo/construction -L 10` 返回 `[]`；无任何工作流运行记录 | 质量门禁不可信 | 触发或核对 Actions 运行结果 | 远程 CI 有真实运行记录且全绿 |
+| P1-10 | **CLOSED**：本地 5 提交未推送，证据链分裂 | 已推送：`origin/main` = 本地 HEAD = `0d7ba5d` | 已消除 | 无需继续处理 | 已满足 |
 | P1-11 | 10+ 业务决策 OPEN | PD-06/11/12/13/14/15/16/17/18/19 | P2/P3 口径不确定 | 按最迟决策时间逐项确认 | 每项有决策记录或临时默认 |
 | P1-12 | 448 条测试无自动化执行器/覆盖率 | 仅测试计划文档 | 无法回归 | 把测试计划转为 pytest 用例 | 核心用例进入 CI，覆盖率可测 |
 
 ---
 
-## 三、P2 一般问题（13 项）
+## 三、P2 一般问题（13 项，其中 P2-01 已 CLOSED、P2-03 已 SUPERSEDED）
 
 | ID | 问题 | 依据 | 建议 |
 |---|---|---|---|
-| P2-01 | README 仍写“P0-A 工程基线阶段”，未反映 P0-B 设计进展 | `README.md:3`、`:145-148` | 更新状态段落，区分“代码现状”与“设计现状” |
+| P2-01 | **CLOSED**：README 仍写“P0-A 工程基线阶段” | 已在 `README.md` 首段与 §9 更新三段式状态 | 已完成 |
 | P2-02 | 06 角色矩阵用 `core:user:*`、`progress:wbs:*` 等简写，与 §3.1“禁止通配符”表述冲突 | `06_RBAC_PERMISSION_MATRIX.md:66-73` vs `:186-197` | 明确“角色表简写仅为展示，入库必须展开为原子权限点” |
-| P2-03 | R16 报告未记录最终 HEAD `b998785`（停在 `f9a0944` 之后） | `P0_B_DESIGN_REVIEW_REVISION_REPORT.md:2060-2065` | 补记最终 SHA，或声明“以 git rev-parse 为准” |
+| P2-03 | **SUPERSEDED**：R16 报告未记录最终 HEAD `b998785`（停在 `f9a0944` 之后） | 校准报告已记录；与 N-02 合并；设计原文不改 | 无需重复处理 |
 | P2-04 | 一致性矩阵标题仍为“Round 13 校准版”，但已含 R14-R16 | `P0_B_DESIGN_CONSISTENCY_MATRIX.md:1` | 改为“Round 16 校准版” |
 | P2-05 | P0-A 报告内部“5 个提交”与“7 个提交”不一致 | `P0_A_IMPLEMENTATION_REPORT.md:19-27` vs `:132` | 更正 A01 描述 |
 | P2-06 | `16_OPEN_ISSUES` OI-09 仍写“ARQ 还是 Celery”，但 ARQ 已实现；13 文档仍称 PG/Redis 状态 UNKNOWN | `16_OPEN_ISSUES.md:13`、`13_DEPLOYMENT_OPERATIONS.md:68-72` | 更新为已实现/已运行事实 |
@@ -214,8 +248,8 @@
 
 | 编号 | 问题 | 等级 | 说明 |
 |---|---|---|---|
-| N-01 | 本地领先远程 5 个提交 | P1/P2 | R16 未推送，审查基线分裂 |
-| N-02 | R16 报告未记录最终 HEAD `b998785` | P2 | 元数据滞后 |
+| N-01 | **CLOSED**：本地曾领先远程 5 个提交 | P1/P2 | R16 已推送，当前 `0 0` |
+| N-02 | **SUPERSEDED**：R16 报告未记录最终 HEAD `b998785` | P2 | 与 P2-03 合并；校准报告已记录 |
 | N-03 | 06 角色表通配符简写与无通配符规则冲突 | P2 | 需注明“展示简写” |
 | N-04 | README 状态过期 | P2 | 仍写 P0-A |
 | N-05 | 一致性矩阵标题过期 | P2 | 仍写 Round 13 |
@@ -247,11 +281,19 @@
 
 | 状态 | 数量 | 说明 |
 |---|---:|---|
+| 当前 OPEN（台账 34 项） | 31 | P0=5、P1=11、P2=11、P3=4 |
+| 当前 CLOSED（台账 34 项） | 2 | P1-10、P2-01 |
+| 当前 SUPERSEDED | 1 | P2-03 |
+| 补充项 CLOSED | 1 | N-01 |
+| 补充项 SUPERSEDED | 1 | N-02（与 P2-03 合并） |
+| 当前 BLOCKED | 1 | P0-04（R16 上下文实施前置） |
 | 设计层已修复 | 14 轮、约 50+ 子项 | 见“已解决”表；全部 NOT TESTED |
 | 真实环境已验证 | **0** | 无真实 PG 业务测试 |
 | 代码层已解决 | 1（存储路径穿越/日志脱敏/健康检查等基础设施） | 28 个测试通过 |
 | 未实现 | 19 项业务功能 + 认证/RBAC/DB | 0 代码 |
 | 未验证 | 448 条测试、58 FK、全部 RLS/触发器 | 0 执行 |
 | 未决策 | 19 项 PD + 15 项 OI | 全部 OPEN |
+| NOT TESTED | 448 | P0-B 测试计划 |
+| UNVERIFIED | 2 | 远程 CI 无运行记录；真实 PG 行为 |
 
 **结论：** 当前问题台账的最大特征不是“问题多”，而是“所有关键问题都停在设计层、没有进入真实验证”。在 P0-01~P0-05 关闭前，不应开始 P0-B 编码；在 P1-01~P1-12 收敛前，不应进入 P1 进度模块。

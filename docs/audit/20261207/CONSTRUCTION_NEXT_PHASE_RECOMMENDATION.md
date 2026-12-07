@@ -7,6 +7,20 @@
 
 ---
 
+## POST-AUDIT UPDATE / 发布后状态校准（2026-12-07）
+
+> 本节为报告发布后的状态校准，原建议正文保留；涉及实施范围的数量与清单以本节及 `P0_B_CORE_DATABASE_IMPLEMENTATION_SCOPE_MATRIX.md` 为准。
+
+- 原审计时点远程 HEAD 为 `10b0a83`；当前远程 HEAD 为 `0d7ba5d`，R16 已进入远程 main。
+- P1-10（未推送）已 **CLOSED**；N-01 已 **CLOSED**；N-02 已 **SUPERSEDED**。
+- P0-01 **仍 OPEN**：Design Gate 仍未 PASS，负责人审查仍是启动 P0-B 实施的前置条件。
+- **实施范围校准：** 原文 B1-03 标题“7 张表”、正文“8 张表”、P0-02 验收“7 张表”、交付物“8 张表”相互不一致。经核对 04/05/14，第一批迁移应为 **9 张身份与组织核心表**（含此前遗漏的 `project_groups`）：
+  `companies`、`users`、`roles`、`permissions`、`role_permissions`、`project_groups`、`projects`、`project_teams`、`user_roles`。
+  审计/事件/编号/幂等基础设施 5 张表放入第二批；附件与导入 3 张表放入第三批。P0-B 业务表合计 17 张。
+- 远程 GitHub Actions：`gh run list -R bartluo/construction` 返回空数组，说明当前**没有任何远程工作流运行记录**，不能视为 CI 通过。
+
+---
+
 ## 1. 当前阶段判断
 
 | 层面 | 判断 | 依据 |
@@ -59,11 +73,13 @@
    - 产出：`alembic/versions/0001_security_context.py`（或等价迁移）。
    - 验收：空库 `upgrade head` 成功；`cp_app` 无 registry 表权限；`fn_context_open` 错误密钥被拒；token 跨事务失效。
 
-3. **B1-03 核心 7 张表迁移**
-   - `companies`、`users`、`roles`、`permissions`、`role_permissions`、`user_roles`、`projects`、`project_teams`（按 Backlog CORE-04/06/07，实际 8 张）。
-   - 先建目标唯一键，再建复合外键；`projects.project_id` 生成列。
+3. **B1-03 核心 9 张身份与组织表迁移**
+   - 迁移顺序：`companies` → `users` → `roles` → `permissions` → `role_permissions` → `project_groups` → `projects` → `project_teams` → `user_roles`。
+   - 说明：`project_groups` 不能省略，因为 `projects.group_id` 的复合外键依赖其 `(tenant_id, id)` 唯一键；`user_roles` 依赖 `projects`、`project_teams` 与有效任职触发器，必须最后建。
+   - 先建目标唯一键，再建复合外键；`projects.project_id` 生成列；`user_roles` 的 `supplier_id` P0 仅建可空列、不建 FK（P3 再补）。
+   - 审计/事件/编号/幂等 5 张表（`audit_logs`、`outbox_events`、`business_event_logs`、`document_sequences`、`idempotency_records`）不进入 B1-03，放在 B2 迁移。
    - 产出：`0002_core_identity.py`。
-   - 验收：`alembic upgrade head` / `downgrade` 成功；跨租户插入被复合 FK 拒绝。
+   - 验收：`alembic upgrade head` / `downgrade` 成功；跨租户插入被复合 FK 拒绝；9 张表均存在。
 
 4. **B1-04 启用 RLS 与权限矩阵**
    - `FORCE ROW LEVEL SECURITY`；四命令策略；失败关闭。
@@ -150,7 +166,7 @@
 
 | 子阶段 | 交付物 |
 |---|---|
-| B1 | Design Gate 记录；远程 main 更新；`alembic/versions/0001-0003`；`security` schema；核心 8 表；RLS 策略；`tests/test_rls_context.py`；测试报告 |
+| B1 | Design Gate 记录；远程 main 更新；`alembic/versions/0001-0003`；`security` schema；核心 9 表；RLS 策略；`tests/test_rls_context.py`；测试报告 |
 | B2 | `app/modules/core/{models,schemas,services,routers}`；认证 API；RBAC 中间件；审计/Outbox/幂等/编号；最小前端页面；P0 验收报告 |
 | B3 | `wbs`/`tasks` 最小迁移与 API；纵向切片测试；P1 启动评审记录 |
 
@@ -162,7 +178,7 @@
 
 - [ ] `alembic upgrade head` 在空 PostgreSQL 16 成功。
 - [ ] `alembic downgrade base` 成功。
-- [ ] `\dt` 显示核心 8 表；`pg_policies` 显示四命令策略。
+- [ ] `\dt` 显示核心 9 表；`pg_policies` 显示四命令策略。
 - [ ] 无上下文 SELECT 返回 0 行；写入被拒。
 - [ ] `SET app.tenant_id` 伪造无效。
 - [ ] 错误引导密钥调用 `fn_context_open` 被拒。
@@ -217,7 +233,7 @@
 
 ### 第一阶段：把设计变成可执行地基（B1）
 
-- 只做 3 件事：Design Gate、真实 PG 安全基线、核心 8 表 + RLS + 30 条测试。
+- 只做 3 件事：Design Gate、真实 PG 安全基线、核心 9 表 + RLS + 30 条测试。
 - 不做任何业务页面，不做任何 P1 表。
 - 成功标志：空库一键迁移 + 越权测试真实通过。
 
@@ -255,5 +271,5 @@
 
 - 现在可以进入编码，但只限于 P0-B 地基。
 - 进入条件：Design Gate 关闭 + 上下文前置确认 + PD-15 决策。
-- 第一批交付：核心 8 表迁移、RLS、上下文函数、30 条真实 PG 测试。
+- 第一批交付：核心 9 表迁移、RLS、上下文函数、30 条真实 PG 测试。
 - 在这些完成前，P1-P4 一律不启动。
