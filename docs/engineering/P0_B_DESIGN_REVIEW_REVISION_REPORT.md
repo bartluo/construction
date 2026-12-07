@@ -1375,3 +1375,13 @@ R12 触发器 INSERT 分支按 `(tenant_id, request_id, original_fact_id)` SELEC
 - 不宣布 P0-B Design Gate PASS；不授权 P0-B Implementation。
 - 本地提交后停止；**不 push**，等待负责人独立审查。
 - 最终 HEAD 与工作区状态以本轮本地 commit 完成后的核验记录为准（见提交后补充；基线 parent = c948541）。
+
+### R13-9. 提交后核验补充
+
+| 项 | 值 |
+|---|---|
+| 设计修订 commit（8 文件，含本报告 Round 13 章节初稿） | `68655d5`（本地，parent = c948541） |
+| 工作区 | 本补记提交前仅本报告有未提交改动；补记提交后干净 |
+| 远程推送 | **未 push**；origin/main 仍停留在 c948541 |
+| `git diff --check` | exit 0（仅 CRLF→LF warning） |
+| 白名单 | 8 份修改文件全部属于九文件白名单；无代码/ORM/Alembic/DDL/角色/Docker/CI 变更 |
