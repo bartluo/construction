@@ -1886,7 +1886,8 @@ RESET ALL（连接归还前，纵深防御）
 
 - 只拿到 cp_app 凭据、没有引导密钥：不能打开上下文；`SET app.tenant_id` 无效；随机 `app.context_token` 查不到行；直接 INSERT registry 无表权限；调用 `fn_context_open` 因哈希不匹配被拒。
 - 只有“数据库凭据 + 引导密钥”同时泄露，攻击者才能伪造上下文；比 R15 的“仅凭据泄露即可伪造”显著收窄。
-- 残余风险：引导密钥必须 TLS 传输、关闭 SQL 参数日志、由 secret manager 注入；`pgcrypto` 必须可用；每行策略有一次 registry 主键查找开销；superuser/表 owner 属于数据库平台信任边界；密钥轮换需双密钥窗口。以上均为实施前置或运维约束，不构成“无法实现真实性”的架构限制。
+- 残余风险：引导密钥必须 TLS 传输、关闭 SQL 参数日志、由 secret manager 注入；`pgcrypto` 必须安装于 `security` schema 并用 `security.digest` 全限定调用；每行策略有一次 registry 主键查找开销；superuser/表 owner 属于数据库平台信任边界；密钥轮换需双密钥窗口；连接池必须使用 session/transaction 模式；`cp_audit_ro` 的 BYPASSRLS 是既有审计边界。
+- **明确架构边界（不伪称已修复）**：数据库不独立证明 `user_id` 属于 `tenant_id` 或用户确有 `project_scope`；这些由可信服务端在签发前从已认证会话与 `users / user_roles / project_teams` 计算。数据库保证的是“上下文由持有引导密钥的服务端签发，token 不可伪造、不可重放、不可跨连接复用”。若负责人要求数据库独立验证用户-租户/项目归属，需在 `fn_context_open` 内增加成员校验，或引入签名上下文/外部 IdP；这是后续架构扩展，不是本轮已实现的能力。
 
 ### R16-1.5 角色权限矩阵
 
@@ -2057,7 +2058,8 @@ PD-06 / PD-11 / PD-12 / PD-13 / PD-14 / PD-15 / PD-16 / PD-17 / PD-18 / PD-19 **
 ### R16-8.3 提交后补记
 
 - 本报告的证据补记提交（parent = `15cbfea4bf9e1c1c3e052fef66ac2fb32c3e769b`）仅修改本文件；其 SHA 以提交后 `git rev-parse HEAD` 为准。
-- 本地 HEAD 将是证据补记提交；远程 main 不变（`10b0a83860b3db89e4a3f6c059ef5b425b7b66e2`），等待负责人独立审查后再决定是否 push。
+- 证据补记后又追加一次 **trust-boundary refinement** 提交（parent = `2e543a59754787db2d7fa74ca62c0a5556f3cb2f`），修改 04/14/本报告：pgcrypto 安装于 `security` schema、search_path/连接池/审计边界说明、明确“数据库不独立证明用户-租户归属”的架构边界；其 SHA 见最终报告。
+- 本地 HEAD 将是该 refinement 提交；远程 main 不变（`10b0a83860b3db89e4a3f6c059ef5b425b7b66e2`），等待负责人独立审查后再决定是否 push。
 - 本轮未执行 push；不得把本地 commit 描述为已进入远程 main。
 
 ## R16-9. 最终状态

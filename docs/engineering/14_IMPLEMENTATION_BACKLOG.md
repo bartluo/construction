@@ -208,7 +208,7 @@ P3 退出：完整业务闭环可演示，同一单据链可从驾驶舱指标�
 
 | 约束 ID | 关联任务 | 实施动作 | 来源缺陷 |
 |---|---|---|---|
-| R16-C01 | P0-CORE-08 | 新建 `security` schema、`security.app_context_secrets`、`security.app_contexts`、索引 `ix_app_contexts_backend` / `ix_app_contexts_expiry`；安装 `public.fn_context_open / fn_context_close / fn_current_tenant_id / fn_current_user_id / fn_current_project_scope / fn_is_company_admin / fn_current_supplier_id` 与私有 `security.fn_context_token / fn_current_context`；GRANT/REVOKE 严格按 04 §5.3.4；准备 `pgcrypto`；引导密钥由 secret manager 注入，禁止写入 GUC/业务表 | R16-I01 |
+| R16-C01 | P0-CORE-08 | 新建 `security` schema、`CREATE EXTENSION pgcrypto SCHEMA security`、`security.app_context_secrets`、`security.app_contexts`、索引 `ix_app_contexts_backend` / `ix_app_contexts_expiry`；安装 `public.fn_context_open / fn_context_close / fn_current_tenant_id / fn_current_user_id / fn_current_project_scope / fn_is_company_admin / fn_current_supplier_id` 与私有 `security.fn_context_token / fn_current_context`；GRANT/REVOKE 严格按 04 §5.3.4；引导密钥由 secret manager 注入，禁止写入 GUC/业务表；连接池使用 session/transaction 模式 | R16-I01 |
 | R16-C02 | P0-CORE-08 | 把所有 RLS policy 与 SECURITY DEFINER 业务函数中的 `current_setting('app.tenant_id'/'app.project_scope'/'app.role_scope'/'app.supplier_id')` 替换为已验证上下文辅助函数；`app.context_token` 是唯一上下文 GUC；直接 SET 其他 app.* 不产生授权效果 | R16-I01 |
 | R16-C03 | P2-COST-06 | 扩展 `fn_check_reversal_line_alignment`：fact INSERT 要求 line 存在、pending、指针为空、项目/请求/原事实/幂等键一致、金额/数量 ABS 一致；line 回填时同样校验项目/方向/金额/数量；已生成 fact 后禁止改 line 金额/数量 | R16-B01 / R16-B02 |
 | R16-C04 | P2-COST-06 | 扩展 `fn_check_reversal_line_status`：pending→completed 同一语句禁止修改 reversal_amount/reversal_qty；保留终态冻结与 cancelled/failed 无指针规则 | R16-B02 |

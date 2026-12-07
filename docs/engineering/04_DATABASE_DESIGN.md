@@ -749,6 +749,10 @@ R15 之前的设计把 `app.tenant_id / app.project_scope / app.role_scope` 当�
 CREATE SCHEMA IF NOT EXISTS security AUTHORIZATION cp_migration;
 REVOKE ALL ON SCHEMA security FROM PUBLIC;
 
+-- pgcrypto 安装在 security schema，函数内用 security.digest 全限定调用；
+-- 不得依赖调用者 search_path，也不得把 pgcrypto 放在 public 被同名函数遮蔽。
+CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA security;
+
 -- 每个可信连接角色一条引导密钥哈希（明文只存在于服务端 secret manager）
 CREATE TABLE security.app_context_secrets (
   role_name   name PRIMARY KEY,
@@ -766,7 +770,7 @@ CREATE TABLE security.app_contexts (
   tenant_id         uuid NOT NULL,
   user_id           uuid,
   project_scope     uuid[] NOT NULL DEFAULT '{}',
-  role_scope        text NOT NULL CHECK (role_scope IN ('member','company_admin','supplier','worker')),
+  role_scope        text NOT NULL CHECK (role_scope IN ('member','company_admin','supplier','worker','audit')),
   supplier_id       uuid,
   backend_pid       int NOT NULL,
   xact_id           bigint NOT NULL,
@@ -808,7 +812,7 @@ BEGIN
   IF p_tenant_id IS NULL OR p_user_id IS NULL OR p_role_scope IS NULL THEN
     RAISE EXCEPTION '上下文参数不完整' USING ERRCODE = '22023';
   END IF;
-  IF p_role_scope NOT IN ('member','company_admin','supplier','worker') THEN
+  IF p_role_scope NOT IN ('member','company_admin','supplier','worker','audit') THEN
     RAISE EXCEPTION '非法 role_scope: %', p_role_scope USING ERRCODE = '22023';
   END IF;
   IF p_ttl_seconds IS NULL OR p_ttl_seconds <= 0 OR p_ttl_seconds > 3600 THEN
@@ -823,7 +827,7 @@ BEGIN
     RAISE EXCEPTION '当前连接角色不允许打开上下文' USING ERRCODE = '42501';
   END IF;
 
-  v_hash := digest(p_bootstrap_secret, 'sha256');  -- 依赖 pgcrypto
+  v_hash := security.digest(p_bootstrap_secret, 'sha256');  -- pgcrypto 安装于 security schema
   IF v_hash IS DISTINCT FROM v_stored THEN
     RAISE EXCEPTION '上下文引导密钥无效' USING ERRCODE = '28P01';
   END IF;
@@ -978,19 +982,23 @@ GRANT EXECUTE ON FUNCTION public.fn_context_close(uuid) TO cp_app, cp_worker, cp
 |---|---|---|---|---|---|
 | cp_app | 按表授权 | 是（自己的密钥） | 是 | 无 | 业务服务 |
 | cp_worker | 按表授权 | 是（自己的密钥） | 是 | 无 | 异步任务 |
-| cp_audit_ro | 仅 SELECT | 是（自己的密钥） | 是 | 无 | 审计只读 |
+| cp_audit_ro | 仅 SELECT | 是（自己的密钥，`role_scope='audit'`） | 是 | 无 | 审计只读；行可见性由既有 BYPASSRLS 决定，token 用于审计关联而非行过滤 |
 | cp_admin | 无业务 DML | 否 | 否 | 无 | 维护/BYPASSRLS，不参与业务 |
 | cp_migration | 迁移 DDL | 否 | 否 | owner | 拥有 schema/表/函数 |
 | PUBLIC | 无 | 无 | 无 | 无 | - |
 
 **不可接受的解释（R16 明确拒绝）**：只返回 boolean、GUC 由后端设置、cp_app 是内部账号、只有数据库凭据泄露、只校验 tenant、继续增加普通 GUC 字段——这些都不构成真实性证明。R16 的信任锚是“数据库凭据 + 仅服务端持有的引导密钥”双因素；只有数据库凭据不足以签发上下文。
 
+**search_path 规则**：策略与业务函数在实施时必须用 `public.fn_current_*` 全限定名调用辅助函数（文档示例为可读性省略前缀）；cp_app / cp_worker / cp_audit_ro 不得在 `search_path` 包含的任何 schema 上拥有 CREATE；连接初始化固定 `SET search_path = pg_catalog, public`。否则同名函数可能遮蔽 `public.fn_current_*`，绕过上下文校验。
+
 **残余风险（必须记录）**：
 1. 引导密钥通过数据库参数传给 `fn_context_open`，必须使用 TLS、关闭参数日志（`log_parameter_max_length=0`），并由 secret manager 注入。
-2. `pgcrypto` 必须可用（`digest`）；不可用时方案 BLOCKED，不得退回明文比较或 GUC 信任。
+2. `pgcrypto` 必须安装在 `security` schema 并用 `security.digest` 全限定调用；不可用时方案 BLOCKED，不得退回明文比较或 GUC 信任。
 3. 每行策略调用 `fn_current_context()` 有一次主键查找开销；P0-B 实施期可评估合并为单次上下文快照，但不得以性能为由退回 GUC。
 4. 拥有 superuser/表 owner 的主体可读登记表/密钥哈希，属于数据库平台信任边界；不得把 superuser 当成普通应用调用者。
 5. 引导密钥轮换需要双密钥窗口（旧 token 到期前保留旧哈希）；轮换策略由运维决定，不影响“无密钥不能签发”的结论。
+6. **数据库不独立证明 `user_id` 属于 `tenant_id` 或用户确有 `project_scope`**：这些由可信服务端在调用 `fn_context_open` 前，从已认证会话与 `users / user_roles / project_teams` 计算。数据库保证的是“上下文由持有引导密钥的服务端签发，且 token 不可伪造、不可重放、不可跨连接复用”。若要求数据库独立验证用户-租户/项目归属，需在 `fn_context_open` 内增加成员校验，或引入签名上下文/外部 IdP；这是本方案的明确架构边界，不得伪称数据库已独立证明身份。
+7. 连接池必须使用 session 或 transaction 模式；statement 模式可能在语句间切换 backend，破坏 `backend_pid` 绑定。`cp_audit_ro` 的 BYPASSRLS 是既有审计边界，上下文 token 不改变其行可见性，其引导密钥必须与业务密钥分开管理。
 
 #### 5.3.4 R16-I01 对象注册清单
 
