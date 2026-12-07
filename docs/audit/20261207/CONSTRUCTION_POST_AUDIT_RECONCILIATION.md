@@ -7,17 +7,31 @@
 
 ---
 
+## CURRENT BASELINE UPDATE / 最终基线（2026-12-07）
+
+| 项 | 值 |
+|---|---|
+| 当前远程 `origin/main` | `82a4598d2bbe846c33ddaa745c4af5e89ab6eba8` |
+| 任务开始时本地 HEAD | 同远程（clean） |
+| 直接父提交 | `0d7ba5d4982a48431ea98f333ac2eb342ed91b09` |
+| 提交总数 / 受控文件 | 36 / 132 |
+| 时点链 | `10b0a83`（审计）→ `0d7ba5d`（报告）→ `82a4598`（校准） |
+
+> 本文件第 1、3 节记录的是 `0d7ba5d` 时点的校准事实；当前最新状态以本节为准。
+
+---
+
 ## 1. Git 基线重新确认（FACT）
 
 | 检查项 | 结果 |
 |---|---|
-| 当前 HEAD 完整 SHA | `0d7ba5d4982a48431ea98f333ac2eb342ed91b09` |
-| 当前 `origin/main` | `0d7ba5d4982a48431ea98f333ac2eb342ed91b09` |
-| 当前 main 是否包含 `b998785` | **是**（`git merge-base --is-ancestor b998785 HEAD` 退出码 0） |
+| 首次发布后校准提交 HEAD | `0d7ba5d4982a48431ea98f333ac2eb342ed91b09`（该次校准的基线） |
+| 首次发布后校准提交 `origin/main` | `0d7ba5d4982a48431ea98f333ac2eb342ed91b09` |
+| 该时点 main 是否包含 `b998785` | **是**（`git merge-base --is-ancestor b998785 HEAD` 退出码 0） |
 | R16 五个提交是否全部进入 main | **是** |
 | 审计报告提交的父提交 | `0d7ba5d` 的直接父提交 = `b99878590b0aa2e6e241aaafb6014a1a7d649898` |
-| 当前提交总数 | **35** |
-| 当前受版本控制文件数 | **130** |
+| 该时点提交总数 | **35** |
+| 该时点受版本控制文件数 | **130** |
 | 工作区 | **clean**（`git status --porcelain` 为空） |
 
 ### 1.1 提交链
@@ -42,8 +56,8 @@ b998785  docs(p0-b): round16 finalize git evidence chain
 
 | 报告 | 校准方式 | 关键新增内容 |
 |---|---|---|
-| `CONSTRUCTION_FULL_PROJECT_STATUS_AUDIT.md` | 新增 `POST-AUDIT UPDATE` 节 | 当前 HEAD/提交数/文件数；R16 已推送；P1-10/N-01 CLOSED，N-02 SUPERSEDED；P0-01 仍 OPEN |
-| `CONSTRUCTION_DEVELOPMENT_HISTORY_REVIEW.md` | 新增 `POST-AUDIT UPDATE` 节 | 原历史保留；远程最终 HEAD 由 `10b0a83` 更新为 `0d7ba5d`；35 提交/130 文件 |
+| `CONSTRUCTION_FULL_PROJECT_STATUS_AUDIT.md` | 新增 `POST-AUDIT UPDATE` 节 | 当时 HEAD/提交数/文件数；R16 已推送；P1-10/N-01 CLOSED，N-02 SUPERSEDED；P0-01 仍 OPEN |
+| `CONSTRUCTION_DEVELOPMENT_HISTORY_REVIEW.md` | 新增 `POST-AUDIT UPDATE` 节 | 原历史保留；当时远程最终 HEAD 由 `10b0a83` 更新为 `0d7ba5d`；当时 35 提交/130 文件 |
 | `CONSTRUCTION_OPEN_ISSUES_REGISTER.md` | 新增状态复核节 + 逐项改状态 | P1-10、P2-01 CLOSED；N-01 CLOSED；P2-03/N-02 SUPERSEDED；台账 OPEN 31 / CLOSED 2 / SUPERSEDED 1；BLOCKED 1；NOT TESTED 448；UNVERIFIED 2 |
 | `CONSTRUCTION_ARCHITECTURE_AND_DOCUMENT_CONSISTENCY_AUDIT.md` | 新增 `POST-AUDIT UPDATE` 节 | 设计原文未改，D-01~D-16 仍有效；核心表范围统一为 9 张 |
 | `CONSTRUCTION_NEXT_PHASE_RECOMMENDATION.md` | 新增校准节 + 修正实施范围 | B1-03 由“7/8 张”统一为“9 张”；补 `project_groups`；明确 9/5/3 分批 |
@@ -62,7 +76,7 @@ b998785  docs(p0-b): round16 finalize git evidence chain
 | P0-03 无完整 DDL/迁移 | OPEN | **OPEN** | 0 ORM、0 迁移；04 仅 9 个 `CREATE TABLE` 示例 |
 | P0-04 上下文实施前置未满足 | OPEN / BLOCKED | **OPEN / BLOCKED** | `pgcrypto`、引导密钥、secret manager、TLS、日志策略未落地 |
 | P0-05 PD-15 未决 | OPEN | **OPEN** | 库存表 RLS 范围仍待负责人决策 |
-| P1-10 本地 5 提交未推送 | OPEN | **CLOSED** | 远程 main = 本地 HEAD = `0d7ba5d` |
+| P1-10 本地 5 提交未推送 | OPEN | **CLOSED** | 当时远程 main = 本地 HEAD = `0d7ba5d` |
 | P1-09 远程 CI 无证据 | OPEN | **OPEN / NOT RUN** | `gh run list -R bartluo/construction -L 10` 返回 `[]`，无任何运行记录 |
 | P2-01 README 状态过期 | OPEN | **CLOSED** | `README.md` 首段与 §9 已更新 |
 | P2-03 R16 报告未记录最终 HEAD | OPEN | **SUPERSEDED** | 本报告记录 `b998785` 与 `0d7ba5d`；与 N-02 合并 |

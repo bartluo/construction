@@ -1,0 +1,294 @@
+# Construction Design Gate 决策包
+
+**任务编号：** CONSTRUCTION-AUDIT-FINAL-BASELINE-001  
+**日期：** 2026-12-07  
+**当前远程基线：** `82a4598d2bbe846c33ddaa745c4af5e89ab6eba8`  
+**性质：** 决策材料；**不构成实施授权，不宣布 Design Gate PASS**
+
+---
+
+## 0. CURRENT BASELINE UPDATE / 当前基线记录
+
+| 时点 | SHA | 说明 |
+|---|---|---|
+| 审计执行时 | `10b0a83` | R16 尚未推送；原始审计基线 |
+| 审计报告提交时 | `0d7ba5d` | 报告以 `b998785` 为父提交 |
+| 发布后校准提交时 | `82a4598` | 当前 main HEAD；以 `0d7ba5d` 为父提交 |
+| 当前提交总数 / 受控文件 | 36 / 132 | 工作区 clean |
+| R16 历史 | `b998785` | 仍在当前 main 历史中 |
+| 审计报告 | 8 份 | 全部位于 `docs/audit/20261207/` |
+
+**Design Gate 当前状态：`PENDING_OWNER_REVIEW`（未 PASS，未 HOLD）。**
+
+---
+
+## A. R16 审查范围
+
+审查对象：`docs/engineering/P0_B_DESIGN_REVIEW_REVISION_REPORT.md` 的 R16 章（R16-I01、R16-B01、R16-B02、R16-B03），以及 04/05/06/08 的相关修订。
+
+### A.1 R16-I01：可信上下文
+
+**设计摘要：**
+
+- 拒绝以 `app.tenant_id` / `app.project_scope` GUC 作为授权依据。
+- 使用 `security.app_context_secrets` + `security.app_contexts` 登记表。
+- 服务端持有引导密钥；`fn_context_open` 校验密钥后签发事务绑定 token。
+- token 绑定 `backend_pid + xact_id + session_user + expires_at`。
+- `security.fn_current_*` 返回租户、项目范围、角色范围、管理员标志等。
+- 无 token、过期 token、跨事务 token、跨连接池 token 均失败关闭。
+
+**必须审查：**
+
+1. 信任锚是否确实从“可伪造会话变量”转为“数据库凭据 + 独立引导密钥”。
+2. 数据库是否仍**不独立证明** `user_id` 属于 `tenant_id` 或用户确有项目成员身份；该边界是否被明确承认。
+3. token 的生成、存储、过期、回滚、连接池复用行为是否可测试。
+4. `fn_context_open` 的授权对象、错误密钥处理、日志泄漏风险。
+
+**测试证据：** T-404~T-418 全部 `NOT TESTED`。
+
+### A.2 R16-B01：ActualCost 四层闭合
+
+**设计摘要：**
+
+- 四层：`reversal_requests` → `reversal_request_lines` → `actual_costs`（reversal）→ 原 normal fact。
+- 即时触发器校验双向引用、同租户/同项目、键一致、状态一致。
+- COMMIT 延迟约束触发器做最终闭合。
+- 一 line 一 fact、一 fact 一 line；终态不得有 fact/指针。
+- 并发同键依赖唯一约束，不依赖 `EXISTS`。
+
+**测试证据：** T-419~T-433 全部 `NOT TESTED`。
+
+### A.3 R16-B02：金额/数量方向与冻结
+
+**设计摘要：**
+
+- reversal 的 `amount` / `qty` 必须与原事实绝对值一致、方向相反。
+- 已生成 fact 后，line 的金额/数量不可改；终态冻结。
+- CHECK 与触发器双防线。
+
+**测试证据：** T-434~T-448 全部 `NOT TESTED`。
+
+### A.4 R16-B03：16 项幂等读回
+
+**设计摘要：**
+
+- 幂等读回必须比对完整 16 项参数（租户、来源、金额、数量、期间、项目、WBS/任务、币种、来源类型/ID、键等）。
+- 参数不一致返回 409，不得覆盖或复用既有事实。
+- 并发同键只有一个成功。
+
+**风险：** 设计已写明，但没有任何真实 PG 执行；任一字段遗漏都可能导致重复记账。
+
+### A.5 SECURITY DEFINER
+
+**必须审查：**
+
+- 函数 owner 是否为 `cp_migration`。
+- `search_path` 是否固定为 `public, pg_temp`（或更严格）。
+- `PUBLIC` 是否 `REVOKE ALL`，仅授予明确角色。
+- 无权调用是否返回 fail-closed 哨兵（如 `TRUE` 阻止删除），而不是泄露事实。
+- 是否校验调用者租户/项目上下文。
+- 是否避免动态 SQL 与字符串拼接。
+
+**测试证据：** T-304、T-409、T-414~T-418 全部 `NOT TESTED`。
+
+### A.6 审计身份
+
+**必须审查：**
+
+- `audit_logs.actor_id` 的来源与可信度。
+- 系统操作/迁移操作如何记录 actor。
+- `cp_audit_ro` 只读、无 DML 的权限矩阵。
+- 审计写入是否与业务同事务。
+- 审计内容脱敏范围。
+
+**测试证据：** T-28、T-29、T-64 全部 `NOT TESTED`。
+
+### A.7 外键与数据隔离
+
+**必须审查：**
+
+- 58 条复合外键是否逐条有目标唯一键。
+- U-01：`actual_costs` 的 `UNIQUE (tenant_id, id)` 是否在迁移中显式创建。
+- 第三项目越权：`fn_check_transfer_header_freeze` 是否独立校验 OLD/NEW 两端项目。
+- `user_roles` 有效任职触发器与离项撤销触发器。
+- `projects.project_id` 生成列与 `UNIQUE (tenant_id, project_id)`。
+
+**测试证据：** T-13、T-251~T-253 为静态 `DESIGN_PASS`；真实库 `NOT TESTED`。
+
+---
+
+## B. 必须确认的实施前置
+
+> 以下 11 项是 P0-B 编码/迁移的前置条件；未满足时不得进入 B1 实施。
+
+| # | 前置 | 当前证据 | 需要确认 | 不满足的后果 |
+|---|---|---|---|---|
+| B-01 | PostgreSQL 版本 | 本地容器 16.15；设计依赖 PG16（`NULLS NOT DISTINCT`、生成列、RLS） | 生产/测试库版本与扩展可用性 | 语法/语义不兼容，迁移失败 |
+| B-02 | `pgcrypto` 扩展 | 未见创建记录 | 是否允许安装、schema 固定、`digest()` 可用 | `fn_context_open` 无法校验密钥，上下文方案 BLOCKED |
+| B-03 | 引导密钥来源 | 文档要求“仅服务端持有” | 生成方式、长度、注入路径、轮换周期 | 密钥泄漏或无法轮换，上下文可被伪造 |
+| B-04 | Secret Manager | 无 | 选用何种服务/文件权限；开发环境如何隔离 | 密钥进入 `.env`/镜像/日志，安全失效 |
+| B-05 | TLS | 无 | 应用→PG、客户端→API 是否强制 TLS | 凭据/token 明文传输 |
+| B-06 | SQL 参数日志 | 无 | 关闭 `log_statement`/`log_min_duration` 参数泄漏；审计日志脱敏 | 引导密钥/token 进入数据库日志 |
+| B-07 | 连接池模式 | 无 | session vs transaction pooling；`RESET ALL` 策略 | token 跨请求复用或上下文残留 |
+| B-08 | 数据库角色 | 设计有 cp_app/cp_worker/cp_audit_ro/cp_admin/cp_migration | 角色创建、成员继承、`BYPASSRLS` 禁止 | RLS 被绕过或 Worker 无权限 |
+| B-09 | DEFINER 固定 search_path | 设计有要求 | 每个函数的 `proconfig` 审计 | 搜索路径劫持 |
+| B-10 | REVOKE PUBLIC | 设计有要求 | 默认权限、schema USAGE、函数 EXECUTE | 任意角色可调用敏感函数 |
+| B-11 | 失败关闭策略 | 设计有失败关闭矩阵 | 缺上下文/空 scope/无权调用的返回值 | 缺省放行导致越权 |
+
+**当前判定：** B-01 部分满足（本地 16.15）；B-02~B-11 均 **未确认/未落地**。P0-04 保持 `OPEN / BLOCKED`。
+
+---
+
+## C. 必须由负责人决定的事项
+
+> 以下每项均保持 OPEN；本决策包只给建议，不代替负责人决定。
+
+### C-01 Design Gate：PASS / HOLD
+
+| 项 | 内容 |
+|---|---|
+| 当前设计 | R16 已完成设计修订；448 条测试未执行；真实 PG 0 表 |
+| 决策依据 | R15 曾判 INCOMPLETE；R16 修复了上下文真实性/四层闭合/金额数量/16 项幂等，但仍无真实执行证据 |
+| 影响范围 | 是否允许进入 B1；影响全项目排期 |
+| 推荐方案 | **HOLD（有条件通过）**：先批准 B1 的“安全基线 + 9 表迁移 + 30 条真实测试”，不批准 B2 业务功能 |
+| 不决策的后果 | 项目停在文档阶段；或贸然进入编码导致返工 |
+| 验收条件 | 负责人书面结论；若 PASS，必须明确 PASS 的范围（仅 B1 或 B1+B2） |
+
+### C-02 第一批 9 张核心表是否批准
+
+| 项 | 内容 |
+|---|---|
+| 当前设计 | `companies`、`users`、`roles`、`permissions`、`role_permissions`、`project_groups`、`projects`、`project_teams`、`user_roles` |
+| 决策依据 | 14 Backlog CORE-04/06；`project_groups` 是 `projects.group_id` FK 的目标表；`user_roles` 依赖前三者 |
+| 影响范围 | B1-03 迁移范围；后续所有项目级表 |
+| 推荐方案 | 批准 9 张；冻结范围，新增/删减走变更决策 |
+| 不决策的后果 | 迁移范围反复，FK 目标键缺失 |
+| 验收条件 | 负责人确认 9 张清单；范围矩阵版本冻结 |
+
+### C-03 `user_roles.supplier_id` 是否 P0 建可空列
+
+| 项 | 内容 |
+|---|---|
+| 当前设计 | P0 建可空列、不建 FK；P3 建 `suppliers` 后补 `(tenant_id, supplier_id)` FK |
+| 决策依据 | 05 §3.6.1 唯一键包含 `supplier_id`；P0 用户仅 internal |
+| 影响范围 | `user_roles` 唯一键列数；P3 迁移 |
+| 推荐方案 | P0 建空列无 FK，保持与 05 一致 |
+| 不决策的后果 | 唯一键与设计不一致，P3 需重建索引 |
+| 验收条件 | 迁移脚本与 05 §3.6.1 一致 |
+
+### C-04 `companies` RLS 策略
+
+| 项 | 内容 |
+|---|---|
+| 当前设计 | TENANT_ROOT 自读策略：`id = fn_current_tenant_id()`；`cp_app` 无 INSERT/UPDATE/DELETE |
+| 决策依据 | 租户根不能使用 `tenant_id` 复合策略；公司主数据由迁移/管理员维护 |
+| 影响范围 | 公司信息读取、租户切换 |
+| 推荐方案 | 采用自读策略；写操作仅 `cp_migration`/受控管理员 |
+| 不决策的后果 | 公司表可能全表可见或完全不可见 |
+| 验收条件 | 无上下文 0 行；同租户可见；跨租户不可见 |
+
+### C-05 `audit_logs.actor_id` 复合外键
+
+| 项 | 内容 |
+|---|---|
+| 当前设计 | `actor_id` 可空；04 FK 清单未强制指向 `users` |
+| 决策依据 | 审计需要可信 actor；系统操作可能无用户 |
+| 影响范围 | 审计写入、用户删除、系统任务 |
+| 推荐方案 | 增加可空 `(tenant_id, actor_id) → users(tenant_id, id)`，`ON DELETE SET NULL`/不级联删除用户 |
+| 不决策的后果 | actor 悬空或无法追溯 |
+| 验收条件 | 系统 actor 允许 NULL；用户 actor 必须同租户存在 |
+
+### C-06 `idempotency_records` TTL
+
+| 项 | 内容 |
+|---|---|
+| 当前设计 | `(tenant_id, idempotency_key)` 唯一；无归档策略 |
+| 决策依据 | 防止表无限增长；重放窗口需覆盖业务重试周期 |
+| 影响范围 | 存储、幂等窗口、清理任务 |
+| 推荐方案 | P0 不自动清理；P1 前定 30/90 天 TTL 与归档 |
+| 不决策的后果 | 表膨胀或过早清理导致重复提交 |
+| 验收条件 | TTL 写入设计文档并有清理任务测试 |
+
+### C-07 PD-15：库存表项目级 RLS
+
+| 项 | 内容 |
+|---|---|
+| 当前设计 | `stock_moves`/`stock_batches` 是否启用项目级 RLS 未决 |
+| 决策依据 | 不启用则缺少数据库第二道防线；启用则跨项目调拨触发器需受控 DEFINER |
+| 影响范围 | P3 库存/调拨；P0 不建这些表 |
+| 推荐方案 | 启用项目级 RLS；不变量函数改为受控 SECURITY DEFINER |
+| 不决策的后果 | P3 设计无法冻结，跨项目调拨可能越权或误拒 |
+| 验收条件 | 决策记录 + RLS/触发器 SQL + 跨项目测试 |
+
+### C-08 真实 PostgreSQL 测试环境
+
+| 项 | 内容 |
+|---|---|
+| 当前设计 | 仅本地 Docker PG；无专用测试库/基线 |
+| 决策依据 | 448 条测试必须在真实 PG 双会话执行；不能污染开发数据 |
+| 影响范围 | 所有 P0-B 测试与 CI |
+| 推荐方案 | 建独立测试库（容器或托管），固定 PG16 + pgcrypto；每次测试从空库迁移 |
+| 不决策的后果 | 测试继续停留在文档；无法证明 RLS/触发器 |
+| 验收条件 | 空库一键迁移；测试可重复；日志归档（日期/SHA/命令/通过数） |
+
+---
+
+## D. 下一阶段授权边界（本轮均不授权）
+
+### D.1 B1：数据库安全基础设施 + 第一批 9 张表
+
+| 项 | 内容 |
+|---|---|
+| 开始条件 | Design Gate 结论为 PASS/HOLD 且明确批准 B1；B-02~B-08 前置确认；PD-15 不阻塞 B1 |
+| 允许修改 | `apps/api/app/infrastructure/db/`、`apps/api/app/modules/core/`（仅模型/迁移相关）、`apps/api/alembic/versions/`、`apps/api/tests/`、必要的 `docs/engineering` 记录 |
+| 禁止修改 | P1-P4 业务表/API；前端业务页面；生产配置 |
+| 交付物 | `0001_security_context.py`、`0002_core_identity.py`、`0003_core_rls.py`；9 张表；RLS；30+ 真实测试 |
+| 测试标准 | T-01~T-15、T-25~T-27、T-404~T-413 相关子集；无 Mock 替代 RLS/FK |
+| 验收条件 | 空库 up/down；跨租户/跨项目拒绝；无上下文 0 行；测试日志归档 |
+
+### D.2 B2：P0 核心功能
+
+| 项 | 内容 |
+|---|---|
+| 开始条件 | B1 验收通过；认证/审计/Outbox 设计冻结 |
+| 允许修改 | `apps/api/app/modules/core/{auth,projects,members,roles,audit,outbox}`、迁移、测试、最小前端登录/项目切换 |
+| 禁止修改 | P1-P4 业务域；成本/库存/采购表 |
+| 交付物 | 认证、RBAC、项目/成员/角色 API；审计/Outbox/幂等；最小前端；P0 验收报告 |
+| 测试标准 | 12 类角色越权；跨租户/跨项目；审计不可变；Outbox 同事务/幂等消费 |
+| 验收条件 | 公司-项目-成员-角色链路可演示；远程 CI 真实全绿；P0 退出条件逐项有证据 |
+
+### D.3 B3：P1 进度管理纵向切片
+
+| 项 | 内容 |
+|---|---|
+| 开始条件 | B2 验收通过；P0 退出条件全部满足 |
+| 允许修改 | `apps/api/app/modules/progress/`（仅 WBS/Task 最小切片）、迁移、测试 |
+| 禁止修改 | CPM 全量、甘特、周计划、成本/采购/库存 |
+| 交付物 | `wbs`/`tasks` 最小迁移与 API；项目隔离/审计/事件测试 |
+| 测试标准 | WBS 层级/编码唯一；跨项目拒绝；事件同事务 |
+| 验收条件 | 纵向切片真实通过；不破坏 P0 权限/审计/事件；P1 启动评审通过 |
+
+---
+
+## E. 决策记录表（由负责人填写）
+
+| 编号 | 事项 | 决定 | 日期 | 备注 |
+|---|---|---|---|---|
+| C-01 | Design Gate | ☐ PASS　☐ HOLD | | 若 PASS，注明范围 |
+| C-02 | 第一批 9 表 | ☐ 批准　☐ 修改 | | |
+| C-03 | `user_roles.supplier_id` | ☐ 建空列　☐ 不建 | | |
+| C-04 | `companies` RLS | ☐ 自读　☐ 其他 | | |
+| C-05 | `audit_logs.actor_id` FK | ☐ 加　☐ 不加 | | |
+| C-06 | `idempotency_records` TTL | ☐ P0 不定　☐ 指定天数 | | |
+| C-07 | PD-15 | ☐ 启用　☐ 不启用 | | |
+| C-08 | 真实 PG 测试环境 | ☐ 批准方案　☐ 另议 | | |
+
+---
+
+## F. 结论
+
+- Design Gate **未 PASS**，本轮只提供决策材料。
+- R16 已在远程可审查；但 448 条测试仍 0 执行，真实 PG 仍 0 张业务表。
+- 第一批范围已冻结建议为 9 张；第二批 5 张、第三批 3 张。
+- B1/B2/B3 均未授权；B1 的启动取决于 C-01、C-02、C-08 与 B-02~B-08 前置。
+- 在负责人书面决策前，不得创建 ORM、迁移、数据库表或业务 API。

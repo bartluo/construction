@@ -185,3 +185,12 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 5. 再做认证、RBAC、项目/成员、审计、Outbox；P0 验收后才进入 P1。
 
 > 设计完成不等于程序功能完成；448 条测试计划不等于测试通过；本地测试不等同于远程 CI 通过。详见 `docs/audit/20261207/`。
+>
+> 审计最终基线：远程 `main` @ `82a4598`（2026-12-07）；R16 已入库，Design Gate 未 PASS，真实 PG 仍 0 张业务表。
+
+### 9.6 审计基线时点（CURRENT BASELINE UPDATE）
+
+- 审计执行时：`10b0a83`（R16 尚未推送）。
+- 审计报告提交时：`0d7ba5d`（父提交 `b998785`）。
+- 本轮任务基线（修改前远程 `main`）：`82a4598`；本轮校准提交见 `git log -1`。
+- 当前状态：36 个提交、132 个受控文件；真实 PG 0 张业务表；设计测试 448 条 0 执行；Design Gate 未 PASS。

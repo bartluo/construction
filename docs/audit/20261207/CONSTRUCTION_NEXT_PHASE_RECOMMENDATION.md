@@ -7,11 +7,24 @@
 
 ---
 
+## CURRENT BASELINE UPDATE / 最终基线（2026-12-07）
+
+| 项 | 值 |
+|---|---|
+| 当前远程 `origin/main` | `82a4598d2bbe846c33ddaa745c4af5e89ab6eba8` |
+| 直接父提交 | `0d7ba5d` |
+| 提交总数 / 受控文件 | 36 / 132 |
+| 时点链 | `10b0a83`（审计）→ `0d7ba5d`（报告）→ `82a4598`（校准） |
+
+> 本文件中的“当前”若与本节不一致，以本节为准；历史 SHA 保留。
+
+---
+
 ## POST-AUDIT UPDATE / 发布后状态校准（2026-12-07）
 
 > 本节为报告发布后的状态校准，原建议正文保留；涉及实施范围的数量与清单以本节及 `P0_B_CORE_DATABASE_IMPLEMENTATION_SCOPE_MATRIX.md` 为准。
 
-- 原审计时点远程 HEAD 为 `10b0a83`；当前远程 HEAD 为 `0d7ba5d`，R16 已进入远程 main。
+- 原审计时点远程 HEAD 为 `10b0a83`；首次发布后校准提交时远程 HEAD 为 `0d7ba5d`；当前最新为 `82a4598`（见 CURRENT BASELINE UPDATE），R16 已进入远程 main。
 - P1-10（未推送）已 **CLOSED**；N-01 已 **CLOSED**；N-02 已 **SUPERSEDED**。
 - P0-01 **仍 OPEN**：Design Gate 仍未 PASS，负责人审查仍是启动 P0-B 实施的前置条件。
 - **实施范围校准：** 原文 B1-03 标题“7 张表”、正文“8 张表”、P0-02 验收“7 张表”、交付物“8 张表”相互不一致。经核对 04/05/14，第一批迁移应为 **9 张身份与组织核心表**（含此前遗漏的 `project_groups`）：

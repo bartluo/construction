@@ -15,11 +15,24 @@
 
 ---
 
+## CURRENT BASELINE UPDATE / 最终基线（2026-12-07）
+
+| 项 | 值 |
+|---|---|
+| 当前远程 `origin/main` | `82a4598d2bbe846c33ddaa745c4af5e89ab6eba8` |
+| 直接父提交 | `0d7ba5d` |
+| 提交总数 / 受控文件 | 36 / 132 |
+| 时点链 | `10b0a83`（审计）→ `0d7ba5d`（报告）→ `82a4598`（校准） |
+
+> 问题编号与历史描述全部保留；当前状态以本文件“POST-AUDIT UPDATE”与本节为准。
+
+---
+
 ## POST-AUDIT UPDATE / 问题状态复核（2026-12-07）
 
 > 原编号全部保留，不重新编号。本节给出当前状态；原正文中的历史描述保留。
 
-**当前 Git 基线：** 远程 `main` = `0d7ba5d4982a48431ea98f333ac2eb342ed91b09`；R16 已进入远程；审计报告以 `b998785` 为父提交。
+**首次发布后校准提交时 Git 基线：** 远程 `main` = `0d7ba5d`；当前最新为 `82a4598`（36 提交 / 132 文件，见 CURRENT BASELINE UPDATE）。R16 已进入远程；审计报告以 `b998785` 为父提交。
 
 | 状态 | 数量 | 明细 |
 |---|---:|---|
@@ -46,6 +59,53 @@
 - `P0-01`：**仍 OPEN**。R16 已推送，但负责人审查与 Design Gate 结论仍未完成；不得宣布 PASS。
 - `P1-09`：**仍 OPEN / NOT RUN**。`gh run list -R bartluo/construction -L 10` 返回空数组，远程没有任何工作流运行记录。
 - `P0-02`：**仍 OPEN**。真实 PostgreSQL 仍为 0 张业务表，448 条测试仍为 0 执行。
+
+---
+
+## 最终复核 / FINAL BASELINE REVIEW（2026-12-07，HEAD `82a4598`）
+
+> 本轮未新增或关闭任何未决问题；以下为对 P0-P3、PD、OI 的一致性复核。
+
+### 台账（34 项，编号保留）
+
+- **OPEN 31**：P0-01~P0-05（5）、P1-01~P1-09 + P1-11 + P1-12（11）、P2-02 + P2-04~P2-13（11）、P3-01~P3-04（4）。
+- **CLOSED 2**：P1-10（已推送）、P2-01（README 已更新）。
+- **SUPERSEDED 1**：P2-03（与 N-02 合并，由校准报告记录 SHA）。
+- **补充项**：N-01 CLOSED；N-02 SUPERSEDED（不计入 34 项）。
+
+### 重点复核结论
+
+| 编号 | 当前状态 | 复核结论 |
+|---|---|---|
+| P0-01 | OPEN | R16 已在远程，但负责人审查/Design Gate 结论未完成；不得 PASS |
+| P0-02 | OPEN | 真实 PG 仍 0 张业务表；448 条测试 0 执行 |
+| P0-03 | OPEN | 0 ORM、0 迁移；04 仍只有 9 个 `CREATE TABLE` 示例 |
+| P0-04 | **OPEN / BLOCKED** | `pgcrypto`、引导密钥、secret manager、TLS、SQL 参数日志均无落地证据 |
+| P0-05 | OPEN / 待决 | PD-15 库存表 RLS 仍未决策 |
+| P1-09 | OPEN / NOT RUN | `gh run list` 返回 `[]`，远程 CI 无运行记录 |
+| P1-12 | OPEN | 448 条测试仍无自动化执行器/覆盖率证据 |
+| P2-01 | CLOSED | README 已更新三段式状态 |
+| P2-02/P2-04~P2-13 | OPEN | 文档一致性/前端/存储/Worker/OpenAPI/性能/依赖扫描等问题仍在 |
+| P2-03 | SUPERSEDED | 由校准报告记录 `b998785`、`0d7ba5d`、`82a4598` |
+
+### PD / OI 状态
+
+- **PD-01~PD-19：19 项全部 OPEN**。本轮未替负责人决策；PD-15 仍是 P0-B RLS 阻断项。
+- **OI-01~OI-15：15 项全部 OPEN**。本轮未关闭任何 OI。
+- 决策材料见 `CONSTRUCTION_DESIGN_GATE_DECISION_PACKAGE.md` C 节。
+
+### 状态交叉说明（不得相加当作问题总数）
+
+| 状态 | 数量 | 性质 |
+|---|---:|---|
+| OPEN（台账） | 31 | 问题状态 |
+| CLOSED（台账） | 2 | 问题状态 |
+| SUPERSEDED（台账） | 1 | 问题状态 |
+| BLOCKED | 1 | **OPEN 的子集**（P0-04） |
+| NOT TESTED | 448 | **测试用例数**，不是问题数 |
+| UNVERIFIED | 2 | **证据可信度标记**（远程 CI、真实 PG 行为） |
+
+**准确表述：** 台账共 34 项，其中 OPEN 31、CLOSED 2、SUPERSEDED 1；P0-04 同时标记 BLOCKED；448 条是测试用例，2 项是证据标记，均不与问题数相加。
 
 ---
 
