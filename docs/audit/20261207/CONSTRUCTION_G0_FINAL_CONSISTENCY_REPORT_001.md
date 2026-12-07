@@ -2,7 +2,7 @@
 
 **任务编号：** CONSTRUCTION-G0-FINAL-CONSISTENCY-002
 **修正基线：** `1c4f3cc525ddea4fde98c7b3190030172a272bc0`
-**父提交：** `9490cdf8da415ffd719c3bafd3de0424c50371b8`
+**父提交：** `1c4f3cc525ddea4fde98c7b3190030172a272bc0`
 **性质：** 只读复核 + 最小文档修正；**不是 Design Gate PASS，不是 B1 授权**
 
 ---
@@ -12,7 +12,7 @@
 | 项目 | 实际结果 |
 |---|---|
 | 修改前 HEAD | `1c4f3cc525ddea4fde98c7b3190030172a272bc0` |
-| 父提交 | `9490cdf8da415ffd719c3bafd3de0424c50371b8` |
+| 父提交 | `1c4f3cc525ddea4fde98c7b3190030172a272bc0` |
 | 远程 main | 与本地一致 |
 | 工作区 | clean |
 | 提交数 / 受控文件 | 46 / 142 |
