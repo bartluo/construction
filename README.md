@@ -196,8 +196,9 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 - 审计报告提交时：`0d7ba5d`（父提交 `b998785`）。
 - 发布后校准时：`82a4598`。
 - 决策包提交时：`f22f832`（37 提交 / 133 文件）。
-- 本轮修复前远程 `main`：`f1d040d`（38 提交 / 134 文件 / 49 Markdown / 31 Python / 15 TS+TSX）。
-- 本轮最终修复提交：见 `git log -1`（仅文档，不改变 Gate 结论）。
+- FINAL-003 修复前远程 `main`：`f1d040d`（38 提交 / 134 文件 / 49 Markdown / 31 Python / 15 TS+TSX）。
+- FINAL-003 完成后的复核基线：`15296e36b9ac55a53a09501a34d47a2974cc193e`（39 提交 / 135 文件 / 50 Markdown / 31 Python / 15 TS+TSX）。
+- 本次 FINAL-004 文档收尾提交：见 `git log -1`（仅文档，不改变 Gate 结论）。
 - 当前状态：真实 PG 0 张业务表；设计测试 448 条 0 执行；Design Gate `PENDING_OWNER_REVIEW`。
 - **B1/B2/B3 均未授权**；HOLD 不等于“有条件通过”，PASS 也不自动授权 B2/B3。
 - PD-15：只影响 P3 库存/调拨；不阻塞 B1 第一批 9 表，但在任何库存相关工作前必须决策。
