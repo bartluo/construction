@@ -23,3 +23,4 @@
 
 **提示**：PD-01/02/04/05/06 影响 P2 成本实现，建议在 P0-B 实施期间并行评审。
 **Round 13 补充**：PD-14/PD-15 保持 OPEN，本轮不替业务方关闭；PD-06/11/12/13 继续保持 OPEN。
+**Round 14 补充**：本轮未新增、未关闭任何 OPEN 决策。PD-06/11/12/13/14/15 全部继续 OPEN：R14-B05 的 request_line 关键列冻结与 9 参数幂等比对不依赖 PD-14 结论（同键不同参一律冲突拒绝）；R14-I01 的 SECURITY DEFINER 辅助函数仅用于切断 RLS 递归，不改变 PD-15 关于 stock_moves/stock_batches 是否启用 RLS 的待决范围。

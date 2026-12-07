@@ -189,7 +189,17 @@ REVOKE UPDATE ON public.business_event_logs FROM PUBLIC;
 REVOKE UPDATE ON public.outbox_events FROM cp_app;
 ```
 
-**R13-B01：updated_at 自动维护触发器（方案 B 核心）**
+**R13-B01：updated_at 自动维护触发器（方案 B 核心；R14-B01 时间函数修正）**
+
+**R14-B01：PostgreSQL 三类时间函数语义（租约判断的权威口径，全系统统一）**
+
+| 函数 | 返回时间 | 事务内多次调用 | 是否反映等待行锁后的真实时钟 | 本系统用途 |
+|---|---|---|---|---|
+| `now()` / `transaction_timestamp()` | 当前事务**开始**时刻 | 恒定不变 | **否**——事务开始后等待行锁 N 秒，仍返回事务开始时间 | 仅用于 `created_at DEFAULT now()` 这类"记录创建事务时刻"的列默认值 |
+| `statement_timestamp()` | 当前语句**开始**时刻 | 每条语句变化一次 | 部分——语句执行中等待锁不会推进，但不同语句不同 | 不用于租约 |
+| `clock_timestamp()` | 函数**实际执行瞬间**的真实时钟 | 实时变化 | **是**——获得行锁、触发器真正执行时返回当下墙上时间 | **所有租约有效性比较统一使用** |
+
+R14-B01 根因：R13 的租约比较全部使用 `now()`。当 Worker 事务在租约到期前开始、随后阻塞等待目标行行锁（其他事务持锁），获得锁时租约其实已经过期，但 `now()` 仍返回事务开始时间 → 过期 Worker 的失败/成功/dead UPDATE 通过检查，租约过期保护失效。R14 起，**触发器内全部租约比较与四条 Worker SQL 的 WHERE 租约谓词统一改用 `clock_timestamp()`**；`now()` 仅保留在列默认值等确实需要事务开始时间的位置，不得再出现在任何租约判断中。
 
 ```sql
 -- BEFORE UPDATE 触发器：任何对 outbox_events 的合法 UPDATE 都由数据库统一刷新 updated_at。
@@ -198,10 +208,12 @@ REVOKE UPDATE ON public.outbox_events FROM cp_app;
 --      触发器函数以表 owner 权限执行 updated_at 赋值，但只改这一个系统列，不放大其他列权限。
 --   2. cp_worker 的列级 GRANT 仍只含 6 个状态字段，无法直接 SET updated_at = 任意历史时间。
 --   3. 该触发器在 fn_check_outbox_status_update 之前执行（按触发器名字母序，同 BEFORE ROW 级别）；
---      先强制 NEW.updated_at = now()，再由状态机触发器校验业务字段，二者职责分离。
+--      先强制 NEW.updated_at = clock_timestamp()，再由状态机触发器校验业务字段，二者职责分离。
+--   R14-B01：updated_at 记录"该行被实际写入的瞬间"，改用 clock_timestamp()（获得行锁、
+--      触发器真实执行的时刻），而非事务开始时刻 now()，与租约判断口径一致。
 CREATE OR REPLACE FUNCTION fn_set_outbox_updated_at() RETURNS trigger AS $$
 BEGIN
-  NEW.updated_at := now();
+  NEW.updated_at := clock_timestamp();
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
@@ -240,13 +252,19 @@ CREATE TRIGGER trg_outbox_set_updated_at
 --   终态重写       published/dead 任意  拒绝              拒绝              拒绝
 --
 -- R13-B01 增强点：
---   1. 领取必须 NEW.lease_until > now()（R12 仅查 NOT NULL，可构造已过期租约）。
---   2. 首次领取要求 OLD.claim_token IS NULL；过期重领要求 OLD.lease_until < now()。
---   3. 失败/成功/dead 分支独立验证 OLD.claim_token 非空且 OLD.lease_until > now()，
+--   1. 领取必须 NEW.lease_until > clock_timestamp()（R12 仅查 NOT NULL，可构造已过期租约）。
+--   2. 首次领取要求 OLD.claim_token IS NULL；过期重领要求 OLD.lease_until < clock_timestamp()。
+--   3. 失败/成功/dead 分支独立验证 OLD.claim_token 非空且 OLD.lease_until > clock_timestamp()，
 --      即使调用者绕过 SQL WHERE 直接 UPDATE，触发器仍拒绝无有效 claim 的写入。
 --   4. 身份边界：触发器只能校验"行上存在有效 claim 元数据"，无法证明当前会话就是
 --      claim_token 的持有者（数据库不绑定 token 与会话身份）；Worker 身份匹配由
 --      SQL 的 claim_token = :my_token 条件 + 连接凭据隔离共同保证，见函数末尾说明。
+-- R14-B01 时间语义修正（关键）：
+--   全部租约比较使用 clock_timestamp()（函数实际执行瞬间的真实时钟），禁止 now()。
+--   根因：BEFORE UPDATE 行触发器在该行行锁获得后才执行；若事务在租约到期前 BEGIN、
+--   随后阻塞等待行锁，获得锁时租约已过期，但 now()/transaction_timestamp() 仍返回
+--   事务开始的旧时间，会错误放行旧 Worker。clock_timestamp() 在触发器真正运行时取值，
+--   能正确识别"等待锁期间租约过期"，与四条 Worker SQL 的 WHERE 谓词口径完全一致。
 -- ==========================================================================
 CREATE OR REPLACE FUNCTION fn_check_outbox_status_update() RETURNS trigger AS $$
 DECLARE
@@ -280,11 +298,11 @@ BEGIN
   --    识别标志: claim_token 被设置或覆盖，retry_count 不变
   --    R13 完整校验：
   --      ✔ claim_token 非 NULL 且与 OLD 不同
-  --      ✔ lease_until 非 NULL 且必须 > now()（R13 新增时效校验）
+  --      ✔ lease_until 非 NULL 且必须 > clock_timestamp()（R13 时效校验；R14 改真实时钟）
   --      ✔ retry_count 不变
   --      ✔ 不得修改 last_error
   --      ✔ 首次领取：OLD.claim_token IS NULL（无在途 claim）
-  --      ✔ 过期重领：OLD.lease_until 已过期（OLD.lease_until < now()），且 claim 被替换
+  --      ✔ 过期重领：OLD.lease_until 已真实过期（OLD.lease_until < clock_timestamp()），且 claim 被替换
   -- ================================================================
   IF OLD.status = 'pending' AND NEW.status = 'pending'
      AND retry_diff = 0
@@ -294,8 +312,8 @@ BEGIN
     IF NEW.lease_until IS NULL THEN
       RAISE EXCEPTION '领取操作必须同时设置 lease_until';
     END IF;
-    IF NEW.lease_until <= now() THEN
-      RAISE EXCEPTION '领取的 lease_until 必须晚于当前时间(now)，禁止构造已过期租约';
+    IF NEW.lease_until <= clock_timestamp() THEN
+      RAISE EXCEPTION '领取的 lease_until 必须晚于当前真实时钟(clock_timestamp)，禁止构造已过期租约';
     END IF;
     IF NEW.last_error IS DISTINCT FROM OLD.last_error THEN
       RAISE EXCEPTION '领取操作不得修改 last_error';
@@ -307,9 +325,9 @@ BEGIN
         RAISE EXCEPTION '首次领取时旧租约必须为空';
       END IF;
     ELSE
-      -- 过期重领：必须证明旧租约已过期，否则说明前一个 claim 仍有效，禁止抢占
-      IF OLD.lease_until IS NULL OR OLD.lease_until >= now() THEN
-        RAISE EXCEPTION '旧 claim 租约仍有效，禁止重新领取（需等待 lease_until 过期）';
+      -- 过期重领：必须证明旧租约在真实时钟下已过期，否则说明前一个 claim 仍有效，禁止抢占
+      IF OLD.lease_until IS NULL OR OLD.lease_until >= clock_timestamp() THEN
+        RAISE EXCEPTION '旧 claim 租约仍有效，禁止重新领取（需等待 lease_until 真实过期）';
       END IF;
     END IF;
 
@@ -329,8 +347,9 @@ BEGIN
       RAISE EXCEPTION '投递失败重试时必须同时清空 lease_until';
     END IF;
     -- R13：触发器层独立校验旧租约有效性（防绕过 SQL WHERE 的直连 UPDATE）
-    IF OLD.lease_until IS NULL OR OLD.lease_until <= now() THEN
-      RAISE EXCEPTION '投递失败要求持有未过期的有效 claim（OLD.lease_until 为空或已过期）';
+    -- R14-B01：用 clock_timestamp()，事务等待行锁期间租约到期则在此被真实时钟拒绝
+    IF OLD.lease_until IS NULL OR OLD.lease_until <= clock_timestamp() THEN
+      RAISE EXCEPTION '投递失败要求持有未过期的有效 claim（OLD.lease_until 为空或已真实过期，含锁等待期间过期）';
     END IF;
 
   -- 6) ================================================================
@@ -343,8 +362,9 @@ BEGIN
     IF OLD.claim_token IS NULL THEN
       RAISE EXCEPTION '终态(%s)转移必须来自有效 claim，OLD.claim_token 为空', NEW.status;
     END IF;
-    IF OLD.lease_until IS NULL OR OLD.lease_until <= now() THEN
-      RAISE EXCEPTION '终态(%s)转移要求 OLD.lease_until 未过期', NEW.status;
+    -- R14-B01：真实时钟校验；锁等待期间租约到期 → 在此拒绝旧 Worker 的 published/dead
+    IF OLD.lease_until IS NULL OR OLD.lease_until <= clock_timestamp() THEN
+      RAISE EXCEPTION '终态(%s)转移要求 OLD.lease_until 在真实时钟下未过期（可能在等待行锁期间过期）', NEW.status;
     END IF;
     IF NEW.claim_token IS NOT NULL THEN
       RAISE EXCEPTION '终态(%s)转移必须清空 claim_token', NEW.status;
@@ -471,22 +491,24 @@ CREATE TRIGGER trg_event_log_status_update
 --    并发：FOR UPDATE SKIP LOCKED + 原子条件 UPDATE，仅一个 Worker 成功（影响行数=1）
 --    触发器识别：claim_token 变化 且 retry_count 未递增 → 合法领取
 --    R13-B01：移除显式 updated_at（由 trg_outbox_set_updated_at 自动维护）
+--    R14-B01：全部租约/可用时间判断改用 clock_timestamp()（真实时钟），
+--             租约时长基于真实时钟起算，避免 now() 事务开始时间在锁等待后失真
 -- ============================================================
 UPDATE public.outbox_events
    SET claim_token  = gen_random_uuid(),
-       lease_until  = now() + interval '30 seconds'
+       lease_until  = clock_timestamp() + interval '30 seconds'
  WHERE id = (
          SELECT id FROM public.outbox_events
           WHERE tenant_id  = :tenant_id
             AND status     = 'pending'
-            AND (lease_until IS NULL OR lease_until < now())  -- 无 claim 或租约过期
-            AND available_at <= now()
+            AND (lease_until IS NULL OR lease_until < clock_timestamp())  -- 无 claim 或租约真实过期
+            AND available_at <= clock_timestamp()
           ORDER BY created_at
           LIMIT 1
           FOR UPDATE SKIP LOCKED
        )
    AND status = 'pending'
-   AND (lease_until IS NULL OR lease_until < now())
+   AND (lease_until IS NULL OR lease_until < clock_timestamp())
  RETURNING id, claim_token;
 -- 影响行数=0 表示被其他 Worker 抢先领取 或 租约未到期，放弃本轮
 -- updated_at 由 BEFORE UPDATE 触发器自动刷新，cp_worker 无需该列权限
@@ -494,9 +516,12 @@ UPDATE public.outbox_events
 -- ============================================================
 -- B. Worker 投递成功
 --    语义：pending → published（终态）
---    前提：claim_token 匹配 且 lease_until > now()
+--    前提：claim_token 匹配 且 lease_until > clock_timestamp()（R14-B01：真实时钟）
 --    后置：清空 claim_token/lease_until → 后续任何 Worker（含旧持有者）无法再写
 --    触发器识别：终态转移，claim_token 必须清空
+--    R14-B01 关键场景：本事务在租约到期前开始，等待行锁期间租约到期，获得锁后
+--      clock_timestamp() 已推进，WHERE 条件不满足 → 影响 0 行，旧 Worker 被拒绝；
+--      即便绕过 WHERE，触发器内同样以 clock_timestamp() 二次拦截（双保险）。
 -- ============================================================
 UPDATE public.outbox_events
    SET status       = 'published',
@@ -507,28 +532,29 @@ UPDATE public.outbox_events
    AND tenant_id   = :tenant_id
    AND status      = 'pending'
    AND claim_token = :my_token        -- 必须持有有效 claim
-   AND lease_until > now();            -- 租约未过期
+   AND lease_until > clock_timestamp();            -- 租约在真实时钟下未过期
 -- 影响行数=0 → claim 已失效（租约过/被新 Worker 重领/事件已被置终态），幂等放弃
 -- updated_at 由触发器自动维护
 
 -- ============================================================
 -- C. Worker 投递失败
 --    语义：pending → pending（释放 claim，retry_count 原子 +1，设置下次重试时间）
---    前提：claim_token 匹配 且 lease_until > now()
+--    前提：claim_token 匹配 且 lease_until > clock_timestamp()（R14-B01：真实时钟）
 --    后置：清空 claim_token/lease_until → 旧 Worker 不能再继续处理
 --    触发器识别：retry_count 递增恰好 +1 且 claim 被清空 → 合法失败重试
+--    R14-B01：available_at 下次可投递时间基于真实时钟起算，改用 clock_timestamp()
 -- ============================================================
 UPDATE public.outbox_events
    SET retry_count  = retry_count + 1,
        last_error   = :error_text,
-       available_at = now() + interval '60 seconds',
+       available_at = clock_timestamp() + interval '60 seconds',
        claim_token  = NULL,
        lease_until  = NULL
  WHERE id          = :event_id
    AND tenant_id   = :tenant_id
    AND status      = 'pending'
    AND claim_token = :my_token
-   AND lease_until > now();
+   AND lease_until > clock_timestamp();
 -- updated_at 由触发器自动维护
 
 -- ============================================================
@@ -546,7 +572,7 @@ UPDATE public.outbox_events
    AND status      = 'pending'
    AND retry_count >= :max_retries
    AND claim_token = :my_token
-   AND lease_until > now();
+   AND lease_until > clock_timestamp();   -- R14-B01：真实时钟，锁等待后过期即影响 0 行
 -- updated_at 由触发器自动维护
 ```
 
@@ -557,8 +583,8 @@ UPDATE public.outbox_events
 | # | 保证 | 机制 |
 |---|---|---|
 | 1 | 仅一个 Worker 领取成功 | 子查询 `FOR UPDATE SKIP LOCKED` + 外层原子条件 UPDATE；PostgreSQL READ COMMITTED 下单行锁序列化竞争，只有一个能满足内外层条件 |
-| 2 | Worker 崩溃可恢复 | `lease_until < now()` 条件让过期租约重新可领取；其他 Worker 重领不影响已投递事件 |
-| 3 | 过期 Worker 无法写 | 投递成功/失败 SQL 都带 `lease_until > now()`；租约过期 → 条件不满足 → 影响 0 行 |
+| 2 | Worker 崩溃可恢复 | `lease_until < clock_timestamp()` 条件让**真实过期**租约重新可领取；其他 Worker 重领不影响已投递事件（R14-B01：不用事务时间 now()） |
+| 3 | 过期 Worker 无法写（含锁等待过期） | 投递成功/失败/dead SQL 都带 `lease_until > clock_timestamp()`；事务等待行锁期间租约到期，获得锁后真实时钟已推进 → 条件不满足 → 影响 0 行；触发器内以 clock_timestamp() 二次拦截 |
 | 4 | 新 Worker 重领后旧 Worker 无法覆盖 | 投递成功/失败 SQL 带 `claim_token = :my_token`；新 Worker 的 claim_token 与旧 Worker 不同 → 条件不满足 → 影响 0 行 |
 | 5 | retry_count 不丢失、不并发覆盖 | 表达式 `retry_count + 1`（行级锁内原子）；claim 匹配 + lease 有效保证只有一个 Worker 能递增 |
 | 6 | 已发布事件不可回退 | 领取查询排除 `status<>'pending'`；投递条件 `status='pending'`；触发器终态拒绝任何 UPDATE（三重） |
@@ -1110,6 +1136,12 @@ WITH CHECK (
 -- R11 修复：DELETE 必须同时满足项目范围 + 仅 draft/cancelled 状态 + 无 completed 执行记录
 -- 不允许 completed 调拨被删除；已存在执行记录的 draft 也不能删除（FK + 子查询双重约束）
 -- R13-I01：显式 TO cp_app
+-- R14-I01：原内联 NOT EXISTS (SELECT ... FROM stock_transfer_executions ...) 与
+--   ste_select（其子查询又回引 stock_transfers）构成 RLS 策略相互递归，PostgreSQL 在
+--   DELETE 求值时会无限递归（policy 引用的表再次触发本表 policy 链）。改为调用受控
+--   SECURITY DEFINER 辅助函数 fn_transfer_has_completed_execution()，把"是否存在 completed
+--   execution"的判断移出 RLS policy 表达式，彻底切断 policy 间递归（函数定义与八项安全
+--   属性见下方 R14-I01 专节；不是删除子查询、也不是移除 DELETE 策略，业务不变量全部保留）。
 CREATE POLICY stock_transfers_delete ON public.stock_transfers FOR DELETE TO cp_app
 USING (
   tenant_id = fn_current_tenant_id()
@@ -1119,12 +1151,7 @@ USING (
     OR target_project_id = ANY(fn_current_project_scope())
   )
   AND status IN ('draft', 'cancelled')
-  AND NOT EXISTS (
-    SELECT 1 FROM public.stock_transfer_executions e
-     WHERE e.transfer_id = stock_transfers.id
-       AND e.tenant_id = stock_transfers.tenant_id
-       AND e.status = 'completed'
-  )
+  AND NOT public.fn_transfer_has_completed_execution(stock_transfers.tenant_id, stock_transfers.id)
 );
 
 -- R13-I01：stock_transfers 表级授权（R12 遗漏，本轮补齐；与 lines/executions 两表对齐）
@@ -1208,14 +1235,62 @@ WITH CHECK (
 -- RLS 只负责项目范围, 字段不变性由触发器负责
 
 -- R12-I01: 新增触发器保护 transfer_id / tenant_id 不可变(真正的数据库层保护)
+-- R14-I02 增强：R13 版只保护 transfer_id/tenant_id，无法阻止已执行明细被改
+--   source_batch_id/target_batch_id/material_id/quantity/status/idempotency_key，
+--   而这些列一旦已生成 stock_moves 就决定了库存事实的业务解释，必须按状态冻结。
+-- 状态化修改边界（stock_transfer_lines.status：pending → executed / cancelled）：
+--   1) 全状态不可变：tenant_id、transfer_id、idempotency_key（任何 UPDATE 都不得改）；
+--   2) pending（草稿/已审批未执行，尚无 stock_moves）：允许在业务授权内修改
+--      source_batch_id/target_batch_id/material_id/quantity 及可空目标批次；
+--   3) executed（已生成 out/in 两条 stock_moves）：来源/目标批次、物料、数量、status
+--      全部冻结——库存流水所表达的"从哪个批次、到哪个批次、什么物料、多少数量"不可被
+--      后续 UPDATE 篡改；只能走新的冲正/反向单据，不允许就地改写；
+--   4) cancelled：整行冻结（取消是终态，取消后不得再改数量/批次，也不得复活为 executed）；
+--   5) status 本身只允许 pending→executed、pending→cancelled 两条单向迁移，不可逆向、
+--      不可 executed↔cancelled 互跳。
 CREATE OR REPLACE FUNCTION fn_check_stl_immutable() RETURNS trigger AS $$
 BEGIN
+  -- (1) 全状态不可变列
   IF NEW.transfer_id IS DISTINCT FROM OLD.transfer_id THEN
     RAISE EXCEPTION 'stock_transfer_lines.transfer_id 不可修改(R12-I01: 禁止明细换绑其他调拨单)';
   END IF;
   IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
-    RAISE EXCEPTION 'stock_transfer_lines.tenant_id 不可修改(R12-I01)';
+    RAISE EXCEPTION 'stock_transfer_lines.tenant_id 不可修改(R12-I01/R14-I02)';
   END IF;
+  IF NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key THEN
+    RAISE EXCEPTION 'stock_transfer_lines.idempotency_key 不可修改(R14-I02: 防止幂等关联失效)';
+  END IF;
+
+  -- (5) status 单向迁移（先判状态机，再按 OLD.status 决定字段冻结范围）
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    IF OLD.status = 'pending' AND NEW.status IN ('executed', 'cancelled') THEN
+      -- 合法单向迁移，继续下方字段校验
+      NULL;
+    ELSE
+      RAISE EXCEPTION '明细状态只允许 pending→executed / pending→cancelled，禁止 %→%(R14-I02)',
+        OLD.status, NEW.status;
+    END IF;
+  END IF;
+
+  -- (4) cancelled 终态整行冻结（除上面已允许的 status 迁移外，cancelled 行不应再有任何 UPDATE 到达；
+  --     若 OLD 已是 cancelled，status 不可能再变，此处拦截一切残余字段改写）
+  IF OLD.status = 'cancelled' THEN
+    RAISE EXCEPTION 'cancelled 明细整行冻结，禁止任何 UPDATE(R14-I02)';
+  END IF;
+
+  -- (3) executed：库存事实关键列全部冻结（status 已在上面允许 pending→executed 的当次迁移，
+  --     迁移当次 OLD.status=pending 不触发本段；本段拦截的是 executed 之后的再次 UPDATE）
+  IF OLD.status = 'executed' THEN
+    IF NEW.source_batch_id IS DISTINCT FROM OLD.source_batch_id
+       OR NEW.target_batch_id IS DISTINCT FROM OLD.target_batch_id
+       OR NEW.material_id     IS DISTINCT FROM OLD.material_id
+       OR NEW.quantity        IS DISTINCT FROM OLD.quantity
+       OR NEW.status          IS DISTINCT FROM OLD.status THEN
+      RAISE EXCEPTION 'executed 明细的来源/目标批次、物料、数量、状态已随 stock_moves 冻结，禁止修改(R14-I02)';
+    END IF;
+  END IF;
+
+  -- (2) pending：除全状态不可变列外，业务字段可在 RLS/应用授权内修改，不额外拦截
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
@@ -1328,6 +1403,73 @@ GRANT SELECT ON public.stock_transfer_executions TO cp_audit_ro;
 -- cp_worker 不授予任何权限(Worker 不直接操作 execution, 通过业务层 API 间接触发)
 -- DELETE: 不创建 RLS 策略 + 无 GRANT DELETE → 默认拒绝(已完成/已取消执行记录不可删除)
 ```
+
+**R14-I01：RLS 递归消除（受控 SECURITY DEFINER 辅助函数，不删除策略、不放松不变量）**
+
+递归机理（R14 复核确认）：PostgreSQL 对一条 RLS policy USING 表达式内引用的、同样启用了 RLS 的表，会叠加该表的 policy 再做一次行级过滤。R13 的 `stock_transfers_delete` 内联子查询访问 `stock_transfer_executions` → 触发 `ste_select`；而 `ste_select` 的 USING 又子查询回 `stock_transfers` → 再次触发 `stock_transfers` 的 policy 集合（含 delete 所在表的策略求值）→ 两表 policy 相互引用形成无限递归，DELETE 在策略展开阶段即报错，无法执行。单向引用（lines/executions 的 policy 引用 transfers，而 transfers 的 policy 不回引 lines/executions）不构成递归，递归仅存在于 delete↔ste_select 这一环。
+
+修复思路：把"该调拨是否存在 completed execution"这一**结构化存在性判断**收敛进一个以表 owner 身份运行、内部绕过 RLS 但不依赖调用者身份做授权的辅助函数；DELETE policy 只调用函数，不再在 policy 表达式里内联引用 executions 表，递归链被物理切断。业务授权（租户、项目范围、角色）仍完整保留在 policy 的其余 USING 条件与表级 GRANT 中。
+
+```sql
+-- 辅助函数：判断某租户下某调拨是否存在 completed execution（仅返回布尔，不返回任何业务行数据）
+-- R14-I01 八项安全属性逐条落地：
+--  ① SECURITY DEFINER：以函数 owner 身份执行，函数内查询绕过被查表 RLS（这是切断递归的关键）；
+--  ② 函数 owner = cp_migration（表 owner，BYPASSRLS），迁移窗口创建，普通角色无法替换函数定义；
+--  ③ SET search_path = public：锁定 schema，杜绝 search_path 劫持/同名对象注入；
+--  ④ REVOKE EXECUTE ... FROM PUBLIC + 仅 GRANT EXECUTE TO cp_app：最小授权，cp_worker/cp_audit_ro/
+--     cp_admin/PUBLIC 均不可直接调用（cp_audit_ro 只读、cp_worker 无调拨写权，本就不需要）；
+--  ⑤ 函数是否绕过 RLS：是，内部对 stock_transfer_executions 的 SELECT 以 owner 身份绕过 RLS，
+--     但只做带 tenant_id 谓词的 EXISTS 聚合，不向调用者返回行内容，不构成数据读取放大；
+--  ⑥ 不扩大普通角色数据访问范围：调用者无法借函数看到任何 execution 的字段，只能得到
+--     "自己已通过 transfers 表其他 policy 条件定位到的那一行 transfer 是否有 completed execution"；
+--  ⑦ 防绕过项目隔离：函数强制 tenant_id 入参并在 WHERE 内比对 e.tenant_id = p_tenant_id，
+--     跨租户传入不同 tenant_id 也只能得到该租户内的布尔结果，且外层 policy 仍有
+--     tenant_id = fn_current_tenant_id() 必要 AND 条件，租户边界不放松；
+--  ⑧ 函数不做任何授权放行判断（不读 GUC 项目 scope、不判断角色），仅返回结构化不变量，
+--     "谁能删"完全由 stock_transfers_delete 的租户/项目/角色 USING + 表级 GRANT 决定。
+CREATE OR REPLACE FUNCTION public.fn_transfer_has_completed_execution(
+    p_tenant_id uuid,
+    p_transfer_id uuid
+) RETURNS boolean
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+      FROM public.stock_transfer_executions e
+     WHERE e.tenant_id   = p_tenant_id
+       AND e.transfer_id = p_transfer_id
+       AND e.status      = 'completed'
+  );
+$$;
+
+ALTER FUNCTION public.fn_transfer_has_completed_execution(uuid, uuid) OWNER TO cp_migration;
+REVOKE ALL ON FUNCTION public.fn_transfer_has_completed_execution(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.fn_transfer_has_completed_execution(uuid, uuid) TO cp_app;
+-- cp_worker / cp_audit_ro / cp_admin 不授予 EXECUTE
+```
+
+> 为什么不用 SECURITY INVOKER：INVOKER 函数内查询仍以 cp_app 身份叠加 executions 的 RLS，递归依旧存在，无法解决问题。DEFINER 是切断"policy 表达式内 RLS 再展开"的标准手段；通过"只返回布尔 + 强制 tenant 谓词 + 最小 EXECUTE 授权 + 不做授权判断"四条约束，确保它不是一个通用的 RLS 绕过通道。
+
+修复后 DELETE 的两层判定（不变量一条不少）：
+1. 对象层：cp_app 持 `GRANT DELETE ON stock_transfers`，cp_worker/cp_audit_ro/cp_admin/PUBLIC 无 DELETE（GRANT/REVOKE 矩阵不变）。
+2. RLS 层 `stock_transfers_delete`：`tenant_id = fn_current_tenant_id()`（跨租户拒绝）AND（公司管理员 OR 来源项目成员 OR 目标项目成员，无关项目成员拒绝）AND `status IN ('draft','cancelled')`（已执行/审批中状态拒绝，且状态篡改由 R14-I02 的 transfers 字段冻结触发器拦截）AND `NOT fn_transfer_has_completed_execution(...)`（有 completed execution 拒绝）。
+
+R14 对三表全部 10 条 policy 的递归复核结论：
+
+| # | Policy | 表 | 命令 | TO | 引用关系 | R14 递归结论 |
+|---|---|---|---|---|---|---|
+| 1 | stock_transfers_select | transfers | SELECT | cp_app, cp_audit_ro | 仅 GUC，无表子查询 | 无递归，保留 |
+| 2 | stock_transfers_insert | transfers | INSERT | cp_app | 仅 GUC | 无递归，保留 |
+| 3 | stock_transfers_update | transfers | UPDATE | cp_app | 仅 GUC | 无递归，保留（字段冻结见 R14-I02） |
+| 4 | stock_transfers_delete | transfers | DELETE | cp_app | 改为 DEFINER 布尔函数 | **R14 已切断递归** |
+| 5 | stl_select | lines | SELECT | cp_app, cp_audit_ro | 单向引用 transfers | 单向，无环，保留 |
+| 6 | stl_insert | lines | INSERT | cp_app | 单向引用 transfers | 单向，无环，保留 |
+| 7 | stl_update | lines | UPDATE | cp_app | 单向引用 transfers | 单向，无环，保留（字段冻结见 R14-I02） |
+| 8 | ste_select | executions | SELECT | cp_app, cp_audit_ro | 单向引用 transfers | 单向，无环，保留（递归对端已消除，不再回环） |
+| 9 | ste_insert | executions | INSERT | cp_app | 单向引用 transfers | 单向，无环，保留（非法 INSERT 状态见 R14-I02） |
+| 10 | ste_update | executions | UPDATE | cp_app | 单向引用 transfers | 单向，无环，保留 |
 
 失败关闭与边界：
 - 缺失 tenant/project_scope 上下文：`fn_current_tenant_id()` 返回 NULL → 所有 USING 不匹配，SELECT 返回 0 行、INSERT WITH CHECK 拒绝；空项目范围（非管理员）仅可见无项目关联记录（调拨场景为 0 行）。
@@ -1641,8 +1783,31 @@ END;
 $$ LANGUAGE plpgsql;
 
 -- T5（Round 8）：执行记录状态保护（completed 由调拨执行事务置位）
+-- R14-I02 修复：
+--   ① R13 版用 OLD.status 判状态转换，但触发器同时注册 BEFORE INSERT OR UPDATE，
+--      INSERT 时 OLD 为 NULL，OLD.status 求值为 NULL → 全部状态分支被绕过，
+--      可直接 INSERT 一条 status='completed' 的执行记录（非法终态直插）。R14 显式分 TG_OP。
+--   ② 关键字段不可变原仅在 UPDATE 分支；R14 明确 INSERT 必须从 pending 起步，
+--      且 tenant_id/transfer_id/transfer_line_id/idempotency_key 在 INSERT 即须非空合法，
+--      UPDATE 时四列（含 tenant_id）一律不可变。
 CREATE OR REPLACE FUNCTION fn_check_execution_status() RETURNS trigger AS $$
 BEGIN
+  IF TG_OP = 'INSERT' THEN
+    -- R14-I02：禁止直接 INSERT completed/cancelled，执行记录必须从 pending 开始，
+    -- 再在同一执行事务内经 ste_update（pending→completed/cancelled）流转；
+    -- 终态由 T7 延迟约束触发器 fn_check_execution_completion 在提交时校验配对流水。
+    IF NEW.status IS DISTINCT FROM 'pending' THEN
+      RAISE EXCEPTION '执行记录 INSERT 必须以 pending 起步，禁止直接创建 % 记录(R14-I02)', NEW.status;
+    END IF;
+    -- INSERT 即要求关键关联列非空（防止空壳执行记录绕过关联）
+    IF NEW.tenant_id IS NULL OR NEW.transfer_id IS NULL
+       OR NEW.transfer_line_id IS NULL OR NEW.idempotency_key IS NULL THEN
+      RAISE EXCEPTION '执行记录 INSERT 时 tenant_id/transfer_id/transfer_line_id/idempotency_key 必须非空(R14-I02)';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- TG_OP = 'UPDATE'
   -- pending/completed/cancelled 的状态迁移规则
   IF OLD.status = 'completed' OR OLD.status = 'cancelled' THEN
     IF NEW.status IS DISTINCT FROM OLD.status THEN
@@ -1652,13 +1817,23 @@ BEGIN
   IF NEW.status = 'completed' AND OLD.status <> 'pending' THEN
     RAISE EXCEPTION '执行记录只能从 pending 转为 completed';
   END IF;
-  -- 关键字段不可变
-  IF TG_OP = 'UPDATE' THEN
-    IF NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key
-       OR NEW.transfer_id IS DISTINCT FROM OLD.transfer_id
-       OR NEW.transfer_line_id IS DISTINCT FROM OLD.transfer_line_id THEN
-      RAISE EXCEPTION '执行记录关键字段禁止修改';
-    END IF;
+  IF NEW.status = 'cancelled' AND OLD.status <> 'pending' THEN
+    RAISE EXCEPTION '执行记录只能从 pending 转为 cancelled';
+  END IF;
+  -- R14-I02：关键字段不可变（补 tenant_id；四列在任何 UPDATE 下均不得改变，
+  -- 防止通过改租户/换绑调拨单/换明细/换幂等键使既有 stock_moves 关联失效）
+  IF NEW.idempotency_key  IS DISTINCT FROM OLD.idempotency_key
+     OR NEW.transfer_id      IS DISTINCT FROM OLD.transfer_id
+     OR NEW.transfer_line_id IS DISTINCT FROM OLD.transfer_line_id
+     OR NEW.tenant_id        IS DISTINCT FROM OLD.tenant_id THEN
+    RAISE EXCEPTION '执行记录 tenant_id/transfer_id/transfer_line_id/idempotency_key 禁止修改(R14-I02)';
+  END IF;
+  -- R14-I02：completed/cancelled 终态行除上述状态与关联列外，亦不得借 UPDATE 改任何业务字段。
+  -- 正常执行事务只会在 pending 行上把 status 置为 completed/cancelled（并写 executed_at 等），
+  -- 终态之后的任何 UPDATE 在此拦截（状态已不可变，此处再封 executed_at/error 等残余字段改写）。
+  IF OLD.status IN ('completed', 'cancelled')
+     AND NEW IS DISTINCT FROM OLD THEN
+    RAISE EXCEPTION '终态执行记录(%)整行冻结，禁止任何 UPDATE(R14-I02)', OLD.status;
   END IF;
   RETURN NEW;
 END;
@@ -1738,6 +1913,73 @@ END;
 $$ LANGUAGE plpgsql;
 ```
 
+**R14-I02：stock_transfers 表头字段冻结触发器（补 R13 缺失的表头保护）**
+
+字段修改边界（状态：draft → approved → executed；draft/任意非终态 → cancelled）：
+
+| 字段 | draft | approved（已批未执行） | executed | cancelled |
+|---|---|---|---|---|
+| tenant_id | 不可变 | 不可变 | 不可变 | 不可变 |
+| source_project_id / target_project_id | 仅 draft 可改 | 冻结 | 冻结 | 冻结 |
+| source_warehouse_id / target_warehouse_id | 仅 draft 可改 | 冻结 | 冻结 | 冻结 |
+| transfer_number | 不可变（唯一单号） | 不可变 | 不可变 | 不可变 |
+| status | 按状态机迁移 | 按状态机迁移 | 终态 | 终态 |
+| approved_by/approved_at/executed_at | 由状态迁移事务写入 | 同左 | 终态后冻结 | 冻结 |
+
+关键反滥用场景（任务书 5.2）：RLS 的 OR 项目范围只证明调用者"至少属于一端项目"，并不授权改写另一端归属。若仅来源项目成员能把 `target_project_id` 改成自己无权管理的第三个项目，即构成越权重定项目归属。本触发器在数据库层规定：**一旦离开 draft（approved/executed/cancelled），两端 project_id、两端 warehouse_id 一律冻结**，OR 范围策略无法再被用来改两端归属；draft 阶段的修改仍受 RLS 项目范围 AND 条件约束（两项目都须在 scope 或为公司管理员），且 draft 尚无任何 stock_moves，改归属不影响已发生库存事实。
+
+```sql
+-- R14-I02：调拨单表头冻结。SECURITY INVOKER（默认），仅做行内 NEW/OLD 不变量比较，
+-- 不查询其他表、不读 GUC 做放行，因此不涉及 RLS 可见性，也不放大任何角色权限。
+CREATE OR REPLACE FUNCTION fn_check_transfer_header_freeze() RETURNS trigger AS $$
+BEGIN
+  -- 全状态不可变列
+  IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
+    RAISE EXCEPTION 'stock_transfers.tenant_id 不可修改(R14-I02)';
+  END IF;
+  IF NEW.transfer_number IS DISTINCT FROM OLD.transfer_number THEN
+    RAISE EXCEPTION 'stock_transfers.transfer_number 不可修改(R14-I02)';
+  END IF;
+
+  -- 状态机：draft→approved→executed 单向推进；任意非终态→cancelled；终态不可回退/互跳
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    IF OLD.status = 'draft'     AND NEW.status IN ('approved', 'cancelled') THEN NULL;
+    ELSIF OLD.status = 'approved' AND NEW.status IN ('executed', 'cancelled') THEN NULL;
+    ELSE
+      RAISE EXCEPTION '调拨单状态非法迁移 %→%(R14-I02)', OLD.status, NEW.status;
+    END IF;
+  END IF;
+
+  -- cancelled / executed 终态：整行业务字段冻结（系统列 updated_at 由时间触发器维护除外）
+  IF OLD.status IN ('executed', 'cancelled') THEN
+    IF NEW.source_project_id  IS DISTINCT FROM OLD.source_project_id
+       OR NEW.target_project_id  IS DISTINCT FROM OLD.target_project_id
+       OR NEW.source_warehouse_id IS DISTINCT FROM OLD.source_warehouse_id
+       OR NEW.target_warehouse_id IS DISTINCT FROM OLD.target_warehouse_id
+       OR NEW.status             IS DISTINCT FROM OLD.status THEN
+      RAISE EXCEPTION '终态调拨单(%)表头冻结，禁止修改两端项目/仓库或状态(R14-I02)', OLD.status;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- approved（已批未执行）：两端项目与仓库冻结，仅允许推进到 executed/cancelled（status 变更已在上文校验）
+  IF OLD.status = 'approved' THEN
+    IF NEW.source_project_id  IS DISTINCT FROM OLD.source_project_id
+       OR NEW.target_project_id  IS DISTINCT FROM OLD.target_project_id
+       OR NEW.source_warehouse_id IS DISTINCT FROM OLD.source_warehouse_id
+       OR NEW.target_warehouse_id IS DISTINCT FROM OLD.target_warehouse_id THEN
+      RAISE EXCEPTION '已审批调拨单的两端项目/仓库冻结，需撤回 draft 后才可改(R14-I02)';
+    END IF;
+  END IF;
+
+  -- draft：允许在 RLS 项目范围 + 应用授权内修改两端项目/仓库；RLS stock_transfers_update 的
+  -- OR 单侧命中仍要求调用者至少属于来源或目标项目，跨租户被 tenant AND 条件拒绝，
+  -- 改成第三个项目时该新项目须落入 fn_current_project_scope()，否则 WITH CHECK/USING 不通过。
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+```
+
 **触发器注册（完整 CREATE TRIGGER，逐表列出）**：
 
 ```sql
@@ -1761,6 +2003,12 @@ CREATE TRIGGER trg_ste_status
   BEFORE INSERT OR UPDATE ON public.stock_transfer_executions FOR EACH ROW
   EXECUTE FUNCTION fn_check_execution_status();
 
+-- R14-I02：调拨单表头冻结（两端项目/仓库离开 draft 即不可改，终态整行冻结）
+CREATE TRIGGER trg_transfer_header_freeze
+  BEFORE UPDATE ON public.stock_transfers FOR EACH ROW
+  EXECUTE FUNCTION fn_check_transfer_header_freeze();
+
+-- trg_stl_immutable（R14 增强版 fn_check_stl_immutable）已在 §6.6.4 RLS 区块随表注册，此处不重复注册
 CREATE TRIGGER trg_stl_target_batch
   BEFORE INSERT OR UPDATE ON public.stock_transfer_lines FOR EACH ROW
   EXECUTE FUNCTION fn_check_transfer_line();
@@ -2057,36 +2305,59 @@ BEGIN
 
   -- ================================================================
   -- 场景 2: BEFORE UPDATE actual_cost_reversal_request_lines
-  -- 仅关心 reversal_fact_id 字段从 NULL → 非 NULL 的回填操作
+  -- R14-B05 修复 R13 的两个真实缺陷：
+  --   缺陷①：R13 在 reversal_fact_id 未变化时直接 RETURN NEW，导致保持 fact 指针不变
+  --          即可任意改 request_id/original_fact_id/line_no/idempotency_key/project_id/tenant_id，
+  --          四层关系与事实反向关联被悄悄破坏；
+  --   缺陷②：触发器 WHEN 子句 (NEW.reversal_fact_id IS NOT NULL AND NEW.reversal_fact_id
+  --          IS DISTINCT FROM OLD...) 使"非回填类 UPDATE"根本不触发，缺陷①完全无防护。
+  -- R14 规则：
+  --   (a) 关键关联列 tenant_id/request_id/line_no/original_fact_id/idempotency_key/project_id
+  --       在任何 UPDATE 下都不可变（pending 与已回填一视同仁，杜绝靠保持 fact 指针绕过校验）；
+  --   (b) reversal_fact_id 只允许 NULL→非 NULL 一次回填，已非空后不得改向、不得清空；
+  --   (c) 仅当发生 NULL→非 NULL 回填时，才做 fact 存在性与四层双向对齐校验。
   -- ================================================================
-  IF TG_OP = 'UPDATE' AND NEW.reversal_fact_id IS NOT DISTINCT FROM OLD.reversal_fact_id THEN
-    RETURN NEW;  -- 其他字段的 UPDATE 不关心
-  END IF;
-
-  IF TG_OP = 'UPDATE' AND NEW.reversal_fact_id IS NOT NULL THEN
-    -- 检查 reversal_fact 是否真实存在、同租户（PK 定位，天然唯一）
-    SELECT reversal_request_id, reversal_of_id, idempotency_key
-      INTO v_fact_request_id, v_fact_original_fact, v_fact_idempotency_key
-      FROM public.actual_costs
-     WHERE id = NEW.reversal_fact_id AND tenant_id = NEW.tenant_id;
-
-    IF NOT FOUND THEN
-      RAISE EXCEPTION 'request_line.reversal_fact_id 指向的 reversal_fact 不存在或跨租户';
+  IF TG_OP = 'UPDATE' THEN
+    -- (a) 关键关联列全冻结（无论 reversal_fact_id 是否变化）
+    IF NEW.tenant_id         IS DISTINCT FROM OLD.tenant_id
+       OR NEW.request_id        IS DISTINCT FROM OLD.request_id
+       OR NEW.line_no           IS DISTINCT FROM OLD.line_no
+       OR NEW.original_fact_id  IS DISTINCT FROM OLD.original_fact_id
+       OR NEW.idempotency_key   IS DISTINCT FROM OLD.idempotency_key
+       OR NEW.project_id        IS DISTINCT FROM OLD.project_id THEN
+      RAISE EXCEPTION 'request_line 关键关联列(tenant/request/line_no/original_fact/idempotency_key/project)不可修改(R14-B05)';
     END IF;
 
-    -- 双向引用必须精确对齐
-    IF v_fact_request_id <> NEW.request_id THEN
-      RAISE EXCEPTION 'reversal_fact.reversal_request_id 必须等于 request_line.request_id';
+    -- (b) reversal_fact_id 单向、一次性回填
+    IF OLD.reversal_fact_id IS NOT NULL
+       AND NEW.reversal_fact_id IS DISTINCT FROM OLD.reversal_fact_id THEN
+      RAISE EXCEPTION 'reversal_fact_id 已回填(%)后禁止改向或清空(R14-B05)', OLD.reversal_fact_id;
     END IF;
-    -- R12-B05 修复: Round 11 这里错误用 v_line_original_fact_id(DECLARE 里没声明)
-    -- 正确变量名是 v_fact_original_fact(来自上面 SELECT actual_costs.reversal_of_id)
-    IF v_fact_original_fact <> NEW.original_fact_id THEN
-      RAISE EXCEPTION 'reversal_fact.reversal_of_id 必须等于 request_line.original_fact_id';
-    END IF;
-    -- R13-B05：回填时 fact 与 line 的幂等键必须同值，闭合"line 指向的 fact 正是为该 line 生成的 fact"
-    IF v_fact_idempotency_key IS DISTINCT FROM NEW.idempotency_key THEN
-      RAISE EXCEPTION 'reversal_fact.idempotency_key(%) 必须等于 request_line.idempotency_key(%)',
-        v_fact_idempotency_key, NEW.idempotency_key;
+
+    -- (c) 仅 NULL→非 NULL 的首次回填做四层对齐校验
+    IF OLD.reversal_fact_id IS NULL AND NEW.reversal_fact_id IS NOT NULL THEN
+      -- 检查 reversal_fact 是否真实存在、同租户（PK 定位，天然唯一）
+      SELECT reversal_request_id, reversal_of_id, idempotency_key
+        INTO v_fact_request_id, v_fact_original_fact, v_fact_idempotency_key
+        FROM public.actual_costs
+       WHERE id = NEW.reversal_fact_id AND tenant_id = NEW.tenant_id;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'request_line.reversal_fact_id 指向的 reversal_fact 不存在或跨租户';
+      END IF;
+
+      -- 双向引用必须精确对齐
+      IF v_fact_request_id <> NEW.request_id THEN
+        RAISE EXCEPTION 'reversal_fact.reversal_request_id 必须等于 request_line.request_id';
+      END IF;
+      IF v_fact_original_fact <> NEW.original_fact_id THEN
+        RAISE EXCEPTION 'reversal_fact.reversal_of_id 必须等于 request_line.original_fact_id';
+      END IF;
+      -- R13-B05：回填时 fact 与 line 的幂等键必须同值
+      IF v_fact_idempotency_key IS DISTINCT FROM NEW.idempotency_key THEN
+        RAISE EXCEPTION 'reversal_fact.idempotency_key(%) 必须等于 request_line.idempotency_key(%)',
+          v_fact_idempotency_key, NEW.idempotency_key;
+      END IF;
     END IF;
 
     RETURN NEW;
@@ -2096,15 +2367,16 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- 注册: reversal_fact INSERT 时校验; line UPDATE 回填时校验(触发器已存在,此处确认)
+-- 注册: reversal_fact INSERT 时校验
 CREATE TRIGGER trg_reversal_fact_line_alignment
   BEFORE INSERT ON public.actual_costs FOR EACH ROW
   WHEN (NEW.reversal_request_id IS NOT NULL AND NEW.reversal_of_id IS NOT NULL)
   EXECUTE FUNCTION fn_check_reversal_line_alignment();
 
+-- R14-B05：line 表触发器去掉 WHEN 过滤，确保任何 UPDATE（含 reversal_fact_id 未变的更新）
+-- 都进入函数，由函数内部区分"关键列冻结/一次性回填/四层对齐"，不再让非回填 UPDATE 绕过保护。
 CREATE TRIGGER trg_reversal_line_fact_alignment
   BEFORE UPDATE ON public.actual_cost_reversal_request_lines FOR EACH ROW
-  WHEN (NEW.reversal_fact_id IS NOT NULL AND NEW.reversal_fact_id IS DISTINCT FROM OLD.reversal_fact_id)
   EXECUTE FUNCTION fn_check_reversal_line_alignment();
 ```
 
@@ -2194,6 +2466,68 @@ SELECT id, amount, qty, status
    - 锁对象 = actual_costs 原事实**行锁**（不是请求锁、不是表锁）；锁顺序 = 原事实 id 升序，全系统一致，无死锁。
    - 两个并发冲正事务：前者持锁完成插入并提交；后者阻塞等待后在锁内重算累计，超额则回滚；若为同一请求的重复提交（同幂等键），步骤 C/D 的 23505 冲突走 DO NOTHING + 步骤 E 幂等读回。
    - EXISTS 预检（触发器内）只用于友好报错，**不承担**并发唯一性；并发正确性由两条 UNIQUE 约束独立保证，符合"不能只写事务内 FOR UPDATE"的要求。
+
+**R14-B05：request_line 列级 UPDATE 授权（对象层）与触发器（行内不变量层）的职责分工**
+
+业务上 request_line 一生只发生一次写变化：Step 2 以 `reversal_fact_id=NULL, status='pending'` 插入，Step 4 仅把 `reversal_fact_id` 从 NULL 回填为 fact 主键（并由触发器连带放行 status 推进）。其余关键关联列创建后即不可变。对象层用列级 GRANT 把可更新面收敛到最小，触发器再做行内不变量兜底，两层一致：
+
+```sql
+-- request_line 表：cp_app 业务写账号；cp_worker 不参与冲正编排，不给任何写权
+REVOKE ALL ON public.actual_cost_reversal_request_lines FROM PUBLIC;
+REVOKE ALL ON public.actual_cost_reversal_request_lines FROM cp_worker;
+REVOKE ALL ON public.actual_cost_reversal_request_lines FROM cp_audit_ro;
+GRANT SELECT, INSERT ON public.actual_cost_reversal_request_lines TO cp_app;
+-- 列级 UPDATE：只授回填/状态推进实际需要的列；tenant_id/request_id/line_no/original_fact_id/
+-- idempotency_key/project_id 不在授权列内，cp_app 即使绕过触发器也无法在对象层更新这些列。
+-- （若 status 推进由独立 UPDATE 完成，则一并列入；若与回填同语句，则仅 reversal_fact_id 即可，
+--  实施期以实际编排为准，二选一，不得扩大到关键关联列。）
+GRANT UPDATE (reversal_fact_id, status)
+  ON public.actual_cost_reversal_request_lines TO cp_app;
+GRANT SELECT ON public.actual_cost_reversal_request_lines TO cp_audit_ro;
+-- 不授 DELETE/REFERENCES/TRIGGER；owner=cp_migration 隐式持有，限维护窗口
+```
+
+| 保护层 | 职责 | 对关键关联列（tenant/request/line_no/original_fact/idempotency_key/project） |
+|---|---|---|
+| 对象层列级 GRANT | cp_app 仅能 UPDATE reversal_fact_id/status 两列 | 未授权列在权限检查阶段即被拒（SQLSTATE 42501） |
+| 触发器 fn_check_reversal_line_alignment（R14 重写） | 行内不变量：关键列 IS DISTINCT FROM 即拒、fact 指针一次性回填、四层对齐 | 即使 owner/DEFINER 路径绕过列 GRANT，触发器仍二次拒绝 |
+| 唯一约束 | 并发唯一性 | 两条 UNIQUE(tenant_id,idempotency_key) 独立保证，EXISTS 不承担 |
+
+**R14-B05：幂等冲突的参数一致性校验（同键不同参必须拒绝，不得静默返回旧数据）**
+
+`ON CONFLICT DO NOTHING` 只保证不重复插入，不验证"冲突行的业务参数是否与本次请求一致"。相同 idempotency_key 但参数不同（重试请求被篡改、调用方复用了键）必须返回冲突语义，不能把既有事实当作本次结果静默返回。步骤 E 幂等读回后，应用层必须逐项比对下列 9 个参数，任一不一致即按冲突拒绝（建议 SQLSTATE 23505 之上抛业务冲突码，HTTP 409 语义）：
+
+| # | 参数 | line 侧来源 | fact 侧来源 | 不一致处置 |
+|---|---|---|---|---|
+| 1 | request_id | line.request_id | fact.reversal_request_id | 拒绝（冲突） |
+| 2 | line_no | line.line_no | 幂等键 `reversal:{request_id}:{line_no}` 解析 | 拒绝 |
+| 3 | original_fact_id | line.original_fact_id | fact.reversal_of_id | 拒绝 |
+| 4 | project_id | line.project_id | fact.project_id | 拒绝 |
+| 5 | amount | 请求明细金额 | fact.amount（ABS 后比较，reversal 为负） | 拒绝 |
+| 6 | qty | 请求明细数量 | fact.qty（ABS 后比较） | 拒绝 |
+| 7 | idempotency_key | line.idempotency_key | fact.idempotency_key（同键才会冲突，仍显式比对） | 拒绝 |
+| 8 | reversal_request_id | line.request_id（=请求主表 id） | fact.reversal_request_id | 拒绝 |
+| 9 | reversal_of_id | line.original_fact_id | fact.reversal_of_id | 拒绝 |
+
+```sql
+-- 步骤 E 增强：冲突/重试读回时，把既有 line 与 fact 一并取出做 9 参数比对
+SELECT l.line_no, l.request_id, l.original_fact_id, l.project_id, l.idempotency_key,
+       f.id AS fact_id, f.reversal_request_id, f.reversal_of_id,
+       f.amount AS fact_amount, f.qty AS fact_qty, f.project_id AS fact_project_id
+  FROM public.actual_cost_reversal_request_lines l
+  JOIN public.actual_costs f
+    ON f.tenant_id = l.tenant_id AND f.idempotency_key = l.idempotency_key
+ WHERE l.tenant_id = :tenant_id AND l.idempotency_key = :key;
+-- 应用层比对：9 项全等 → 幂等返回既有结果（200 语义）；任一不等 → 抛冲突，拒绝并告警，
+-- 不得用本次参数覆盖既有行（关键列触发器也会拒绝覆盖），不得静默返回旧 fact。
+```
+
+并发职责边界（R14 明确，回应任务书 6.3）：
+1. **并发唯一性**只由 `UNIQUE (tenant_id, idempotency_key)`（line 与 fact 各一条）负责，SQLSTATE 23505 是唯一可靠的并发冲突信号。
+2. **业务一致性**（四层对齐、关键列不可变、状态机）由触发器负责。
+3. **幂等返回与参数比对**由应用 SQL（步骤 C~E + 9 参数校验）负责。
+4. 参数不一致 → 冲突拒绝，不覆盖、不静默返回。
+5. 触发器内 EXISTS 预检查仅是串行友好报错，**不是**并发唯一性保障，不得在文档或实现中把它描述为并发保护。
 
 5. 双向闭合证明（R13 最终态）：
 

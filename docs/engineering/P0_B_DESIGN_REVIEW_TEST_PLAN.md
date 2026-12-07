@@ -491,3 +491,71 @@
 > T-179~T-286 全部为 **设计层测试计划**，真实 PostgreSQL/RLS/触发器/并发 **未执行**，状态均为 **NOT TESTED**。
 > 全部测试执行后才能进入 P0-B Design Gate 验收；设计层修复完成 ≠ 功能层已验证。
 > Round 13 编号区间 T-254~T-286，与历史编号无重复（前序最大 T-253）。
+
+### Round 14 测试（R14-B01 / R14-I01 / R14-I02 / R14-B05），编号 T-287 起
+
+> 通用初始数据：租户 T1、T2；项目 P1（来源）、P2（目标）、P3（第三方项目）；U1 仅 P1、U2 仅 P2、U3 双成员、U4 两项目均非成员、U5 公司管理员、U6 属于 T2；outbox E1；调拨 TR1(P1→P2)+行 L1+执行 EX1；冲正请求 RQ1+明细 LN1(键 K1)+原事实 F1。所有用例真实 PG=是，状态均 **NOT TESTED**。
+
+#### R14-B01 Outbox 真实时钟语义（clock_timestamp）
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-287 | R14-B01 | E1 pending | cp_worker | 审查四条 Worker SQL 与触发器文本，grep 租约路径无 now()/transaction_timestamp() | 仅 created_at 默认值保留 now()；全部租约/available_at 比较为 clock_timestamp() | 静态 | 是 | NOT TESTED |
+| T-288 | R14-B01 | E1 被 W1 领取（lease=clock+30s） | cp_worker W1/W2 两会话 | W2 持有 E1 行锁；W1 事务先 BEGIN 后阻塞等待，待 lease 过期后 W2 提交，W1 再执行失败 SQL | W1 获得锁时 clock_timestamp() 已推进，WHERE lease>clock_timestamp() 不命中→0 行；触发器路径同样拒绝 | 并发 | 是 | NOT TESTED |
+| T-289 | R14-B01 | 同 T-288 时序 | cp_worker W1 | W1 在锁等待过期后执行 published SQL | 0 行更新；绕过 WHERE 直连 UPDATE 时触发器以 OLD.lease_until<=clock_timestamp() 拒绝 | 并发+触发器 | 是 | NOT TESTED |
+| T-290 | R14-B01 | 同 T-288 时序 | cp_worker W1 | W1 在锁等待过期后执行 dead SQL | 同 T-289，拒绝；dead 终态不得由过期 Worker 写入 | 并发+触发器 | 是 | NOT TESTED |
+| T-291 | R14-B01 | E1 旧 lease 已真实过期 | cp_worker 新实例 | 重领 SQL（WHERE lease<clock_timestamp()）SET lease=clock_timestamp()+30s | 成功；触发器过期重领分支 OLD.lease_until<clock_timestamp() 放行，claim_token 替换 | 触发器+SQL | 是 | NOT TESTED |
+| T-292 | R14-B01 | E1 领取中 | cp_worker | 领取 SET lease_until=clock_timestamp()-interval '1 second' | 触发器拒绝（NEW.lease_until<=clock_timestamp()，禁止构造过期租约） | 触发器 | 是 | NOT TESTED |
+| T-293 | R14-B01 | E1 published | cp_worker | 终态后任意 UPDATE | 触发器终态拦截拒绝（与时钟函数无关，回归验证） | 触发器 | 是 | NOT TESTED |
+| T-294 | R14-B01 | E1 dead | cp_worker | 终态后任意 UPDATE | 拒绝 | 触发器 | 是 | NOT TESTED |
+| T-295 | R14-B01 | E1 合法领取后成功投递 | cp_worker | 正常全流程，检查 updated_at | updated_at=trg 写入时刻的 clock_timestamp()，非事务开始时间；与 lease 口径一致 | 触发器 | 是 | NOT TESTED |
+
+#### R14-I01 RLS 递归消除与 DELETE 授权边界
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-296 | R14-I01 | TR1 draft，无 execution | cp_app+U1/U2/U3/U5 | DELETE TR1 | 不再 infinite recursion；函数返回 false，RLS+GRANT 通过→删除成功（四类成员分别验证） | RLS+函数 | 是 | NOT TESTED |
+| T-297 | R14-I01 | TR1 cancelled，无 completed execution | cp_app+U1 | DELETE | 成功（status IN draft/cancelled 且函数返回 false） | RLS | 是 | NOT TESTED |
+| T-298 | R14-I01 | TR1 有 pending execution EX1（无 completed） | cp_app+U1 | DELETE | 函数只检查 completed→false；但 execution 子表 FK 行存在时由 FK RESTRICT/业务约束阻止（记录实际拦截层），不得残留孤儿 | RLS+FK | 是 | NOT TESTED |
+| T-299 | R14-I01 | TR1 有 completed execution | cp_app+U1 | DELETE | fn_transfer_has_completed_execution 返回 true→USING 不通过→0 行删除 | RLS+函数 | 是 | NOT TESTED |
+| T-300 | R14-I01 | TR1 approved/executed | cp_app+U1 | DELETE | status 不在 draft/cancelled→拒绝（executed 同时被函数拦截） | RLS | 是 | NOT TESTED |
+| T-301 | R14-I01 | TR1 | cp_app+U4（两项目均非成员） | DELETE | OR 项目范围不命中→拒绝 | RLS | 是 | NOT TESTED |
+| T-302 | R14-I01 | T2 的调拨 TR2 | cp_app+U6（跨租户） | DELETE | tenant AND 条件失败→拒绝 | RLS | 是 | NOT TESTED |
+| T-303 | R14-I01 | 任意 | cp_worker / cp_audit_ro / 无授权角色 | 调用 fn_transfer_has_completed_execution 或 DELETE | EXECUTE 函数权限错误（仅 cp_app 授权）；DELETE 无 GRANT→拒绝 | DAC | 是 | NOT TESTED |
+| T-304 | R14-I01 | 函数定义审计 | 安全审计 | 检查 pronamespace/prosecdef/proconfig、pg_proc 权限 | SECURITY DEFINER、owner=cp_migration、search_path=public、PUBLIC 无 EXECUTE；函数仅返回 boolean 不返回行 | 安全审计 | 是 | NOT TESTED |
+| T-305 | R14-I01 | 10 条 policy 静态审计 | 安全审计 | 逐 policy 检查引用图 | 仅 delete 调用布尔函数，无 policy 表达式回环；其余 9 条单向引用 transfers，无环 | 静态 | 是 | NOT TESTED |
+
+#### R14-I02 调拨三表冻结与状态机
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-306 | R14-I02 | L1 executed（已有 out/in moves） | cp_app | UPDATE L1 SET quantity=... | fn_check_stl_immutable 拒绝（数量冻结） | 触发器 | 是 | NOT TESTED |
+| T-307 | R14-I02 | L1 executed | cp_app | UPDATE source_batch_id / target_batch_id / material_id（逐列） | 各自拒绝（库存事实解释列冻结） | 触发器 | 是 | NOT TESTED |
+| T-308 | R14-I02 | L1 executed | cp_app | UPDATE status / idempotency_key / tenant_id / transfer_id | 拒绝（状态单向且终态、幂等键与归属列全状态冻结） | 触发器 | 是 | NOT TESTED |
+| T-309 | R14-I02 | L1 cancelled | cp_app | 任意 UPDATE（含改数量、复活为 executed） | 整行冻结拒绝 | 触发器 | 是 | NOT TESTED |
+| T-310 | R14-I02 | L1 pending | cp_app | 改 quantity/batch（授权内）；再 pending→executed、pending→cancelled | 修改放行；两条单向迁移成功；反向/互跳拒绝 | 触发器 | 是 | NOT TESTED |
+| T-311 | R14-I02 | TR1 executed | cp_app+U1 | UPDATE source_project_id / target_project_id | fn_check_transfer_header_freeze 拒绝 | 触发器 | 是 | NOT TESTED |
+| T-312 | R14-I02 | TR1 approved | cp_app+U1 | UPDATE 两端 warehouse_id/project_id | 离开 draft 即冻结，拒绝；需撤回 draft | 触发器 | 是 | NOT TESTED |
+| T-313 | R14-I02 | TR1 draft，U1 仅 P1 成员 | cp_app+U1 | 把 target_project_id 改成无权的 P3 | RLS WITH CHECK：P3 不在 project_scope→拒绝；即便 RLS 通过，header 触发器在非 draft 也冻结 | RLS+触发器 | 是 | NOT TESTED |
+| T-314 | R14-I02 | TR1 | cp_app | 状态机非法迁移（executed→draft、cancelled→executed 等） | 触发器拒绝；合法 draft→approved→executed、→cancelled 放行 | 触发器 | 是 | NOT TESTED |
+| T-315 | R14-I02 | 无 | cp_app | 直接 INSERT execution status='completed' | fn_check_execution_status INSERT 分支拒绝（必须 pending 起步） | 触发器 | 是 | NOT TESTED |
+| T-316 | R14-I02 | 无 | cp_app | INSERT execution status='cancelled' 或缺 tenant/transfer/line/key | 拒绝（非法起始状态或非空约束） | 触发器 | 是 | NOT TESTED |
+| T-317 | R14-I02 | EX1 completed | cp_app | UPDATE tenant_id/transfer_id/transfer_line_id/idempotency_key | 拒绝（四列不可变）；终态整行冻结，改 executed_at 等也拒绝 | 触发器 | 是 | NOT TESTED |
+| T-318 | R14-I02 | EX1 pending | cp_app | pending→completed、pending→cancelled | 放行；completed/cancelled 再改状态拒绝 | 触发器 | 是 | NOT TESTED |
+
+#### R14-B05 request_line 不可变与幂等参数一致性
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-319 | R14-B05 | LN1 已回填 fact（reversal_fact_id 非空） | cp_app | 保持 reversal_fact_id 不变，UPDATE request_id/original_fact_id/line_no/idempotency_key/project_id/tenant_id（逐列） | 触发器全部拒绝（R13 早返回缺陷已修）；列级 GRANT 外的列同时在权限层拒绝 | 触发器+DAC | 是 | NOT TESTED |
+| T-320 | R14-B05 | LN1 已回填 | cp_app | UPDATE reversal_fact_id 改向另一 fact 或置 NULL | 拒绝（一次性回填，禁止改向/清空） | 触发器 | 是 | NOT TESTED |
+| T-321 | R14-B05 | LN1 pending（fact 指针 NULL） | cp_app | 改关键关联列 | 拒绝（pending 同样冻结，不再依赖 fact 是否回填） | 触发器 | 是 | NOT TESTED |
+| T-322 | R14-B05 | LN1 pending | cp_app | 合法 NULL→fact 回填，fact 四参数对齐 | 成功；故意制造 fact.reversal_of_id≠original_fact_id 时拒绝 | 触发器 | 是 | NOT TESTED |
+| T-323 | R14-B05 | 权限审计 | 安全审计 | 检查 request_lines 的 GRANT | cp_app 仅 SELECT/INSERT + UPDATE(reversal_fact_id,status)；cp_worker/cp_audit_ro/PUBLIC 无写权、无 DELETE | DAC | 是 | NOT TESTED |
+| T-324 | R14-B05 | 同键 K1 既有 line+fact（参数集 P） | cp_app | 用相同 K1 但 amount 不同重提，ON CONFLICT DO NOTHING 后读回 | 9 参数比对发现 amount 不一致→冲突拒绝（409 语义），不静默返回旧 fact、不覆盖 | 应用+SQL | 是 | NOT TESTED |
+| T-325 | R14-B05 | 同键 K1 | cp_app | 同键同 9 参数重试 | 幂等读回返回既有 line/fact，200 语义，无新增行 | 应用+SQL | 是 | NOT TESTED |
+| T-326 | R14-B05 | 两会话同键 K1 并发 | cp_app ×2 | 并发 FOR UPDATE+INSERT，制造参数不一致 | 唯一约束 23505 兜底；参数不一致者冲突拒绝；EXISTS 预检缺失时结论不变（证明唯一性靠 UNIQUE 非 EXISTS） | 并发 | 是 | NOT TESTED |
+| T-327 | R14-B05 | 跨租户 T2 | cp_app+U6 | 用 T1 的键/事实操作 | 复合键含 tenant_id + RLS tenant AND 拒绝跨租户 | RLS | 是 | NOT TESTED |
+| T-328 | R14-B05 | 角色继承审计 | 安全审计 | pg_auth_members 核查 | 不存在 cp_app/cp_worker 互授或继承 PUBLIC 写权；FUNCTION 权限最小 | 安全审计 | 是 | NOT TESTED |
+
+> Round 14 编号区间 **T-287~T-328（42 条）**，与历史编号无重复（前序最大 T-286）。全部为设计层测试计划，真实 PostgreSQL 16 未执行，状态统一 **NOT TESTED**；T-288~T-290、T-326 为并发/锁等待时序用例，须在真实数据库双会话环境验证，不得以静态审查结论替代。

@@ -166,3 +166,29 @@ Round 3 已修订的全部矛盾项标记 REVISE→PASS；设计层一致。真�
 - 本轮修订项统一为 DESIGN_REVISED + NOT TESTED，**没有任何一项被宣布为真实数据库 PASS**；静态证据闭合项使用 DESIGN_PASS 并显式标注 NOT TESTED 的运行时部分。
 - 唯一 OPEN 新增项：PD-14（同请求重复原事实明细）、PD-15（批次/流水 RLS 与 DEFINER 触发器边界）；PD-06/11/12/13 维持 OPEN。
 - 本矩阵不替代修订报告；Git 基线、修改清单与未决问题以 `P0_B_DESIGN_REVIEW_REVISION_REPORT.md` Round 13 章节为准。
+
+---
+
+## Round 14 校准（基线 d421293；本轮修订，待负责人审查）
+
+| 一致性项 | 04_DATABASE_DESIGN | 05_DATA_DICTIONARY | 06_RBAC | 08_COST | 14_BACKLOG | 状态 |
+|---|---|---|---|---|---|---|
+| Outbox 租约真实时钟语义（R14-B01） | §5.1.2 三类时间函数语义表；fn_set_outbox_updated_at 改 clock_timestamp()；四条 Worker SQL（领取/过期重领/失败/published/dead）WHERE 与 SET 全部改 clock_timestamp()；fn_check_outbox_status_update() 全部租约比较改 clock_timestamp()；并发保证表改写锁等待过期行为 | §3.14 字段口径不变 | - | - | R14-C01（P0-CORE-09） | DESIGN_REVISED + NOT TESTED |
+| 锁等待期间租约过期（R14-B01 关键场景） | §5.1.2 WHERE 影响 0 行 + 触发器二次拦截双保险，覆盖"事务在租约到期前开始、等锁、到期后获锁"场景；published/失败/dead 三条终态路径均拒绝 | - | - | - | R14-C01 | DESIGN_REVISED + NOT TESTED |
+| 调拨 RLS 递归消除（R14-I01） | §6.6.4 stock_transfers_delete 内联子查询替换为 SECURITY DEFINER 布尔函数 fn_transfer_has_completed_execution()（owner=cp_migration、SET search_path=public、REVOKE PUBLIC、仅 cp_app EXECUTE）；10 条 policy 递归复核表（#4 切断，#1-3/5-10 单向无环保留） | - | - | - | R14-C02（P0-CORE-08） | DESIGN_REVISED + NOT TESTED |
+| 调拨明细状态化冻结（R14-I02） | §6.6.4 fn_check_stl_immutable 状态化重写：全状态冻结三列、status 单向迁移、executed 冻结库存事实五列、cancelled 整行冻结 | §7.5.2 字段冻结条目同步 | - | - | R14-C03（P3-MAT-07） | DESIGN_REVISED + NOT TESTED |
+| 调拨表头冻结（R14-I02） | §6.6.4 新增 fn_check_transfer_header_freeze + trg_transfer_header_freeze：两端项目/仓库离开 draft 即冻结，approved 冻结两端，executed/cancelled 终态整行冻结；OR 项目范围不能借以改写第三项目 | §7.5.1 字段冻结条目同步 | - | - | R14-C04（P3-MAT-07） | DESIGN_REVISED + NOT TESTED |
+| execution 状态机（R14-I02） | §6.6.5 fn_check_execution_status 按 TG_OP 分流：INSERT 强制 pending 起步（禁直插 completed/cancelled）+ 四关联列非空；UPDATE 分支四关联列不可变 + 终态整行冻结 | §7.5.3 字段不可变条目同步 | - | - | R14-C05（P3-MAT-07） | DESIGN_REVISED + NOT TESTED |
+| request_line 不可变 + 一次性回填（R14-B05） | §6.5 fn_check_reversal_line_alignment UPDATE 分支重写：关键六列全状态不可变；reversal_fact_id 仅 NULL→非 NULL 一次回填，已非空后禁改禁清空；line 触发器去掉 WHEN 子句，非回填 UPDATE 不再绕过 | §5.5.1 不可变列条目同步 | - | §3.2 R14-B05 补充同步 | R14-C06（P2-COST-06） | DESIGN_REVISED + NOT TESTED |
+| request_line 列级 GRANT（R14-B05） | §6.5 R14 列级授权块：REVOKE PUBLIC/cp_worker/cp_audit_ro；cp_app 仅 SELECT/INSERT + UPDATE(reversal_fact_id, status)；对象层与触发器、唯一约束三层职责表 | - | - | - | R14-C06 | DESIGN_REVISED + NOT TESTED |
+| 幂等冲突 9 参数一致性（R14-B05） | §6.5 R14 比对表 + 步骤 E 增强读回 SQL；同键同参 200、同键异参 409 拒绝；并发唯一性归两条 UNIQUE，EXISTS 仅串行友好报错 | - | - | §3.2 同步 | R14-C07（P2-COST-06） | DESIGN_REVISED + NOT TESTED |
+| 全量 FK 审计 | §6.5 **58 条**（R13 修正值，R14 未新增/未删除 FK） | §10 唯一键总表 | - | - | R14 复核 | DESIGN_PASS（静态）；真实 PG 约束 NOT TESTED |
+| 测试编号与状态 | - | - | - | - | 测试计划 T-287~T-328 全部 NOT TESTED | NOT TESTED |
+| PD-06/11/12/13/14/15 | 未关闭、未新增；R14-B05 与 R14-I01 修复均不依赖 PD-14/PD-15 结论 | - | - | - | OPEN_DECISIONS Round 14 补充 | **OPEN** |
+
+### Round 14 矩阵结论
+
+- 本轮 R14-B01/I01/I02/B05 四项缺陷修订项统一为 DESIGN_REVISED + NOT TESTED；**没有任何一项被宣布为真实数据库 PASS**，历史 Round 1~13 的 FIXED/PASS 不得作为 R14 验收结论。
+- 58 条 FK 静态清单维持 R13 修正值不变；06_RBAC 为应用权限点矩阵，不含 stock_transfer/outbox/冲正表数据库角色内容，本轮无需同步。
+- 未决决策：PD-06/11/12/13/14/15 全部继续 OPEN，本轮未关闭任何一项。
+- 本矩阵不替代修订报告；Git 基线、修改清单、逐文件变更与未决问题以 `P0_B_DESIGN_REVIEW_REVISION_REPORT.md` Round 14 章节为准。

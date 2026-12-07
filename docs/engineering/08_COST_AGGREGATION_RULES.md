@@ -89,6 +89,11 @@ CONSTRAINT chk_actual_costs_amount_sign CHECK (
 >
 > **R13-B05 补充**：reversal fact 与 request_line 共享同一 idempotency_key 且双方各有 `UNIQUE (tenant_id, idempotency_key)`，因此数据库触发器按该键精确定位明细行（至多一行），不得按 `(request_id, original_fact_id)` 做 SELECT INTO——该组合无 UNIQUE，在同一请求重复引用同一原事实时会抛 too_many_rows。是否允许该重复场景为 **PD-14 OPEN**，决策前不得新增对应唯一约束。
 
+> **R14-B05 补充（request_line 不可变 + 幂等参数一致性）**：
+> 1. `actual_cost_reversal_request_lines` 的关键关联列 `tenant_id / request_id / line_no / original_fact_id / idempotency_key / project_id` 在任何 UPDATE 下均不可变；`reversal_fact_id` 只允许 NULL→非 NULL 一次回填，已回填后禁止改向或清空。对象层以列级 `GRANT UPDATE (reversal_fact_id, status)` 收敛可更新面（见 04 §6.5 R14-B05），触发器 `fn_check_reversal_line_alignment` 去掉 WHEN 过滤后对全部 UPDATE 生效做行内兜底。
+> 2. `ON CONFLICT (tenant_id, idempotency_key) DO NOTHING` 只防重复插入，不校验参数。冲突/重试读回既有 line+fact 后，必须逐项比对 9 个参数：request_id、line_no、original_fact_id、project_id、amount（ABS）、qty（ABS）、idempotency_key、reversal_request_id、reversal_of_id。全等才幂等返回既有结果；任一不一致即按冲突拒绝（409/业务冲突码），**不得静默返回旧数据，也不得用本次参数覆盖既有行**。
+> 3. 并发唯一性仅由 line 与 fact 各自的 `UNIQUE (tenant_id, idempotency_key)` 负责；触发器内 EXISTS 仅为串行友好报错，不是并发保障。PD-14、PD-06 继续 OPEN，本轮不作业务决策。
+
 ### 3.3 约束规则
 
 1. 同一来源单据可有多行，每行独立生成 normal 事实。

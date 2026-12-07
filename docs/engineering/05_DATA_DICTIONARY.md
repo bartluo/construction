@@ -279,6 +279,7 @@
   - 外键：`(tenant_id, request_id)` 指向请求主表；`(tenant_id, original_fact_id)` 指向 actual_costs；`(tenant_id, reversal_fact_id)` 指向 actual_costs。
   - 唯一：`(tenant_id, request_id, line_no)`；`(tenant_id, idempotency_key)`。
 - 规则：一次请求多行、行级幂等、请求级幂等、并发按 original_fact_id 升序加锁、金额/数量锁内双上限（见 08 §3.8）；PD-06 保持 OPEN。
+- **R14-B05 不可变与列级授权**：明细表 tenant_id/request_id/line_no/original_fact_id/idempotency_key/project_id 任何 UPDATE 不可变；reversal_fact_id 仅允许 NULL→非 NULL 一次回填，回填后禁止改向/清空。对象层 cp_app 仅 `GRANT UPDATE (reversal_fact_id, status)`，cp_worker/cp_audit_ro/PUBLIC 无写权；触发器 `fn_check_reversal_line_alignment` 去掉 WHEN 过滤对全部 UPDATE 生效。同 idempotency_key 冲突读回须做 9 参数一致性比对，同键不同参按冲突拒绝（见 04 §6.5 / 08 §3.2）。
 
 ### 5.6 earned_values【PROJECT_LEVEL】
 
@@ -381,6 +382,7 @@
 - 外键：`(tenant_id, source_warehouse_id)`、`(tenant_id, target_warehouse_id)` 指向同租户 warehouses；`(tenant_id, source_project_id)`、`(tenant_id, target_project_id)` 指向 projects。
 - 唯一：`(tenant_id, transfer_number)`。
 - 规则：跨项目调拨必须审批；同租户约束由复合外键保证；调拨不产生项目成本；数量由调拨明细承载（**无 qty 字段**）；两条流水同事务（04 §6.6.4）。
+- **R14-I02 字段冻结**：tenant_id、transfer_number 全状态不可变；source_project_id/target_project_id/source_warehouse_id/target_warehouse_id 仅 draft 可改，进入 approved 即冻结，executed/cancelled 终态整行业务字段冻结（触发器 `fn_check_transfer_header_freeze`）；状态机 draft→approved→executed、任意非终态→cancelled，禁止回退/互跳。OR 项目范围 RLS 不授权把任一端项目改成第三个项目。
 
 ### 7.5.2 stock_transfer_lines【TENANT_LEVEL】
 
@@ -390,6 +392,7 @@
 - 唯一：`(tenant_id, transfer_id, line_no)`。
 - **Round 10 新增**：`UNIQUE (tenant_id, transfer_id, id)`，供执行记录复合 FK 引用，证明 execution 引用的明细属于同一调拨单。
 - **Round 7 修正**：`target_batch_id` NULL 仅允许 pending 状态（触发器 `fn_check_transfer_line`）；执行时自动创建并回填（继承物料/成本/目标项目）；`(tenant_id, target_batch_id)` 外键在非空时生效；执行后禁止修改数量与批次；配对流水由执行记录保证（04 §6.6.4/§6.6.5）。
+- **R14-I02 状态化冻结（fn_check_stl_immutable）**：tenant_id/transfer_id/idempotency_key 全状态不可变；status 仅允许 pending→executed、pending→cancelled 单向迁移；executed 行的 source_batch_id/target_batch_id/material_id/quantity/status 全部冻结（已生成 stock_moves，库存事实解释不可篡改）；cancelled 行整行冻结。pending 阶段业务字段可在授权内修改。
 
 ### 7.5.3 stock_transfer_executions【TENANT_LEVEL】
 
@@ -398,6 +401,7 @@
 - 外键：`(tenant_id, transfer_id)` 指向 stock_transfers；**R10-I01-A 复合外键** `(tenant_id, transfer_id, transfer_line_id)` → `stock_transfer_lines (tenant_id, transfer_id, id)`，数据库层强制 execution.transfer_id = line.transfer_id，防止跨调拨单引用。
 - 唯一：`(tenant_id, idempotency_key)`。
 - 规则：completed 由调拨执行事务置位（触发器 `fn_check_execution_status`）；流水 `(tenant_id, transfer_execution_id, transfer_line_key)` 唯一 + DEFERRABLE 约束触发器保证 out/in 恰好一对（04 §6.6.4/§6.6.5）。
+- **R14-I02 INSERT/UPDATE 状态机**：触发器区分 TG_OP——INSERT 必须 `status='pending'` 且 tenant_id/transfer_id/transfer_line_id/idempotency_key 非空，**禁止直接 INSERT completed/cancelled**；UPDATE 仅允许 pending→completed、pending→cancelled，completed/cancelled 为终态整行冻结；tenant_id/transfer_id/transfer_line_id/idempotency_key 任何 UPDATE 不可变。
 
 ### 7.6 material_issues / material_issue_lines【PROJECT_LEVEL】
 

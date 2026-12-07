@@ -1385,3 +1385,284 @@ R12 触发器 INSERT 分支按 `(tenant_id, request_id, original_fact_id)` SELEC
 | 远程推送 | **未 push**；origin/main 仍停留在 c948541 |
 | `git diff --check` | exit 0（仅 CRLF→LF warning） |
 | 白名单 | 8 份修改文件全部属于九文件白名单；无代码/ORM/Alembic/DDL/角色/Docker/CI 变更 |
+
+---
+
+# Round 14 — P0-B Critical Defect Closure & Database Integrity Reconciliation
+
+> **执行日期**：2026-12-07
+> **执行人**：数据库架构负责人 / PostgreSQL 安全设计负责人 / 技术审计负责人
+> **目标**：以 Round 14 基线实际文件为准，逐段审查 Outbox 租约时间语义、调拨 RLS 递归、已执行调拨数据冻结与 ActualCost 冲正幂等性，修复实际存在的逻辑缺陷，完成跨文档校准；不将未执行的 PostgreSQL 测试标记为 PASS。
+
+## R14-0. Git 基线
+
+| 项 | 值 |
+|---|---|
+| 审计基线 HEAD（任务指定） | `d421293294b947970f6a989149b9e186e5a66b61` ✅ `git rev-parse HEAD` 核验一致 |
+| Round 13 设计修订 commit | `68655d58b9032645549ea8b90f5966b09f0d218c` |
+| Round 13 报告 commit（= 本轮基线） | `d421293294b947970f6a989149b9e186e5a66b61` |
+| 分支 | main |
+| 工作区（修订前） | 干净（`git status --short` 空输出） |
+| **修订 commit** | 见 R14-10 提交后核验（本地 commit，parent = d421293） |
+| **是否 push** | **禁止 push（任务书第十二节）** |
+
+## R14-1. 实际修改文件（全部在九文件白名单内）
+
+| 文件 | 内容 |
+|---|---|
+| 04_DATABASE_DESIGN.md | R14-B01 时钟语义；R14-I01 RLS 递归消除；R14-I02 三表冻结；R14-B05 对齐触发器 + 列级 GRANT + 9 参数比对 |
+| 05_DATA_DICTIONARY.md | §7.5.1/§7.5.2/§7.5.3 调拨三表冻结条目；§5.5.1 request_line 不可变与幂等条目 |
+| 06_RBAC_PERMISSION_MATRIX.md | **未修改**：该文件为应用权限点矩阵，grep 实证无 stock_transfer/outbox/cp_worker/cp_app/冲正数据库角色内容，本轮无同步项（与 Round 13 结论一致） |
+| 08_COST_AGGREGATION_RULES.md | §3.2 R14-B05 补充三条 |
+| 14_IMPLEMENTATION_BACKLOG.md | R13-C02/C06 更新为 R14 口径；新增 §6B R14-C01~C07 |
+| P0_B_DESIGN_CONSISTENCY_MATRIX.md | 新增 Round 14 校准表 |
+| P0_B_OPEN_DECISIONS.md | 文末 Round 14 补充（未新增/未关闭任何决策） |
+| P0_B_DESIGN_REVIEW_TEST_PLAN.md | T-287~T-328 共 42 条（全部 NOT TESTED） |
+| P0_B_DESIGN_REVIEW_REVISION_REPORT.md | 本章节 |
+
+无代码、ORM、Alembic、DDL 执行、数据库角色变更、Docker/CI 变更。
+
+## R14-2. Round 13 缺陷逐项复核（R14 根因）
+
+| # | R13 遗留问题 | 复核结论 |
+|---|---|---|
+| 1 | 租约判断使用 `now()`（事务开始时间） | **缺陷成立**。`now()`=`transaction_timestamp()` 在事务内恒定；事务在租约到期前开始、等待行锁期间租约实际过期，旧 Worker 仍按事务开始时间通过检查。已修复（见 R14-3） |
+| 2 | `stock_transfers_delete` ↔ `ste_select` RLS 策略互相引用 | **缺陷成立**。DELETE policy 内联 EXISTS 查 executions（其 select policy 又回引 transfers），形成策略展开期 RLS 递归引用。已用 SECURITY DEFINER 布尔函数切断（见 R14-4） |
+| 3 | `fn_check_execution_status()` 用 OLD.status 判断，但触发器同时注册 BEFORE INSERT OR UPDATE | **缺陷成立**。INSERT 时 OLD 为 NULL，NULL 比较使全部状态分支被绕过，可直插 completed/cancelled。已按 TG_OP 显式分流（见 R14-5） |
+| 4 | `fn_check_reversal_line_alignment()` UPDATE 分支 reversal_fact_id 未变即 RETURN NEW，且触发器带 WHEN 子句 | **缺陷成立**（两个叠加缺陷）：(a) WHEN `NEW.reversal_fact_id IS NOT NULL AND ... IS DISTINCT FROM OLD...` 使非回填 UPDATE 根本不触发；(b) 函数体内 fact 指针未变早返回，可保持指针不变改写 request_id/original_fact_id/line_no/idempotency_key/project_id/tenant_id。已去 WHEN + 关键列无条件冻结 + fact 指针一次性回填（见 R14-6） |
+
+## R14-3. R14-B01：Outbox 租约真实时间语义（clock_timestamp）
+
+### 语义区分（04 §5.1.2 R14 三类时间函数表）
+
+| 函数 | 语义 | 本轮用途 |
+|---|---|---|
+| `now()` = `transaction_timestamp()` | 事务开始时刻，事务内恒定 | 仅保留 created_at 等列默认值 |
+| `statement_timestamp()` | 语句开始时刻 | 不使用 |
+| `clock_timestamp()` | 函数实际执行瞬间的实时时钟 | 全部租约/available_at/updated_at 判断与赋值 |
+
+### 修复前后关键 SQL 差异
+
+修改前（R13 领取 SQL 片段，租约判断用事务时间）：
+```sql
+WHERE ... AND available_at <= now()
+  AND (lease_until IS NULL OR lease_until < now())
+SET lease_until = now() + interval '30 seconds'
+```
+修改后：
+```sql
+WHERE ... AND available_at <= clock_timestamp()
+  AND (lease_until IS NULL OR lease_until < clock_timestamp())
+SET lease_until = clock_timestamp() + interval '30 seconds'
+```
+
+### 覆盖位置（逐一）
+
+1. 首次领取 SQL：`available_at`/`lease_until` 判读与 `SET lease_until` 改 `clock_timestamp()`；外层 `FOR UPDATE SKIP LOCKED` 子查询同口径。
+2. 过期重领 SQL：`OLD.lease_until` 判过期条件改 `clock_timestamp()`。
+3. 失败重试 SQL：`available_at = clock_timestamp() + interval '60 seconds'`；WHERE `lease_until > clock_timestamp()`。
+4. published 成功 SQL：WHERE `lease_until > clock_timestamp()`（含锁等待过期注释）。
+5. dead 终态 SQL：同 published 口径。
+6. `fn_set_outbox_updated_at()`：`NEW.updated_at := clock_timestamp();`。
+7. `fn_check_outbox_status_update()`：领取（`NEW.lease_until <= clock_timestamp()` 拒绝）、过期重领（`OLD.lease_until IS NULL OR OLD.lease_until >= clock_timestamp()`）、失败重试与 published/dead 终态（OLD claim + 租约 `> clock_timestamp()`，错误信息显式注明"含锁等待期间过期"）全部替换；不再保留任何 now() 租约比较。
+8. 并发保证表第 2/3 行改写：行锁等待导致 WHERE 命中 0 行时触发器仍会执行，触发器按实时时钟二次拦截过期租约，形成双保险。
+
+### 锁等待时序证明（任务 3.3 第七行场景）
+
+```text
+T0  事务开始，now()=T0
+T1  UPDATE ... WHERE lease_until > clock_timestamp()
+T2  等待行锁（锁被新 Worker 持有）
+T3  获得锁；此刻 clock_timestamp() > 旧 lease_until
+    → 旧 Worker 的 WHERE 按实时时钟影响 0 行 → 失败/成功/终态全部拒绝
+    → 即使 WHERE 因旧数据被绕过直接 UPDATE，触发器 clock_timestamp() 二次校验仍拒绝
+T4  旧 Worker 不得覆盖新 Worker 的 published/dead 终态
+```
+
+测试 T-287~T-295（其中 T-288/T-289/T-290 为双会话锁等待时序，T-292 构造过期租约）覆盖全部 3.3 表场景，**全部 NOT TESTED**。
+
+## R14-4. R14-I01：调拨 RLS 递归消除
+
+### 根因
+
+`stock_transfers_delete` 的 USING 内联 `NOT EXISTS (SELECT 1 FROM stock_transfer_executions ...)`；而 `ste_select` 的 USING 又内联查 `stock_transfers`。两表 policy 相互引用 → 策略展开时 RLS 递归引用，PostgreSQL 对 policy 表达式中同 RLS 表的叠加过滤在双向引用下形成递归展开风险。
+
+### 修复（04 §6.6.4 R14-I01 专节）
+
+`stock_transfers_delete` 内联子查询替换为：
+```sql
+AND NOT public.fn_transfer_has_completed_execution(stock_transfers.tenant_id, stock_transfers.id)
+```
+辅助函数完整定义：
+```sql
+CREATE OR REPLACE FUNCTION public.fn_transfer_has_completed_execution(
+    p_tenant_id uuid, p_transfer_id uuid
+) RETURNS boolean LANGUAGE sql
+SECURITY DEFINER SET search_path = public AS $$
+  SELECT EXISTS (SELECT 1 FROM public.stock_transfer_executions e
+   WHERE e.tenant_id = p_tenant_id AND e.transfer_id = p_transfer_id
+     AND e.status = 'completed');
+$$;
+ALTER FUNCTION public.fn_transfer_has_completed_execution(uuid, uuid) OWNER TO cp_migration;
+REVOKE ALL ON FUNCTION public.fn_transfer_has_completed_execution(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.fn_transfer_has_completed_execution(uuid, uuid) TO cp_app;
+```
+
+### 八项安全属性
+
+1. **SECURITY DEFINER**：以 owner 身份执行，函数内部查询按 owner 视角，policy 表达式不再展开 executions 表 RLS → 递归链路单向切断（delete→fn→executions 不再回引 transfers）。
+2. **owner = cp_migration**：BYPASSRLS 维护角色，不授予业务角色任何新表权限。
+3. **SET search_path = public**：固定 schema，防 search_path 注入。
+4. **REVOKE ... FROM PUBLIC**：仅 cp_app 可 EXECUTE；cp_worker/cp_audit_ro/普通角色不可调用。
+5. **只返回 boolean**：不返回行/列，不构成通用数据读取通道，不扩大访问范围。
+6. **强制 tenant 入参谓词**：调用方必须传入 tenant_id，函数内 `e.tenant_id = p_tenant_id` 强制租户过滤，跨租户探测返回 FALSE 语义安全。
+7. **函数不做授权判断**：授权仍由 10 条 policy 的 tenant AND + OR 项目范围 + TO 角色承担；函数仅回答"是否存在 completed execution"这一事实。
+8. **不绕过项目隔离**：函数无 project 谓词且无法被其他 policy 复用为项目范围通道（仅 delete policy 单一调用点；SELECT/INSERT/UPDATE 政策均不引用）。
+
+### 10 条 policy 递归复核
+
+| policy | 引用表 | 递归判定 |
+|---|---|---|
+| #1-3 transfers select/insert/update | fn_current_project_scope → project_teams（无回引） | 单向无环，保留 |
+| **#4 transfers delete** | **原** EXISTS→executions（环）；**R14** 改 DEFINER 布尔函数 | **环已切断** |
+| #5-6 lines select/update | fn_current_project_scope 查 transfers | 单向，保留 |
+| #7-10 executions select/insert/update/delete | fn_current_project_scope 查 transfers | 单向，保留 |
+
+业务不变量保持：completed 调拨不可删（delete policy `status IN ('draft','cancelled')` + fn 双拒）；有 completed execution 不可删（fn 返回 TRUE 即拒）；无关项目成员/跨租户拒绝（tenant AND + OR 范围 + TO 角色）；改状态不能绕过（fn 查 executions 实际状态而非 transfers.status）；cp_worker 无调拨三表写权限（R13 全量 GRANT 矩阵）；cp_audit_ro 只读。
+
+测试 T-296~T-305（11 类 DELETE 边界 + T-304 函数安全审计 + T-305 policy 引用图静态审计），**NOT TESTED**。
+
+## R14-5. R14-I02：已执行调拨数据冻结（三表）
+
+### (a) stock_transfer_lines — fn_check_stl_immutable 状态化重写
+
+| 状态 | 修改规则 |
+|---|---|
+| 全状态 | transfer_id / tenant_id / idempotency_key 不可变（R12 既有，保留） |
+| pending | 业务字段可改（source_batch_id/target_batch_id/material_id/quantity）；status 允许 pending→executed、pending→cancelled |
+| 已审批未执行（transfer=approved） | 明细 pending 规则同上，审批后修改受 transfer 审批流与 RLS scope 约束 |
+| executed | 冻结 source_batch_id / target_batch_id / material_id / quantity / status（库存事实解释列，已生成 stock_moves 后禁改） |
+| cancelled | 整行拒绝 UPDATE（`OLD.status='cancelled' AND NEW IS DISTINCT FROM OLD` → 拒） |
+
+### (b) stock_transfers 表头 — 新增 fn_check_transfer_header_freeze + trg_transfer_header_freeze
+
+| 状态 | 冻结范围 |
+|---|---|
+| 全状态 | tenant_id / transfer_number 不可变 |
+| draft | 两端 project_id/warehouse_id 可改，但须通过 RLS WITH CHECK 项目范围（**不能借 OR 范围把目标改成无权的第三项目**：新项目必须落在 fn_current_project_scope()，否则 WITH CHECK 拒绝） |
+| approved | 状态机 draft→approved/cancelled；approved 冻结两端 project/warehouse |
+| executed/cancelled | 终态整行冻结两端项目/仓库（OR 范围逻辑不得成为跨项目越权通道） |
+
+### (c) stock_transfer_executions — fn_check_execution_status TG_OP 分流
+
+```sql
+IF TG_OP = 'INSERT' THEN
+  IF NEW.status IS DISTINCT FROM 'pending' THEN RAISE EXCEPTION '直插 completed/cancelled 拒绝'; END IF;
+  -- tenant_id/transfer_id/transfer_line_id/idempotency_key 非空校验
+ELSIF TG_OP = 'UPDATE' THEN
+  -- 既有终态状态机；补 pending→cancelled 规则
+  -- 四关联列（idempotency_key/transfer_id/transfer_line_id/tenant_id）不可变
+  IF OLD.status IN ('completed','cancelled') AND NEW IS DISTINCT FROM OLD THEN RAISE ...; END IF  -- 终态整行冻结
+END IF;
+```
+修复根因：触发器注册为 BEFORE INSERT OR UPDATE 时，INSERT 分支旧 SQL 用 OLD.status（NULL）判断导致全绕过 → 现在 INSERT 只允许 pending。
+
+测试 T-306~T-318（逐列冻结、第三项目越权 T-313、直插 completed T-315、终态整行冻结等），**NOT TESTED**。
+
+## R14-6. R14-B05：ActualCost 冲正幂等与关联不可变
+
+### (a) request_line 对齐触发器重写
+
+- `trg_reversal_line_fact_alignment` 去掉 WHEN 子句，改为无条件 `BEFORE UPDATE ... FOR EACH ROW`（消除"非回填 UPDATE 不触发"缺陷）。
+- UPDATE 分支删除 reversal_fact_id 未变早返回；新规则：
+  1. 全状态冻结 tenant_id / request_id / line_no / original_fact_id / idempotency_key / project_id（`IS DISTINCT FROM` 即拒）——保持 fact 指针不变也不能改写关键关联列；
+  2. reversal_fact_id 仅允许 NULL→非 NULL 一次性回填；已非空后禁止改向/清空；
+  3. 回填时做 fact 存在性 + request_id/reversal_of_id/幂等键三对齐；
+  4. INSERT 侧 `trg_reversal_fact_line_alignment` 保留原 WHEN。
+- 列级 UPDATE 授权（04 §6.5 R14 块）：
+```sql
+REVOKE ALL ON public.reversal_request_lines FROM PUBLIC;
+REVOKE ALL ON public.reversal_request_lines FROM cp_worker;
+REVOKE ALL ON public.reversal_request_lines FROM cp_audit_ro;
+GRANT SELECT, INSERT ON public.reversal_request_lines TO cp_app;
+GRANT UPDATE (reversal_fact_id, status) ON public.reversal_request_lines TO cp_app;
+GRANT SELECT ON public.reversal_request_lines TO cp_audit_ro;
+-- 不授 DELETE
+```
+未授权列在权限检查阶段即被拒绝（SQLSTATE 42501），与触发器保护互不冲突；触发器函数以表 owner 权限运行，无需调用者列权。
+
+### (b) 幂等冲突 9 参数一致性（04 §6.5 / 08 §3.2）
+
+ON CONFLICT DO NOTHING 后应用层读回既有结果，逐项比对：request_id、line_no、original_fact_id、project_id、amount（ABS）、qty（ABS）、idempotency_key、reversal_request_id、reversal_of_id。
+- 同键同参：200 返回既有事实；
+- 同键异参：**409 冲突拒绝**，不得静默返回旧数据，不得覆盖。
+
+### (c) 并发职责划分
+
+1. 唯一性由 `UNIQUE(tenant_id, idempotency_key)`（fact 表与 line 表各一条）负责，冲突落 23505/DO NOTHING；
+2. 触发器 EXISTS 预检查仅串行友好报错，**不是**并发唯一性保障；
+3. 应用 SQL：原事实行 FOR UPDATE + original_fact_id 升序锁定 + ON CONFLICT DO NOTHING + 幂等读回 9 参数比对。
+
+### (d) 业务决策边界
+
+PD-14（同请求多明细引用同一 original_fact_id）继续 OPEN——修复不依赖其结论；PD-06（数量/金额分离冲正）继续 OPEN。测试 T-319~T-328（含 T-319 保持 fact 指针改键、T-324 同键异参 409、T-326 并发冲突、T-327 跨租户），**NOT TESTED**。
+
+## R14-7. 第十七项全量复核结果
+
+| # | 复核项 | 结果 |
+|---|---|---|
+| 1 | Outbox 状态机 | 通过：五类操作状态转换表与触发器一致；锁等待过期双保险 |
+| 2 | Outbox 列级 GRANT | 通过：cp_worker 6 列 + updated_at 触发器代管，与四条 SQL 触达列一致 |
+| 3 | 10 条调拨 RLS policy | 通过：#4 递归切断；#1-3/5-10 单向无环；全部显式 TO |
+| 4 | 三表 GRANT/REVOKE | 通过：R13 全量矩阵保持；cp_worker 无写权；cp_audit_ro 只读 |
+| 5 | PUBLIC 权限 | 通过：三表 REVOKE ALL FROM PUBLIC；DEFINER 函数 REVOKE EXECUTE FROM PUBLIC |
+| 6 | 五角色边界 | 通过：cp_app 业务写、cp_worker 列级事件写、cp_audit_ro 只读+BYPASSRLS、cp_migration owner+BYPASSRLS、cp_admin 无 GRANT 即无 DML |
+| 7 | 角色继承 | 通过：cp_worker 与 cp_app 平级独立，无 GRANT cp_app TO cp_worker；列 T-328 验收 |
+| 8 | FORCE RLS | 通过：owner 表 FORCE ROW LEVEL SECURITY 声明未变；BYPASSRLS 角色边界不变 |
+| 9 | SECURITY INVOKER/DEFINER | 通过：新增 DEFINER 函数八项属性（R14-4）；INVOKER 触发器（header freeze）纯行内比较无跨表查询 |
+| 10 | T7 延迟约束触发器 | 通过：fn_check_execution_completion 保持 R12/R13 数据库当前状态查询口径，本轮未改 |
+| 11 | 调拨五实体关联 | 通过：transfers/lines/executions 三表 + stock_moves 配对 + batches 引用，关联图不变 |
+| 12 | ActualCost 四层关系 | 通过：fact↔line 共享幂等键精确定位；request↔line↔fact 三对齐保持 |
+| 13 | 58 条 FK 清单 | 通过：R14 未新增/未删除 FK，维持 R13 修正值 58；静态 0 UNKNOWN |
+| 14 | 05 §10 唯一键总表 | 通过：本轮未新增被引用唯一键 |
+| 15 | 08 成本冲正规则 | 通过：R14-B05 三条补充与 04 口径一致 |
+| 16 | 14 Backlog 实施约束 | 通过：R14-C01~C07 全 NOT TESTED；R13-C02/C06 已更新 R14 口径 |
+| 17 | 测试编号与状态 | 通过：T-287~T-328 无重号（前序最大 T-286）；全部 NOT TESTED |
+
+**未发现新增关键缺陷**；以上 17 项复核均针对实际 SQL 与文档内容核验，非声明性通过。
+
+## R14-8. 跨文件核验
+
+- 04 ↔ 05：三表冻结字段名/类型/不可变规则在 §7.5.1~§7.5.3 与 04 §6.6.4/§6.6.5 逐条一致；request_line 不可变列 04 §6.5 与 05 §5.5.1 一致。
+- 04 ↔ 08：9 参数清单、DO NOTHING 冲突语义、PD-14/PD-06 引用三方一致。
+- 04 ↔ 14：R14-C01（clock_timestamp 实施口径）、C02（DEFINER 函数安装顺序先于 policy）、C03~C05（触发器注册顺序）、C06（列级 GRANT 先于业务写）、C07（应用层 9 参数比对）与 04 对应 SQL 一一对应。
+- 06：无数据库角色内容，确认无同步项。
+- 矩阵/测试/OPEN：Round 14 校准表、T-287~T-328、OPEN 补充均已同步（R14-1）。
+- 历史 Round 1~13 章节保留未删改；历史 FIXED/PASS 未作为 R14 验收结论使用。
+
+## R14-9. 静态检查与测试状态
+
+- 静态：租约路径 now() 残留 0（now() 仅存于 created_at 列默认值与语义对照表）；policy TO 10/10；DEFINER 函数 REVOKE/GRANT 成对；触发器注册与函数一一对应且无重复；request_line 列级 GRANT 与触发器一致；T-287~T-328 编号连续无重复。
+- **本轮未执行任何真实 PostgreSQL 测试**：T-287~T-328 全部 NOT TESTED；R14-C01~C07 全部 NOT TESTED。
+
+## R14-10. Git 证据与提交后核验
+
+| 项 | 值 |
+|---|---|
+| 基线完整 SHA | `d421293294b947970f6a989149b9e186e5a66b61` |
+| 修订 commit 完整 SHA | 见提交后补充 |
+| parent 完整 SHA | `d421293294b947970f6a989149b9e186e5a66b61` |
+| 最终 HEAD | 修订 commit |
+| 修改文件清单 | 8 份（04/05/08/14/矩阵/测试/OPEN/报告；06 未改） |
+| `git diff --check` | exit 0（预期仅 CRLF warning） |
+| 工作区 | 提交后干净 |
+| 推送 | **未推送（任务书禁止）** |
+| 未执行测试 | T-287~T-328（42 条）+ R14-C01~C07 全部 NOT TESTED |
+| 未关闭 OPEN | PD-06/11/12/13/14/15 全部 OPEN |
+
+## R14-11. 最终状态
+
+**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+
+- 不宣布 P0-B Design Gate PASS；不授权 P0-B Implementation；不宣称任何真实 PostgreSQL 测试 PASS；不宣称所有数据库安全问题已解决。
+- 本轮四项缺陷（R14-B01/I01/I02/B05）在文档层修复完成，等待负责人独立审查；Round 14 完成后停止，不开始 P0-B 编码。

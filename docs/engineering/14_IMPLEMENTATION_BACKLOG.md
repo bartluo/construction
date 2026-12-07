@@ -166,11 +166,25 @@ P3 退出：完整业务闭环可演示，同一单据链可从驾驶舱指标�
 | 约束 ID | 关联任务 | 实施动作 | 来源缺陷 |
 |---|---|---|---|
 | R13-C01 | P0-CORE-09 | outbox_events 建表迁移中创建 `fn_set_outbox_updated_at` + `trg_outbox_set_updated_at`（BEFORE UPDATE，先于状态机触发器按名字序执行）；Worker 四条 SQL 不得出现 updated_at；cp_worker 列级 GRANT 仅 6 列（status/retry_count/available_at/last_error/claim_token/lease_until） | R13-B01 |
-| R13-C02 | P0-CORE-09 | `fn_check_outbox_status_update` 按 R13 版实现：领取校验 lease_until>now()、首次领取/过期重领前置状态；失败/终态分支独立校验 OLD.claim_token 非空且 OLD.lease_until 未过期；终态后拒绝任何 UPDATE | R13-B01 |
+| R13-C02 | P0-CORE-09 | `fn_check_outbox_status_update` 按 **R14 版**实现（R13 的 now() 已被 R14-B01 取代）：租约/可用时间比较一律 `clock_timestamp()`，领取校验 lease_until>clock_timestamp()、首次领取/过期重领前置状态；失败/终态分支独立校验 OLD.claim_token 非空且 OLD.lease_until 真实未过期；终态后拒绝任何 UPDATE；四条 Worker SQL 的 WHERE 谓词同口径 | R13-B01 / R14-B01 |
 | R13-C03 | P0-CORE-08 | 调拨三表 10 条 policy 全部显式 TO（读：cp_app,cp_audit_ro；写：cp_app）；三表 REVOKE ALL FROM PUBLIC/cp_worker/cp_audit_ro；stock_transfers GRANT SELECT,INSERT,UPDATE,DELETE TO cp_app（DELETE 由 RLS 收敛）；验收角色成员关系中不得存在 GRANT cp_app TO cp_worker | R13-I01 |
 | R13-C04 | P3-MAT-07/MAT-08 | 若 PD-15 决策为 stock_moves/stock_batches 启用 RLS，则 fn_check_move_project / fn_check_execution_completion / fn_check_transfer_pair_complete 同步改为受控 SECURITY DEFINER（owner=cp_migration、SET search_path=public、REVOKE PUBLIC EXECUTE、仅结构化不变量校验，不承担授权判断） | R13-I01 / PD-15 |
 | R13-C05 | P2-COST-06 | 迁移中显式创建 `actual_costs UNIQUE (tenant_id, id)`（单列 PK 不能作为复合 FK 目标），否则 reversal_of_id 自引用 FK 与 request_line 两条复合 FK 的 DDL 失败 | R13 FK U-01 |
-| R13-C06 | P2-COST-06 | fn_check_reversal_line_alignment 按 R13 版实现：按共享 idempotency_key 定位 request_line（禁止按 (request_id, original_fact_id) SELECT INTO）；PD-14 决策前不得创建 UNIQUE(tenant_id, request_id, original_fact_id)；并发按原事实 id 升序 FOR UPDATE + ON CONFLICT DO NOTHING + 幂等读回 | R13-B05 / PD-14 |
+| R13-C06 | P2-COST-06 | fn_check_reversal_line_alignment 按 **R14 版**实现（R13 版的 UPDATE 早返回与 WHEN 过滤已被 R14-B05 取代）：按共享 idempotency_key 定位 request_line（禁止按 (request_id, original_fact_id) SELECT INTO）；PD-14 决策前不得创建 UNIQUE(tenant_id, request_id, original_fact_id)；并发按原事实 id 升序 FOR UPDATE + ON CONFLICT DO NOTHING + 幂等读回 | R13-B05 / R14-B05 / PD-14 |
+
+## 6B. Round 14 设计修订的实施约束（仅文档，不改变任务状态）
+
+以下为 R14 闭合后实施期必须落实的数据库动作（全部 NOT TESTED，待真实 PostgreSQL 16 验证）：
+
+| 约束 ID | 关联任务 | 实施动作 | 来源缺陷 |
+|---|---|---|---|
+| R14-C01 | P0-CORE-09 | 全部租约/available_at 判断使用 `clock_timestamp()`，禁止 now()/transaction_timestamp() 出现在租约路径；`fn_set_outbox_updated_at` 同步用 clock_timestamp()；保留 now() 仅用于 created_at 列默认值；新增"等待行锁期间租约过期"并发测试（见 T-288 等） | R14-B01 |
+| R14-C02 | P0-CORE-08 | 创建 SECURITY DEFINER 函数 `fn_transfer_has_completed_execution(uuid,uuid)`：owner=cp_migration、SET search_path=public、REVOKE PUBLIC EXECUTE、仅 GRANT EXECUTE TO cp_app、只返回布尔且强制 tenant 谓词；stock_transfers_delete 调用该函数，不得内联回引 executions 表；实施期用真实 PG 验证 delete↔ste_select 不再 infinite recursion | R14-I01 |
+| R14-C03 | P0-CORE-08 | `fn_check_stl_immutable` 按 R14 状态化版实现：全状态冻结 tenant_id/transfer_id/idempotency_key；executed 行冻结 source_batch_id/target_batch_id/material_id/quantity/status；cancelled 整行冻结；status 仅 pending→executed/cancelled 单向 | R14-I02 |
+| R14-C04 | P0-CORE-08 | 新建并注册 `fn_check_transfer_header_freeze` + `trg_transfer_header_freeze`：tenant_id/transfer_number 全状态不可变；离开 draft 后两端 project_id/warehouse_id 冻结，阻断 OR 项目范围下把目标项目改成第三项目；终态整行冻结；状态机 draft→approved→executed、非终态→cancelled | R14-I02 |
+| R14-C05 | P0-CORE-08 | `fn_check_execution_status` 按 R14 版区分 TG_OP：INSERT 必须 status='pending' 且四关联列非空，禁止直插 completed/cancelled；UPDATE 冻结 tenant_id/transfer_id/transfer_line_id/idempotency_key，终态整行冻结，仅允许 pending→completed/cancelled | R14-I02 |
+| R14-C06 | P2-COST-06 | request_line 列级授权：`REVOKE ALL FROM PUBLIC/cp_worker/cp_audit_ro`，cp_app 仅 `GRANT SELECT,INSERT` + `GRANT UPDATE (reversal_fact_id, status)`，不授 DELETE；触发器去掉 WHEN 过滤，关键关联列任何 UPDATE 不可变、reversal_fact_id 一次性回填 | R14-B05 |
+| R14-C07 | P2-COST-06 | 幂等读回实现 9 参数逐项比对（request_id/line_no/original_fact_id/project_id/amount/qty/idempotency_key/reversal_request_id/reversal_of_id），同键不同参返回冲突语义、不静默返回旧 fact、不覆盖既有行 | R14-B05 |
 
 ## 7. 任务管理规则
 
