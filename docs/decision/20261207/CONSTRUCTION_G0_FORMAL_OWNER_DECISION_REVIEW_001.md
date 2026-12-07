@@ -9,11 +9,11 @@
 | 字段 | 内容 |
 |---|---|
 | 文件编号 | G0-DECISION-REVIEW-001 |
-| 文件版本 | v1.0（首次正式审议包） |
+| 文件版本 | v1.1（R1 定点修订） |
 | 编制日期 | 2026-12-07 |
 | 对应项目 | Construction（工程建设项目管理系统） |
 | 对应审议阶段 | G0 / Design Gate Review（当前为 HOLD） |
-| 基线 HEAD SHA | `7781078baea4b71efdd72eab04c3a72b9f0a6d2c` |
+| 基线 HEAD SHA | `97866a4bea0967ba74c02b55511c37c3bda66289`（本次修订基线；原编制基线 `7781078baea4b71efdd72eab04c3a72b9f0a6d2c`） |
 | 目标分支 | `main` |
 | 编制人角色 | 文档编制与证据核对（AI 辅助编制，不代表项目负责人或技术负责人签署） |
 | 技术审查人角色 | 独立技术负责人（外部复核，待执行；本文件编制完成不视为已完成复核） |
@@ -28,16 +28,16 @@
 
 | 核对项 | 实际结果 |
 |---|---|
-| 当前完整 HEAD SHA | `7781078baea4b71efdd72eab04c3a72b9f0a6d2c` |
-| 当前 HEAD 提交信息 | `docs(audit): correct g0 consistency report parent sha` |
-| 当前 HEAD 父提交 SHA | `02f84196828257c2a24e655d5f18d6e5856f8650` |
+| 当前完整 HEAD SHA | `97866a4bea0967ba74c02b55511c37c3bda66289` |
+| 当前 HEAD 提交信息 | `docs(decision): add g0 formal owner decision review package` |
+| 当前 HEAD 父提交 SHA | `7781078baea4b71efdd72eab04c3a72b9f0a6d2c` |
 | 工作分支 | `main` |
 | 工作区状态 | clean（`git status --porcelain=v1` 无输出） |
 | 与远程 `origin/main` 关系 | 同步（`git rev-list --left-right --count origin/main...HEAD` = `0 0`） |
-| 远程 `origin/main` 当前 SHA | `7781078baea4b71efdd72eab04c3a72b9f0a6d2c` |
-| 本轮任务开始时间 | 2026-12-07 20:55:13 +08:00（Asia/Shanghai） |
+| 远程 `origin/main` 当前 SHA | `97866a4bea0967ba74c02b55511c37c3bda66289` |
+| 本轮任务开始时间 | 2026-12-07 21:09:58 +08:00（Asia/Shanghai） |
 | 历史参考 HEAD | `7781078baea4b71efdd72eab04c3a72b9f0a6d2c` |
-| 历史参考 HEAD 与实际 HEAD 的关系 | **核对结果：两者相同**。这是本轮实际核对结果，不是沿用旧假设；若后续远程更新，以重新核对结果为准。 |
+| 历史参考 HEAD 与实际 HEAD 的关系 | **核对结果：历史参考 HEAD 是上一轮编制基线；本轮实际 HEAD 已前进到 `97866a4`。** 本轮按实际 HEAD 重新核对，未沿用旧假设。 |
 
 ### 0.2 源文件读取与版本记录
 
@@ -246,9 +246,9 @@
 | 当前问题 | B-01~B-11 若全部被理解为“G0 PASS 前必须完成真实环境验证”，会形成循环依赖：角色未创建、扩展未安装、proconfig 未存在，G0 永远无法 PASS。 |
 | 相关文件和证据 | `docs/audit/20261207/CONSTRUCTION_DESIGN_GATE_DECISION_PACKAGE.md` §B、§B.1；`docs/audit/20261207/CONSTRUCTION_G0_FINAL_CONSISTENCY_REPORT_001.md` §4；`docs/audit/20261207/CONSTRUCTION_NEXT_PHASE_RECOMMENDATION.md` §3.0、§4 |
 | 可选方案 | 见下表 |
-| 技术负责人建议 | **采用方案 A：按 G0 / G1 / B1 三列拆分。** G0 只审查设计证据；G1 确认实施授权前置条件（环境、密钥、TLS、连接池、角色设计、函数模板、权限模板、测试场景）；B1 内完成真实数据库实施与相应验证。**不得因此删除真实 PostgreSQL 验证要求，也不得把未执行的测试标记为通过。** |
-| 建议理由 | 消除循环依赖；让 G0 聚焦设计完整性，让 G1 聚焦授权前确认，让真实实施验证发生在 B1 并按 G2 验收。 |
-| 不采纳建议的潜在后果 | 若把全部 B-01~B-11 作为 G0 前置，G0 无法完成；若为解耦而删除真实 PG 验证，则角色、pgcrypto、search_path、REVOKE、RLS、fail-closed 均无真实证据。 |
+| 技术负责人建议 | **采用方案 A：按 G0 / G1 / B1 / G2 四段职责拆分。** G0 只审查设计完整性、一致性、静态证据和 G0 阻断项；G1 确认 B1 实施授权前置条件（环境、密钥、TLS、连接池、角色设计、函数模板、权限模板、测试场景）；B1 执行真实 PostgreSQL 实施和测试；G2 负责实施验收。**不得因此删除真实 PostgreSQL 验证要求，也不得把未执行的测试标记为通过。** 真实 PostgreSQL 0 表、452 条测试 0 执行属于 B1/G2 的实施与验收证据，**不作为 G0 通过或不通过的唯一理由**；除非原始 Gate 准入规则明确将某项具体证据列为 G0 前置条件。 |
+| 建议理由 | 消除循环依赖；让 G0 聚焦设计完整性，让 G1 聚焦授权前确认，让真实实施与验证发生在 B1，并由 G2 验收。原始 G0 规则依据：`CONSTRUCTION_DESIGN_GATE_DECISION_PACKAGE.md` §B.1 明确“G0 不要求角色已创建、扩展已安装、proconfig 已存在；这些分别属于 G1 授权范围和 B1 实施验收”；`CONSTRUCTION_NEXT_PHASE_RECOMMENDATION.md` §3.0 将 G0 前置写为“A 类关闭”，真实 PG 验证位于 B1/G2。 |
+| 不采纳建议的潜在后果 | 若把全部 B-01~B-11 作为 G0 前置，G0 无法完成并形成循环依赖；若为解耦而删除真实 PG 验证，则角色、pgcrypto、search_path、REVOKE、RLS、fail-closed 均无真实证据；若用真实 PG 0 单独否决 G0，则混淆 G0 与 B1/G2 的职责边界。 |
 | 项目负责人决定 | **待填写** |
 | 决定理由 | **待填写** |
 | 决定日期 | **待填写** |
@@ -261,6 +261,8 @@
 | C | 删除真实 PG 验证，仅做静态审查 | 无法证明 RLS、触发器、上下文与权限边界，风险不可接受 |
 
 **边界声明：** 本项只讨论阶段归属，不改变 B-01~B-11 的具体技术要求；P0-04 仍为 `OPEN / BLOCKED`。
+
+**G0 证据边界：** 当前核对未发现原始 G0 准入规则将真实 PostgreSQL 执行列为 G0 前置条件。原始 G0 前置为 A 类阻断关闭、设计完整性与一致性、B-09a/B-10a/B-11a 静态证据（来源：`CONSTRUCTION_DESIGN_GATE_DECISION_PACKAGE.md` §B.1；`CONSTRUCTION_NEXT_PHASE_RECOMMENDATION.md` §3.0）。真实 PG 验证完整保留在 B1/G2，不得删除或降级；真实 PG 0 表、452 条测试 0 执行不能单独构成 G0 不通过的理由。
 
 ---
 
@@ -297,12 +299,12 @@
 |---|---|
 | 决策编号 | GD-07 |
 | 决策主题 | Design Gate 当前应维持 HOLD，还是改为 PASS |
-| 当前问题 | 设计已完成多轮修订，但真实 PG 验证为 0、452 条测试未执行、A 类阻断项与负责人决策尚未全部关闭。Gate 结论必须由项目负责人书面作出，且必须明确范围。 |
-| 相关文件和证据 | `docs/audit/20261207/CONSTRUCTION_DESIGN_GATE_DECISION_PACKAGE.md` §C-01、§F；`docs/audit/20261207/CONSTRUCTION_NEXT_PHASE_RECOMMENDATION.md` §2、§8；`docs/audit/20261207/CONSTRUCTION_G0_OWNER_DECISION_DRAFT_001.md` GD-07；`README.md` §9.3、§9.5 |
+| 当前问题 | 设计已完成多轮修订，但 G0 自身范围仍存在未解决问题：负责人待决事项尚未签署、A 类阻断项尚未复核关闭、独立技术复核尚未执行。真实 PostgreSQL 0 表、452 条测试 0 执行属于 B1/G2 实施与验收证据，不能单独作为 G0 不通过的理由；Gate 结论必须由项目负责人书面作出并明确范围。 |
+| 相关文件和证据 | `docs/audit/20261207/CONSTRUCTION_DESIGN_GATE_DECISION_PACKAGE.md` §C-01（A 类阻断：SCOPE-OPEN-01/02/05、Gate/B1 流程与 452 口径）、§B.1（G0 不要求角色/扩展/proconfig 已落地）、§F；`docs/audit/20261207/CONSTRUCTION_NEXT_PHASE_RECOMMENDATION.md` §3.0（G0 前置：A 类关闭）、§8；`docs/audit/20261207/CONSTRUCTION_G0_OWNER_DECISION_DRAFT_001.md` GD-07；`README.md` §9.3、§9.5 |
 | 可选方案 | 见下表 |
-| 技术负责人建议 | **方案 A：暂时维持 HOLD。** 待项目负责人完成本轮 GD/SCOPE/PD-15 决策、A 类阻断项复核和必要证据补齐后，再重新审议 Gate。**本轮不得自动修改为 PASS。** |
-| 建议理由 | 当前没有真实 PG 验证证据，452 条测试全部未执行，多项决策与阻断项仍为 OPEN；此时 PASS 会把设计不确定性带入实施。 |
-| 不采纳建议的潜在后果 | 若直接 PASS，可能在没有真实验证和明确授权的情况下进入 B1；若把 PASS 误读为 B2/B3 授权，范围会进一步失控。 |
+| 技术负责人建议 | **方案 A：暂时维持 HOLD。** HOLD 的 G0 范围内理由：1）项目负责人尚未逐项签署 GD-01~GD-07、SCOPE-OPEN-01~05、PD-15；2）原决策包 §C-01 列明的 A 类阻断（SCOPE-OPEN-01/02/05、Gate/B1 流程与 452 口径）尚未复核关闭；3）设计完整性与一致性的独立复核尚未执行。**不得以“真实 PostgreSQL 测试为 0”或“452 条测试尚未执行”单独作为 G0 不通过的理由**；这些属于 B1/G2 的实施与验收证据。待上述 G0 范围事项完成后重新审议 Gate；本轮不得自动修改为 PASS。 |
+| 建议理由 | G0 的职责是设计门禁，不是实施验收；原始 Gate 准入规则（决策包 §B.1、下一阶段建议 §3.0）将 G0 前置限定为 A 类关闭、设计完整性/一致性及静态证据，并明确角色创建、扩展安装、proconfig 属于 B1 实施验收。将真实 PG 0 或 452 未执行当作 G0 不通过理由，会混淆 G0 与 B1/G2，形成循环依赖。**同时，B1/G2 的真实 PostgreSQL 验证要求必须完整保留，不得删除或降级。** |
+| 不采纳建议的潜在后果 | 若以“真实 PG 0/452 未执行”作为 G0 不通过的唯一理由，会造成 G0 与 B1/G2 循环依赖；若因此直接 PASS 且不完成 A 类复核与负责人决策，则会把未关闭的设计阻断带入实施；若删除真实 PG 验证，则 B1/G2 失去验收依据。 |
 | 项目负责人决定 | **待填写** |
 | 决定理由 | **待填写** |
 | 决定日期 | **待填写** |
@@ -310,9 +312,10 @@
 
 | 方案 | 内容 | 技术影响 |
 |---|---|---|
-| A（建议） | 维持 HOLD，待决策与证据补齐后重新审议 | 保持现状；不产生实施授权；风险最低 |
-| B | 立即 PASS，但限定仅代表设计层完整 | 可推进 G1，但当前真实 PG 验证为 0；必须另行签发 B1 授权 |
+| A（建议） | 维持 HOLD；理由限定为 G0 范围：负责人待决事项、A 类阻断复核、设计/静态证据独立复核 | 保持现状；不产生实施授权；真实 PG 验证保留在 B1/G2 |
+| B | 立即 PASS，但限定仅代表设计层完整 | 可进入 G1；但 A 类阻断与负责人决策尚未完成；真实 PG 验证仍需 B1/G2 |
 | C | PASS 并同时授权 B1/B2/B3 | 把 Gate 与实施授权混同；违反当前授权边界，不可接受 |
+| D | 以“真实 PG 0/452 条未执行”为由否决 G0 | 混淆 G0 与 B1/G2；形成循环依赖；不符合原始 Gate 准入规则 |
 
 **若未来 PASS，必须同时明确：** PASS 仅代表设计层完整/一致/可实施；不自动产生 G1 B1 授权；不授权 B2/B3；不表示 452 条测试已通过；不表示真实 PG 已验证。
 
@@ -354,12 +357,14 @@
 |---|---|
 | 当前 OPEN 原因 | 项目负责人尚未确认 `audit_logs.actor_id` 是否增加可空复合外键，以及系统操作与用户删除时的行为。 |
 | 设计影响 | 影响审计写入、用户删除策略、审计记录可追溯性与不可变性。 |
-| 技术负责人建议 | **采用可空复合外键** `(tenant_id, actor_id) → users(tenant_id, id)`；系统操作允许 `actor_id` 为 `NULL`；不因用户删除而级联删除审计记录（建议 `ON DELETE SET NULL` 或禁止删除被审计引用的用户）。 |
-| 可选方案 | A：可空复合 FK + `ON DELETE SET NULL`，系统操作 NULL；B：不加 FK，仅应用层校验；C：强制非空 FK + 级联删除（会破坏审计不可变与历史追溯）。 |
+| 技术负责人建议 | **采用方案 A：可空复合外键 + 定向 `SET NULL`。** 外键定义为 `FOREIGN KEY (tenant_id, actor_id) REFERENCES users (tenant_id, id) ON DELETE SET NULL (actor_id)`（PostgreSQL 15+ 列级 `SET NULL` 语法，PostgreSQL 16 支持）。`tenant_id` 保持 `NOT NULL`；`actor_id` 允许 `NULL`；系统操作允许 `actor_id = NULL`；用户被删除时仅 `actor_id` 置 NULL，`tenant_id` 不变，审计记录保留，**不允许级联删除审计记录**。 |
+| 可选方案 | A（建议）：可空复合 FK + `ON DELETE SET NULL (actor_id)`；B：可空复合 FK + `ON DELETE RESTRICT`，禁止删除被引用用户；C：不建 FK，仅应用层校验；D：强制非空 FK + 级联删除（会删除审计记录，不可接受）。 |
 | 决策栏 | 项目负责人决定：**待填写**；决定理由：**待填写**；决定日期：**待填写**；签署：**待签署** |
 | 是否阻塞 B1 | **否**。`audit_logs` 属于第二批（B2），不进入 B1 第一批 9 表。 |
 | 是否阻塞后续阶段 | **是**。B2 审计模块与用户删除策略依赖本决策。 |
-| 所需证据 | 04 FK 清单更新；`audit_logs` 迁移规格；系统 actor 为 NULL 与用户 actor 同租户存在性的真实 PG 测试。 |
+| 所需证据 | 04 FK 清单与 `audit_logs` 迁移规格；真实 PostgreSQL 16 测试：(1) 删除被引用用户后审计行保留、`actor_id` 为 NULL、`tenant_id` 不变；(2) 系统操作 `actor_id = NULL` 插入成功；(3) 跨租户 actor 被拒绝；(4) 审计记录 UPDATE/DELETE 仍被拒；(5) 若采用方案 B，必须验证删除被引用用户被 `RESTRICT` 拒绝。 |
+
+**状态说明：** SCOPE-OPEN-03 继续保持 **OPEN**；项目负责人决定栏继续待填写，本项技术建议不构成关闭。
 
 ### 3.4 SCOPE-OPEN-04：`idempotency_records` TTL
 
@@ -459,7 +464,7 @@
 | GD-07 | Design Gate | 采用 A：维持 HOLD | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | SCOPE-OPEN-01 | `user_roles.supplier_id` | P0 可空列、不建 FK；保持 OPEN 待批准 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | SCOPE-OPEN-02 | `companies` RLS | 自读策略；保持 OPEN 待批准 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
-| SCOPE-OPEN-03 | `audit_logs.actor_id` | 可空复合 FK；系统操作 NULL；不级联删除审计 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
+| SCOPE-OPEN-03 | `audit_logs.actor_id` | 可空复合 FK；`ON DELETE SET NULL (actor_id)`；`tenant_id` NOT NULL；系统操作 NULL；不级联删除审计 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | SCOPE-OPEN-04 | `idempotency_records` TTL | P0 不自动清理；P1 前定 TTL/归档/清理 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | SCOPE-OPEN-05 | 第一批 9 表冻结 | 冻结 9 张，与 GD-04 同口径 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | PD-15 | 库存表项目级 RLS | 启用项目级 RLS；不纳入 B1 9 表；库存实施前决策 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
@@ -480,11 +485,12 @@
 3. **SCOPE 不自动关闭：** SCOPE-OPEN-01~05 不得因关联 GD 项批准而自动关闭，除非该项决策记录明确覆盖并满足关闭条件。
 4. **PD-15 独立处理：** PD-15 必须独立决策、独立签署，不因 GD-04/SCOPE-OPEN-05 通过而关闭。
 5. **Design Gate 单独复核：** 即使所有 GD/SCOPE/PD-15 均已签署，Design Gate 仍需单独复核；GD-07 的签署不等于 Gate 自动 PASS。
-6. **G0 HOLD 不自动解除：** 本审议包生成、提交或推送均不解除 G0 HOLD。
-7. **实施授权独立签发：** B1/B2/B3 实施授权必须分别签发独立授权记录，明确允许目录、范围、测试环境、验收标准与禁止事项；任何签署不得被解释为实施授权。
-8. **证据门槛：** 状态更新必须引用决策编号、签署日期与签署记录；没有真实 PostgreSQL 执行证据，不得把测试从 NOT TESTED 改为 PASS。
-9. **不得混同：** 技术负责人建议、项目负责人待审议、项目负责人批准、独立实施授权四类状态不得互相替代。
-10. **冲突处理：** 若发现源文件之间或决策之间存在冲突，记录为 OPEN，不自行推断、不擅自补齐。
+6. **Gate 证据边界：** Design Gate 只依据原始 Gate 准入规则列明的 G0 前置条件（当前来源：`CONSTRUCTION_DESIGN_GATE_DECISION_PACKAGE.md` §B.1 与 `CONSTRUCTION_NEXT_PHASE_RECOMMENDATION.md` §3.0 的 A 类关闭、设计完整性/一致性、B-09a/B-10a/B-11a 静态证据）。真实 PostgreSQL 实施与测试（角色、pgcrypto、proconfig、REVOKE、RLS、fail-closed、452 条测试执行）属于 B1/G2 验收范围，不得单独作为 G0 不通过的理由，也不得因 G0 结论而删除。
+7. **G0 HOLD 不自动解除：** 本审议包生成、提交或推送均不解除 G0 HOLD。
+8. **实施授权独立签发：** B1/B2/B3 实施授权必须分别签发独立授权记录，明确允许目录、范围、测试环境、验收标准与禁止事项；任何签署不得被解释为实施授权。
+9. **证据门槛：** 状态更新必须引用决策编号、签署日期与签署记录；没有真实 PostgreSQL 执行证据，不得把测试从 NOT TESTED 改为 PASS。
+10. **不得混同：** 技术负责人建议、项目负责人待审议、项目负责人批准、独立实施授权四类状态不得互相替代。
+11. **冲突处理：** 若发现源文件之间或决策之间存在冲突，记录为 OPEN，不自行推断、不擅自补齐。
 
 ---
 
@@ -492,7 +498,7 @@
 
 | # | 检查项 | 结果 |
 |---|---|---|
-| 1 | 决策编号完整性检查 | 通过（GD-01~07、SCOPE-OPEN-01~05、PD-15 均存在） |
+| 1 | 决策编号完整性检查 | 通过（本轮实际统计：GD=7、SCOPE=5、PD-15=1） |
 | 2 | GD-01~GD-07 全部存在 | 通过（7/7） |
 | 3 | SCOPE-OPEN-01~05 全部存在 | 通过（5/5） |
 | 4 | PD-15 独立存在 | 通过（第 4 节独立成节） |
@@ -503,8 +509,8 @@
 | 9 | Design Gate 保持 HOLD | 通过（未改为 PASS） |
 | 10 | B1/B2/B3 保持 NOT AUTHORIZED | 通过（未改为 AUTHORIZED） |
 | 11 | 不存在伪造签名、批准日期或执行证据 | 通过（签署、日期、理由均留空；无虚构证据） |
-| 12 | 所有文件引用有效 | 通过（引用的源文件均已实际读取并存在） |
-| 13 | Markdown 结构和表格无明显错误 | 通过（提交前执行格式检查） |
+| 12 | 所有文件引用有效 | 通过（本轮实际执行 REF_CHECK：14 个引用、0 个缺失） |
+| 13 | Markdown 结构和表格无明显错误 | 通过（本轮实际执行 TABLE_CHECK 与 HEADING_CHECK、`git diff --check`；命令与结果见编制报告 §5） |
 | 14 | 与已有决策文件不存在相互矛盾的表述 | 通过（C-01~C-08 映射；历史草案保留但不作为批准） |
 
 ---
@@ -525,10 +531,10 @@
 ## 10. 待独立复核事项（本轮不自行结论）
 
 1. **独立技术负责人复核尚未执行。** 本文件提交后，由独立技术负责人（ChatGPT）读取远程仓库并给出复核结论；本轮不代替该复核。
-2. **源文件内部历史基线较旧。** 各审计/设计文件正文保留其历史基线 SHA；本审议包以当前 HEAD `7781078` 为基线，未修改源文件。
+2. **源文件内部历史基线较旧。** 各审计/设计文件正文保留其历史基线 SHA；本审议包原编制基线为 `7781078`，本次 R1 修订基线为 `97866a4`，本轮未修改源文件。
 3. **全部 GD/SCOPE/PD-15 决策仍未签署。** 当前没有任何项目负责人正式批准。
-4. **Design Gate 仍为 HOLD。** 需在决策签署、A 类阻断项复核和必要证据补齐后重新审议。
-5. **真实 PostgreSQL 验证仍为 0。** 业务表 0、ORM 0、迁移 0、452 条测试 0 执行、GitHub Actions 0 次运行。
+4. **Design Gate 仍为 HOLD。** HOLD 的 G0 范围理由为：负责人待决事项未签署、A 类阻断（SCOPE-OPEN-01/02/05、Gate/B1 流程与 452 口径）未复核关闭、设计完整性与一致性独立复核未执行。需完成上述 G0 范围事项后重新审议。
+5. **真实 PostgreSQL 验证仍为 0**（业务表 0、ORM 0、迁移 0、452 条测试 0 执行、GitHub Actions 0 次运行）。该状态属于 **B1/G2 实施与验收证据**，不是 G0 不通过的唯一理由；本文件完整保留真实 PG 验证要求，未删除、未降级。
 6. **PD-15 及 PD-06/11~14/16~19 等业务决策仍为 OPEN**，本文件未替项目负责人作出决定。
 
 ---

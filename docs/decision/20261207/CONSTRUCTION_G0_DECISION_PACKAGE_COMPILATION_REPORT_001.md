@@ -1,7 +1,8 @@
 # Construction G0 正式决策审议包编制报告（001）
 
-**任务编号：** G0-DECISION-REVIEW-001
+**任务编号：** G0-DECISION-REVIEW-001-R1
 **报告日期：** 2026-12-07
+**修订轮次：** R1（定点修订）
 **对应主文件：** `docs/decision/20261207/CONSTRUCTION_G0_FORMAL_OWNER_DECISION_REVIEW_001.md`
 **性质：** 编制与证据核对报告；不是批准记录，不是实施授权
 
@@ -12,24 +13,25 @@
 | 项目 | 结果 |
 |---|---|
 | 分支 | `main` |
-| 当前 HEAD SHA | `7781078baea4b71efdd72eab04c3a72b9f0a6d2c` |
-| HEAD 提交信息 | `docs(audit): correct g0 consistency report parent sha` |
-| HEAD 父提交 | `02f84196828257c2a24e655d5f18d6e5856f8650` |
-| 远程 `origin/main` | `7781078baea4b71efdd72eab04c3a72b9f0a6d2c`（与本地同步，`0 0`） |
+| 当前 HEAD SHA | `97866a4bea0967ba74c02b55511c37c3bda66289` |
+| HEAD 提交信息 | `docs(decision): add g0 formal owner decision review package` |
+| HEAD 父提交 | `7781078baea4b71efdd72eab04c3a72b9f0a6d2c` |
+| 远程 `origin/main` | `97866a4bea0967ba74c02b55511c37c3bda66289`（与本地同步，`0 0`） |
 | 工作区状态 | clean |
-| 任务开始时间 | 2026-12-07 20:55:13 +08:00 |
-| 历史参考 HEAD | `7781078baea4b71efdd72eab04c3a72b9f0a6d2c`（本轮核对结果与实际 HEAD 相同，非沿用假设） |
+| 任务开始时间 | 2026-12-07 21:09:58 +08:00 |
 | 本轮提交 SHA | 以包含本报告与主文件的最终提交为准（见交付说明；不在文件内写入自身尚未产生的 SHA） |
 
 ---
 
-## 2. 新增与修改文件
+## 2. 本轮修改文件
 
 | 文件 | 类型 | 用途 |
 |---|---|---|
-| `docs/decision/20261207/CONSTRUCTION_G0_FORMAL_OWNER_DECISION_REVIEW_001.md` | 新增 | G0 正式负责人决策审议包主文件：文件控制、真实状态、GD-01~07、SCOPE-OPEN-01~05、PD-15、历史决策约束、逐项签署区、状态转换规则 |
-| `docs/decision/20261207/CONSTRUCTION_G0_DECISION_PACKAGE_COMPILATION_REPORT_001.md` | 新增 | 本编制报告：基线、文件清单、证据核对、检查结果、未决事项 |
+| `docs/decision/20261207/CONSTRUCTION_G0_FORMAL_OWNER_DECISION_REVIEW_001.md` | 修改（原新增于 `97866a4`） | 定点修订 R1-01（GD-05/GD-07 Gate 边界与证据边界）、R1-02（SCOPE-OPEN-03 复合外键删除语义） |
+| `docs/decision/20261207/CONSTRUCTION_G0_DECISION_PACKAGE_COMPILATION_REPORT_001.md` | 修改（原新增于 `97866a4`） | 定点修订 R1-03（检查状态改为实际执行记录） |
 
+**新增文件：** 无。
+**删除文件：** 无。
 **未修改：** 任何源代码、ORM、Alembic 迁移、数据库对象、RLS、Docker/生产配置、审计/设计源文件、README。
 
 ---
@@ -66,30 +68,38 @@
 - [x] PD-15 独立成节，明确不阻断第一批 9 表、阻断后续库存实施、不得标记 CLOSED
 - [x] 历史决策与约束：AUDIT-D1、`cp_audit_ro` 无 BYPASSRLS、未来必须 NOBYPASSRLS、方案 B 未批准、AUDIT-D4 BLOCKED、PD 与 OI 状态
 - [x] 逐项签署汇总表（7 + 5 + 1 = 13 项）
-- [x] 状态转换规则（10 条）
+- [x] 状态转换规则（11 条）
 - [x] 质量自检清单（14 项）
 - [x] 边界声明与待独立复核事项
 
 ---
 
-## 5. 本轮检查
+## 5. 本轮检查（实际执行记录）
 
-| 检查 | 结果 |
-|---|---|
-| 决策编号完整性 | 通过 |
-| GD-01~GD-07 | 通过（7/7） |
-| SCOPE-OPEN-01~05 | 通过（5/5） |
-| PD-15 独立 | 通过 |
-| 每项技术建议 + 负责人待签署栏 | 通过 |
-| 历史批准状态与源文件一致 | 通过 |
-| 未决状态保持 OPEN | 通过 |
-| 452 条测试状态未被修改 | 通过（0 执行 / 452 NOT TESTED） |
-| Design Gate 保持 HOLD | 通过 |
-| B1/B2/B3 保持 NOT AUTHORIZED | 通过 |
-| 无伪造签名/日期/执行证据 | 通过（全部留空） |
-| 文件引用有效性 | 通过（引用的源文件均存在） |
-| Markdown 表格结构 | 通过（`git diff --check` 预期通过；提交前复核） |
-| 与既有决策文件无矛盾 | 通过（以 C-01~C-08 映射追溯，未改变既有状态） |
+> 本节只记录本轮实际执行的检查。未执行项明确标注 `NOT RUN`；不以“预期通过”作为结果，不以静态审查代替真实 PostgreSQL 执行。
+
+### 5.1 已执行检查
+
+| 检查项 | 实际执行命令（PowerShell 5） | 实际结果 |
+|---|---|---|
+| 决策编号完整性 | `Select-String` 统计主文件 `^### GD-0[1-7]：`、`^### 3\.[1-5] SCOPE-OPEN-0[1-5]`、`^## 4\. PD-15` | 通过：GD=7、SCOPE=5、PD-15=1 |
+| 文件引用有效性 | 正则提取主文件反引号内 `docs/...` 与 `README.md` 路径，逐项 `Test-Path` | 通过：refs=14、missing=0 |
+| Markdown 表格结构 | 遍历两份文档的连续表格行，比对每行分隔符数量与表头一致，并校验分隔行 | 通过：files=2、tables=35、mismatches=0 |
+| Markdown 标题结构 | 统计 `^# ` 并校验无 `^#+[^# ]` 畸形标题 | 通过：h1=2、malformed=0 |
+| 空白/冲突标记 | `git diff --check` | 通过：exit 0，无输出 |
+| 变更范围 | `git diff --stat` | 2 个文件发生变更（仅两份正式审议文档） |
+| 452 条测试编号与状态 | 正则提取测试计划 `T-\d{2,3}` 去重；读取末尾统计声明 | 通过：unique=452、min=1、max=452；声明为 0 执行、452 NOT TESTED |
+| 修订后关键状态 | `Select-String` 检索主文件 | 通过：Design Gate HOLD、B1/B2/B3 NOT AUTHORIZED、SCOPE-OPEN-03 保持 OPEN、负责人签署栏留空 |
+
+### 5.2 未执行项（NOT RUN）
+
+| 检查项 | 状态 | 原因 |
+|---|---|---|
+| 真实 PostgreSQL 16 测试执行 | **NOT RUN** | 本轮无数据库实施授权，未执行任何 DDL/DML 或测试 |
+| GitHub Actions 远程运行 | **NOT RUN（本轮未触发）** | 本轮仅文档修订；历史查询仍为 0 次运行 |
+| 项目负责人签署验证 | **NOT RUN** | 签署栏保持空白，不代替负责人签署 |
+
+**说明：** 上表“实际结果”来自本轮命令输出；`git diff --check` 的 exit 0 与无输出为实际结果，不是预期值。
 
 ---
 
@@ -107,6 +117,6 @@
 
 ## 7. 交付与停止
 
-- 本轮仅新增 2 份文档，未修改源代码、ORM、迁移、数据库对象、角色、RLS、Docker/生产配置。
+- 本轮仅修改 2 份正式审议文档，未新增或删除文件，未修改源代码、ORM、迁移、数据库对象、角色、RLS、Docker/生产配置。
 - 主文件与本报告提交并推送至 `origin/main` 后应立即停止，等待独立技术负责人读取远程仓库并给出复核结论。
 - 不得自行进入下一阶段；不得要求项目负责人在独立复核前提前签署。
