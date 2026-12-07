@@ -1011,24 +1011,26 @@ $$ LANGUAGE plpgsql;
 - 事务回滚：pending execution 与流水同事务，回滚后无残留，无需清理流程。
 
 ```text
-1. 插入执行记录（status=pending，idempotency_key 唯一）            -- 无对流水 FK，可立即插入
-2. 锁定调拨单行（SELECT ... FOR UPDATE）并校验 status='approved'
-3. 锁定调拨明细行（SELECT ... FOR UPDATE）并校验 status='pending'
-4. 校验调拨未取消（transfer.status <> 'cancelled'）
+1. 锁定调拨单行（SELECT ... FOR UPDATE）并校验 status='approved'（跨项目调拨必须已审批；审批层级 PD-11 OPEN）
+2. 锁定调拨明细行（SELECT ... FOR UPDATE）并校验 status='pending'
+3. 在 pending 状态完成最终确认（quantity / target_batch_id / material_id / unit_cost 等，单独 UPDATE；R15-I03）
+4. 插入执行记录（status=pending，idempotency_key 唯一）
 5. 按来源批次 id 升序锁定来源批次（FOR UPDATE），校验余额充足
 6. 创建或锁定目标批次（同租户/同物料/同目标仓库/同目标项目；自动创建用 DocumentSequence 编号）
 7. 扣减来源批次、增加目标批次
-8. 插入 transfer_out 流水（transfer_execution_id、transfer_line_key='out'）
-9. 插入 transfer_in 流水（transfer_execution_id、transfer_line_key='in'）
+8. 插入 transfer_out 流水（transfer_execution_id、transfer_line_key='out'；要求 execution=pending、line=pending）
+9. 插入 transfer_in 流水（transfer_execution_id、transfer_line_key='in'；同上）
 10. 更新执行记录 status='completed'
-11. 写 Outbox 事件（同事务）
-12. 提交事务 —— DEFERRABLE 约束触发器校验一出一入 + 数量一致
+11. 单独 UPDATE 明细 SET status='executed'（该语句不得同时改任何业务字段；R15-I03）
+12. 全部明细终态后，更新调拨单 status='executed'（存在 pending 明细则拒绝；有已执行明细/流水时取消被拒）
+13. 写 Outbox 事件（同事务）
+14. 提交事务 —— DEFERRABLE 约束触发器校验一出一入 + 数量/批次/物料/项目一致 + 明细↔执行↔流水双向闭合
 ```
 
 - FK 插入顺序：execution（无流水 FK）→ 流水（FK → execution）单向，**无循环依赖、无需关闭约束**。
 - 任一流水写入失败 → 整体回滚，无单边库存变化。
 - Outbox 与两条流水同事务；失败无孤立事件。
-- **Round 9 提交边界（R9-I01 §4.4/§4.6）**：步骤 8/9 允许流水在同事务中引用 pending 执行记录（fn_check_move_project 仅拒绝 cancelled，不强制 completed）；步骤 10 将 execution 置 completed；提交时两个 DEFERRABLE 约束触发器共同保证——`trg_execution_completion_reg` 校验 completed 必有恰好 out/in 各一条，`trg_transfer_pair_complete_reg` 校验一出一入且数量一致。若执行记录无完整配对流水，提交失败；pending 执行记录不允许留下可提交的孤立流水。
+- **Round 9 提交边界（R9-I01 §4.4/§4.6；R15-I03 扩展）**：步骤 8/9 只允许在 execution=pending 且 line=pending 时写入（`fn_check_move_project` 强制）；步骤 10 将 execution 置 completed；步骤 11 单独把明细置 executed；提交时三个 DEFERRABLE 约束触发器共同保证——`trg_execution_completion_reg` 校验 completed 必有恰好 out/in 各一条且流水字段与明细最终值一致，`trg_transfer_pair_complete_reg` 校验一出一入且数量一致，`trg_stl_execution_consistency_reg` 校验 executed 明细必有 completed execution + 一出一入、pending/cancelled 明细零非法流水。pending 执行记录或孤立 executed 明细均无法提交。
 
 **并发与 TOCTOU（R8-I01 §5.5）**：
 - 锁对象与锁顺序：调拨单 → 调拨明细 → 来源批次（按 id 升序）→ 目标批次；全系统一致。
@@ -1112,9 +1114,19 @@ WITH CHECK (
   )
 );
 
--- R11 修复：UPDATE USING（旧记录必须在项目范围）+ WITH CHECK（新记录也不能移出项目范围）
--- 防止利用 UPDATE 修改 source_project_id / target_project_id 绕过项目隔离
+-- R11 修复：UPDATE USING（旧记录必须在项目范围）+ WITH CHECK（新记录租户内且调用者为参与方）
 -- R13-I01：显式 TO cp_app
+-- R15-I01 更正（Round 14 结论被独立审查证伪）：
+--   本条 USING/WITH CHECK 的 OR 条件只证明"调用者是来源或目标某一端的参与方"，
+--   它无法证明"新记录两端项目都在授权范围"，也不能比较 OLD/NEW。
+--   例如 U1 仅属 P1，对 P1→P2 的 draft 执行 UPDATE 把 target_project_id 改成 P3：
+--   NEW.source_project_id 仍是 P1，WITH CHECK 的 OR 依然成立 → RLS 单独无法拒绝。
+--   PostgreSQL 的 WITH CHECK 只能看到 NEW，不能读取 OLD，因此"端点是否被改写"这一
+--   迁移授权不能由 RLS 表达（见下方 R15-I01 专节）。
+--   本策略保留其唯一可靠职责：租户边界 + 调用者是该行的参与方（行可见/可改的入口）。
+--   端点（两端 project_id / warehouse_id）变更授权由 BEFORE UPDATE 触发器
+--   fn_check_transfer_header_freeze() 独立判定（同时比较 OLD/NEW 两端 + GUC 项目范围），
+--   触发器不可被 cp_app 关闭，是与 RLS 并列的第二道（也是决定性的）防线。
 CREATE POLICY stock_transfers_update ON public.stock_transfers FOR UPDATE TO cp_app
 USING (
   tenant_id = fn_current_tenant_id()
@@ -1140,8 +1152,9 @@ WITH CHECK (
 --   ste_select（其子查询又回引 stock_transfers）构成 RLS 策略相互递归，PostgreSQL 在
 --   DELETE 求值时会无限递归（policy 引用的表再次触发本表 policy 链）。改为调用受控
 --   SECURITY DEFINER 辅助函数 fn_transfer_has_completed_execution()，把"是否存在 completed
---   execution"的判断移出 RLS policy 表达式，彻底切断 policy 间递归（函数定义与八项安全
---   属性见下方 R14-I01 专节；不是删除子查询、也不是移除 DELETE 策略，业务不变量全部保留）。
+--   execution"的判断移出 RLS policy 表达式，彻底切断 policy 间递归（函数定义、调用者
+--   校验与最小授权见下方 R14-I01 / R15-I02 专节；不是删除子查询、也不是移除 DELETE 策略，
+--   业务不变量全部保留）。
 CREATE POLICY stock_transfers_delete ON public.stock_transfers FOR DELETE TO cp_app
 USING (
   tenant_id = fn_current_tenant_id()
@@ -1231,25 +1244,47 @@ WITH CHECK (
             OR t.target_project_id = ANY(fn_current_project_scope()))
   )
 );
--- transfer_id 不可变由 fn_check_stl_immutable BEFORE UPDATE 触发器保证(见下)
+-- transfer_id 不可变由 fn_check_stl_immutable BEFORE INSERT OR UPDATE 触发器保证(见下)
 -- RLS 只负责项目范围, 字段不变性由触发器负责
 
 -- R12-I01: 新增触发器保护 transfer_id / tenant_id 不可变(真正的数据库层保护)
 -- R14-I02 增强：R13 版只保护 transfer_id/tenant_id，无法阻止已执行明细被改
---   source_batch_id/target_batch_id/material_id/quantity/status/idempotency_key，
---   而这些列一旦已生成 stock_moves 就决定了库存事实的业务解释，必须按状态冻结。
--- 状态化修改边界（stock_transfer_lines.status：pending → executed / cancelled）：
---   1) 全状态不可变：tenant_id、transfer_id、idempotency_key（任何 UPDATE 都不得改）；
---   2) pending（草稿/已审批未执行，尚无 stock_moves）：允许在业务授权内修改
---      source_batch_id/target_batch_id/material_id/quantity 及可空目标批次；
---   3) executed（已生成 out/in 两条 stock_moves）：来源/目标批次、物料、数量、status
---      全部冻结——库存流水所表达的"从哪个批次、到哪个批次、什么物料、多少数量"不可被
---      后续 UPDATE 篡改；只能走新的冲正/反向单据，不允许就地改写；
---   4) cancelled：整行冻结（取消是终态，取消后不得再改数量/批次，也不得复活为 executed）；
---   5) status 本身只允许 pending→executed、pending→cancelled 两条单向迁移，不可逆向、
---      不可 executed↔cancelled 互跳。
+-- R15-I03 更正（Round 14 "pending→executed 已完整冻结"结论被独立审查证伪）：
+--   R14 允许 pending→executed 与 quantity/batch/material 同语句修改，且 executed 只冻结五列，
+--   未要求存在 completed execution + out/in 流水，导致"明细已 executed 但库存事实不存在"。
+-- R15 规则（唯一合法时序：pending 完成最终确认 → 生成执行记录/两条流水 → 执行记录 completed
+--   → 明细单独 UPDATE 置 executed；详见 §6.6.4 R15-I03 专节与延迟触发器）：
+--   1) INSERT 必须 status='pending'；禁止直插 executed/cancelled；
+--   2) 全状态不可变：tenant_id、transfer_id、idempotency_key；
+--   3) pending 非状态迁移：允许在授权内修改 source_batch_id/target_batch_id/material_id/
+--      quantity/unit_cost/source_line_id/line_no（最终确认阶段）；
+--   4) 状态迁移只允许 pending→executed、pending→cancelled 两条单向；
+--   5) 状态迁移语句本身不得同时修改任何业务事实字段（防止"改数量的同时置 executed"绕过冻结）；
+--   6) executed/cancelled 为终态：整行业务字段冻结，任何 UPDATE 拒绝；
+--   7) 明细置 executed 后是否真的存在 completed execution + 一出一入流水，由提交边界的
+--      DEFERRABLE 触发器 fn_check_stl_execution_consistency 与 T7 共同核验（见 §6.6.5）。
 CREATE OR REPLACE FUNCTION fn_check_stl_immutable() RETURNS trigger AS $$
+DECLARE
+  v_tr_status varchar;
 BEGIN
+  -- (0) INSERT：明细必须从 pending 起步，且只能在表头 draft 阶段新增
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status IS DISTINCT FROM 'pending' THEN
+      RAISE EXCEPTION 'stock_transfer_lines INSERT 必须以 pending 起步，禁止直接创建 % 明细(R15-I03)', NEW.status;
+    END IF;
+    -- R15-I03 复核新增：审批后新增明细会绕过审批范围，fail-closed 仅允许 draft 新增
+    SELECT t.status INTO v_tr_status
+      FROM public.stock_transfers t
+     WHERE t.tenant_id = NEW.tenant_id AND t.id = NEW.transfer_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION '明细引用的调拨单不存在或跨租户(R15-I03)';
+    END IF;
+    IF v_tr_status <> 'draft' THEN
+      RAISE EXCEPTION '调拨明细只能在调拨单 draft 状态新增（当前 %）(R15-I03)', v_tr_status;
+    END IF;
+    RETURN NEW;
+  END IF;
+
   -- (1) 全状态不可变列
   IF NEW.transfer_id IS DISTINCT FROM OLD.transfer_id THEN
     RAISE EXCEPTION 'stock_transfer_lines.transfer_id 不可修改(R12-I01: 禁止明细换绑其他调拨单)';
@@ -1261,42 +1296,47 @@ BEGIN
     RAISE EXCEPTION 'stock_transfer_lines.idempotency_key 不可修改(R14-I02: 防止幂等关联失效)';
   END IF;
 
-  -- (5) status 单向迁移（先判状态机，再按 OLD.status 决定字段冻结范围）
-  IF NEW.status IS DISTINCT FROM OLD.status THEN
-    IF OLD.status = 'pending' AND NEW.status IN ('executed', 'cancelled') THEN
-      -- 合法单向迁移，继续下方字段校验
-      NULL;
-    ELSE
-      RAISE EXCEPTION '明细状态只允许 pending→executed / pending→cancelled，禁止 %→%(R14-I02)',
-        OLD.status, NEW.status;
-    END IF;
-  END IF;
-
-  -- (4) cancelled 终态整行冻结（除上面已允许的 status 迁移外，cancelled 行不应再有任何 UPDATE 到达；
-  --     若 OLD 已是 cancelled，status 不可能再变，此处拦截一切残余字段改写）
-  IF OLD.status = 'cancelled' THEN
-    RAISE EXCEPTION 'cancelled 明细整行冻结，禁止任何 UPDATE(R14-I02)';
-  END IF;
-
-  -- (3) executed：库存事实关键列全部冻结（status 已在上面允许 pending→executed 的当次迁移，
-  --     迁移当次 OLD.status=pending 不触发本段；本段拦截的是 executed 之后的再次 UPDATE）
-  IF OLD.status = 'executed' THEN
+  -- (2) executed / cancelled 终态：整行业务字段冻结
+  IF OLD.status IN ('executed', 'cancelled') THEN
     IF NEW.source_batch_id IS DISTINCT FROM OLD.source_batch_id
        OR NEW.target_batch_id IS DISTINCT FROM OLD.target_batch_id
        OR NEW.material_id     IS DISTINCT FROM OLD.material_id
        OR NEW.quantity        IS DISTINCT FROM OLD.quantity
+       OR NEW.unit_cost       IS DISTINCT FROM OLD.unit_cost
+       OR NEW.source_line_id  IS DISTINCT FROM OLD.source_line_id
+       OR NEW.line_no         IS DISTINCT FROM OLD.line_no
        OR NEW.status          IS DISTINCT FROM OLD.status THEN
-      RAISE EXCEPTION 'executed 明细的来源/目标批次、物料、数量、状态已随 stock_moves 冻结，禁止修改(R14-I02)';
+      RAISE EXCEPTION '% 明细整行业务字段冻结，禁止任何修改(R15-I03)', OLD.status;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- (3) status 迁移 + 状态迁移语句的业务字段冻结
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    IF NOT (OLD.status = 'pending' AND NEW.status IN ('executed', 'cancelled')) THEN
+      RAISE EXCEPTION '明细状态只允许 pending→executed / pending→cancelled，禁止 %→%(R14-I02)',
+        OLD.status, NEW.status;
+    END IF;
+
+    -- R15-I03：状态迁移语句不得同时改写业务事实字段
+    IF NEW.source_batch_id IS DISTINCT FROM OLD.source_batch_id
+       OR NEW.target_batch_id IS DISTINCT FROM OLD.target_batch_id
+       OR NEW.material_id     IS DISTINCT FROM OLD.material_id
+       OR NEW.quantity        IS DISTINCT FROM OLD.quantity
+       OR NEW.unit_cost       IS DISTINCT FROM OLD.unit_cost
+       OR NEW.source_line_id  IS DISTINCT FROM OLD.source_line_id
+       OR NEW.line_no         IS DISTINCT FROM OLD.line_no THEN
+      RAISE EXCEPTION '状态迁移语句不得同时修改批次/物料/数量/成本/行号；请先在 pending 状态完成最终确认(R15-I03)';
     END IF;
   END IF;
 
-  -- (2) pending：除全状态不可变列外，业务字段可在 RLS/应用授权内修改，不额外拦截
+  -- (4) pending 非状态迁移：业务字段可在 RLS/应用授权内修改，不额外拦截
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER trg_stl_immutable
-  BEFORE UPDATE ON public.stock_transfer_lines FOR EACH ROW
+  BEFORE INSERT OR UPDATE ON public.stock_transfer_lines FOR EACH ROW
   EXECUTE FUNCTION fn_check_stl_immutable();
 
 -- 角色授权(R12-I01 补充: cp_app 才能 UPDATE, cp_worker/audit_ro 不能)
@@ -1404,57 +1444,102 @@ GRANT SELECT ON public.stock_transfer_executions TO cp_audit_ro;
 -- DELETE: 不创建 RLS 策略 + 无 GRANT DELETE → 默认拒绝(已完成/已取消执行记录不可删除)
 ```
 
-**R14-I01：RLS 递归消除（受控 SECURITY DEFINER 辅助函数，不删除策略、不放松不变量）**
+**R14-I01 / R15-I02：RLS 递归消除（受控 SECURITY DEFINER 辅助函数，不删除策略、不放松不变量）**
 
 递归机理（R14 复核确认）：PostgreSQL 对一条 RLS policy USING 表达式内引用的、同样启用了 RLS 的表，会叠加该表的 policy 再做一次行级过滤。R13 的 `stock_transfers_delete` 内联子查询访问 `stock_transfer_executions` → 触发 `ste_select`；而 `ste_select` 的 USING 又子查询回 `stock_transfers` → 再次触发 `stock_transfers` 的 policy 集合（含 delete 所在表的策略求值）→ 两表 policy 相互引用形成无限递归，DELETE 在策略展开阶段即报错，无法执行。单向引用（lines/executions 的 policy 引用 transfers，而 transfers 的 policy 不回引 lines/executions）不构成递归，递归仅存在于 delete↔ste_select 这一环。
 
 修复思路：把"该调拨是否存在 completed execution"这一**结构化存在性判断**收敛进一个以表 owner 身份运行、内部绕过 RLS 但不依赖调用者身份做授权的辅助函数；DELETE policy 只调用函数，不再在 policy 表达式里内联引用 executions 表，递归链被物理切断。业务授权（租户、项目范围、角色）仍完整保留在 policy 的其余 USING 条件与表级 GRANT 中。
 
 ```sql
--- 辅助函数：判断某租户下某调拨是否存在 completed execution（仅返回布尔，不返回任何业务行数据）
--- R14-I01 八项安全属性逐条落地：
---  ① SECURITY DEFINER：以函数 owner 身份执行，函数内查询绕过被查表 RLS（这是切断递归的关键）；
---  ② 函数 owner = cp_migration（表 owner，BYPASSRLS），迁移窗口创建，普通角色无法替换函数定义；
---  ③ SET search_path = public：锁定 schema，杜绝 search_path 劫持/同名对象注入；
---  ④ REVOKE EXECUTE ... FROM PUBLIC + 仅 GRANT EXECUTE TO cp_app：最小授权，cp_worker/cp_audit_ro/
---     cp_admin/PUBLIC 均不可直接调用（cp_audit_ro 只读、cp_worker 无调拨写权，本就不需要）；
---  ⑤ 函数是否绕过 RLS：是，内部对 stock_transfer_executions 的 SELECT 以 owner 身份绕过 RLS，
---     但只做带 tenant_id 谓词的 EXISTS 聚合，不向调用者返回行内容，不构成数据读取放大；
---  ⑥ 不扩大普通角色数据访问范围：调用者无法借函数看到任何 execution 的字段，只能得到
---     "自己已通过 transfers 表其他 policy 条件定位到的那一行 transfer 是否有 completed execution"；
---  ⑦ 防绕过项目隔离：函数强制 tenant_id 入参并在 WHERE 内比对 e.tenant_id = p_tenant_id，
---     跨租户传入不同 tenant_id 也只能得到该租户内的布尔结果，且外层 policy 仍有
---     tenant_id = fn_current_tenant_id() 必要 AND 条件，租户边界不放松；
---  ⑧ 函数不做任何授权放行判断（不读 GUC 项目 scope、不判断角色），仅返回结构化不变量，
---     "谁能删"完全由 stock_transfers_delete 的租户/项目/角色 USING + 表级 GRANT 决定。
+-- 辅助函数：判断某租户下某调拨是否存在 completed execution。
+-- R15-I02 更正（Round 14 结论被独立审查证伪）：
+--   R14 版本只按入参 tenant_id/transfer_id 查询，cp_app 可直接传入任意租户/调拨 ID，
+--   通过布尔返回值探测"其他租户/无权项目是否存在 completed execution"。只返回 boolean
+--   不等于没有信息泄露。R15 在函数内部强制执行调用者上下文校验：
+--   ① 调用者当前租户（app.tenant_id）必须存在且等于 p_tenant_id；
+--   ② 调拨单必须存在，且调用者是该调拨的参与方（source/target 在 app.project_scope）
+--      或数据面公司管理员（app.role_scope='company_admin'）；
+--   ③ 只有通过 ①② 才返回真实 EXISTS；校验失败一律返回 TRUE（fail-closed 哨兵：
+--      "无法证明不存在 completed execution"）。这样 DELETE policy 的 NOT fn(...) 恒为假，
+--      删除被拒；直接调用也无法区分"真有 completed"与"无权"，杜绝跨租户/跨项目探测。
+--   ④ 函数仍只返回 boolean，不返回行/列；owner=cp_migration、BYPASSRLS 仅用于绕过
+--      stock_transfers/stock_transfer_executions 的 RLS 以避免 delete↔ste_select 递归，
+--      不授予 cp_app 任何 BYPASSRLS，也不是通用 RLS 绕过通道。
+-- 上下文来源与生命周期：
+--   app.tenant_id / app.project_scope / app.role_scope 由可信服务端在事务内
+--   set_config(..., true) 设置；提交/回滚自动失效，连接池归还再执行 RESET ALL 兜底。
+--   缺失 tenant GUC → fn_current_tenant_id() 为 NULL → 返回 TRUE；缺失/空 project_scope
+--   且非管理员 → 返回 TRUE。GUC 可被拥有 SET 权限的会话伪造，这属于 cp_app 凭据泄露的
+--   信任边界（与 §6.6.4 GUC 威胁模型一致），函数层不额外放大该风险。
+-- 调用路径一致性：
+--   直接 SQL 调用与 stock_transfers_delete policy 内部调用执行同一函数体、同一 GUC 上下文，
+--   安全约束完全相同；policy 外层仍有 tenant + 项目 OR + status 条件，函数内部再校验一次，
+--   两层都不会因为函数返回 TRUE 而放行删除。
 CREATE OR REPLACE FUNCTION public.fn_transfer_has_completed_execution(
     p_tenant_id uuid,
     p_transfer_id uuid
 ) RETURNS boolean
-LANGUAGE sql
+LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
-  SELECT EXISTS (
+DECLARE
+  v_tenant  uuid;
+  v_scope   uuid[];
+  v_admin   boolean;
+  v_src     uuid;
+  v_tgt     uuid;
+BEGIN
+  -- ① 调用者租户上下文必须存在且与入参一致
+  v_tenant := public.fn_current_tenant_id();
+  IF v_tenant IS NULL OR p_tenant_id IS NULL OR v_tenant <> p_tenant_id THEN
+    RETURN TRUE;  -- fail-closed：无权判定
+  END IF;
+
+  v_scope := public.fn_current_project_scope();
+  v_admin := COALESCE(public.fn_is_company_admin(), false);
+
+  -- ② 调拨单必须存在且调用者是参与方
+  SELECT t.source_project_id, t.target_project_id
+    INTO v_src, v_tgt
+    FROM public.stock_transfers t
+   WHERE t.tenant_id = p_tenant_id AND t.id = p_transfer_id;
+  IF NOT FOUND THEN
+    RETURN TRUE;  -- 不存在/跨租户：同样 fail-closed，不区分
+  END IF;
+
+  IF NOT (v_admin
+          OR COALESCE(v_src = ANY(v_scope), false)
+          OR COALESCE(v_tgt = ANY(v_scope), false)) THEN
+    RETURN TRUE;  -- 无权项目：fail-closed
+  END IF;
+
+  -- ③ 授权通过后才返回真实事实
+  RETURN EXISTS (
     SELECT 1
       FROM public.stock_transfer_executions e
      WHERE e.tenant_id   = p_tenant_id
        AND e.transfer_id = p_transfer_id
        AND e.status      = 'completed'
   );
+END;
 $$;
 
 ALTER FUNCTION public.fn_transfer_has_completed_execution(uuid, uuid) OWNER TO cp_migration;
 REVOKE ALL ON FUNCTION public.fn_transfer_has_completed_execution(uuid, uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_transfer_has_completed_execution(uuid, uuid) FROM cp_worker, cp_audit_ro, cp_admin;
 GRANT EXECUTE ON FUNCTION public.fn_transfer_has_completed_execution(uuid, uuid) TO cp_app;
--- cp_worker / cp_audit_ro / cp_admin 不授予 EXECUTE
+-- 仅 cp_app EXECUTE；cp_worker / cp_audit_ro / cp_admin / PUBLIC 均不可调用。
+-- 表级 DELETE 仍只授予 cp_app；cp_admin 即使 BYPASSRLS 也无表级 DML 与函数 EXECUTE。
 ```
 
-> 为什么不用 SECURITY INVOKER：INVOKER 函数内查询仍以 cp_app 身份叠加 executions 的 RLS，递归依旧存在，无法解决问题。DEFINER 是切断"policy 表达式内 RLS 再展开"的标准手段；通过"只返回布尔 + 强制 tenant 谓词 + 最小 EXECUTE 授权 + 不做授权判断"四条约束，确保它不是一个通用的 RLS 绕过通道。
+> 为什么不用 SECURITY INVOKER：INVOKER 函数内查询仍以 cp_app 身份叠加 executions 的 RLS，递归依旧存在。DEFINER 是切断"policy 表达式内 RLS 再展开"的标准手段；R15 通过"调用者租户一致性 + 项目参与方校验 + 无权返回 fail-closed TRUE + 只返回布尔 + 最小 EXECUTE 授权"把它收敛为单一用途函数，而不是通用 RLS 绕过通道。函数的 BYPASSRLS 来自 owner `cp_migration`，不改变 cp_app 的角色属性。
+>
+> 公司管理员的两条路径必须区分：应用层公司管理员使用 `cp_app` 连接 + GUC `app.role_scope='company_admin'`（函数放行，按 tenant 边界判定）；数据库角色 `cp_admin` 不参与业务 DML、无 EXECUTE，二者不得混用。PD-11（跨项目调拨审批层级）仍 OPEN，本函数只回答"是否存在 completed execution"，不判断审批权限。
 
 修复后 DELETE 的两层判定（不变量一条不少）：
 1. 对象层：cp_app 持 `GRANT DELETE ON stock_transfers`，cp_worker/cp_audit_ro/cp_admin/PUBLIC 无 DELETE（GRANT/REVOKE 矩阵不变）。
-2. RLS 层 `stock_transfers_delete`：`tenant_id = fn_current_tenant_id()`（跨租户拒绝）AND（公司管理员 OR 来源项目成员 OR 目标项目成员，无关项目成员拒绝）AND `status IN ('draft','cancelled')`（已执行/审批中状态拒绝，且状态篡改由 R14-I02 的 transfers 字段冻结触发器拦截）AND `NOT fn_transfer_has_completed_execution(...)`（有 completed execution 拒绝）。
+2. RLS 层 `stock_transfers_delete`：`tenant_id = fn_current_tenant_id()`（跨租户拒绝）AND（公司管理员 OR 来源项目成员 OR 目标项目成员，无关项目成员拒绝）AND `status IN ('draft','cancelled')`（已执行/审批中状态拒绝，且状态篡改由 R14-I02 的 transfers 字段冻结触发器拦截）AND `NOT fn_transfer_has_completed_execution(...)`（有 completed execution 拒绝）。**R15-I02**：函数内部再次校验"调用者租户 = p_tenant_id"且"调用者为该调拨参与方或公司管理员"，任一不满足返回 TRUE（fail-closed），使 `NOT fn(...)` 为假，删除被拒；因此即使 policy 的 OR 条件或调用方式变化，也不会因函数返回 FALSE 而误放行。
 
 R14 对三表全部 10 条 policy 的递归复核结论：
 
@@ -1462,8 +1547,8 @@ R14 对三表全部 10 条 policy 的递归复核结论：
 |---|---|---|---|---|---|---|
 | 1 | stock_transfers_select | transfers | SELECT | cp_app, cp_audit_ro | 仅 GUC，无表子查询 | 无递归，保留 |
 | 2 | stock_transfers_insert | transfers | INSERT | cp_app | 仅 GUC | 无递归，保留 |
-| 3 | stock_transfers_update | transfers | UPDATE | cp_app | 仅 GUC | 无递归，保留（字段冻结见 R14-I02） |
-| 4 | stock_transfers_delete | transfers | DELETE | cp_app | 改为 DEFINER 布尔函数 | **R14 已切断递归** |
+| 3 | stock_transfers_update | transfers | UPDATE | cp_app | 仅 GUC | 无递归，保留；**R15-I01**：WITH CHECK 的 OR 不证明双端授权，端点变更由 `fn_check_transfer_header_freeze` 独立判定 |
+| 4 | stock_transfers_delete | transfers | DELETE | cp_app | 改为 DEFINER 布尔函数 | **R14 已切断递归**；**R15-I02** 函数内增加调用者租户/项目范围校验，无权返回 fail-closed TRUE |
 | 5 | stl_select | lines | SELECT | cp_app, cp_audit_ro | 单向引用 transfers | 单向，无环，保留 |
 | 6 | stl_insert | lines | INSERT | cp_app | 单向引用 transfers | 单向，无环，保留 |
 | 7 | stl_update | lines | UPDATE | cp_app | 单向引用 transfers | 单向，无环，保留（字段冻结见 R14-I02） |
@@ -1605,6 +1690,13 @@ CREATE UNIQUE INDEX uq_ste_idempotency
 CREATE UNIQUE INDEX uq_stock_moves_transfer_execution
   ON public.stock_moves (tenant_id, transfer_execution_id, transfer_line_key);
 
+-- R15-I03：同一调拨明细至多一条 completed execution（并发执行的数据库级唯一防线）
+-- 局部唯一索引在 status 从 pending 更新为 completed 时生效；第二个并发事务命中 23505，
+-- 整笔事务回滚（不得吞掉异常后继续提交部分流水）。pending/cancelled execution 不在此索引内。
+CREATE UNIQUE INDEX uq_ste_completed_per_line
+  ON public.stock_transfer_executions (tenant_id, transfer_line_id)
+  WHERE status = 'completed';
+
 -- 目标批次并发唯一（自动创建）
 CREATE UNIQUE INDEX uq_stock_batches_target
   ON public.stock_batches (tenant_id, project_id, warehouse_id, material_id, batch_no);
@@ -1672,6 +1764,7 @@ DECLARE
   ln_qty           numeric;
   ln_src_batch     uuid;
   ln_tgt_batch     uuid;
+  ln_status        varchar;
   tr_status        varchar;
   tr_src_wh        uuid;
   tr_tgt_wh        uuid;
@@ -1694,18 +1787,27 @@ BEGIN
     RAISE EXCEPTION '调拨流水必须携带 transfer_execution_id';
   END IF;
 
-  -- 执行记录存在且同租户；允许引用 pending（同事务内两条流水先于 completed 写入）；拒绝 cancelled
+  -- 执行记录存在且同租户
+  -- R15-I03：调拨流水只允许在执行记录 status='pending' 时写入（强制唯一合法时序：
+  --   pending execution → out/in 流水 → execution completed → 明细 executed）；
+  --   completed/cancelled 后追加流水一律拒绝，避免"已执行后补流水"。
   SELECT status, transfer_line_id INTO ex_status, ex_line
     FROM public.stock_transfer_executions WHERE id = NEW.transfer_execution_id AND tenant_id = NEW.tenant_id;
   IF NOT FOUND THEN RAISE EXCEPTION '调拨执行记录不存在或跨租户'; END IF;
-  IF ex_status = 'cancelled' THEN RAISE EXCEPTION '已取消执行记录禁止写入流水'; END IF;
+  IF ex_status <> 'pending' THEN
+    RAISE EXCEPTION '调拨流水只能在执行记录 pending 状态写入（当前 %）(R15-I03)', ex_status;
+  END IF;
 
   -- 调拨明细（经执行记录引用；数量/物料权威来源是明细）
-  SELECT material_id, quantity, source_batch_id, target_batch_id
-    INTO ln_material, ln_qty, ln_src_batch, ln_tgt_batch
+  -- R15-I03：明细必须仍为 pending；executed/cancelled 明细禁止再产生流水
+  SELECT material_id, quantity, source_batch_id, target_batch_id, status
+    INTO ln_material, ln_qty, ln_src_batch, ln_tgt_batch, ln_status
     FROM public.stock_transfer_lines
    WHERE id = ex_line AND tenant_id = NEW.tenant_id;
   IF NOT FOUND THEN RAISE EXCEPTION '调拨明细不存在'; END IF;
+  IF ln_status <> 'pending' THEN
+    RAISE EXCEPTION '调拨流水只能针对 pending 明细写入（当前 %）(R15-I03)', ln_status;
+  END IF;
 
   -- 物料与数量一致
   IF NEW.material_id IS DISTINCT FROM ln_material THEN RAISE EXCEPTION '流水物料必须与调拨明细一致'; END IF;
@@ -1791,6 +1893,11 @@ $$ LANGUAGE plpgsql;
 --      且 tenant_id/transfer_id/transfer_line_id/idempotency_key 在 INSERT 即须非空合法，
 --      UPDATE 时四列（含 tenant_id）一律不可变。
 CREATE OR REPLACE FUNCTION fn_check_execution_status() RETURNS trigger AS $$
+DECLARE
+  v_line_status varchar;
+  v_tr_status   varchar;
+  v_tr_src_proj uuid;
+  v_tr_tgt_proj uuid;
 BEGIN
   IF TG_OP = 'INSERT' THEN
     -- R14-I02：禁止直接 INSERT completed/cancelled，执行记录必须从 pending 开始，
@@ -1803,6 +1910,34 @@ BEGIN
     IF NEW.tenant_id IS NULL OR NEW.transfer_id IS NULL
        OR NEW.transfer_line_id IS NULL OR NEW.idempotency_key IS NULL THEN
       RAISE EXCEPTION '执行记录 INSERT 时 tenant_id/transfer_id/transfer_line_id/idempotency_key 必须非空(R14-I02)';
+    END IF;
+    -- R15-I03：执行记录只能针对 pending 明细，且调拨单必须 approved
+    SELECT l.status, t.status, t.source_project_id, t.target_project_id
+      INTO v_line_status, v_tr_status, v_tr_src_proj, v_tr_tgt_proj
+      FROM public.stock_transfer_lines l
+      JOIN public.stock_transfers t
+        ON t.tenant_id = l.tenant_id AND t.id = l.transfer_id
+     WHERE l.tenant_id = NEW.tenant_id
+       AND l.id = NEW.transfer_line_id
+       AND l.transfer_id = NEW.transfer_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION '执行记录引用的调拨明细不存在或不属于该调拨单(R15-I03)';
+    END IF;
+    IF v_line_status <> 'pending' THEN
+      RAISE EXCEPTION '执行记录只能针对 pending 明细创建（当前明细 %）(R15-I03)', v_line_status;
+    END IF;
+    IF v_tr_status <> 'approved' THEN
+      RAISE EXCEPTION '执行记录只能在调拨单 approved 状态创建（当前调拨单 %）(R15-I03)', v_tr_status;
+    END IF;
+    -- R15-I01/R15-I03 复核新增：跨项目调拨的"最终库存变更"要求双端授权，
+    -- 防止单侧成员发起→自行审批→自行执行，绕开目标项目。审批层级本身仍 PD-11 OPEN；
+    -- 单侧成员仍可发起（INSERT）与查看，但不能独立执行跨项目调拨。
+    IF v_tr_src_proj IS DISTINCT FROM v_tr_tgt_proj THEN
+      IF NOT (COALESCE(public.fn_is_company_admin(), false)
+              OR (COALESCE(v_tr_src_proj = ANY(public.fn_current_project_scope()), false)
+                  AND COALESCE(v_tr_tgt_proj = ANY(public.fn_current_project_scope()), false))) THEN
+        RAISE EXCEPTION '跨项目调拨执行要求调用者同时具备来源与目标项目管理范围（或公司管理员）(R15-I03)';
+      END IF;
     END IF;
     RETURN NEW;
   END IF;
@@ -1858,15 +1993,31 @@ $$ LANGUAGE plpgsql;
 -- pending 不得单独提交
 CREATE OR REPLACE FUNCTION fn_check_execution_completion() RETURNS trigger AS $$
 DECLARE
-  cur_status  varchar;
-  out_cnt     int;
-  in_cnt      int;
-  out_qty     numeric;
-  in_qty      numeric;
+  cur_status      varchar;
+  v_line_id       uuid;
+  out_cnt         int;
+  in_cnt          int;
+  out_qty         numeric;
+  in_qty          numeric;
+  v_line_status   varchar;
+  v_line_src      uuid;
+  v_line_tgt      uuid;
+  v_line_mat      uuid;
+  v_line_qty      numeric;
+  v_tr_src_proj   uuid;
+  v_tr_tgt_proj   uuid;
+  v_out_batch     uuid;
+  v_out_mat       uuid;
+  v_out_proj      uuid;
+  v_out_qty_one   numeric;
+  v_in_batch      uuid;
+  v_in_mat        uuid;
+  v_in_proj       uuid;
+  v_in_qty_one    numeric;
 BEGIN
   -- 延迟触发器在提交时执行，必须重新查询当前持久化状态（R11 修复的核心）
   -- INSERT 事件看到的 NEW 是插入时的镜像，事务内可能已 UPDATE 成其他状态
-  SELECT status INTO cur_status
+  SELECT status, transfer_line_id INTO cur_status, v_line_id
     FROM public.stock_transfer_executions
    WHERE id = NEW.id AND tenant_id = NEW.tenant_id;
 
@@ -1906,12 +2057,142 @@ BEGIN
     IF out_qty <> in_qty THEN
       RAISE EXCEPTION 'completed 执行记录的 out/in 数量必须一致（out=%, in=%）', out_qty, in_qty;
     END IF;
+
+    -- R15-I03：completed 执行记录必须绑定一条已 executed 的明细，且流水最终字段与明细一致。
+    -- 这样即使明细在流水写入后被改（同事务），提交边界仍会拒绝，杜绝"流水与明细事实脱节"。
+    IF v_line_id IS NULL THEN
+      RAISE EXCEPTION 'completed 执行记录必须引用调拨明细(R15-I03)';
+    END IF;
+
+    SELECT l.status, l.source_batch_id, l.target_batch_id, l.material_id, l.quantity,
+           t.source_project_id, t.target_project_id
+      INTO v_line_status, v_line_src, v_line_tgt, v_line_mat, v_line_qty,
+           v_tr_src_proj, v_tr_tgt_proj
+      FROM public.stock_transfer_lines l
+      JOIN public.stock_transfers t
+        ON t.tenant_id = l.tenant_id AND t.id = l.transfer_id
+     WHERE l.tenant_id = NEW.tenant_id AND l.id = v_line_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'completed 执行记录引用的明细/调拨单不存在(R15-I03)';
+    END IF;
+    IF v_line_status <> 'executed' THEN
+      RAISE EXCEPTION 'completed 执行记录对应的明细必须已 executed（当前 %）(R15-I03)', v_line_status;
+    END IF;
+    IF v_line_tgt IS NULL THEN
+      RAISE EXCEPTION 'executed 明细的 target_batch_id 必须非空(R15-I03)';
+    END IF;
+
+    SELECT m.batch_id, m.material_id, m.project_id, m.quantity
+      INTO v_out_batch, v_out_mat, v_out_proj, v_out_qty_one
+      FROM public.stock_moves m
+     WHERE m.tenant_id = NEW.tenant_id AND m.transfer_execution_id = NEW.id
+       AND m.transfer_line_key = 'out';
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'completed 执行记录缺少 out 流水(R15-I03)';
+    END IF;
+
+    SELECT m.batch_id, m.material_id, m.project_id, m.quantity
+      INTO v_in_batch, v_in_mat, v_in_proj, v_in_qty_one
+      FROM public.stock_moves m
+     WHERE m.tenant_id = NEW.tenant_id AND m.transfer_execution_id = NEW.id
+       AND m.transfer_line_key = 'in';
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'completed 执行记录缺少 in 流水(R15-I03)';
+    END IF;
+
+    IF v_out_batch <> v_line_src OR v_in_batch <> v_line_tgt THEN
+      RAISE EXCEPTION 'out/in 流水批次必须分别等于明细来源/目标批次(R15-I03)';
+    END IF;
+    IF v_out_mat <> v_line_mat OR v_in_mat <> v_line_mat THEN
+      RAISE EXCEPTION 'out/in 流水物料必须等于明细物料(R15-I03)';
+    END IF;
+    IF v_out_qty_one <> v_line_qty OR v_in_qty_one <> v_line_qty THEN
+      RAISE EXCEPTION 'out/in 流水数量必须等于明细 quantity（明细=%, out=%, in=%）(R15-I03)',
+        v_line_qty, v_out_qty_one, v_in_qty_one;
+    END IF;
+    IF v_out_proj <> v_tr_src_proj OR v_in_proj <> v_tr_tgt_proj THEN
+      RAISE EXCEPTION 'out/in 流水项目必须分别等于调拨单来源/目标项目(R15-I03)';
+    END IF;
   END IF;
 
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
 ```
+
+-- R15-I03：调拨明细状态 ↔ 库存事实的提交边界一致性（DEFERRABLE 约束触发器函数）
+-- 作用：无论事务内 UPDATE/INSERT 顺序如何，提交时以持久化最终状态重新校验：
+--   pending 明细：无 pending/completed 执行记录、无任何 out/in 流水；
+--   executed 明细：恰好一条 completed 执行记录、无 pending 执行记录、恰好一出一入流水、
+--                  target_batch_id 非空；
+--   cancelled 明细：无 pending/completed 执行记录、零流水。
+-- 与 T7（fn_check_execution_completion）互为双向闭合：
+--   T7 保证 completed execution 必有一条 executed 明细 + 流水字段与明细最终值一致；
+--   本函数保证 executed 明细必有 completed execution + 一出一入流水。
+-- 两者均在 COMMIT 时执行，任一步失败整笔事务回滚，不存在部分库存事实。
+CREATE OR REPLACE FUNCTION fn_check_stl_execution_consistency() RETURNS trigger AS $$
+DECLARE
+  v_line          record;
+  v_completed_cnt int;
+  v_pending_cnt   int;
+  v_out_cnt       int;
+  v_in_cnt        int;
+BEGIN
+  -- 提交时重新读取持久化明细（不得依赖 NEW 镜像）
+  SELECT * INTO v_line
+    FROM public.stock_transfer_lines
+   WHERE tenant_id = NEW.tenant_id AND id = NEW.id;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT count(*) FILTER (WHERE e.status = 'completed'),
+         count(*) FILTER (WHERE e.status = 'pending')
+    INTO v_completed_cnt, v_pending_cnt
+    FROM public.stock_transfer_executions e
+   WHERE e.tenant_id = v_line.tenant_id AND e.transfer_line_id = v_line.id;
+
+  SELECT count(*) FILTER (WHERE m.transfer_line_key = 'out'),
+         count(*) FILTER (WHERE m.transfer_line_key = 'in')
+    INTO v_out_cnt, v_in_cnt
+    FROM public.stock_moves m
+    JOIN public.stock_transfer_executions e
+      ON e.tenant_id = m.tenant_id AND e.id = m.transfer_execution_id
+   WHERE e.tenant_id = v_line.tenant_id AND e.transfer_line_id = v_line.id;
+
+  IF v_line.status = 'pending' THEN
+    IF v_completed_cnt > 0 OR v_pending_cnt > 0 THEN
+      RAISE EXCEPTION 'pending 明细提交时不得存在 pending/completed 执行记录(completed=%, pending=%) (R15-I03)',
+        v_completed_cnt, v_pending_cnt;
+    END IF;
+    IF v_out_cnt > 0 OR v_in_cnt > 0 THEN
+      RAISE EXCEPTION 'pending 明细不得存在任何库存流水(out=%, in=%) (R15-I03)', v_out_cnt, v_in_cnt;
+    END IF;
+  ELSIF v_line.status = 'executed' THEN
+    IF v_completed_cnt <> 1 OR v_pending_cnt > 0 THEN
+      RAISE EXCEPTION 'executed 明细必须恰好一条 completed 执行记录且无 pending 执行(completed=%, pending=%) (R15-I03)',
+        v_completed_cnt, v_pending_cnt;
+    END IF;
+    IF v_out_cnt <> 1 OR v_in_cnt <> 1 THEN
+      RAISE EXCEPTION 'executed 明细必须恰好一出一入流水(out=%, in=%) (R15-I03)', v_out_cnt, v_in_cnt;
+    END IF;
+    IF v_line.target_batch_id IS NULL THEN
+      RAISE EXCEPTION 'executed 明细的 target_batch_id 必须非空(R15-I03)';
+    END IF;
+  ELSIF v_line.status = 'cancelled' THEN
+    IF v_completed_cnt > 0 OR v_pending_cnt > 0 THEN
+      RAISE EXCEPTION 'cancelled 明细不得存在 pending/completed 执行记录(R15-I03)';
+    END IF;
+    IF v_out_cnt > 0 OR v_in_cnt > 0 THEN
+      RAISE EXCEPTION 'cancelled 明细不得存在任何库存流水(R15-I03)';
+    END IF;
+  ELSE
+    RAISE EXCEPTION '非法明细状态 % (R15-I03)', v_line.status;
+  END IF;
+
+  RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
 
 **R14-I02：stock_transfers 表头字段冻结触发器（补 R13 缺失的表头保护）**
 
@@ -1920,20 +2201,35 @@ $$ LANGUAGE plpgsql;
 | 字段 | draft | approved（已批未执行） | executed | cancelled |
 |---|---|---|---|---|
 | tenant_id | 不可变 | 不可变 | 不可变 | 不可变 |
-| source_project_id / target_project_id | 仅 draft 可改 | 冻结 | 冻结 | 冻结 |
-| source_warehouse_id / target_warehouse_id | 仅 draft 可改 | 冻结 | 冻结 | 冻结 |
+| source_project_id / target_project_id | 仅 draft→draft 可改，且需变更前后双端授权（R15-I01） | 冻结 | 冻结 | 冻结 |
+| source_warehouse_id / target_warehouse_id | 仅 draft→draft 可改，且需变更前后双端授权（R15-I01） | 冻结 | 冻结 | 冻结 |
 | transfer_number | 不可变（唯一单号） | 不可变 | 不可变 | 不可变 |
 | status | 按状态机迁移 | 按状态机迁移 | 终态 | 终态 |
 | approved_by/approved_at/executed_at | 由状态迁移事务写入 | 同左 | 终态后冻结 | 冻结 |
 
-关键反滥用场景（任务书 5.2）：RLS 的 OR 项目范围只证明调用者"至少属于一端项目"，并不授权改写另一端归属。若仅来源项目成员能把 `target_project_id` 改成自己无权管理的第三个项目，即构成越权重定项目归属。本触发器在数据库层规定：**一旦离开 draft（approved/executed/cancelled），两端 project_id、两端 warehouse_id 一律冻结**，OR 范围策略无法再被用来改两端归属；draft 阶段的修改仍受 RLS 项目范围 AND 条件约束（两项目都须在 scope 或为公司管理员），且 draft 尚无任何 stock_moves，改归属不影响已发生库存事实。
+关键反滥用场景（任务书 5.2）：RLS 的 OR 项目范围只证明调用者"至少属于一端项目"，并不授权改写另一端归属。**R15-I01 更正**：Round 14 声称"draft 阶段的两端项目修改由 RLS WITH CHECK 的 AND 条件约束"是错误结论——该策略实际是 OR，且 WITH CHECK 看不到 OLD；U1（仅 P1）把 P1→P2 的 target_project_id 改成 P3 时，NEW.source_project_id 仍为 P1，WITH CHECK 通过。因此端点变更授权**必须**由本触发器独立判定：
+
+1. 只允许 `draft→draft` 的纯草稿更新修改端点（不得与状态迁移同语句）；
+2. 该调拨不存在任何执行记录（含 cancelled execution）；
+3. 调用者为公司管理员，或**变更前两端项目与变更后两端项目全部落入** `fn_current_project_scope()`（证明其同时管理新旧两端，而不是只看 NEW 的 OR）；
+4. 项目仓必须属于对应的 source/target 项目，公司仓不限制；
+5. 进入 approved 后两端端点一律冻结，terminal 整行业务字段冻结。
+
+单侧成员仍可在 INSERT 时发起跨项目调拨（RLS insert 的 OR 仅用于"发起申请"），也可在不改端点的前提下推进状态/取消；但不能修改已存在单据的任一端点。若业务要求单侧成员修改本端字段，需业务决策（PD-16 OPEN，当前 fail-closed 禁止）。
 
 ```sql
--- R14-I02：调拨单表头冻结。SECURITY INVOKER（默认），仅做行内 NEW/OLD 不变量比较，
--- 不查询其他表、不读 GUC 做放行，因此不涉及 RLS 可见性，也不放大任何角色权限。
+-- R15-I01：调拨单表头冻结 + 端点变更授权。
+-- SECURITY INVOKER（默认）：只做 OLD/NEW 行内比较 + 读取 GUC 项目范围辅助函数；
+-- 对 executions/lines/moves/warehouses 的查询均在调用者 RLS 上下文内，不提升任何角色权限。
+-- 关键：OLD/NEW 双端比较是 RLS WITH CHECK 无法表达的，必须由触发器承担。
 CREATE OR REPLACE FUNCTION fn_check_transfer_header_freeze() RETURNS trigger AS $$
+DECLARE
+  v_scope      uuid[]  := public.fn_current_project_scope();
+  v_admin      boolean := COALESCE(public.fn_is_company_admin(), false);
+  v_wh_type    varchar;
+  v_wh_project uuid;
 BEGIN
-  -- 全状态不可变列
+  -- (1) 全状态不可变列
   IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
     RAISE EXCEPTION 'stock_transfers.tenant_id 不可修改(R14-I02)';
   END IF;
@@ -1941,7 +2237,7 @@ BEGIN
     RAISE EXCEPTION 'stock_transfers.transfer_number 不可修改(R14-I02)';
   END IF;
 
-  -- 状态机：draft→approved→executed 单向推进；任意非终态→cancelled；终态不可回退/互跳
+  -- (2) 状态机：draft→approved→executed 单向推进；任意非终态→cancelled；终态不可回退/互跳
   IF NEW.status IS DISTINCT FROM OLD.status THEN
     IF OLD.status = 'draft'     AND NEW.status IN ('approved', 'cancelled') THEN NULL;
     ELSIF OLD.status = 'approved' AND NEW.status IN ('executed', 'cancelled') THEN NULL;
@@ -1950,31 +2246,98 @@ BEGIN
     END IF;
   END IF;
 
-  -- cancelled / executed 终态：整行业务字段冻结（系统列 updated_at 由时间触发器维护除外）
+  -- (3) executed / cancelled 终态：业务字段与状态冻结（updated_at 系统列除外）
   IF OLD.status IN ('executed', 'cancelled') THEN
-    IF NEW.source_project_id  IS DISTINCT FROM OLD.source_project_id
-       OR NEW.target_project_id  IS DISTINCT FROM OLD.target_project_id
+    IF NEW.source_project_id    IS DISTINCT FROM OLD.source_project_id
+       OR NEW.target_project_id IS DISTINCT FROM OLD.target_project_id
        OR NEW.source_warehouse_id IS DISTINCT FROM OLD.source_warehouse_id
        OR NEW.target_warehouse_id IS DISTINCT FROM OLD.target_warehouse_id
-       OR NEW.status             IS DISTINCT FROM OLD.status THEN
-      RAISE EXCEPTION '终态调拨单(%)表头冻结，禁止修改两端项目/仓库或状态(R14-I02)', OLD.status;
+       OR NEW.status             IS DISTINCT FROM OLD.status
+       OR NEW.approved_by        IS DISTINCT FROM OLD.approved_by
+       OR NEW.approved_at        IS DISTINCT FROM OLD.approved_at
+       OR NEW.executed_at        IS DISTINCT FROM OLD.executed_at THEN
+      RAISE EXCEPTION '终态调拨单(%)表头业务字段冻结(R14-I02)', OLD.status;
     END IF;
     RETURN NEW;
   END IF;
 
-  -- approved（已批未执行）：两端项目与仓库冻结，仅允许推进到 executed/cancelled（status 变更已在上文校验）
-  IF OLD.status = 'approved' THEN
-    IF NEW.source_project_id  IS DISTINCT FROM OLD.source_project_id
-       OR NEW.target_project_id  IS DISTINCT FROM OLD.target_project_id
-       OR NEW.source_warehouse_id IS DISTINCT FROM OLD.source_warehouse_id
-       OR NEW.target_warehouse_id IS DISTINCT FROM OLD.target_warehouse_id THEN
-      RAISE EXCEPTION '已审批调拨单的两端项目/仓库冻结，需撤回 draft 后才可改(R14-I02)';
+  -- (4) R15-I01：端点（两端 project_id / warehouse_id）变更的独立授权判定
+  IF NEW.source_project_id     IS DISTINCT FROM OLD.source_project_id
+     OR NEW.target_project_id  IS DISTINCT FROM OLD.target_project_id
+     OR NEW.source_warehouse_id IS DISTINCT FROM OLD.source_warehouse_id
+     OR NEW.target_warehouse_id IS DISTINCT FROM OLD.target_warehouse_id THEN
+
+    -- 4.1 只允许 draft→draft 的纯草稿编辑（不得与状态迁移同语句）
+    IF OLD.status <> 'draft' OR NEW.status <> 'draft' THEN
+      RAISE EXCEPTION '两端项目/仓库只能在 draft→draft 的纯草稿更新中修改(R15-I01)';
+    END IF;
+
+    -- 4.2 存在任何执行尝试（含 cancelled execution）即禁止改端点，避免历史语义歧义
+    IF EXISTS (
+      SELECT 1 FROM public.stock_transfer_executions e
+       WHERE e.tenant_id = NEW.tenant_id AND e.transfer_id = NEW.id
+    ) THEN
+      RAISE EXCEPTION '存在执行记录的调拨单禁止修改两端项目/仓库(R15-I01)';
+    END IF;
+
+    -- 4.3 调用者必须同时管理"变更前"和"变更后"的两端项目，或为数据面公司管理员。
+    --     单侧成员可在 INSERT 时发起跨项目调拨（RLS insert 的 OR 仅用于发起申请），
+    --     但不能修改已存在单据的任一端点——这正是 R15 修复的第三项目越权路径。
+    IF NOT v_admin THEN
+      IF NOT (
+        COALESCE(OLD.source_project_id = ANY(v_scope), false)
+        AND COALESCE(OLD.target_project_id = ANY(v_scope), false)
+        AND COALESCE(NEW.source_project_id = ANY(v_scope), false)
+        AND COALESCE(NEW.target_project_id = ANY(v_scope), false)
+      ) THEN
+        RAISE EXCEPTION '修改调拨单两端项目/仓库要求同时具备变更前后两端项目的管理范围（或公司管理员）(R15-I01)';
+      END IF;
+    END IF;
+
+    -- 4.4 仓库-项目归属：项目仓必须属于对应项目；公司仓（project_id IS NULL）不受项目归属限制
+    SELECT w.warehouse_type, w.project_id INTO v_wh_type, v_wh_project
+      FROM public.warehouses w
+     WHERE w.tenant_id = NEW.tenant_id AND w.id = NEW.source_warehouse_id;
+    IF NOT FOUND THEN RAISE EXCEPTION '来源仓库不存在或跨租户(R15-I01)'; END IF;
+    IF v_wh_type = 'project' AND v_wh_project IS DISTINCT FROM NEW.source_project_id THEN
+      RAISE EXCEPTION '来源项目仓必须属于调拨单来源项目(R15-I01)';
+    END IF;
+
+    SELECT w.warehouse_type, w.project_id INTO v_wh_type, v_wh_project
+      FROM public.warehouses w
+     WHERE w.tenant_id = NEW.tenant_id AND w.id = NEW.target_warehouse_id;
+    IF NOT FOUND THEN RAISE EXCEPTION '目标仓库不存在或跨租户(R15-I01)'; END IF;
+    IF v_wh_type = 'project' AND v_wh_project IS DISTINCT FROM NEW.target_project_id THEN
+      RAISE EXCEPTION '目标项目仓必须属于调拨单目标项目(R15-I01)';
     END IF;
   END IF;
 
-  -- draft：允许在 RLS 项目范围 + 应用授权内修改两端项目/仓库；RLS stock_transfers_update 的
-  -- OR 单侧命中仍要求调用者至少属于来源或目标项目，跨租户被 tenant AND 条件拒绝，
-  -- 改成第三个项目时该新项目须落入 fn_current_project_scope()，否则 WITH CHECK/USING 不通过。
+  -- (5) R15-I03：取消必须证明尚无任何已执行明细/库存事实
+  IF NEW.status = 'cancelled' AND OLD.status IS DISTINCT FROM 'cancelled' THEN
+    IF EXISTS (SELECT 1 FROM public.stock_transfer_executions e
+                WHERE e.tenant_id = NEW.tenant_id AND e.transfer_id = NEW.id AND e.status = 'completed')
+       OR EXISTS (SELECT 1 FROM public.stock_transfer_lines l
+                   WHERE l.tenant_id = NEW.tenant_id AND l.transfer_id = NEW.id AND l.status = 'executed')
+       OR EXISTS (SELECT 1 FROM public.stock_moves m
+                    JOIN public.stock_transfer_executions e
+                      ON e.tenant_id = m.tenant_id AND e.id = m.transfer_execution_id
+                   WHERE e.tenant_id = NEW.tenant_id AND e.transfer_id = NEW.id) THEN
+      RAISE EXCEPTION '存在已执行明细/已完成执行记录/库存流水的调拨单禁止取消(R15-I03)';
+    END IF;
+  END IF;
+
+  -- (6) R15-I03：表头置 executed 必须证明全部明细已终态且至少一条已执行
+  IF NEW.status = 'executed' AND OLD.status IS DISTINCT FROM 'executed' THEN
+    IF EXISTS (SELECT 1 FROM public.stock_transfer_lines l
+                WHERE l.tenant_id = NEW.tenant_id AND l.transfer_id = NEW.id AND l.status = 'pending') THEN
+      RAISE EXCEPTION '存在 pending 明细时调拨单不得置为 executed(R15-I03)';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.stock_transfer_lines l
+                    WHERE l.tenant_id = NEW.tenant_id AND l.transfer_id = NEW.id AND l.status = 'executed') THEN
+      RAISE EXCEPTION '不存在已执行明细时调拨单不得置为 executed(R15-I03)';
+    END IF;
+  END IF;
+
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
@@ -2008,7 +2371,23 @@ CREATE TRIGGER trg_transfer_header_freeze
   BEFORE UPDATE ON public.stock_transfers FOR EACH ROW
   EXECUTE FUNCTION fn_check_transfer_header_freeze();
 
--- trg_stl_immutable（R14 增强版 fn_check_stl_immutable）已在 §6.6.4 RLS 区块随表注册，此处不重复注册
+-- trg_stl_immutable（R15 增强版 fn_check_stl_immutable）已在 §6.6.4 RLS 区块随表注册，此处不重复注册
+-- R15-I01：表头端点变更授权判定矩阵（真实 PG 未执行，全部 NOT TESTED）
+--   角色：U1={P1}、U2={P2}、U3={P1,P2}、U4={}、U5=公司管理员、U6=其他租户
+--   `status-only` = 仅改 status/approved_by 等非端点列；`endpoint` = 改 project/warehouse 列
+--
+--   | 场景/角色 | U1 | U2 | U3 | U4 | U5 | U6 |
+--   |---|---|---|---|---|---|---|
+--   | 读取 P1→P2 调拨 | 可(源) | 可(目标) | 可 | 不可 | 可 | 不可(跨租户) |
+--   | status-only P1→P2（如取消，无已执行明细） | 可(RLS OR) | 可 | 可 | 不可 | 可 | 不可 |
+--   | draft P1→P2 改 target=P3 | 触发器拒绝 | 触发器拒绝 | 拒绝(P3越界) | RLS拒绝 | 允许 | RLS拒绝 |
+--   | draft P1→P2 改写为 P2→P1 | 拒绝(OLD P2 不在范围) | 拒绝(OLD P1 不在范围) | 允许(新旧双端均在) | RLS拒绝 | 允许 | RLS拒绝 |
+--   | draft P1→P2 改 source仓库(仍属P1) | 拒绝(旧目标P2不在范围) | 拒绝 | 允许 | RLS拒绝 | 允许 | RLS拒绝 |
+--   | approved/executed/cancelled 改任一端点 | 拒绝 | 拒绝 | 拒绝 | 拒绝 | 拒绝 | 拒绝 |
+--   | draft 且已有执行记录时改端点 | 拒绝 | 拒绝 | 拒绝 | 拒绝 | 拒绝 | 拒绝 |
+--
+-- 结论：OR 只用于"行参与方可见/可推进状态"；端点变更一律要求 OLD/NEW 双端 AND 授权或管理员，
+-- 不存在"单一 OR 证明两端均有权"的路径。单侧成员发起（INSERT）与后续端点编辑是两种权限。
 CREATE TRIGGER trg_stl_target_batch
   BEFORE INSERT OR UPDATE ON public.stock_transfer_lines FOR EACH ROW
   EXECUTE FUNCTION fn_check_transfer_line();
@@ -2021,13 +2400,43 @@ CREATE CONSTRAINT TRIGGER trg_transfer_pair_complete_reg
   WHEN (NEW.transfer_execution_id IS NOT NULL)
   EXECUTE FUNCTION fn_check_transfer_pair_complete();
 
--- 延迟约束触发器：执行记录转 completed 时校验配对流水（Round 9，T7）
+-- 延迟约束触发器：执行记录转 completed 时校验配对流水（Round 9，T7；R15-I03 扩展）
 CREATE CONSTRAINT TRIGGER trg_execution_completion_reg
   AFTER INSERT OR UPDATE ON public.stock_transfer_executions
   DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW
   EXECUTE FUNCTION fn_check_execution_completion();
+
+-- R15-I03：延迟约束触发器——明细状态与执行记录/流水在提交时双向闭合
+CREATE CONSTRAINT TRIGGER trg_stl_execution_consistency_reg
+  AFTER INSERT OR UPDATE ON public.stock_transfer_lines
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW
+  EXECUTE FUNCTION fn_check_stl_execution_consistency();
 ```
+
+**R15-I03：调拨明细最终确认与库存流水的唯一合法事务时序**
+
+R15 之前的设计缺口：`fn_check_stl_immutable` 允许在 `pending→executed` 的同一条 UPDATE 中修改 quantity/batch/material；且没有任何约束要求 `executed` 明细必须存在 completed execution 与 out/in 流水。因此 `UPDATE line SET status='executed', quantity=...` 可以在没有库存事实的情况下提交。R15 采用**方案 A（延迟约束触发器 + 强制时序）**，不新增 SECURITY DEFINER 业务函数，也不让 cp_app 绕过普通 DML：
+
+1. **唯一合法时序**（全部在同一事务内）：
+   - 锁调拨单（approved）→ 锁明细（pending）；
+   - 在 pending 状态完成最终确认（quantity/target_batch_id/material_id/unit_cost 等，单独 UPDATE）；
+   - 插入 execution（pending）；
+   - 插入 out 流水、in 流水（`fn_check_move_project` 要求 execution=pending 且 line=pending）；
+   - 更新 execution=completed（T7 延迟校验）；
+   - 单独 UPDATE 明细 status=executed（该语句不得同时改任何业务字段）；
+   - 全部明细终态后，表头 status=executed；
+   - 写 Outbox；COMMIT。
+2. **提交边界双向闭合**：
+   - `trg_execution_completion_reg`（T7）：completed execution ⇒ 对应明细必须 executed，且 out/in 的批次/物料/数量/项目与明细最终值一致；
+   - `trg_stl_execution_consistency_reg`：executed 明细 ⇒ 恰好一条 completed execution、恰好一出一入，pending 明细零执行/零流水，cancelled 明细零流水；
+   - `trg_transfer_pair_complete_reg`：每条 execution 恰好一出一入且数量相等；
+   - 任意一步失败 → COMMIT 时报错，整笔事务回滚，无部分库存事实。
+3. **并发**：新增部分唯一索引 `uq_ste_completed_per_line`（见 §6.6.5 唯一索引）保证同一明细至多一条 completed execution；第二个并发事务在状态置 completed 时命中 23505，整事务回滚；明细行锁 + `WHERE status='pending'` 条件避免重复执行。
+4. **禁止的路径**：直接 INSERT executed 明细（触发器拒绝）；`pending→executed` 同语句改字段（触发器拒绝）；execution completed 后补流水（`fn_check_move_project` 要求 pending）；cancelled 明细插流水（同上）；executed 明细再 UPDATE（整行冻结）；表头有已执行明细/流水时取消（header freeze 拒绝）；存在 pending 明细时表头置 executed（header freeze 拒绝）。
+5. **PD 边界**：表头 executed 的推进时机（全部明细完成后）在本设计中作为 fail-closed 约束；若业务要求"部分明细执行即表头 executed"，需业务决策（PD-17 OPEN）。
+6. **跨项目执行授权（R15 复核新增）**：`fn_check_execution_status` INSERT 在 `source_project_id <> target_project_id` 时，要求调用者同时具备两端项目范围或公司管理员；单侧成员可发起（INSERT draft）、查看、推进状态，但不能独立创建执行记录，从而阻断"单侧发起→自行审批→自行执行"。审批层级仍由 PD-11 决定，单侧执行是否允许为 PD-19 OPEN；当前 fail-closed。
 
 **stock_moves 调拨流水的 INSERT/UPDATE/DELETE 保护**：
 - INSERT：受 `trg_stock_moves_project` 校验（执行记录/明细/调拨单归属）；提交时受 `trg_transfer_pair_complete_reg` 校验一出一入与数量一致。
@@ -2042,6 +2451,7 @@ CREATE CONSTRAINT TRIGGER trg_execution_completion_reg
 #### 6.6.6 验证条件（进入测试计划）
 
 公司仓批次指定项目；项目仓批次与仓库项目一致；采购订单引用项目 B 项目仓被拒；项目 A 领料单引用项目 B 项目仓被拒；领料行批次/材料/项目/仓库不一致被拒；同租户跨项目调拨（审批）成功且不产生成本；跨租户调拨被拒；调拨两条流水同事务、缺一回滚；并发调拨不重复库存。
+**R15 新增验证条件**：单侧成员把调拨目标改成第三项目被触发器拒绝；调拨改写为反向两端被拒（除非同时管理新旧两端或公司管理员）；SECURITY DEFINER 函数传入其他租户/无权项目返回 fail-closed TRUE；executed 明细必须存在恰好一条 completed execution 与一出一入流水；pending→executed 不得同语句改数量/批次/物料；cancelled 明细零流水；两个并发会话执行同一明细至多一个成功；表头取消/置 executed 的执行事实边界；ActualCost 同键同参幂等、同键异参 409。
 
 ### 6.5 复合外键完整清单（Round 3 交付物）
 
@@ -2378,6 +2788,85 @@ CREATE TRIGGER trg_reversal_fact_line_alignment
 CREATE TRIGGER trg_reversal_line_fact_alignment
   BEFORE UPDATE ON public.actual_cost_reversal_request_lines FOR EACH ROW
   EXECUTE FUNCTION fn_check_reversal_line_alignment();
+
+-- R15-B05：request_line 状态机（R14 只有列级 UPDATE(status) 授权，没有状态转换定义）
+-- 状态全集：pending / completed / cancelled / failed（与 05 §5.5.1、08 §3.8 对齐）
+--   pending → completed：必须已有 reversal_fact_id（事实已生成且对齐）
+--   pending → cancelled：reversal_fact_id 必须为 NULL；已回填事实时禁止直接取消（PD-18 OPEN）
+--   pending → failed：reversal_fact_id 必须为 NULL（整请求回滚/失败时无事实）
+--   completed / cancelled / failed：终态，状态、事实指针、金额、数量全部冻结
+-- 事实指针与状态必须一致：completed ⇔ reversal_fact_id 非空，其余状态 ⇔ 为空。
+CREATE OR REPLACE FUNCTION fn_check_reversal_line_status() RETURNS trigger AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status IS DISTINCT FROM 'pending' THEN
+      RAISE EXCEPTION 'request_line INSERT 必须以 pending 起步，禁止直接创建 %(R15-B05)', NEW.status;
+    END IF;
+    IF NEW.reversal_fact_id IS NOT NULL THEN
+      RAISE EXCEPTION 'request_line INSERT 时 reversal_fact_id 必须为 NULL(R15-B05)';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- 终态：业务状态/事实指针/金额/数量冻结
+  IF OLD.status IN ('completed', 'cancelled', 'failed') THEN
+    IF NEW.status IS DISTINCT FROM OLD.status
+       OR NEW.reversal_fact_id IS DISTINCT FROM OLD.reversal_fact_id
+       OR NEW.reversal_amount  IS DISTINCT FROM OLD.reversal_amount
+       OR NEW.reversal_qty     IS DISTINCT FROM OLD.reversal_qty THEN
+      RAISE EXCEPTION '% 为 request_line 终态，禁止修改状态/事实指针/金额/数量(R15-B05)', OLD.status;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    IF OLD.status = 'pending' AND NEW.status = 'completed' THEN
+      IF NEW.reversal_fact_id IS NULL THEN
+        RAISE EXCEPTION 'pending→completed 必须先回填 reversal_fact_id(R15-B05)';
+      END IF;
+    ELSIF OLD.status = 'pending' AND NEW.status = 'cancelled' THEN
+      IF NEW.reversal_fact_id IS NOT NULL THEN
+        RAISE EXCEPTION '已回填 reversal_fact 的明细禁止直接取消；是否需要自动冲销待业务决策（PD-18 OPEN）(R15-B05)';
+      END IF;
+    ELSIF OLD.status = 'pending' AND NEW.status = 'failed' THEN
+      IF NEW.reversal_fact_id IS NOT NULL THEN
+        RAISE EXCEPTION '已回填 reversal_fact 的明细禁止标记 failed(R15-B05)';
+      END IF;
+    ELSE
+      RAISE EXCEPTION 'request_line 状态非法迁移 %→%(R15-B05)', OLD.status, NEW.status;
+    END IF;
+  END IF;
+
+  -- 状态 ⇔ 事实指针一致性（任何 UPDATE 都校验）
+  IF NEW.status = 'completed' AND NEW.reversal_fact_id IS NULL THEN
+    RAISE EXCEPTION 'completed 明细必须回填 reversal_fact_id(R15-B05)';
+  END IF;
+  IF NEW.status IN ('pending', 'cancelled', 'failed') AND NEW.reversal_fact_id IS NOT NULL THEN
+    RAISE EXCEPTION '% 明细不得持有 reversal_fact_id(R15-B05)', NEW.status;
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_reversal_line_status
+  BEFORE INSERT OR UPDATE ON public.actual_cost_reversal_request_lines FOR EACH ROW
+  EXECUTE FUNCTION fn_check_reversal_line_status();
+```
+
+**R15-B05：request_line 状态机与取消语义（未决业务规则保持 OPEN）**
+
+| 迁移 | 前置条件 | 结果 | 依据 |
+|---|---|---|---|
+| pending → completed | reversal_fact_id 非空，且 fact 四层对齐通过 | 允许 | 正向完成 |
+| pending → cancelled | reversal_fact_id 为 NULL | 允许；不生成任何 fact | 未执行即取消 |
+| pending → failed | reversal_fact_id 为 NULL | 允许；不生成任何 fact | 请求整体失败回滚 |
+| completed → * | - | 拒绝 | 终态 |
+| cancelled → * | - | 拒绝 | 终态 |
+| failed → * | - | 拒绝 | 终态 |
+| 已回填 fact 的明细 → cancelled/failed | - | **fail-closed 拒绝**，是否需要自动生成反向冲销事实由业务决定 | **PD-18 OPEN** |
+
+> 不替业务决定"取消已生成冲正事实"的语义：PD-18 决策前，数据库拒绝该路径，避免出现"事实已生成但明细被取消"的不一致。PD-06（数量/金额分离）、PD-14（同请求重复原事实）继续 OPEN。
 ```
 
 **事务插入顺序（无循环 FK、无需 DEFERRABLE）**：
@@ -2509,23 +2998,95 @@ GRANT SELECT ON public.actual_cost_reversal_request_lines TO cp_audit_ro;
 | 8 | reversal_request_id | line.request_id（=请求主表 id） | fact.reversal_request_id | 拒绝 |
 | 9 | reversal_of_id | line.original_fact_id | fact.reversal_of_id | 拒绝 |
 
+**R15-B05：九参数幂等读回完整 SQL（更正 R14 的"SQL 已充分证明"结论）**
+
+R14 的读回 SQL 只取出了 line 的 request_id/line_no/original_fact_id/project_id/idempotency_key 与 fact 的字段，**没有读取 line.reversal_amount / line.reversal_qty，也没有绑定本次请求的 amount/qty/request_id/line_no**，因此仅凭该 SQL 无法完成报告声称的九参数比较。R15 改为单条 SQL 同时读取 line、fact 并绑定本次请求的全部输入，直接产出逐项布尔结果：
+
 ```sql
--- 步骤 E 增强：冲突/重试读回时，把既有 line 与 fact 一并取出做 9 参数比对
-SELECT l.line_no, l.request_id, l.original_fact_id, l.project_id, l.idempotency_key,
-       f.id AS fact_id, f.reversal_request_id, f.reversal_of_id,
-       f.amount AS fact_amount, f.qty AS fact_qty, f.project_id AS fact_project_id
-  FROM public.actual_cost_reversal_request_lines l
-  JOIN public.actual_costs f
-    ON f.tenant_id = l.tenant_id AND f.idempotency_key = l.idempotency_key
- WHERE l.tenant_id = :tenant_id AND l.idempotency_key = :key;
--- 应用层比对：9 项全等 → 幂等返回既有结果（200 语义）；任一不等 → 抛冲突，拒绝并告警，
--- 不得用本次参数覆盖既有行（关键列触发器也会拒绝覆盖），不得静默返回旧 fact。
+-- 本次请求输入参数（全部由服务端从已认证请求与上下文显式绑定，不在应用层"自行比对"）：
+--   :tenant_id              服务端认证租户
+--   :in_request_id          本次冲正请求 request_id
+--   :in_line_no             本次明细行号
+--   :in_original_fact_id    本次冲减的原 normal 事实 id
+--   :in_project_id          本次请求项目
+--   :in_amount              本次行级冲正金额（正数，与 line.reversal_amount 同口径）
+--   :in_qty                 本次行级冲正数量（正数，与 line.reversal_qty 同口径）
+--   :in_idempotency_key     'reversal:' || :in_request_id || ':' || :in_line_no（服务端生成）
+--   :in_reversal_request_id = :in_request_id（事实侧字段）
+--   :in_reversal_of_id      = :in_original_fact_id（事实侧字段）
+WITH persisted AS (
+  SELECT l.id                AS line_pk,
+         l.request_id        AS line_request_id,
+         l.line_no           AS line_line_no,
+         l.original_fact_id  AS line_original_fact_id,
+         l.project_id        AS line_project_id,
+         l.idempotency_key   AS line_key,
+         l.reversal_fact_id  AS line_reversal_fact_id,
+         l.reversal_amount   AS line_amount,
+         l.reversal_qty      AS line_qty,
+         l.status            AS line_status,
+         f.id                AS fact_id,
+         f.project_id        AS fact_project_id,
+         f.reversal_request_id,
+         f.reversal_of_id,
+         f.amount            AS fact_amount,
+         f.qty               AS fact_qty,
+         f.idempotency_key   AS fact_key,
+         f.posting_type      AS fact_posting_type
+    FROM public.actual_cost_reversal_request_lines l
+    LEFT JOIN public.actual_costs f
+      ON f.tenant_id = l.tenant_id
+     AND f.idempotency_key = l.idempotency_key
+   WHERE l.tenant_id = :tenant_id
+     AND l.idempotency_key = :in_idempotency_key
+)
+SELECT p.line_pk,
+       p.fact_id,
+       p.line_status,
+       (p.line_pk IS NOT NULL) AS line_exists,
+       (p.fact_id IS NOT NULL) AS fact_exists,
+       -- 1-4、7：本次输入 vs line
+       (p.line_request_id       = :in_request_id)         AS eq_request_id,
+       (p.line_line_no          = :in_line_no)            AS eq_line_no,
+       (p.line_original_fact_id = :in_original_fact_id)   AS eq_original_fact_id,
+       (p.line_project_id       = :in_project_id)         AS eq_project_id,
+       (p.line_key              = :in_idempotency_key)    AS eq_key,
+       -- 5-6：本次输入 vs line 金额/数量（正数口径）
+       (p.line_amount = :in_amount)                       AS eq_amount,
+       (p.line_qty    = :in_qty)                          AS eq_qty,
+       -- fact ↔ line 双向对齐（8、9 及事实侧补充）
+       (p.fact_key             = p.line_key)              AS eq_fact_key,
+       (p.reversal_request_id  = p.line_request_id)       AS eq_fact_reversal_request_id,
+       (p.reversal_of_id       = p.line_original_fact_id) AS eq_fact_reversal_of_id,
+       (p.fact_project_id      = p.line_project_id)       AS eq_fact_project_id,
+       -- 方向与 ABS：reversal 事实为负，line/本次输入为正
+       (p.fact_posting_type = 'reversal')                 AS fact_is_reversal,
+       (p.fact_amount < 0)                                AS fact_amount_negative,
+       (p.fact_qty    < 0)                                AS fact_qty_negative,
+       (ABS(p.fact_amount) = p.line_amount)               AS eq_fact_amount_abs,
+       (ABS(p.fact_qty)    = p.line_qty)                  AS eq_fact_qty_abs,
+       -- 本次输入 vs fact（防止 line 与 fact 被同时篡改成另一组"自洽"参数）
+       (p.reversal_request_id = :in_reversal_request_id)  AS eq_in_reversal_request_id,
+       (p.reversal_of_id      = :in_reversal_of_id)       AS eq_in_reversal_of_id,
+       (ABS(p.fact_amount)    = :in_amount)               AS eq_in_fact_amount_abs,
+       (ABS(p.fact_qty)       = :in_qty)                  AS eq_in_fact_qty_abs
+  FROM persisted p;
 ```
+
+判定规则（数据库返回后应用只做确定性分支，不再"自行比对"）：
+
+1. `line_exists = false`：没有既有行。若本次 INSERT 已成功，应重读；否则说明插入失败，不得当作幂等成功。
+2. `fact_exists = false`：存在既有 line 但缺 fact，属于异常/未完成状态 → fail-closed 冲突错误，不继续写入。
+3. 九参数全部为真（`eq_request_id`、`eq_line_no`、`eq_original_fact_id`、`eq_project_id`、`eq_amount`、`eq_qty`、`eq_key`、`eq_fact_reversal_request_id`、`eq_fact_reversal_of_id` 及对应 fact 侧布尔），且 `fact_is_reversal`、`fact_amount_negative`、`fact_qty_negative`、`eq_fact_amount_abs`、`eq_fact_qty_abs` 全部为真 → **幂等成功**，返回既有 `fact_id`（200 语义）。
+4. 任一为假 → **409 冲突**，拒绝本次请求；不得覆盖既有 line/fact，不得静默返回旧结果。
+5. 并发唯一性仍只由 line 与 fact 各自的 `UNIQUE (tenant_id, idempotency_key)` 承担（23505），本 SQL 不承担并发互斥，只承担冲突后的参数一致性判定。
+
+原始 R14 的 9 参数表（上方）保留作为字段对应关系说明，但"SQL 已充分证明九参数比较"的结论已在本节更正为：必须使用上述绑定完整输入的 SQL 或等价实现。
 
 并发职责边界（R14 明确，回应任务书 6.3）：
 1. **并发唯一性**只由 `UNIQUE (tenant_id, idempotency_key)`（line 与 fact 各一条）负责，SQLSTATE 23505 是唯一可靠的并发冲突信号。
 2. **业务一致性**（四层对齐、关键列不可变、状态机）由触发器负责。
-3. **幂等返回与参数比对**由应用 SQL（步骤 C~E + 9 参数校验）负责。
+3. **幂等返回与参数比对**由 R15-B05 的单条读回 SQL 负责：显式绑定本次全部输入 + 读取 line/fact 全字段 + 逐项布尔判定；不得退化为"应用层自行比对"。
 4. 参数不一致 → 冲突拒绝，不覆盖、不静默返回。
 5. 触发器内 EXISTS 预检查仅是串行友好报错，**不是**并发唯一性保障，不得在文档或实现中把它描述为并发保护。
 
@@ -2600,3 +3161,4 @@ reversal_requests
 |---|---|---|---|---|
 | 2026-12-06 | P0-B Design Review | 新增第 4 节租户根实体模型与表类型分类；新增第 5 节 RLS 细化与上下文生命周期；新增第 6 节跨租户外键一致性；修订来源单据字段 | BLOCKER-01/02/03；ISSUE-03/07 | ACCEPTED（负责人指定模型）；PROPOSAL（未指定细节） |
 | 2026-12-06 | P0-B Design Review Round 3 | 表类型唯一分类规则；RLS 完整策略（PERMISSIVE/RESTRICTIVE、四命令、供应商 SQL、失败关闭矩阵）；复合外键 DDL 修复（project_id=id 生成列、目标唯一键）；新增 6.5 复合外键完整清单 | R3-B01/B02/B03；R3-I05 | ACCEPTED（规则统一）；PROPOSAL（SQL 细节） |
+| 2026-12-07 | P0-B Design Review Round 15 | 修复调拨表头第三项目越权（端点变更要求 OLD/NEW 双端授权 + 触发器独立判定）；SECURITY DEFINER 辅助函数增加调用者租户/项目范围校验与 fail-closed TRUE；调拨明细与库存流水提交边界双向闭合（延迟触发器 + 部分唯一索引 + 强制时序）；ActualCost 九参数幂等读回完整 SQL 与 request_line 状态机 | R15-I01/I02/I03/B05 | DESIGN_REVISED + NOT TESTED |

@@ -94,6 +94,11 @@ CONSTRAINT chk_actual_costs_amount_sign CHECK (
 > 2. `ON CONFLICT (tenant_id, idempotency_key) DO NOTHING` 只防重复插入，不校验参数。冲突/重试读回既有 line+fact 后，必须逐项比对 9 个参数：request_id、line_no、original_fact_id、project_id、amount（ABS）、qty（ABS）、idempotency_key、reversal_request_id、reversal_of_id。全等才幂等返回既有结果；任一不一致即按冲突拒绝（409/业务冲突码），**不得静默返回旧数据，也不得用本次参数覆盖既有行**。
 > 3. 并发唯一性仅由 line 与 fact 各自的 `UNIQUE (tenant_id, idempotency_key)` 负责；触发器内 EXISTS 仅为串行友好报错，不是并发保障。PD-14、PD-06 继续 OPEN，本轮不作业务决策。
 
+> **R15-B05 补充（更正 R14 的两处结论）**：
+> 1. **九参数比较不能由 R14 读回 SQL 证明**：R14 SQL 未读取 `line.reversal_amount / line.reversal_qty`，也未绑定本次请求的 request_id/line_no/amount/qty。R15 的完整读回 SQL 见 04 §6.5「R15-B05」，其输入参数必须显式绑定，输出逐项布尔值；判定规则为：无既有行→按插入结果处理；有 line 无 fact→fail-closed；九参数全等且事实方向为 reversal（amount/qty<0、ABS 相等）→幂等 200；任一不等→409，不覆盖、不静默返回。
+> 2. **request_line 状态机**（04 §6.5 `fn_check_reversal_line_status`）：pending→completed（必须已有 reversal_fact_id）；pending→cancelled / pending→failed（必须无 reversal_fact_id）；completed/cancelled/failed 终态，状态/事实指针/金额/数量冻结；completed ⇔ reversal_fact_id 非空。
+> 3. **取消已回填事实的明细**：pending→cancelled 且 reversal_fact_id 非空时 fail-closed 拒绝；是否必须自动生成反向冲销事实由业务决定（**PD-18 OPEN**）。PD-06、PD-14 继续 OPEN。
+
 ### 3.3 约束规则
 
 1. 同一来源单据可有多行，每行独立生成 normal 事实。
@@ -242,7 +247,8 @@ UNIQUE (tenant_id, idempotency_key)
 6. 逐行插入 reversal ActualCost 事实（事实 idempotency_key 与明细行同键）：
      posting_type = reversal，amount = -金额，qty = -数量（满足 3.1.2 CHECK）
      reversal_of_id = 原事实 id，reversal_request_id = 请求主表 id
-7. 请求主表 status=completed；写 Outbox 事件（同事务）；提交
+7. 逐行 UPDATE request_line SET reversal_fact_id = 事实 id, status='completed'（同一语句；R15-B05 状态机要求 completed ⇔ fact 非空）
+8. 请求主表 status=completed；写 Outbox 事件（同事务）；提交
 ```
 
 - 锁顺序：所有冲正事务按 original_fact_id 升序加锁，禁止按请求参数顺序或任意顺序加锁。
@@ -291,7 +297,7 @@ UNIQUE (tenant_id, idempotency_key)
 | reversal_amount | 冲正金额（正数，行级） |
 | reversal_qty | 冲正数量（正数，行级） |
 | idempotency_key | `reversal:{request_id}:{line_no}`，`UNIQUE (tenant_id, idempotency_key)` |
-| status | pending/completed/failed |
+| status | pending/completed/cancelled/failed；状态机见 04 §6.5 `fn_check_reversal_line_status`（pending→completed 需已回填 fact；pending→cancelled/failed 需无 fact；终态冻结；PD-18 OPEN） |
 
 **关系与约束**：
 - 请求整体状态 = 全部行 completed 后置 completed；任一行失败 → 整体回滚（请求保持 pending 或 failed）。

@@ -1676,3 +1676,140 @@ PD-14（同请求多明细引用同一 original_fact_id）继续 OPEN——修�
 
 - 不宣布 P0-B Design Gate PASS；不授权 P0-B Implementation；不宣称任何真实 PostgreSQL 测试 PASS；不宣称所有数据库安全问题已解决。
 - 本轮四项缺陷（R14-B01/I01/I02/B05）在文档层修复完成，等待负责人独立审查；Round 14 完成后停止，不开始 P0-B 编码。
+
+---
+
+# Round 15 — RLS Authorization Closure & Transactional Integrity
+
+## R15-0. Git 基线
+
+- 远程仓库：`https://github.com/bartluo/construction.git`，分支 `main`。
+- Round 15 唯一基线：`27a51b8bb59b1c07cdc50e84098e6df06a23cf85`。
+- 执行前 `git rev-parse HEAD` = 基线；`git status --short` 为空；未执行 reset/rebase/切分支。
+- 允许本地 commit，**禁止 push**；本轮未 push。
+- 白名单九份文档，实际修改九份：04、05、06、08、14、一致性矩阵、测试计划、OPEN、本报告。
+
+## R15-1. 撤回被独立审查证伪的 R14 结论
+
+| R14 原结论 | 证伪事实 | 更正位置 |
+|---|---|---|
+| "RLS WITH CHECK 可阻止第三项目改写" | `stock_transfers_update` 的 USING/WITH CHECK 是 OR；WITH CHECK 只能看 NEW。U1 仅 P1 把 P1→P2 的 target 改成 P3 时 NEW.source 仍为 P1，OR 成立 | 04 §6.6.4 策略注释 + R15-I01 专节；05 §7.5.1；测试 T-313/T-330 |
+| "SECURITY DEFINER 函数不构成探测通道" | R14 函数按入参 tenant/transfer 查询，cp_app 可传任意租户/ID 获取 boolean，构成跨租户事实探测 | 04 §6.6.4 函数重写；05、14；测试 T-345~T-356 |
+| "pending→executed 状态迁移已经完整冻结" | R14 允许同一 UPDATE 同时改 quantity/batch/material，且无约束要求 executed 明细存在 execution + out/in 流水 | 04 §6.6.4 `fn_check_stl_immutable`；05 §7.5.2；测试 T-357~T-378 |
+| "九参数幂等比较已由 SQL 充分证明" | R14 读回 SQL 未读取 line.reversal_amount/reversal_qty，也未绑定本次 request_id/line_no/amount/qty | 04 §6.5 R15-B05；05 §5.5.1；08 §3.2；测试 T-379~T-386 |
+
+上述四条结论已从 04/05/08/本报告全面撤回，不再作为任何验收依据。
+
+## R15-2. R15-I01：调拨表头第三项目越权
+
+**攻击路径**：U1 仅属 P1，对 P1→P2 的 draft 执行 `UPDATE stock_transfers SET target_project_id='P3'`。RLS WITH CHECK 中 NEW.source_project_id=P1 命中 `source_project_id = ANY(scope)`，OR 成立；`fn_check_transfer_header_freeze` 只冻结 approved 之后的字段、draft 直接 RETURN NEW。结果目标项目被改到无权 P3。
+
+**修复（分层）**：
+1. RLS `stock_transfers_update` 保留 OR，仅承担"租户 + 调用者是该行参与方"，不再被解释为"证明两端均有权"。
+2. `fn_check_transfer_header_freeze`（BEFORE UPDATE，SECURITY INVOKER）承担端点迁移授权：
+   - 任一 project/warehouse 变化 → 必须 OLD.status=NEW.status='draft'（禁止与状态迁移同语句）；
+   - 该调拨不存在任何执行记录（含 cancelled execution）；
+   - 调用者为公司管理员，或 OLD 两端项目与 NEW 两端项目**全部**落入 `fn_current_project_scope()`；
+   - 项目仓必须属于对应 source/target 项目，公司仓不限制。
+3. approved 后两端端点冻结；executed/cancelled 终态业务字段冻结；状态机 draft→approved→executed、任意非终态→cancelled。
+4. U1-U6 判定矩阵写入 04 §6.6.5；单侧成员仍可 INSERT 发起、可状态推进/取消（不改端点），不会因过度收紧被全部拒绝。
+5. PD-16（单侧修改本端）保持 OPEN，当前 fail-closed 禁止。
+
+## R15-3. R15-I02：SECURITY DEFINER 辅助函数防越权探测
+
+`fn_transfer_has_completed_execution(uuid,uuid)` 重写为 plpgsql SECURITY DEFINER：
+- ① `fn_current_tenant_id()` 必须非 NULL 且等于 `p_tenant_id`；
+- ② 调拨单必须存在，且调用者为 source/target 参与方或 GUC 公司管理员；
+- ③ ①② 任一失败返回 **TRUE**（fail-closed 哨兵），使 DELETE policy 的 `NOT fn(...)` 恒假、删除被拒；直接调用无法区分"真实 completed"与"无权"，杜绝探测；
+- ④ 通过后才返回真实 EXISTS；只返回 boolean，不返回行/列；
+- ⑤ owner=cp_migration、SET search_path=public、全部对象 schema 限定；REVOKE PUBLIC/cp_worker/cp_audit_ro/cp_admin，仅 GRANT cp_app；
+- ⑥ GUC 来源为服务端事务内 `set_config(..., true)`，提交/回滚失效，连接池 RESET ALL 兜底；NULL/空 scope 一律 fail-closed；GUC 伪造归入 cp_app 凭据泄露信任边界，不因本函数放大；
+- ⑦ 递归边界：DEFINER + owner BYPASSRLS 仅绕过 stock_transfers/stock_transfer_executions 以避免 delete↔ste_select 递归；cp_app 不获 BYPASSRLS；函数不做通用授权放行；
+- ⑧ 直接调用与 policy 内调用同一函数体、同一 GUC，约束相同；policy 外层条件仍保留。
+- 公司管理员两条路径明确区分：应用层 `cp_app + app.role_scope='company_admin'`；DB 角色 `cp_admin` 无表级 DML/无 EXECUTE。
+
+## R15-4. R15-I03：调拨明细状态迁移与库存事实原子一致性
+
+**修复（方案 A：强制唯一时序 + 延迟约束触发器双向闭合）**：
+- `fn_check_stl_immutable` 改为 BEFORE INSERT OR UPDATE：INSERT 必须 pending 且表头 draft；状态迁移只允许 pending→executed/cancelled，且该语句不得同时改任何业务字段；executed/cancelled 整行业务字段冻结。
+- `fn_check_move_project`：流水只能在 execution=pending 且 line=pending 时写入。
+- `fn_check_execution_status` INSERT：execution 必须 pending、line 必须 pending、transfer 必须 approved。
+- T7 `fn_check_execution_completion` 扩展：completed execution ⇒ 明细必须 executed，且 out/in 的 batch/material/quantity/project 与明细最终值及表头项目一致。
+- 新增 `fn_check_stl_execution_consistency` + `trg_stl_execution_consistency_reg`（AFTER INSERT OR UPDATE ON stock_transfer_lines，DEFERRABLE INITIALLY DEFERRED）：pending 明细零 execution/流水；executed 明细恰好一条 completed execution + 一出一入 + target_batch 非空；cancelled 明细零流水。
+- 新增部分唯一索引 `uq_ste_completed_per_line`：同一明细至多一条 completed execution；并发第二事务 23505 整事务回滚。
+- 表头边界：存在已执行明细/已完成执行/流水时禁止取消；存在 pending 明细或无 executed 明细时禁止置 executed。
+- 唯一合法时序写入 04 §6.6.4 步骤 1-14。
+- **新增缺陷（复核发现并修复）**：R14 未限制明细 INSERT 的表头状态，允许在 approved 后追发明细绕过审批；R15 增加"仅 draft 可新增明细"的 fail-closed 校验。
+- **新增缺陷（复核发现并修复）**：R14 允许单侧成员自行把跨项目调拨置 approved 并创建执行记录，形成"发起→自行审批→自行执行"的越权路径；R15 在 `fn_check_execution_status` INSERT 增加跨项目执行双端范围校验（或公司管理员），单侧成员仍可发起/查看/推进状态，但不能独立执行跨项目调拨。审批层级 PD-11 继续 OPEN，本项只约束执行主体。
+- PD-17（表头 executed 推进时机）OPEN；approved 后 pending 明细仍可修改 quantity/batch 作为"最终确认"，其与审批范围的关系由 PD-11 决定，本轮未擅自收紧。
+
+## R15-5. R15-B05：九参数幂等读回与 request_line 状态机
+
+- 04 §6.5 用单条 SQL 同时读取 line+fact 并显式绑定本次 request_id/line_no/original_fact_id/project_id/amount/qty/idempotency_key/reversal_request_id/reversal_of_id；输出逐项布尔（含 ABS、方向、fact↔line、input↔fact 双重比对）。
+- 判定：无 line→按插入结果；有 line 无 fact→fail-closed；九参数全等且 reversal 方向正确→幂等 200；任一不等→409，不覆盖、不静默返回。并发唯一性仅由 `UNIQUE(tenant_id,idempotency_key)` 承担。
+- 新增 `fn_check_reversal_line_status`：pending→completed 需 fact；pending→cancelled/failed 需无 fact；completed/cancelled/failed 终态冻结；completed ⇔ fact 非空。
+- 已回填 fact 的取消 fail-closed，PD-18 OPEN；PD-06/PD-14 继续 OPEN。
+- 08 §3.5 增加"逐行回填 fact + status=completed"步骤，§3.8 状态全集同步。
+
+## R15-6. 全量复核 20 项结果
+
+| # | 复核项 | 结论 |
+|---|---|---|
+| 1 | Outbox clock_timestamp 租约 | 静态一致，未发现新缺陷；租约回收仍用 clock_timestamp |
+| 2 | Outbox Worker 列级授权 | 静态一致，未发现新缺陷 |
+| 3 | 调拨三表全部 RLS | UPDATE 的 OR 已明确降级为参与方判定；端点迁移由触发器决定性拦截；DELETE 仍允许单侧参与方删除 draft/cancelled（不改变项目归属、无库存事实，记录为残余风险，不引入新策略） |
+| 4 | 调拨三表 GRANT/REVOKE | 未改动；cp_app 表级 DML、cp_admin 无 DML、PUBLIC 无权限 |
+| 5 | SECURITY DEFINER 辅助函数 | R15-I02 已修复探测通道 |
+| 6 | FORCE ROW LEVEL SECURITY | 三表均启用，保持 |
+| 7 | 角色继承与 PUBLIC 权限 | 静态一致；新增函数 REVOKE cp_worker/cp_audit_ro/cp_admin/PUBLIC |
+| 8 | 调拨表头两端项目归属 | R15-I01 触发器修复；新增仓库-项目归属校验 |
+| 9 | 调拨明细状态机 | R15-I03 修复；新增 INSERT 仅 draft |
+| 10 | execution 状态机 | INSERT pending + transfer approved + line pending；终态冻结 |
+| 11 | T7 延迟约束触发器 | 扩展为明细/流水/项目全字段一致 |
+| 12 | 库存 out/in 流水配对 | 三个延迟触发器 + 两个唯一索引双向闭合 |
+| 13 | ActualCost 四层关联 | 未改动，维持 R13/R14 对齐规则 |
+| 14 | ActualCost request_line 状态机 | R15-B05 新增，PD-18 OPEN |
+| 15 | 九参数幂等比较 | R15-B05 完整 SQL，撤回 R14 结论 |
+| 16 | 58 条 FK | 未新增/未删除，维持 R13 修正值 |
+| 17 | 05 唯一键总表 | 未新增被引用唯一键；`uq_ste_completed_per_line` 为部分唯一索引、非 FK 目标 |
+| 18 | 08 成本归集规则 | 已同步状态机、九参数、line 回填步骤 |
+| 19 | 14 Backlog | 新增 §6C R15-C01~C08；更新 R14-C02/C04/C06 |
+| 20 | 一致性矩阵与测试计划 | 新增 Round 15 校准与 T-329~T-403，全部 NOT TESTED |
+
+**复核新增记录**：
+- 调拨明细可在 approved 表头下新增（已修复，仅 draft）。
+- 表头 executed 的推进时机未定义（PD-17 OPEN，当前 fail-closed）。
+- 单侧参与方删除跨项目 draft/cancelled 仍允许（记录，不构成第三项目越权或库存事实风险；是否改为双端删除需业务决策，未擅自更改）。
+- request_line 的 failed 状态此前无迁移定义（已补齐）。
+- 06 RBAC 此前缺少 `material:transfer:*` 权限点（已补齐，修正 R14"06 无需同步"结论）。
+
+## R15-7. 测试
+
+- 新增 T-329 ~ T-403，覆盖：第三项目越权、反向改写、U1-U6、draft/approved/executed/cancelled、DEFINER 直接/间接调用、租户缺失/伪造/空 scope、角色拒绝、明细最终确认、零/单边流水、数量/项目/批次/物料不一致、并发、cancelled 零流水、终态冻结、九参数全等/异参、request_line 状态机、角色继承与 PUBLIC、审批后追发明细、跨项目执行双端授权。
+- 全部为 **NOT TESTED**；本轮仅做静态文档与 SQL 设计，未连接真实 PostgreSQL。不得把静态检查写成真实数据库 PASS。
+
+## R15-8. OPEN 决策
+
+- PD-06/11/12/13/14/15：继续 OPEN，未关闭。
+- 新增 PD-16（单侧修改本端端点）、PD-17（表头 executed 推进时机）、PD-18（取消已回填 fact 的明细）、PD-19（跨项目单侧执行），均 OPEN，均有 fail-closed 边界。
+
+## R15-9. Git 证据
+
+| 项 | 值 |
+|---|---|
+| 基线 SHA | `27a51b8bb59b1c07cdc50e84098e6df06a23cf85` |
+| 修订 commit SHA | 待回填（首个本地提交完成后由补记提交写入） |
+| parent SHA | `27a51b8bb59b1c07cdc50e84098e6df06a23cf85` |
+| 最终 HEAD | 待回填 |
+| 修改文件 | 04、05、06、08、14、一致性矩阵、测试计划、OPEN、本报告（九份，未超白名单） |
+| diff --check | 待提交前记录 |
+| 工作区 | 待提交前记录 |
+| push | 未执行（禁止） |
+| 未执行测试 | T-329~T-403 全部 NOT TESTED |
+
+## R15-10. 最终状态
+
+**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+
+- 不宣布 P0-B Design Gate PASS；不授权 P0-B Implementation；不宣称真实 PostgreSQL 测试通过。
+- Round 15 完成后停止，等待独立审查。若独立审查发现任何关键权限或事实一致性缺陷，状态应降级为 `DESIGN_REVISION_INCOMPLETE`。

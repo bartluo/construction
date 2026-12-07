@@ -162,6 +162,7 @@
 | `material:stock:read` | stock_batches | project/warehouse |
 | `material:stock_move:create` / `material:stock_move:post` | stock_moves | project/warehouse |
 | `material:issue:create` / `material:issue:read` / `material:issue:update` / `material:issue:approve` | material_issues | project |
+| `material:transfer:create` / `material:transfer:read` / `material:transfer:update` / `material:transfer:approve` / `material:transfer:execute` / `material:transfer:cancel` | stock_transfers | project（来源/目标两端） |
 | `material:stock_adjust:create` / `material:stock_adjust:approve` | stock_moves(adjust) | project/warehouse |
 | `material:waste:read` / `material:waste:export` | waste_reports | project |
 
@@ -183,13 +184,13 @@
 | 角色 | 核心权限点集合 | 租户范围 | 项目范围 | 仓库范围 | 供应商范围 | 单据范围 | 审批 | 过账 | 冲正 | 导出 |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 系统管理员 | `core:company:create/read/update`、`core:user:*`（全部 4 项原子权限）、`core:role:*`、`core:role_permission:*`、`core:audit:read`；**不含财务过账/冲正/成本审批** | 单租户 | 全部项目（业务只读） | - | - | - | 仅组织类 | 否 | 否 | 是 |
-| 公司管理层 | `core:project:create/read/update/close`、`core:grant:*`、全模块 read/export、`cost:budget:approve`、`cost:period:close_approve`、`cost:period:reopen_approve`、`procurement:purchase_order:approve`、`procurement:settlement:approve` | 单租户 | 全部项目 | - | - | - | 预算/期间/大额订单 | 否 | 否 | 是 |
+| 公司管理层 | `core:project:create/read/update/close`、`core:grant:*`、全模块 read/export、`cost:budget:approve`、`cost:period:close_approve`、`cost:period:reopen_approve`、`procurement:purchase_order:approve`、`procurement:settlement:approve`、`material:transfer:approve`（跨项目调拨审批层级 PD-11 OPEN） | 单租户 | 全部项目 | - | - | - | 预算/期间/大额订单 | 否 | 否 | 是 |
 | 项目总工 | `progress:wbs:*`、`progress:task:*`、`progress:schedule:run_cpm`、`progress:baseline:create/read/freeze`、`progress:weekly_commit:*`、`cost:change_order:approve`、`cost:budget:approve`（项目内）、全模块 read | 单租户 | 已任职项目 | - | - | 项目内 | 变更/基线/预算 | 否 | 否 | 是 |
 | 计划员 | `progress:wbs:create/update`、`progress:task:create/update`、`progress:schedule:run_cpm`、`progress:weekly_commit:create/read/update`、`progress:progress_report:create/read/import`、`progress:resource_demand:create/read/update` | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
 | 造价员 | `cost:norm:*`（公司级 4 项）、`cost:boq:*`（4 项）、`cost:budget:create/read/update`、`cost:evm:read/export` | 单租户 | 已任职项目 + 公司定额库 | - | - | 项目内 | 否（预算审批另设） | 否 | 否 | 是 |
 | 成本员 | `cost:actual_cost:create/read/post`、`cost:actual_cost:reverse`（发起）、`cost:period:close_request`、`cost:period:reopen_request`、`cost:sub_contract:*`、`cost:change_order:create/read/update`、`cost:evm:read/export`、`core:audit:read`（成本域） | 单租户 | 已任职项目 | - | - | 项目内 | 否（发起） | 是 | 是（需审批后执行） | 是 |
 | 采购员 | `procurement:supplier:*`、`procurement:req:*`、`procurement:inquiry:*`、`procurement:quote:*`、`procurement:award:*`、`procurement:contract:*`、`procurement:purchase_order:create/read/update`、`procurement:goods_receipt:create/read/post`、`procurement:settlement:*`、`procurement:payment_request:*` | 单租户 | 已任职项目/公司采购组织 | - | 负责的供应商 | 自己负责单据 | 订单审批另设 | 否 | 否 | 是 |
-| 仓库管理员 | `material:material:read`、`material:warehouse:*`、`material:stock:read`、`material:stock_move:create/post`、`material:issue:create/read/update/approve`、`material:stock_adjust:create` | 单租户 | 已任职项目 | 管辖仓库 | - | 管辖仓库单据 | 领料审批 | 是（入库/出库过账） | 否 | 是 |
+| 仓库管理员 | `material:material:read`、`material:warehouse:*`、`material:stock:read`、`material:stock_move:create/post`、`material:issue:create/read/update/approve`、`material:stock_adjust:create`、`material:transfer:create/read/update/execute/cancel`（跨项目调拨审批另设；R15-I01：端点修改需同时具备新旧两端项目范围） | 单租户 | 已任职项目 | 管辖仓库 | - | 管辖仓库单据 | 领料审批 | 是（入库/出库过账） | 否 | 是 |
 | 机械员 | `logistics:plant:create/read/update`、`logistics:plant_hour:create/read/post` | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 是（台班过账） | 否（冲正另设审批） | 是 |
 | 资料员 | `core:attachment:create/read/delete`、`logistics:site_diary:create/read/update`、全模块 read | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
 | 安全员 | `logistics:site_worker:create/read/update`、`logistics:site_diary:read`、`core:audit:read`（安全域） | 单租户 | 已任职项目 | - | - | 项目内 | 否 | 否 | 否 | 是 |
@@ -202,6 +203,7 @@
 - **Data Scope**：决定"能看/能改哪些行"（tenant/project/warehouse/supplier/document 范围），由 user_roles 范围字段 + 服务端注入 `app.project_scope` 表达。
 - **Business Constraint**：决定"在什么状态下允许该动作"，如已冻结不可改、closing 期间禁止过账、已关账禁止冲正直改（只能下期调整）、负库存禁止出库、金额阈值触发审批。
 - **分离原则**：权限点只管"动作类型 + 数据范围"，业务状态规则写在服务层，不在权限点里混入状态条件。
+- **R15-I01 跨项目调拨职责分离**：`material:transfer:create` 允许单侧成员发起（对应数据库 INSERT 的 OR 项目范围）；`material:transfer:approve` 与 `material:transfer:execute` 分离（审批层级 PD-11 OPEN）；修改已存在调拨单的两端项目/仓库不是普通 `update` 权限即可完成——数据库触发器要求调用者同时具备变更前后两端项目范围（或公司管理员），单侧成员即使拥有 `material:transfer:update` 也会被数据库拒绝。**跨项目调拨的 execute（最终库存变更）同样要求调用者同时具备来源与目标项目范围或公司管理员**，防止单侧成员"发起→自行审批→自行执行"；单侧成员仍可发起、查看与推进状态。单侧修改本端字段是否允许为 PD-16 OPEN（当前 fail-closed）。
 
 ## 7. 职责分离规则（ACCEPTED）
 
@@ -246,3 +248,4 @@
 |---|---|---|---|---|
 | 2026-12-06 | P0-B Design Review | 四层模型；权限点命名统一（修复 cost:actual:post 等）；新增权限点清单与角色集合；project_teams/user_roles 唯一权威规则；职责分离规则；供应商默认无项目浏览权 | BLOCKER-04/05；ISSUE-07 | ACCEPTED（负责人指定）；PROPOSAL（未指定细节） |
 | 2026-12-06 | P0-B Design Review Round 3 | 权限点全部原子化（I01）；通配符规则（I02，禁用 `*`）；期间权限拆分 close_request/close_approve/reopen_request/reopen_approve（B06）；角色矩阵更新为原子权限引用 | R3-B06；R3-I01/I02 | ACCEPTED（规则统一） |
+| 2026-12-07 | P0-B Design Review Round 15 | 补齐 `material:transfer:*` 原子权限点与仓库管理员/公司管理层角色引用；明确 create 单侧发起、approve/execute 分离、端点修改需双端范围；PD-11/PD-16 OPEN | R15-I01 | DESIGN_REVISED（权限点）；PD-11/PD-16 OPEN |

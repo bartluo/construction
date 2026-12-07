@@ -536,7 +536,7 @@
 | T-310 | R14-I02 | L1 pending | cp_app | 改 quantity/batch（授权内）；再 pending→executed、pending→cancelled | 修改放行；两条单向迁移成功；反向/互跳拒绝 | 触发器 | 是 | NOT TESTED |
 | T-311 | R14-I02 | TR1 executed | cp_app+U1 | UPDATE source_project_id / target_project_id | fn_check_transfer_header_freeze 拒绝 | 触发器 | 是 | NOT TESTED |
 | T-312 | R14-I02 | TR1 approved | cp_app+U1 | UPDATE 两端 warehouse_id/project_id | 离开 draft 即冻结，拒绝；需撤回 draft | 触发器 | 是 | NOT TESTED |
-| T-313 | R14-I02 | TR1 draft，U1 仅 P1 成员 | cp_app+U1 | 把 target_project_id 改成无权的 P3 | RLS WITH CHECK：P3 不在 project_scope→拒绝；即便 RLS 通过，header 触发器在非 draft 也冻结 | RLS+触发器 | 是 | NOT TESTED |
+| T-313 | R15-I01 | TR1 draft，U1 仅 P1 成员 | cp_app+U1 | 把 target_project_id 改成无权的 P3 | **R15 更正**：RLS WITH CHECK 的 OR 仍成立（NEW.source=P1），单独不能拒绝；必须由 fn_check_transfer_header_freeze 的 OLD/NEW 双端范围校验拒绝（旧 target P2 不在 U1 范围） | 触发器（决定性）+RLS（仅参与方） | 是 | NOT TESTED |
 | T-314 | R14-I02 | TR1 | cp_app | 状态机非法迁移（executed→draft、cancelled→executed 等） | 触发器拒绝；合法 draft→approved→executed、→cancelled 放行 | 触发器 | 是 | NOT TESTED |
 | T-315 | R14-I02 | 无 | cp_app | 直接 INSERT execution status='completed' | fn_check_execution_status INSERT 分支拒绝（必须 pending 起步） | 触发器 | 是 | NOT TESTED |
 | T-316 | R14-I02 | 无 | cp_app | INSERT execution status='cancelled' 或缺 tenant/transfer/line/key | 拒绝（非法起始状态或非空约束） | 触发器 | 是 | NOT TESTED |
@@ -557,5 +557,112 @@
 | T-326 | R14-B05 | 两会话同键 K1 并发 | cp_app ×2 | 并发 FOR UPDATE+INSERT，制造参数不一致 | 唯一约束 23505 兜底；参数不一致者冲突拒绝；EXISTS 预检缺失时结论不变（证明唯一性靠 UNIQUE 非 EXISTS） | 并发 | 是 | NOT TESTED |
 | T-327 | R14-B05 | 跨租户 T2 | cp_app+U6 | 用 T1 的键/事实操作 | 复合键含 tenant_id + RLS tenant AND 拒绝跨租户 | RLS | 是 | NOT TESTED |
 | T-328 | R14-B05 | 角色继承审计 | 安全审计 | pg_auth_members 核查 | 不存在 cp_app/cp_worker 互授或继承 PUBLIC 写权；FUNCTION 权限最小 | 安全审计 | 是 | NOT TESTED |
+
+---
+
+## Round 15 新增测试（基线 27a51b8；T-329 起）
+
+> 全部为设计/静态或待执行用例，状态一律 **NOT TESTED**；不得把静态检查写成真实 PostgreSQL PASS。
+> 角色：U1={P1}、U2={P2}、U3={P1,P2}、U4={}、U5=GUC company_admin、U6=T2 租户用户。
+
+#### R15-I01 调拨表头第三项目越权
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-329 | R15-I01 | TR1 draft P1→P2 | cp_app+U1 | UPDATE remark/其他非端点列 + status 不变 | 允许（RLS OR 参与方；触发器等值放行） | RLS+触发器 | 是 | NOT TESTED |
+| T-330 | R15-I01 | TR1 draft P1→P2 | cp_app+U1 | UPDATE target_project_id=P3（P3 无权） | header 触发器拒绝（旧 target P2 + 新 target P3 双端不满足） | 触发器 | 是 | NOT TESTED |
+| T-331 | R15-I01 | TR1 draft P1→P2 | cp_app+U2 | UPDATE source_project_id=P3 | 拒绝（旧 source P1 不在 U2 范围） | 触发器 | 是 | NOT TESTED |
+| T-332 | R15-I01 | TR1 draft P1→P2 | cp_app+U1 | 同时改 source=P2、target=P1（反向） | 拒绝（OLD 两端不都在 U1 范围） | 触发器 | 是 | NOT TESTED |
+| T-333 | R15-I01 | TR1 draft P1→P2 | cp_app+U3 | 同 T-332 反向改写 | 允许（OLD/NEW 两端均在 U3 范围；仓库归属校验通过时） | 触发器 | 是 | NOT TESTED |
+| T-334 | R15-I01 | TR1 draft P1→P2 | cp_app+U2 | 仅改 target_warehouse_id（仍在 P2） | 拒绝（U2 不管理旧 source P1，双端不满足） | 触发器 | 是 | NOT TESTED |
+| T-335 | R15-I01 | TR1 draft P1→P2 | cp_app+U1 | 仅改 source_warehouse_id（仍在 P1） | 拒绝（U1 不管理旧 target P2；PD-16 fail-closed） | 触发器 | 是 | NOT TESTED |
+| T-336 | R15-I01 | TR1 draft P1→P2，U5 管理员 | cp_app+U5 | 改 target=P3 + 合法 P3 仓库 | 允许（公司管理员独立授权） | 触发器 | 是 | NOT TESTED |
+| T-337 | R15-I01 | TR1 draft P1→P2 | cp_app+U4（无项目） | 任意 UPDATE | RLS USING 拒绝，0 行 | RLS | 是 | NOT TESTED |
+| T-338 | R15-I01 | TR1 draft P1→P2 | cp_app+U6（跨租户） | UPDATE / DELETE | RLS tenant AND 拒绝，0 行 | RLS | 是 | NOT TESTED |
+| T-339 | R15-I01 | TR1 draft 已有一条 cancelled execution | cp_app+U3 | 改 target_project_id=P2（同值）/P1 | 存在任何执行记录→header 触发器拒绝端点变更 | 触发器 | 是 | NOT TESTED |
+| T-340 | R15-I01 | TR1 approved P1→P2 | cp_app+U3 | 改任一端点 | 拒绝（非 draft→draft） | 触发器 | 是 | NOT TESTED |
+| T-341 | R15-I01 | TR1 executed/cancelled | cp_app+U3/U5 | 改任一端点 | 终态冻结拒绝 | 触发器 | 是 | NOT TESTED |
+| T-342 | R15-I01 | TR1 draft P1→P2 | cp_app+U3 | 改 target_project_id=P3 + 将 target_warehouse 指向 P1 项目仓 | 项目仓-项目归属校验拒绝 | 触发器 | 是 | NOT TESTED |
+| T-343 | R15-I01 | 新建调拨，U1 仅 P1 | cp_app+U1 | INSERT P1→P2 draft（单侧发起） | 允许（RLS insert OR，仅发起申请） | RLS | 是 | NOT TESTED |
+| T-344 | R15-I01 | TR1 approved P1→P2，无已执行明细 | cp_app+U1 | UPDATE status=cancelled | 允许（不改端点；取消边界通过） | RLS+触发器 | 是 | NOT TESTED |
+
+#### R15-I02 SECURITY DEFINER 辅助函数探测
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-345 | R15-I02 | TR1 P1→P2，EX1 completed | cp_app+U1 | `SELECT fn_transfer_has_completed_execution(T1,TR1)` | 返回 TRUE（真实事实，U1 为参与方） | DEFINER | 是 | NOT TESTED |
+| T-346 | R15-I02 | TR1 P1→P2，无 completed | cp_app+U1 | 同上 | 返回 FALSE（真实事实） | DEFINER | 是 | NOT TESTED |
+| T-347 | R15-I02 | TR9 P3→P4，EX9 completed | cp_app+U1 | 传入 TR9 | 返回 TRUE 常量（无权，fail-closed；不泄露真实存在性） | DEFINER | 是 | NOT TESTED |
+| T-348 | R15-I02 | T2 租户调拨 TR8 | cp_app+U1（T1） | 传入 p_tenant_id=T2, TR8 | 返回 TRUE 常量（租户不一致，fail-closed） | DEFINER | 是 | NOT TESTED |
+| T-349 | R15-I02 | T1/TR1 | cp_app | 不设置 app.tenant_id 直接调用 | 返回 TRUE（NULL 上下文 fail-closed） | DEFINER | 是 | NOT TESTED |
+| T-350 | R15-I02 | T1/TR1 | cp_app | 设置 app.project_scope='{}' 调用 | 返回 TRUE（空 scope 且非管理员） | DEFINER | 是 | NOT TESTED |
+| T-351 | R15-I02 | T1/TR1 | cp_app | 伪造 app.tenant_id=T2 后传入 T2/TR8 | 若未伪造 scope 仍返回 TRUE；若同时伪造 scope 属凭据泄露信任边界，文档明确不放大；记录审计 | DEFINER+威胁模型 | 是 | NOT TESTED |
+| T-352 | R15-I02 | T1/TR1 | cp_worker | 直接调用 | 42501 permission denied（无 EXECUTE） | DAC | 是 | NOT TESTED |
+| T-353 | R15-I02 | T1/TR1 | cp_audit_ro | 直接调用 | 42501 permission denied | DAC | 是 | NOT TESTED |
+| T-354 | R15-I02 | T1/TR1 | PUBLIC | 直接调用 | 42501 permission denied（PUBLIC 已 REVOKE） | DAC | 是 | NOT TESTED |
+| T-355 | R15-I02 | T1/TR1 | cp_admin | 直接调用 | 42501（cp_admin 无 EXECUTE、无表级 DML；BYPASSRLS 不等于可调用） | DAC | 是 | NOT TESTED |
+| T-356 | R15-I02 | TR1 draft 且 EX1 completed（构造） | cp_app+U1 | DELETE stock_transfers WHERE id=TR1 | policy 内调用函数返回 TRUE → NOT TRUE 为假 → 拒绝；同时想在 policy 内回引 executions 的递归已不存在 | RLS+DEFINER | 是 | NOT TESTED |
+
+#### R15-I03 调拨明细与库存流水原子一致性
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-357 | R15-I03 | L1 pending | cp_app | UPDATE status='executed', quantity=新值（同语句） | fn_check_stl_immutable 拒绝（状态迁移不得改业务字段） | 触发器 | 是 | NOT TESTED |
+| T-358 | R15-I03 | L1 pending | cp_app | UPDATE status='executed', source_batch_id=新值 | 拒绝 | 触发器 | 是 | NOT TESTED |
+| T-359 | R15-I03 | L1 pending | cp_app | UPDATE status='executed', target_batch_id=新值 | 拒绝 | 触发器 | 是 | NOT TESTED |
+| T-360 | R15-I03 | L1 pending | cp_app | UPDATE status='executed', material_id=新值 | 拒绝 | 触发器 | 是 | NOT TESTED |
+| T-361 | R15-I03 | L1 pending，无 execution/moves | cp_app | 单独 UPDATE status='executed' | 提交时 fn_check_stl_execution_consistency 拒绝（completed execution 数=0） | 延迟触发器 | 是 | NOT TESTED |
+| T-362 | R15-I03 | EX1 completed，仅 out 流水 | cp_app | 提交 | T7 拒绝（out=1,in=0），整事务回滚 | 延迟触发器 | 是 | NOT TESTED |
+| T-363 | R15-I03 | EX1 completed，仅 in 流水 | cp_app | 提交 | T7 拒绝（out=0,in=1） | 延迟触发器 | 是 | NOT TESTED |
+| T-364 | R15-I03 | EX1 completed，out/in 数量不同 | cp_app | 提交 | T7 拒绝（数量不一致） | 延迟触发器 | 是 | NOT TESTED |
+| T-365 | R15-I03 | EX1 completed，out/in 项目与调拨单不一致 | cp_app | 提交 | T7 拒绝（流水项目≠表头来源/目标项目） | 延迟触发器 | 是 | NOT TESTED |
+| T-366 | R15-I03 | EX1 执行中途 SQL 异常 | cp_app | 事务 ABORT | 无部分流水、无 executed 明细；延迟触发器不触发，回滚干净 | 事务 | 是 | NOT TESTED |
+| T-367 | R15-I03 | 两会话同时执行 L1 | cp_app ×2 | 各自插入 pending EX、out/in，置 completed | 第二个 completed 命中 uq_ste_completed_per_line 23505，整事务回滚；仅一个成功 | 并发 | 是 | NOT TESTED |
+| T-368 | R15-I03 | L1 pending | cp_app | UPDATE status='cancelled', quantity=新值 | 拒绝（状态迁移不得改业务字段） | 触发器 | 是 | NOT TESTED |
+| T-369 | R15-I03 | L1 cancelled | cp_app | 为 L1 插入 execution= pending + out 流水 | fn_check_move_project 拒绝（明细非 pending） | 触发器 | 是 | NOT TESTED |
+| T-370 | R15-I03 | L1 executed | cp_app | UPDATE 任意业务字段（unit_cost/line_no 等） | 拒绝（终态整行业务字段冻结） | 触发器 | 是 | NOT TESTED |
+| T-371 | R15-I03 | L1 pending，EX1 pending | cp_app | 先改动 L1 quantity 再插流水 | 流水插入时按最终 quantity 校验；若流水数量≠最终 quantity，提交时 T7 拒绝 | 触发器 | 是 | NOT TESTED |
+| T-372 | R15-I03 | EX1 completed | cp_app | 再插入第二条 out 流水 | uq_stock_moves_transfer_execution 23505 或 fn_check_move_project 拒绝（execution 非 pending） | 唯一索引/触发器 | 是 | NOT TESTED |
+| T-373 | R15-I03 | L1 executed 但无 executed 表头 | cp_app | 提交 | T7 校验明细 executed 通过；表头 executed 非必须（PD-17 OPEN）；不得把表头状态当流水前置条件 | 触发器 | 是 | NOT TESTED |
+| T-374 | R15-I03 | TR1 approved 且有 executed L1 | cp_app+U1 | UPDATE TR1 status='cancelled' | header freeze 拒绝（存在 executed 明细/流水） | 触发器 | 是 | NOT TESTED |
+| T-375 | R15-I03 | TR1 approved 且有 pending L1 | cp_app+U1 | UPDATE TR1 status='executed' | header freeze 拒绝（存在 pending 明细） | 触发器 | 是 | NOT TESTED |
+| T-376 | R15-I03 | TR1 approved，全部明细 cancelled | cp_app+U1 | UPDATE TR1 status='executed' | 拒绝（无 executed 明细） | 触发器 | 是 | NOT TESTED |
+| T-377 | R15-I03 | L1 pending | cp_app | 先 UPDATE status='executed' 再插流水 | fn_check_move_project 拒绝（明细非 pending），强制"流水先于状态"的唯一时序 | 触发器 | 是 | NOT TESTED |
+| T-378 | R15-I03 | EX1 pending，L1 pending | cp_app | 先 UPDATE EX1 completed 再插流水 | fn_check_move_project 拒绝（execution 非 pending）；须按 pending→流水→completed→line executed 顺序 | 触发器 | 是 | NOT TESTED |
+| T-401 | R15-I03 | TR1 approved/executed/cancelled，无新明细 | cp_app+参与方 | INSERT 新 stock_transfer_lines（合法字段） | fn_check_stl_immutable INSERT 分支拒绝（仅 draft 可新增明细，防止审批后追发绕过审批） | 触发器 | 是 | NOT TESTED |
+| T-402 | R15-I03 | TR1 approved P1→P3，L1 pending | cp_app+U1（仅 P1） | INSERT stock_transfer_executions（pending） | fn_check_execution_status 拒绝（跨项目执行要求两端范围或管理员；阻断发起→自行审批→自行执行） | 触发器 | 是 | NOT TESTED |
+| T-403 | R15-I03 | TR1 approved P1→P3，L1 pending | cp_app+U3 或 U5 | INSERT stock_transfer_executions（pending） | 允许（同时具备两端范围或公司管理员） | 触发器 | 是 | NOT TESTED |
+
+#### R15-B05 九参数幂等读回与 request_line 状态机
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-379 | R15-B05 | 键 K1 既有 line+fact，参数集 P | cp_app | 用 K1 + 完全相同 9 参数重试，执行 R15 读回 SQL | 所有 eq_* 为真、fact 方向为 reversal、ABS 相等 → 幂等返回 fact_id（200），无新增行 | 应用+SQL | 是 | NOT TESTED |
+| T-380 | R15-B05 | 同 T-379 | cp_app | 同 K1，amount 改为 P.amount+1 | eq_amount/eq_fact_amount_abs 为假 → 409，不覆盖、不静默返回 | 应用+SQL | 是 | NOT TESTED |
+| T-381 | R15-B05 | 同 T-379 | cp_app | 同 K1，qty 不同 | eq_qty/eq_fact_qty_abs 为假 → 409 | 应用+SQL | 是 | NOT TESTED |
+| T-382 | R15-B05 | 同 T-379 | cp_app | 同 K1，project_id 不同 | eq_project_id/eq_fact_project_id 为假 → 409 | 应用+SQL | 是 | NOT TESTED |
+| T-383 | R15-B05 | 同 T-379 | cp_app | 同 K1，original_fact_id 不同 | eq_original_fact_id/eq_fact_reversal_of_id 为假 → 409 | 应用+SQL | 是 | NOT TESTED |
+| T-384 | R15-B05 | 同 T-379 | cp_app | 构造 line 存在但 fact 被删（外键/测试夹具） | fact_exists=false → fail-closed 错误，不继续写入 | 应用+SQL | 是 | NOT TESTED |
+| T-385 | R15-B05 | fact.amount=-100，line.reversal_amount=100 | cp_app | 执行读回 SQL | fact_amount_negative=true、ABS 相等=true；若 fact 为正数则 eq/方向布尔为假 → 拒绝 | SQL | 是 | NOT TESTED |
+| T-386 | R15-B05 | 两会话同键 K1 并发 | cp_app ×2 | 并发 INSERT | UNIQUE(tenant_id,idempotency_key) 23505 兜底；不依赖 EXISTS 预检 | 并发 | 是 | NOT TESTED |
+| T-387 | R15-B05 | LN1 pending | cp_app | UPDATE status='completed'，reversal_fact_id 仍 NULL | 触发器拒绝（completed 必须回填 fact） | 触发器 | 是 | NOT TESTED |
+| T-388 | R15-B05 | LN1 pending | cp_app | 同语句回填 fact + status='completed'（四层对齐） | 允许；completed ⇔ fact 非空 | 触发器 | 是 | NOT TESTED |
+| T-389 | R15-B05 | LN1 pending，fact 已回填（构造） | cp_app | UPDATE status='cancelled' | 拒绝（已回填 fact 取消 fail-closed，PD-18 OPEN） | 触发器 | 是 | NOT TESTED |
+| T-390 | R15-B05 | LN1 pending，无 fact | cp_app | UPDATE status='cancelled' / status='failed' | 允许；cancelled/failed 终态后任何修改拒绝 | 触发器 | 是 | NOT TESTED |
+| T-391 | R15-B05 | LN1 completed/cancelled/failed | cp_app | UPDATE status 或 reversal_fact_id/amount/qty | 拒绝（终态冻结） | 触发器 | 是 | NOT TESTED |
+| T-392 | R15-B05 | 无 | cp_app | INSERT line 直接 status='completed' 或带 fact | 拒绝（INSERT 必须 pending 且 fact 为 NULL） | 触发器 | 是 | NOT TESTED |
+| T-393 | R15-B05 | LN1 pending→completed | cp_app | 非法迁移（completed→pending、cancelled→completed 等） | 拒绝（单向状态机） | 触发器 | 是 | NOT TESTED |
+| T-394 | R15-B05 | 权限审计 | 安全审计 | 检查 request_lines 与函数 GRANT | cp_app 仅 SELECT/INSERT + UPDATE(reversal_fact_id,status)；无 DELETE；复制角色继承 PUBLIC 无写权 | DAC | 是 | NOT TESTED |
+
+#### R15 横向复核
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-395 | R15-复核 | Outbox 租约 | cp_worker | 两 worker 并发领取 clock_timestamp 租约 | 仅一个领取成功；租约过期 reclaim 条件仍用 clock_timestamp | 并发 | 是 | NOT TESTED |
+| T-396 | R15-复核 | Outbox Worker 列级授权 | 安全审计 | 检查 outbox GRANT/REVOKE | cp_worker 仅列级 SELECT/UPDATE；无 DELETE；FUNCTION 最小 EXECUTE | DAC | 是 | NOT TESTED |
+| T-397 | R15-复核 | 调拨三表全部 policy | 安全审计 | pg_policies 比对 | select/insert/update/delete 四命令完整；FORCE RLS 均启用；无循环引用未用函数化 | 静态 | 是 | NOT TESTED |
+| T-398 | R15-复核 | 58 条 FK | 静态审计 | 04 §6.5 清单 vs DDL | 数量、列序、目标唯一键与 R13 修正值一致；未因 R15 新增/删除 FK | 静态 | 是 | NOT TESTED |
+| T-399 | R15-复核 | 05 唯一键总表 | 静态审计 | 交叉核对 | 所有被引用唯一键存在；`uq_ste_completed_per_line` 为部分唯一索引、非 FK 目标，不入被引用唯一键表 | 静态 | 是 | NOT TESTED |
+| T-400 | R15-复核 | 08 成本归集与 14 Backlog | 静态审计 | 交叉核对 | 九参数规则、状态机、R15-C01~C08 与 04/05 一致；PD-06/11/12/13/14/15/16/17/18 全部 OPEN | 静态 | 是 | NOT TESTED |
 
 > Round 14 编号区间 **T-287~T-328（42 条）**，与历史编号无重复（前序最大 T-286）。全部为设计层测试计划，真实 PostgreSQL 16 未执行，状态统一 **NOT TESTED**；T-288~T-290、T-326 为并发/锁等待时序用例，须在真实数据库双会话环境验证，不得以静态审查结论替代。

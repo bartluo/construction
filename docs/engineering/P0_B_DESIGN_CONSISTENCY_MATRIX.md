@@ -192,3 +192,26 @@ Round 3 已修订的全部矛盾项标记 REVISE→PASS；设计层一致。真�
 - 58 条 FK 静态清单维持 R13 修正值不变；06_RBAC 为应用权限点矩阵，不含 stock_transfer/outbox/冲正表数据库角色内容，本轮无需同步。
 - 未决决策：PD-06/11/12/13/14/15 全部继续 OPEN，本轮未关闭任何一项。
 - 本矩阵不替代修订报告；Git 基线、修改清单、逐文件变更与未决问题以 `P0_B_DESIGN_REVIEW_REVISION_REPORT.md` Round 14 章节为准。
+
+---
+
+## Round 15 校准（基线 27a51b8；本轮修订，待负责人审查）
+
+| 一致性项 | 04_DATABASE_DESIGN | 05_DATA_DICTIONARY | 06_RBAC | 08_COST | 14_BACKLOG | 状态 |
+|---|---|---|---|---|---|---|
+| 调拨表头第三项目越权（R15-I01） | §6.6.4 `stock_transfers_update` 明确 OR 仅证明参与方；§6.6.5 `fn_check_transfer_header_freeze` 端点变更要求 draft→draft、无 execution、OLD/NEW 双端项目范围、项目仓归属；新增 U1-U6 判定矩阵 | §7.5.1 更正 R14 错误结论并同步双端授权/PD-16 | §5.1 新增 `material:transfer:*`；§5.2/§6 单侧发起、审批/执行分离、端点双端范围 | - | R14-C04 更新；R15-C01 | DESIGN_REVISED + NOT TESTED |
+| SECURITY DEFINER 探测通道（R15-I02） | §6.6.4 函数重写：调用者 tenant 一致 + 参与方/管理员校验 + 无权返回 TRUE；REVOKE cp_worker/cp_audit_ro/cp_admin；上下文/EXECUTE/BYPASSRLS/递归说明 | - | - | - | R14-C02 更新；R15-C02 | DESIGN_REVISED + NOT TESTED |
+| 调拨明细/库存流水原子一致性（R15-I03） | §6.6.4 事务时序改写；`fn_check_stl_immutable` INSERT/状态迁移/终态冻结；`fn_check_move_project` pending 强制；T7 扩展；新增 `fn_check_stl_execution_consistency` + 延迟触发器 + `uq_ste_completed_per_line` | §7.5.2 更正 R14 错误结论并同步时序/双向闭合/PD-17 | - | - | R15-C03/C04/C05/C06 | DESIGN_REVISED + NOT TESTED |
+| ActualCost 九参数幂等（R15-B05） | §6.5 完整绑定输入 SQL + 判定规则；更正 R14"SQL 已充分证明" | §5.5.1 同步状态机/九参数更正/PD-18 | - | §3.2 R15-B05 补充；§3.8 status 全集；§3.5 增加 line 回填步骤 | R15-C07 | DESIGN_REVISED + NOT TESTED |
+| request_line 状态机（R15-B05） | §6.5 新增 `fn_check_reversal_line_status` + 状态矩阵 | §5.5.1 同步 | - | §3.2/§3.8 同步 | R14-C06 更新；R15-C08 | DESIGN_REVISED + NOT TESTED |
+| 06 RBAC 同步 | - | - | 新增 transfer 权限点与角色引用；修正 R14"06 无需同步"结论 | - | - | DESIGN_REVISED |
+| 测试编号与状态 | - | - | - | - | 测试计划 T-329 起全部 NOT TESTED | NOT TESTED |
+| PD-06/11/12/13/14/15/16/17/18/19 | 未关闭 PD-06/11/12/13/14/15；新增 PD-16/17/18/19 保持 OPEN | - | - | - | OPEN_DECISIONS Round 15 补充 | **OPEN** |
+
+### Round 15 矩阵结论
+
+- R15-I01/I02/I03/B05 四项修订统一为 DESIGN_REVISED + NOT TESTED；**没有任何一项被宣布为真实数据库 PASS**；R14 报告中被独立审查证伪的四条结论（WITH CHECK 可阻止第三项目、DEFINER 不构成探测通道、pending→executed 已完整冻结、九参数已由 SQL 充分证明）已在 04/05/08 与本矩阵中显式更正。
+- 58 条 FK 静态清单未新增/未删除，维持 R13 修正值；05 唯一键总表未新增被引用唯一键；新增的是部分唯一索引 `uq_ste_completed_per_line`（非 FK 目标）。
+- 06_RBAC 本轮同步：新增 `material:transfer:*` 原子权限点与角色引用，并明确端点修改需双端范围；06 不再声称"无数据库/调拨内容"。
+- 未决决策：PD-06/11/12/13/14/15 继续 OPEN；新增 PD-16（单侧编辑本端）、PD-17（表头 executed 推进时机）、PD-18（取消已回填 fact 的明细）、PD-19（跨项目单侧执行）均 OPEN，未替业务决策。
+- 本矩阵不替代修订报告；Git 基线、修改清单与未执行测试以 `P0_B_DESIGN_REVIEW_REVISION_REPORT.md` Round 15 章节为准。

@@ -275,11 +275,14 @@
 
 - **请求主表**：字段 tenant_id、project_id、request_number、request_id uuid、status pending/completed/failed/cancelled、requested_by、approved_by、requested_at、idempotency_key（`reversal_request:{request_id}`）。
   - 唯一：`(tenant_id, idempotency_key)`。
-- **请求明细表**：字段 tenant_id、project_id、request_id、line_no、original_fact_id、reversal_fact_id、reversal_amount numeric(18,2)、reversal_qty numeric(18,4)、idempotency_key（`reversal:{request_id}:{line_no}`）、status pending/completed/failed。
+- **请求明细表**：字段 tenant_id、project_id、request_id、line_no、original_fact_id、reversal_fact_id、reversal_amount numeric(18,2)、reversal_qty numeric(18,4)、idempotency_key（`reversal:{request_id}:{line_no}`）、status pending/completed/cancelled/failed。
   - 外键：`(tenant_id, request_id)` 指向请求主表；`(tenant_id, original_fact_id)` 指向 actual_costs；`(tenant_id, reversal_fact_id)` 指向 actual_costs。
   - 唯一：`(tenant_id, request_id, line_no)`；`(tenant_id, idempotency_key)`。
 - 规则：一次请求多行、行级幂等、请求级幂等、并发按 original_fact_id 升序加锁、金额/数量锁内双上限（见 08 §3.8）；PD-06 保持 OPEN。
-- **R14-B05 不可变与列级授权**：明细表 tenant_id/request_id/line_no/original_fact_id/idempotency_key/project_id 任何 UPDATE 不可变；reversal_fact_id 仅允许 NULL→非 NULL 一次回填，回填后禁止改向/清空。对象层 cp_app 仅 `GRANT UPDATE (reversal_fact_id, status)`，cp_worker/cp_audit_ro/PUBLIC 无写权；触发器 `fn_check_reversal_line_alignment` 去掉 WHEN 过滤对全部 UPDATE 生效。同 idempotency_key 冲突读回须做 9 参数一致性比对，同键不同参按冲突拒绝（见 04 §6.5 / 08 §3.2）。
+- **R14-B05 / R15-B05 不可变、列级授权与幂等参数一致性**：明细表 tenant_id/request_id/line_no/original_fact_id/idempotency_key/project_id 任何 UPDATE 不可变；reversal_fact_id 只允许 NULL→非 NULL 一次回填，回填后禁止改向/清空。对象层 cp_app 仅 `GRANT UPDATE (reversal_fact_id, status)`，cp_worker/cp_audit_ro/PUBLIC 无写权；触发器 `fn_check_reversal_line_alignment` 去掉 WHEN 过滤对全部 UPDATE 生效。
+  - **R15-B05 状态机**：status ∈ pending/completed/cancelled/failed。pending→completed 必须已有 reversal_fact_id；pending→cancelled / pending→failed 必须无 reversal_fact_id；completed/cancelled/failed 为终态，状态、事实指针、reversal_amount、reversal_qty 全部冻结。completed ⇔ reversal_fact_id 非空。
+  - **已回填事实的取消**：pending→cancelled 且 reversal_fact_id 非空时 fail-closed 拒绝；取消已生成冲正事实是否必须自动生成反向冲销由业务决定（**PD-18 OPEN**）。
+  - **R15-B05 正确性更正**：Round 14 声称"九参数幂等比较已由 SQL 充分证明"是错误结论——R14 读回 SQL 未读取 `line.reversal_amount/reversal_qty`，也未绑定本次请求的 request_id/line_no/amount/qty。R15 改为单条 SQL 同时读取 line+fact 并绑定本次全部输入，逐项输出布尔值（见 04 §6.5 R15-B05 / 08 §3.2），同键同参返回既有结果，同键异参 409 拒绝，并发唯一性仅由 `UNIQUE (tenant_id, idempotency_key)` 承担。
 
 ### 5.6 earned_values【PROJECT_LEVEL】
 
@@ -382,7 +385,9 @@
 - 外键：`(tenant_id, source_warehouse_id)`、`(tenant_id, target_warehouse_id)` 指向同租户 warehouses；`(tenant_id, source_project_id)`、`(tenant_id, target_project_id)` 指向 projects。
 - 唯一：`(tenant_id, transfer_number)`。
 - 规则：跨项目调拨必须审批；同租户约束由复合外键保证；调拨不产生项目成本；数量由调拨明细承载（**无 qty 字段**）；两条流水同事务（04 §6.6.4）。
-- **R14-I02 字段冻结**：tenant_id、transfer_number 全状态不可变；source_project_id/target_project_id/source_warehouse_id/target_warehouse_id 仅 draft 可改，进入 approved 即冻结，executed/cancelled 终态整行业务字段冻结（触发器 `fn_check_transfer_header_freeze`）；状态机 draft→approved→executed、任意非终态→cancelled，禁止回退/互跳。OR 项目范围 RLS 不授权把任一端项目改成第三个项目。
+- **R14-I02 / R15-I01 字段冻结与端点变更授权**：tenant_id、transfer_number 全状态不可变；source_project_id/target_project_id/source_warehouse_id/target_warehouse_id 仅 `draft→draft` 的纯草稿更新可改，进入 approved 即冻结，executed/cancelled 终态整行业务字段冻结（触发器 `fn_check_transfer_header_freeze`）；状态机 draft→approved→executed、任意非终态→cancelled，禁止回退/互跳。
+  - **R15-I01 更正**：Round 14 声称"RLS WITH CHECK 可阻止第三项目改写"是错误结论。`stock_transfers_update` 的 USING/WITH CHECK 是 OR（来源或目标任一在范围），且 WITH CHECK 看不到 OLD；U1 仅属 P1 时把 P1→P2 的 target_project_id 改成 P3，NEW.source_project_id 仍为 P1，OR 条件仍成立。端点变更必须由触发器独立判定：变更前后两端项目必须全部落入调用者 `app.project_scope`（或公司管理员），且只允许 draft→draft、且该调拨不存在任何执行记录；项目仓必须属于对应项目。
+  - 单侧成员可在 INSERT 发起跨项目调拨（发起申请），但不能修改已存在单据的任一端点；状态推进/取消（不改端点）仍按 RLS 参与方 OR 放行。单侧成员修改本端字段是否允许，PD-16 OPEN（当前 fail-closed 禁止）。
 
 ### 7.5.2 stock_transfer_lines【TENANT_LEVEL】
 
@@ -392,16 +397,20 @@
 - 唯一：`(tenant_id, transfer_id, line_no)`。
 - **Round 10 新增**：`UNIQUE (tenant_id, transfer_id, id)`，供执行记录复合 FK 引用，证明 execution 引用的明细属于同一调拨单。
 - **Round 7 修正**：`target_batch_id` NULL 仅允许 pending 状态（触发器 `fn_check_transfer_line`）；执行时自动创建并回填（继承物料/成本/目标项目）；`(tenant_id, target_batch_id)` 外键在非空时生效；执行后禁止修改数量与批次；配对流水由执行记录保证（04 §6.6.4/§6.6.5）。
-- **R14-I02 状态化冻结（fn_check_stl_immutable）**：tenant_id/transfer_id/idempotency_key 全状态不可变；status 仅允许 pending→executed、pending→cancelled 单向迁移；executed 行的 source_batch_id/target_batch_id/material_id/quantity/status 全部冻结（已生成 stock_moves，库存事实解释不可篡改）；cancelled 行整行冻结。pending 阶段业务字段可在授权内修改。
+- **R14-I02 / R15-I03 状态化冻结与库存事实原子一致性**：tenant_id/transfer_id/idempotency_key 全状态不可变；INSERT 必须以 pending 起步，且只能在表头 status='draft' 时新增；status 仅允许 pending→executed、pending→cancelled 单向迁移，且**状态迁移语句不得同时修改任何业务字段**（quantity/source_batch_id/target_batch_id/material_id/unit_cost/source_line_id/line_no）；executed/cancelled 行整行业务字段冻结。pending 阶段的最终确认（数量/目标批次/物料/成本）必须先以独立 UPDATE 完成。
+  - **R15-I03 更正**：Round 14 声称"pending→executed 状态迁移已经完整冻结"是错误结论。R14 允许在 `UPDATE ... SET status='executed', quantity=...` 的同一条语句里改数量/批次，且没有任何约束要求 executed 明细必须存在 completed execution 与一出一入流水，导致"明细已执行但库存事实不存在"。
+  - **唯一合法时序**：锁调拨单(approved)→锁明细(pending)→pending 状态完成最终确认→插入 execution(pending)→插入 out/in 流水→execution=completed→**单独** UPDATE 明细 status=executed→全部明细终态后表头=executed→提交。
+  - **提交边界双向闭合**：延迟触发器 `fn_check_stl_execution_consistency` 要求 executed 明细恰好一条 completed execution、恰好一出一入、target_batch_id 非空；pending 明细零 pending/completed execution、零流水；cancelled 明细零流水。T7 `fn_check_execution_completion` 反向要求 completed execution 的明细已 executed，且 out/in 的批次/物料/数量/项目与明细最终值一致。部分唯一索引 `uq_ste_completed_per_line` 保证同一明细至多一条 completed execution（并发第二事务 23505 回滚）。
+  - 表头取消：存在已执行明细/已完成执行记录/库存流水时拒绝；表头置 executed：存在 pending 明细则拒绝，且至少一条 executed 明细。表头 executed 的推进时机（全部明细终态）作为 fail-closed 约束，PD-17 OPEN。
 
 ### 7.5.3 stock_transfer_executions【TENANT_LEVEL】
 
 - 职责：调拨执行记录（**Round 8 方案 A 修正版**：执行状态唯一权威，**不持有流水 ID**，消除与 stock_moves 的循环引用）。
 - 字段：tenant_id、transfer_id、transfer_line_id、execution_number、idempotency_key、status pending/completed/cancelled、executed_at、executed_by、created_at、updated_at。
 - 外键：`(tenant_id, transfer_id)` 指向 stock_transfers；**R10-I01-A 复合外键** `(tenant_id, transfer_id, transfer_line_id)` → `stock_transfer_lines (tenant_id, transfer_id, id)`，数据库层强制 execution.transfer_id = line.transfer_id，防止跨调拨单引用。
-- 唯一：`(tenant_id, idempotency_key)`。
+- 唯一：`(tenant_id, idempotency_key)`；**R15-I03 新增**部分唯一索引 `uq_ste_completed_per_line (tenant_id, transfer_line_id) WHERE status='completed'`，保证同一明细至多一条 completed execution（并发第二事务 23505 回滚）。部分唯一索引不是 FK 目标，不进入 04 §6.5 被引用唯一键清单。
 - 规则：completed 由调拨执行事务置位（触发器 `fn_check_execution_status`）；流水 `(tenant_id, transfer_execution_id, transfer_line_key)` 唯一 + DEFERRABLE 约束触发器保证 out/in 恰好一对（04 §6.6.4/§6.6.5）。
-- **R14-I02 INSERT/UPDATE 状态机**：触发器区分 TG_OP——INSERT 必须 `status='pending'` 且 tenant_id/transfer_id/transfer_line_id/idempotency_key 非空，**禁止直接 INSERT completed/cancelled**；UPDATE 仅允许 pending→completed、pending→cancelled，completed/cancelled 为终态整行冻结；tenant_id/transfer_id/transfer_line_id/idempotency_key 任何 UPDATE 不可变。
+- **R14-I02 / R15-I03 INSERT/UPDATE 状态机**：触发器区分 TG_OP——INSERT 必须 `status='pending'`、tenant_id/transfer_id/transfer_line_id/idempotency_key 非空，且明细必须 pending、调拨单必须 approved；**跨项目调拨（source_project_id≠target_project_id）还要求调用者同时具备来源与目标项目范围（或公司管理员）**，防止单侧成员发起→自行审批→自行执行；**禁止直接 INSERT completed/cancelled**；UPDATE 仅允许 pending→completed、pending→cancelled，completed/cancelled 为终态整行冻结；tenant_id/transfer_id/transfer_line_id/idempotency_key 任何 UPDATE 不可变。
 
 ### 7.6 material_issues / material_issue_lines【PROJECT_LEVEL】
 
