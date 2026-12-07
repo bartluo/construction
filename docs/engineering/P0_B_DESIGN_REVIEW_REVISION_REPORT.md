@@ -1800,10 +1800,10 @@ PD-14（同请求多明细引用同一 original_fact_id）继续 OPEN——修�
 | 基线 SHA | `27a51b8bb59b1c07cdc50e84098e6df06a23cf85` |
 | 修订 commit SHA | `d3f6482f2f9552d0fd479b7d7109d5769eb7ab3d` |
 | parent SHA | `27a51b8bb59b1c07cdc50e84098e6df06a23cf85` |
-| 最终 HEAD | 本补记提交（见 `git log -1`；后续补记写入完整 SHA） |
+| 最终 HEAD | 证据补记提交 `c8e74bb8459bd975cb750ce1a391d7de78e24e16`；执行结束时以 `git rev-parse HEAD` 为准（其后仅剩本行所在的元数据补记提交） |
 | 修改文件 | 04、05、06、08、14、一致性矩阵、测试计划、OPEN、本报告（九份，未超白名单） |
-| diff --check | 修订提交前执行 `git diff --check`：无空白错误（仅 CRLF→LF 警告） |
-| 工作区 | 修订提交前仅九份文档 M；提交后工作区待补记更新 |
+| diff --check | 修订提交前执行 `git diff --check`：无空白错误（仅 CRLF→LF 警告）；提交后工作区 clean |
+| 工作区 | 修订提交后 `git status --short` 为空；证据补记仅涉及本报告 |
 | push | 未执行（禁止） |
 | 未执行测试 | T-329~T-403 全部 NOT TESTED |
 
