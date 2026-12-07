@@ -500,6 +500,7 @@ erDiagram
 | stock_transfer_lines | UNIQUE (tenant_id, id) | 供 stock_moves（transfer_line_id）引用 |
 | stock_transfer_lines | UNIQUE (tenant_id, transfer_id, id) | 供 stock_transfer_executions 复合 FK 引用（R10-I01-A） |
 | actual_cost_reversal_requests | UNIQUE (tenant_id, id) | 供 actual_costs.reversal_request_id 与明细 request_id 引用 |
+| actual_costs | UNIQUE (tenant_id, id) | R13 U-01 补登：供 reversal_of_id 自引用 FK、request_line.original_fact_id / reversal_fact_id 复合 FK 引用；单列 PK(id) 不能作为两列复合 FK 目标，实施期须显式创建该唯一索引 |
 | stock_transfer_executions | UNIQUE (tenant_id, id) | 供 stock_moves（transfer_execution_id）引用 |
 
 > 各表定义处已同步声明；实施阶段 Alembic 必须逐表校验目标唯一键存在后再建复合外键。

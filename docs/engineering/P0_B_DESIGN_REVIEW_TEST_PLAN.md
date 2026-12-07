@@ -429,9 +429,65 @@
 
 | 编号 | 场景 | 预期结果 | 层级 |
 |---|---|---|---|
-| T-251 | §6.5 FK 逐条核对：源字段存在、目标字段存在、目标唯一键列序匹配 | 57 条全部通过；不能证明的条目标记 UNKNOWN | 静态审计 |
-| T-252 | reversal_of_id 自引用 FK：源 actual_costs 表存在 reversal_of_id 列 | 字段存在 + 引用 actual_costs(tenant_id,id) UNIQUE 键 | 静态审计 + 真实 DB FK |
-| T-253 | reversal_request_lines 三条 FK(request_id, original_fact_id, reversal_fact_id) 全部有唯一键支持 | 全部 PASS | 静态审计 |
+| T-251 | §6.5 FK 逐条核对：源字段存在、目标字段存在、目标唯一键列序匹配 | **R13 校准：实际 58 条**（旧写 57 为计数错误）；静态 DESIGN_PASS 58 / UNKNOWN 0；真实库未执行 | 静态审计 |
+| T-252 | reversal_of_id 自引用 FK：源 actual_costs 表存在 reversal_of_id 列 | 字段存在 + 引用 actual_costs(tenant_id,id) UNIQUE 键（R13 U-01：该键须实施期显式创建） | 静态审计 + 真实 DB FK |
+| T-253 | reversal_request_lines 三条 FK(request_id, original_fact_id, reversal_fact_id) 全部有唯一键支持 | 静态证据闭合（DESIGN_PASS），非真实数据库 PASS；真实约束创建 NOT TESTED | 静态审计 |
 
-> T-179~T-253 全部为 **设计层测试计划**，真实 PostgreSQL/RLS/触发器/并发 **未执行**，状态均为 **NOT TESTED**。
+---
+
+### Round 13 新增测试（T-254 ~ T-284）
+
+> 全部为设计层测试计划，执行状态统一 **NOT TESTED**；"需要真实 PG"=是表示该用例只能在真实 PostgreSQL 16 + 角色/RLS/触发器环境执行，本轮未执行。
+> 通用初始数据（除特别说明）：租户 T1；项目 P1（来源）、P2（目标）；用户 U1 仅 P1 成员、U2 仅 P2 成员、U3 双项目成员、U4 同租户但两项目均非成员；outbox 事件 E1(pending)；调拨单 TR1(P1→P2) + 行 L1 + 执行记录 EX1。
+
+#### R13-B01 Outbox 列级授权、租约与终态保护
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-254 | R13-B01 | E1 pending | cp_worker | 领取 SQL（UPDATE 6 列，无 updated_at）WHERE status='pending' | 成功；updated_at 由 trg_outbox_set_updated_at 自动刷新；无权限错误 | 权限+触发器 | 是 | NOT TESTED |
+| T-255 | R13-B01 | E1 已被 U-worker 领取（claim=C1，lease 未来） | cp_worker | 失败 SQL：SET status='pending',retry_count=retry_count+1,claim=NULL,lease=NULL,last_error=...,available_at=... WHERE claim=C1 AND lease>now() | 成功；retry_count 恰增 1；claim/lease 释放；updated_at 自动刷新 | 权限+触发器 | 是 | NOT TESTED |
+| T-256 | R13-B01 | E1 已领取 lease 未来 | cp_worker | published SQL：status='published',claim=NULL,lease=NULL,available_at=NULL,last_error=NULL | 成功；终态行 retry_count 不变 | 权限+触发器 | 是 | NOT TESTED |
+| T-257 | R13-B01 | E1 retry_count 达上限且已领取 | cp_worker | dead SQL：status='dead' + claim/lease/available_at 清空 | 成功；retry_count 不变 | 权限+触发器 | 是 | NOT TESTED |
+| T-258 | R13-B01 | E1 pending | cp_worker | 直接 `UPDATE outbox_events SET updated_at='2000-01-01' WHERE id=E1` | 权限错误（updated_at 不在 6 列 GRANT）；触发器路径外不可手写时间 | 权限 | 是 | NOT TESTED |
+| T-259 | R13-B01 | E1 pending | cp_worker | 领取时 lease_until = now()+interval '5 minute'（未来） | 触发器放行；retry_count 不变；last_error/available_at/主体字段未变 | 触发器 | 是 | NOT TESTED |
+| T-260 | R13-B01 | E1 pending | cp_worker | 领取时 lease_until = now()-interval '1 minute'（过去） | 触发器拒绝（NEW.lease_until <= now()） | 触发器 | 是 | NOT TESTED |
+| T-261 | R13-B01 | E1 旧 claim=C0 且 lease 已过期 | cp_worker（新实例） | 重领：claim=C1, lease=未来 WHERE status='pending' | 触发器识别过期重领并放行；claim_token 被替换；retry_count 不变 | 触发器 | 是 | NOT TESTED |
+| T-262 | R13-B01 | E1 claim=C0 lease 未过期 | cp_worker（另一实例） | 尝试抢占：claim=C1, lease=未来（不带旧 token 条件的直接 UPDATE） | 触发器拒绝（OLD.lease_until 未过期，禁止抢占） | 触发器 | 是 | NOT TESTED |
+| T-263 | R13-B01 | E1 已被领取 lease 未来 | 旧 Worker（持 C1，等待至 lease 过期后） | 用 C1 执行失败 SQL（WHERE lease>now() 不命中） | 0 行更新；若绕过 WHERE 直接 UPDATE，触发器以 OLD.lease_until<=now() 拒绝 | 触发器+SQL | 是 | NOT TESTED |
+| T-264 | R13-B01 | E1 pending（OLD.claim_token IS NULL） | cp_worker | 直接构造终态 UPDATE（status='published'）跳过领取 | 触发器拒绝（OLD.claim_token IS NULL，终态必须来自有效 claim） | 触发器 | 是 | NOT TESTED |
+| T-265 | R13-B01 | E1 已领取但 OLD.lease_until IS NULL（异常构造） | cp_worker | 终态 UPDATE | 触发器拒绝（OLD.lease_until IS NULL） | 触发器 | 是 | NOT TESTED |
+| T-266 | R13-B01 | E1 status='published' | cp_worker | 对终态行任意 UPDATE（含只改 last_error） | 触发器拒绝（终态后禁止任何 UPDATE）；dead 同理 | 触发器 | 是 | NOT TESTED |
+| T-267 | R13-B01 | E1 pending | cp_worker | 绕过应用 SQL 的 WHERE，直接 `UPDATE ... SET claim_token=:x, lease_until=:y` 构造已过期租约 | T-260 规则拒绝；再尝试 claim 非空但 lease NULL | 拒绝（领取必须双字段且未来） | 触发器 | 是 | NOT TESTED |
+
+#### R13-I01 调拨三表角色矩阵与 RLS 可见性
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-268 | R13-I01 | TR1/L1/EX1 | cp_app（设租户+P1 上下文） | 三表 SELECT/INSERT/UPDATE 全命令 | 按 policy 放行（UPDATE execution 仅 pending 行） | DAC+RLS | 是 | NOT TESTED |
+| T-269 | R13-I01 | TR1 draft/cancelled 无 completed execution | cp_app | DELETE stock_transfers；DELETE lines/executions | transfers：policy+GRANT 双层通过时可删；lines/executions：无 DELETE GRANT，权限拒绝 | DAC+RLS | 是 | NOT TESTED |
+| T-270 | R13-I01 | 任意 | PUBLIC（未授权角色） | 三表各四命令 | 全部权限错误（REVOKE ALL FROM PUBLIC 生效） | DAC | 是 | NOT TESTED |
+| T-271 | R13-I01 | 任意 | cp_worker | 三表 SELECT/INSERT/UPDATE/DELETE | 全部拒绝（REVOKE ALL FROM cp_worker；且 policy TO 不含 cp_worker） | DAC+RLS | 是 | NOT TESTED |
+| T-272 | R13-I01 | 任意 | cp_audit_ro | INSERT/UPDATE/DELETE 三表；SELECT 跨项目行 | 写：权限拒绝；SELECT：BYPASSRLS 可读全部行用于审计 | DAC+RLS | 是 | NOT TESTED |
+| T-273 | R13-I01 | TR1 | cp_app（不设 app.tenant_id GUC） | 三表任意写 | fn_current_tenant_id 取 NULL → 所有 USING/WITH CHECK 失败（fail-closed） | RLS | 是 | NOT TESTED |
+| T-274 | R13-I01 | TR1 | cp_app（有租户、无 app.project_ids） | 三表任意写 | 项目 scope 为空 → 拒绝（fail-closed） | RLS | 是 | NOT TESTED |
+| T-275 | R13-I01 | TR1 P1→P2 | cp_app + U1（仅 P1 成员） | 执行调拨全事务（execution + out/in moves） | OR 策略单侧命中：三调拨表可见可写；批次/流水表当前无 RLS，触发器读目标批次成功 | RLS+触发器 | 是 | NOT TESTED |
+| T-276 | R13-I01 | 同上 | cp_app + U2（仅 P2 成员） | 同 T-275 | 成功（另一侧 OR 命中） | RLS+触发器 | 是 | NOT TESTED |
+| T-277 | R13-I01 | 同上 | cp_app + U3（双项目成员） | 同 T-275 | 成功（两侧命中） | RLS+触发器 | 是 | NOT TESTED |
+| T-278 | R13-I01 | 同上 | cp_app + U4（两项目均非成员） | INSERT execution | WITH CHECK 不命中 → 拒绝，事务首条写入即失败 | RLS | 是 | NOT TESTED |
+| T-279 | R13-I01 | TR1 执行中 | cp_app + U1 | 观察 SECURITY INVOKER 触发器内对 stock_batches/stock_moves 的查询 | 当前两表无 RLS：查询不被过滤，跨项目实体可读（与 04 R13 分析一致）；若 PD-15 启用 RLS 而触发器未改 DEFINER，则目标批次/对向流水 NOT FOUND → 合法调拨误拒（预案验证用例） | 触发器+RLS | 是 | NOT TESTED |
+| T-280 | R13-I01 | 角色成员关系审计 | 安全审计 | 检查 pg_auth_members 不存在 cp_app→cp_worker 等成员继承 | 无继承行；若存在则矩阵失效（实施验收项） | 安全审计 | 是 | NOT TESTED |
+
+#### R13-B05 ActualCost 四层闭合与并发
+
+| 编号 | 缺陷 | 初始数据 | 角色 | SQL 操作 | 预期结果 | 层级 | 真实 PG | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| T-281 | R13-B05 | request RQ1 + line LN1(idempotency_key=K1) + 原事实 F1 | cp_app | INSERT reversal fact，idempotency_key=K1 | 触发器按 K1 定位唯一 line，请求/原事实/line_no 断言全过，插入成功 | 触发器 | 是 | NOT TESTED |
+| T-282 | R13-B05 | PD-14 场景：RQ1 下 LN1、LN2 均引用 F1（键 K1/K2 不同） | cp_app | 依次 INSERT 两条 reversal fact（K1、K2） | 不抛 too_many_rows（R12 旧写法会抛）；各行按各自键精确定位；业务是否允许该数据本身仍属 PD-14 OPEN | 触发器 | 是 | NOT TESTED |
+| T-283 | R13-B05 | LN1 键 K1 | cp_app | INSERT fact 键 K1 但 reversal_of_id 与 LN1.original_fact_id 不同 | 触发器拒绝（reversal_of_id 对齐断言） | 触发器 | 是 | NOT TESTED |
+| T-284 | R13-B05 | 两个并发事务同键 K1 | cp_app ×2 会话 | 会话 A/B 同事务：FOR UPDATE 锁 F1 → INSERT line/fact；后到者 ON CONFLICT DO NOTHING 后幂等读回 | 一者提交一者走幂等读路径；无重复行；无死锁（id 升序锁） | 并发 | 是 | NOT TESTED |
+| T-285 | R13-B05 | LN1 回填 reversal_fact_id 指向 fact FX，但 FX.idempotency_key≠K1 | cp_app | UPDATE line SET reversal_fact_id=FX | UPDATE 分支键同值断言拒绝 | 触发器 | 是 | NOT TESTED |
+| T-286 | R13 U-01 | 迁移脚本在仅含 PK(id) 的 actual_costs 上建复合 FK | cp_migration | 直接 CREATE FK reversal_of_id→actual_costs(tenant_id,id) | DDL 失败（无匹配 UNIQUE/PK）；先建 UNIQUE(tenant_id,id) 后成功（R13-C05 验收） | 迁移 | 是 | NOT TESTED |
+
+> T-179~T-286 全部为 **设计层测试计划**，真实 PostgreSQL/RLS/触发器/并发 **未执行**，状态均为 **NOT TESTED**。
 > 全部测试执行后才能进入 P0-B Design Gate 验收；设计层修复完成 ≠ 功能层已验证。
+> Round 13 编号区间 T-254~T-286，与历史编号无重复（前序最大 T-253）。

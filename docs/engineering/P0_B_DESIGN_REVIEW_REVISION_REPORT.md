@@ -1227,3 +1227,151 @@ Round 12 修复完成四个 Round 11 引入/遗留的真实逻辑缺陷：
 **本轮所有修复均为设计层**，未执行真实 PostgreSQL/RLS/触发器/并发测试。
 
 不代表 P0-B Design Gate 通过，不代表获得 P0-B 实施授权，**未推送远程仓库**。等待负责人独立审查。
+
+---
+
+# Round 13 — P0-B Remaining Defects Closure & Cross-Document Reconciliation
+
+> **执行日期**：2026-12-07
+> **执行人**：数据库架构负责人 / PostgreSQL 安全审查负责人 / 技术审计负责人
+> **目标**：闭合 Round 12 遗留的 Outbox 权限与租约约束（R13-B01）、调拨 RLS 角色范围（R13-I01）、ActualCost 关系精确闭合（R13-B05），完成全量 FK 审计与跨文档校准，而非堆叠"已修复"声明。
+
+## R13-0. Git 基线与 Round 12 Git 状态修正
+
+| 项 | 值 |
+|---|---|
+| 本轮基线 HEAD（任务指定） | `c9485410936e1f24c41a76c09dc410a2cf887753` ✅ `git rev-parse HEAD` 核验一致 |
+| parent SHA | `cbb1c572346907178e9b33d7ad3bff31174bd7b3` |
+| Round 12 设计修订 commit | `cbb1c572346907178e9b33d7ad3bff31174bd7b3` |
+| Round 12 报告 commit（= 本轮基线，远程实际 HEAD） | `c9485410936e1f24c41a76c09dc410a2cf887753` |
+| 分支 | main |
+| 工作区（修订前） | 仅 04_DATABASE_DESIGN.md 有未提交改动（R13-B01 工作产物），无其他用户改动 |
+
+**Round 12 报告 Git 状态不一致的修正**：Round 12 章节（本文件 §0）将 cbb1c57 写为"最终 HEAD"，但远程实际 HEAD 是后续报告提交 c948541。本轮以远程实际 HEAD c948541 为唯一基线；历史章节文字保留不改写，冲突以本章节为准。
+
+## R13-1. 实际修改文件（全部在九文件白名单内）
+
+| 文件 | 内容 |
+|---|---|
+| 04_DATABASE_DESIGN.md | R13-B01 触发器/SQL/GRANT；R13-I01 policy TO、GRANT 块、全量矩阵、SECURITY INVOKER 分析；R13-B05 触发器重写与闭合论证；§6.5 58 条 FK 逐条审计 |
+| 05_DATA_DICTIONARY.md | §10 补登 actual_costs UNIQUE(tenant_id,id)（U-01） |
+| 08_COST_AGGREGATION_RULES.md | §3.2 补 R13-B05 幂等键定位规则与 PD-14 引用 |
+| 14_IMPLEMENTATION_BACKLOG.md | 新增 §6A：R13-C01~C06 实施约束 |
+| P0_B_DESIGN_CONSISTENCY_MATRIX.md | 状态口径重校准；新增 Round 12/13 校准表 |
+| P0_B_OPEN_DECISIONS.md | 新增 PD-14、PD-15（均 OPEN） |
+| P0_B_DESIGN_REVIEW_TEST_PLAN.md | T-251/T-253 计数与表述修正；新增 T-254~T-286（33 条，全 NOT TESTED） |
+| P0_B_DESIGN_REVIEW_REVISION_REPORT.md | 本章节（不覆盖 Round 1~12 历史） |
+| 06_RBAC_PERMISSION_MATRIX.md | 未修改（应用权限点层，不涉及 DB 角色/RLS，无同步项） |
+
+无代码、ORM、Alembic、DDL 执行、角色创建、Docker/CI 变更。
+
+## R13-2. R13-B01：Outbox Worker 权限与租约双重保护
+
+### 根因
+
+1. **updated_at 列级授权冲突（致命，必现权限错误）**：四条 Worker SQL 显式 `SET updated_at=now()`，但 cp_worker 列级 GRANT 只有 6 列（status/retry_count/available_at/last_error/claim_token/lease_until），任何 UPDATE 在权限检查阶段即被 PostgreSQL 拒绝。
+2. **租约校验空洞**：旧触发器只判断 `NEW.lease_until IS NOT NULL`，可构造过去时间的"合法租约"；无首次领取/过期重领的 OLD 状态分支，可抢占未过期租约。
+3. **失败/终态分支不独立验证 OLD claim**：仅靠应用 SQL 的 WHERE 条件，绕过 WHERE 的直接 UPDATE 可在无 claim、无有效租约下把事件推到终态。
+
+### 方案选择：方案 B（触发器统一维护 updated_at），明确拒绝方案 A
+
+| 维度 | 方案 A（授权 updated_at + 触发器校验时间） | 方案 B（采纳） |
+|---|---|---|
+| 权限面 | cp_worker 获得 updated_at 列权，可回填任意历史时间 | cp_worker 不获得该列权，最小权限 |
+| 审计时间线 | 依赖触发器校验"合理时间"，规则模糊且易绕过 | 数据库强制 now()，Worker 无法干预 |
+| 四条 SQL 可执行性 | 可执行但扩大权限 | 删除显式 updated_at 后现有 6 列 GRANT 即可执行 |
+
+### 修改前后 SQL（关键差异）
+
+修改前（领取 SQL 片段）：
+```sql
+UPDATE public.outbox_events
+   SET status='pending', claim_token=:my_token, lease_until=:lease,
+       updated_at = now()          -- cp_worker 无此列权限 → 权限错误
+ WHERE id = :event_id;
+```
+修改后：四条 SQL（领取/失败/published/dead）全部删除 `updated_at`，由新触发器维护：
+```sql
+CREATE OR REPLACE FUNCTION fn_set_outbox_updated_at() RETURNS trigger AS $$
+BEGIN NEW.updated_at := now(); RETURN NEW; END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trg_outbox_set_updated_at
+  BEFORE UPDATE ON public.outbox_events FOR EACH ROW
+  EXECUTE FUNCTION fn_set_outbox_updated_at();
+```
+同名级别触发器按名字母序执行：`trg_outbox_set_updated_at` 先于 `trg_outbox_status_update`，职责分离（先刷时间、后验状态机）。
+
+### 租约与 claim 增强（fn_check_outbox_status_update）
+
+- 领取：`NEW.lease_until <= now()` 拒绝；首次领取要求 OLD.claim_token/OLD.lease_until 均为 NULL；过期重领要求 OLD.lease_until < now() 且 claim_token 必须替换；未过期租约拒绝抢占；领取不递增 retry_count、不得改 last_error/available_at/主体字段。
+- 失败重试：独立校验 OLD.claim_token 非空且 OLD.lease_until > now()；retry_count 恰增 1；claim/lease 释放。
+- 终态（published/dead）：独立校验 OLD claim 非空、OLD lease 未过期；retry_count 不变；终态后任何 UPDATE 拒绝。
+- **身份边界声明（不夸大数据库能力）**：触发器只能验证行上 claim 元数据的有效性，**无法证明当前会话就是 claim_token 的持有者**；Worker 身份隔离由 SQL WHERE `claim_token=:my_token AND lease_until>now()` 与 cp_worker 凭据边界共同保证。
+
+### 六项可执行性证明（对应任务 3.1）
+
+领取/失败/published/dead 四条 SQL 均只触达 6 个授权列 → 权限检查通过；updated_at 由 owner 权限的触发器间接赋值，不需要列级 GRANT；终态不可修改由状态机触发器终态拦截保证。对应测试 T-254~T-267，全部 NOT TESTED。
+
+## R13-3. R13-I01：调拨三表 RLS 角色范围统一
+
+### 修复事实
+
+- 10 条 policy 全部显式 TO：select 类（3 条）`TO cp_app, cp_audit_ro`；insert/update/delete 类（7 条）`TO cp_app`。R12 仅 ste_update 有 TO，其余 8 条默认适用 PUBLIC 的问题闭合。
+- 补齐 R12 遗漏的 stock_transfers 表级 GRANT/REVOKE 块；lines 表补 `REVOKE ALL FROM PUBLIC`；三表形成统一的"REVOKE PUBLIC/worker/audit + GRANT cp_app 写 + audit 只读"。
+- 输出三表 × 六角色（PUBLIC/cp_app/cp_worker/cp_audit_ro/cp_migration/cp_admin）× 四命令全量矩阵（04 §6.6.4），含继承前提（禁止 GRANT cp_app TO cp_worker，列 T-280 验收）、owner/BYPASSRLS 边界、TRUNCATE/REFERENCES/TRIGGER 归属。
+
+### SECURITY INVOKER 跨项目可见性核验（任务 4.3）
+
+- grep 实证：当前设计仅 users 与调拨三表 ENABLE RLS；**stock_batches、stock_moves 无任何 POLICY**。
+- 触发器内查询逐表分析：查调拨三表受 OR 项目策略过滤（source OR target 单侧命中即可见）；查批次/流水表当前不被 RLS 过滤。
+- 四种成员形态结论：仅来源成员、仅目标成员、双项目成员均可完成执行事务；两项目均非成员在 execution INSERT 的 WITH CHECK 即被拒；跨租户被 tenant 必要 AND 条件拒绝。
+- 识别缺口并给安全方案（不扩大普通权限）：G1=批次/流水表无 RLS（立 PD-15）；G2=若未来启用项目级 RLS，INVOKER 触发器查目标项目实体会 NOT FOUND 误拒合法调拨；预案=不变量触发器改受控 SECURITY DEFINER（owner=cp_migration、固定 search_path、REVOKE PUBLIC EXECUTE、仅结构化校验不做授权判断），普通角色不增表级权限。
+- 当前状态标记 DESIGN_REVISED + NOT TESTED，不宣称实测 PASS。
+
+## R13-4. R13-B05：ActualCost 四层关系精确闭合
+
+### 根因
+
+R12 触发器 INSERT 分支按 `(tenant_id, request_id, original_fact_id)` SELECT INTO 定位 line，但该组合**无 UNIQUE 约束**；同一请求两行引用同一原事实时（业务是否允许 = PD-14 OPEN）会抛 too_many_rows，且无 LIMIT 时存在隐式多选风险。
+
+### 修复（不替业务关闭 OPEN）
+
+- 改用 reversal fact 与 request_line **共享的 idempotency_key**（双方各有 UNIQUE(tenant_id, idempotency_key)）定位，保证至多一行，PD-14 任一结论下均正确；NOT FOUND 仍拒绝孤立 fact。
+- 新增 line_no 键格式防御断言；UPDATE 回填分支增加 fact/line 幂等键同值断言。
+- 唯一性论证、line_no/idempotency_key 关系、并发保护（原事实行 FOR UPDATE、id 升序统一锁序、ON CONFLICT DO NOTHING + 幂等读回完整 SQL、23505 冲突路径）、双向闭合八条件表全部落入 04 文档。
+- PD-14 保持 OPEN，决策前禁止创建 UNIQUE(tenant_id, request_id, original_fact_id)。
+
+## R13-5. 全量 FK 审计（不沿用 57/57）
+
+- 重新清点 §6.5：实际 **58 条**（R11 加自引用 FK 后即为 58，历史"57"计数错误，T-251 已修正）。
+- 逐条审计表（58 行 × 六维度）：58 条静态 DESIGN_PASS，**0 条 UNKNOWN**；真实 PostgreSQL 约束创建全部 NOT TESTED。
+- 发现项：**U-01**（05 §10 漏登 actual_costs UNIQUE(tenant_id,id)，而单列 PK 不能作为两列复合 FK 目标——已补登并立 backlog R13-C05 为实施硬约束）；**U-02** 计数修正；**U-03** 可空复合 FK 的 MATCH SIMPLE 语义集中说明。
+
+## R13-6. 静态检查
+
+| 检查项 | 结果 |
+|---|---|
+| `git diff --check` | exit 0（仅 CRLF→LF warning，非错误） |
+| 函数变量声明与引用 | R13 重写的两个触发器 DECLARE 变量（v_line_no、v_fact_idempotency_key 等）与 SELECT INTO/IF 引用逐一核对一致 |
+| CREATE FUNCTION/TRIGGER 对应 | fn_set_outbox_updated_at 与 trg_outbox_set_updated_at 成对；既有触发器注册未破坏 |
+| GRANT/REVOKE | 三表与 outbox 块语法完整；列级 GRANT 6 列与 Worker SQL 触达列一致 |
+| RLS policy TO 角色 | 10/10 显式 TO，无遗留默认 PUBLIC 写策略 |
+| 跨项目触发器查询 | 逐表 RLS 可见性分析完成，G1/G2 有预案 |
+| FK 与 UNIQUE | 58 条审计闭合；U-01 文档键已补、实施约束已立 |
+| 测试编号唯一性 | T-254~T-286 与历史 T-xxx 无重复；T-251/T-253 旧表述已校准 |
+| 跨文档矩阵 | 状态词统一为 DESIGN_REVISED/DESIGN_PASS/NOT TESTED/REVISE/HOLD/OPEN；旧 FIXED 词显式降级说明 |
+| 白名单 | 8 份实际修改文件均在九文件白名单；06 无同步项未改 |
+
+## R13-7. 测试与未决问题
+
+- 新增 T-254~T-286 共 33 条（Outbox 14、调拨 13、ActualCost/FK 6），**全部 NOT TESTED**；无任何静态审查被写成真实数据库 PASS。
+- OPEN：PD-06/11/12/13 维持；新增 PD-14（同请求重复原事实明细）、PD-15（批次/流水 RLS 与 DEFINER 边界）。
+- 未执行：全部真实 PostgreSQL DDL/RLS/触发器/并发测试；R13-C01~C06 为实施期验收项。
+
+## R13-8. 最终状态
+
+**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+
+- 不宣布 P0-B Design Gate PASS；不授权 P0-B Implementation。
+- 本地提交后停止；**不 push**，等待负责人独立审查。
+- 最终 HEAD 与工作区状态以本轮本地 commit 完成后的核验记录为准（见提交后补充；基线 parent = c948541）。

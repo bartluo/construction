@@ -18,5 +18,8 @@
 | PD-11 | 跨项目调拨是否允许，以及对应审批权限层级（Round 6） | 物料、库存 | 允许（需管理层审批），技术方案已设计；业务审批层级待确认 | 调拨业务规则不可落地 | P3 前 |
 | PD-12 | 跨项目调拨是否涉及库存价值转移或项目成本转移（Round 6） | 成本、物料 | 调拨不产生成本归集；价值转移 vs 成本转移口径待确认 | 跨项目调拨的成本口径不确定 | P3 前 |
 | PD-13 | 目标批次由谁创建，以及批次成本继承规则（Round 6） | 物料 | 允许调拨执行时自动创建并继承来源成本；创建方式与成本继承口径待确认 | 目标批次创建与成本口径不确定 | P3 前 |
+| PD-14 | 同一冲正请求内是否允许多条 request_line 引用同一 original_fact_id（同请求拆分冲正）（Round 13） | 成本 | 待业务确认；决策前不新增 `UNIQUE (tenant_id, request_id, original_fact_id)`，触发器已改按共享 idempotency_key 精确定位，两种结论下均正确 | 若允许而误加唯一约束会拒绝合法拆分；若不允许则缺少数据库级重复拦截，仅靠应用层 | P2 前 |
+| PD-15 | stock_moves / stock_batches 是否在 P0-B 实施期启用项目级 RLS，以及不变量触发器是否随之改为受控 SECURITY DEFINER（Round 13） | 库存、安全 | 启用 RLS 时将 fn_check_move_project / fn_check_execution_completion / fn_check_transfer_pair_complete 改为 owner=cp_migration 的 SECURITY DEFINER（固定 search_path、REVOKE PUBLIC EXECUTE、仅结构化不变量校验）；不扩大 cp_app/cp_worker 表级权限 | 不启用则同租户批次/流水缺数据库第二道防线；启用但不改触发器则跨项目调拨会因 RLS 可见性被误拒 | P0-B 实施前 |
 
 **提示**：PD-01/02/04/05/06 影响 P2 成本实现，建议在 P0-B 实施期间并行评审。
+**Round 13 补充**：PD-14/PD-15 保持 OPEN，本轮不替业务方关闭；PD-06/11/12/13 继续保持 OPEN。

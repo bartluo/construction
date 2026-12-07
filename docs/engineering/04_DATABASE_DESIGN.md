@@ -179,7 +179,41 @@ GRANT SELECT, INSERT ON public.outbox_events TO cp_worker;
 GRANT UPDATE (status, retry_count, available_at, last_error, claim_token, lease_until) ON public.outbox_events TO cp_worker;
 GRANT SELECT, INSERT ON public.business_event_logs TO cp_worker;
 GRANT UPDATE (status, error_message, processed_at, retry_count) ON public.business_event_logs TO cp_worker;
+-- R13-B01 方案 B：updated_at 不授予 cp_worker 列级 UPDATE，由 BEFORE UPDATE 触发器统一维护
+-- （见下方 fn_set_outbox_updated_at），Worker SQL 不再显式写 updated_at。
+-- 明确拒绝方案 A：若把 updated_at 纳入列级 GRANT，cp_worker 可任意回填历史时间，破坏审计时间线。
+
+REVOKE UPDATE ON public.outbox_events FROM PUBLIC;
+REVOKE UPDATE ON public.business_event_logs FROM PUBLIC;
+-- cp_app 对 outbox_events 无 UPDATE（投递完全由 cp_worker 写）
+REVOKE UPDATE ON public.outbox_events FROM cp_app;
 ```
+
+**R13-B01：updated_at 自动维护触发器（方案 B 核心）**
+
+```sql
+-- BEFORE UPDATE 触发器：任何对 outbox_events 的合法 UPDATE 都由数据库统一刷新 updated_at。
+-- 安全边界：
+--   1. 函数 owner = cp_migration（表 owner），cp_worker 无需 updated_at 列权限即可间接触发；
+--      触发器函数以表 owner 权限执行 updated_at 赋值，但只改这一个系统列，不放大其他列权限。
+--   2. cp_worker 的列级 GRANT 仍只含 6 个状态字段，无法直接 SET updated_at = 任意历史时间。
+--   3. 该触发器在 fn_check_outbox_status_update 之前执行（按触发器名字母序，同 BEFORE ROW 级别）；
+--      先强制 NEW.updated_at = now()，再由状态机触发器校验业务字段，二者职责分离。
+CREATE OR REPLACE FUNCTION fn_set_outbox_updated_at() RETURNS trigger AS $$
+BEGIN
+  NEW.updated_at := now();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_outbox_set_updated_at
+  BEFORE UPDATE ON public.outbox_events FOR EACH ROW
+  EXECUTE FUNCTION fn_set_outbox_updated_at();
+-- 注册顺序：trg_outbox_set_updated_at（刷新时间）先于 trg_outbox_status_update（状态机校验），
+-- PostgreSQL 同事件同级别触发器按名称排序执行。
+```
+
+> 选择方案 B 的证明：①领取/失败/成功/dead 四条 Worker SQL 均不再出现 `updated_at`，cp_worker 现有 6 列 GRANT 即可全部执行，无权限错误；②cp_worker 不获得 updated_at 列权限，不能回填历史时间；③终态事件仍由 `fn_check_outbox_status_update` 的终态拦截保证不可修改（时间触发器不改变状态机判定）。
 
 字段白名单：
 
@@ -194,26 +228,25 @@ GRANT UPDATE (status, error_message, processed_at, retry_count) ON public.busine
 
 ```sql
 -- ==========================================================================
--- fn_check_outbox_status_update() — R12-B01 完整重写
+-- fn_check_outbox_status_update() — R13-B01 增强（租约时效 + OLD claim 独立验证）
 -- 状态转换唯一权威表（所有 SQL、列级 GRANT、字段白名单必须与此一致）：
 --
 --   操作           OLD      NEW         claim_token       lease_until       retry_count
---   首次领取       pending  pending     设置(非NULL)      设置(非NULL,>now) 不变
---   过期重领       pending  pending     覆盖(非NULL)      更新(非NULL,>now) 不变
---   投递失败       pending  pending     清空(NULL)        清空(NULL)        恰好 +1
---   投递成功       pending  published   清空(NULL)        清空(NULL)        不变(业务层不改)
---   重试耗尽       pending  dead        清空(NULL)        清空(NULL)        不变(业务层不改)
+--   首次领取       pending  pending     NULL→设置(非NULL) NULL→设置(>now)   不变
+--   过期重领       pending  pending     旧值→覆盖(非NULL) 旧(过期)→新(>now)  不变
+--   投递失败       pending  pending     非NULL→清空       有效→清空          恰好 +1
+--   投递成功       pending  published   非NULL→清空       有效→清空          不变
+--   重试耗尽       pending  dead        非NULL→清空       有效→清空          不变
 --   终态重写       published/dead 任意  拒绝              拒绝              拒绝
 --
--- 修复要点：
---   1. 终态字段冲突：available_at 在终态进入时允许清空（SET NULL 是合法行为，
---      原来的 'NEW.status <> pending 禁止改 available_at' 与成功 SQL 冲突 → 改为
---      "available_at 在终态进入时允许设 NULL，禁止设非 NULL 值"）。
---   2. 领取分支不再提前 RETURN NEW：所有 UPDATE 都必须通过完整字段校验。
---   3. 领取操作完整性：claim_token 必须非 NULL、lease_until 必须非 NULL 且 > now()、
---      不得同时修改 last_error 或 retry_count。
---   4. 失败重试完整性：OLD.claim_token 必须非 NULL、NEW.claim_token 必须 NULL、
---      lease_until 必须 NULL、retry_count 必须恰好 +1、retry_diff <= 1（防作弊性递增）。
+-- R13-B01 增强点：
+--   1. 领取必须 NEW.lease_until > now()（R12 仅查 NOT NULL，可构造已过期租约）。
+--   2. 首次领取要求 OLD.claim_token IS NULL；过期重领要求 OLD.lease_until < now()。
+--   3. 失败/成功/dead 分支独立验证 OLD.claim_token 非空且 OLD.lease_until > now()，
+--      即使调用者绕过 SQL WHERE 直接 UPDATE，触发器仍拒绝无有效 claim 的写入。
+--   4. 身份边界：触发器只能校验"行上存在有效 claim 元数据"，无法证明当前会话就是
+--      claim_token 的持有者（数据库不绑定 token 与会话身份）；Worker 身份匹配由
+--      SQL 的 claim_token = :my_token 条件 + 连接凭据隔离共同保证，见函数末尾说明。
 -- ==========================================================================
 CREATE OR REPLACE FUNCTION fn_check_outbox_status_update() RETURNS trigger AS $$
 DECLARE
@@ -245,13 +278,13 @@ BEGIN
   -- 4) ================================================================
   --    场景 A: pending → pending (领取 / 过期重领)
   --    识别标志: claim_token 被设置或覆盖，retry_count 不变
-  --    完整校验：
-  --      ✔ claim_token 非 NULL（必须有新令牌）
-  --      ✔ claim_token 与 OLD 不同（从无到有 或 旧值改为新值）
-  --      ✔ lease_until 非 NULL（必须有租约）
-  --      ✔ retry_count 不变（领取不消耗重试次数）
-  --      ✔ 不得同时修改 last_error（领取不改错误信息）
-  --      ✔ 不得借领取清空 claim_token（那是失败重试的语义）
+  --    R13 完整校验：
+  --      ✔ claim_token 非 NULL 且与 OLD 不同
+  --      ✔ lease_until 非 NULL 且必须 > now()（R13 新增时效校验）
+  --      ✔ retry_count 不变
+  --      ✔ 不得修改 last_error
+  --      ✔ 首次领取：OLD.claim_token IS NULL（无在途 claim）
+  --      ✔ 过期重领：OLD.lease_until 已过期（OLD.lease_until < now()），且 claim 被替换
   -- ================================================================
   IF OLD.status = 'pending' AND NEW.status = 'pending'
      AND retry_diff = 0
@@ -261,19 +294,28 @@ BEGIN
     IF NEW.lease_until IS NULL THEN
       RAISE EXCEPTION '领取操作必须同时设置 lease_until';
     END IF;
+    IF NEW.lease_until <= now() THEN
+      RAISE EXCEPTION '领取的 lease_until 必须晚于当前时间(now)，禁止构造已过期租约';
+    END IF;
     IF NEW.last_error IS DISTINCT FROM OLD.last_error THEN
       RAISE EXCEPTION '领取操作不得修改 last_error';
     END IF;
-    -- 通过全部校验，放行（不再提前 RETURN，继续到统一 return NEW）
+    -- 首次领取 vs 过期重领的前置状态校验
+    IF OLD.claim_token IS NULL THEN
+      -- 首次领取：旧行不应存在租约
+      IF OLD.lease_until IS NOT NULL THEN
+        RAISE EXCEPTION '首次领取时旧租约必须为空';
+      END IF;
+    ELSE
+      -- 过期重领：必须证明旧租约已过期，否则说明前一个 claim 仍有效，禁止抢占
+      IF OLD.lease_until IS NULL OR OLD.lease_until >= now() THEN
+        RAISE EXCEPTION '旧 claim 租约仍有效，禁止重新领取（需等待 lease_until 过期）';
+      END IF;
+    END IF;
 
   -- 5) ================================================================
   --    场景 B: pending → pending (投递失败重试)
-  --    识别标志: retry_count 恰好 +1，claim_token 被清空
-  --    完整校验：
-  --      ✔ OLD.claim_token 非 NULL（必须是有效持有者）
-  --      ✔ NEW.claim_token 必须 NULL（释放 claim）
-  --      ✔ NEW.lease_until 必须 NULL（释放租约）
-  --      ✔ retry_count 恰好 +1（不允许 +2、+3 作弊性递增）
+  --    R13 增强：独立验证 OLD claim 有效（非空 + 租约未过期），不依赖 SQL WHERE
   -- ================================================================
   ELSIF OLD.status = 'pending' AND NEW.status = 'pending'
         AND NEW.retry_count > OLD.retry_count
@@ -286,19 +328,24 @@ BEGIN
     IF NEW.lease_until IS NOT NULL THEN
       RAISE EXCEPTION '投递失败重试时必须同时清空 lease_until';
     END IF;
+    -- R13：触发器层独立校验旧租约有效性（防绕过 SQL WHERE 的直连 UPDATE）
+    IF OLD.lease_until IS NULL OR OLD.lease_until <= now() THEN
+      RAISE EXCEPTION '投递失败要求持有未过期的有效 claim（OLD.lease_until 为空或已过期）';
+    END IF;
 
   -- 6) ================================================================
   --    场景 C: pending → published / dead (终态转移)
-  --    完整校验：
-  --      ✔ claim_token 必须清空（防止旧 Worker 后续再写）
-  --      ✔ lease_until 必须清空
-  --      ✔ retry_count 不变（终态转移不消耗重试次数）
-  --      ✔ available_at 允许清空（SET NULL 是正常行为，轮询已完成投递）
-  --      ✔ available_at 禁止设为非 NULL（终态无需下次可投递时间）
-  --      ✔ last_error 允许清空（成功投递时清理历史错误，不允许设新错误）
+  --    R13 增强：独立验证 OLD claim 有效（非空 + 租约未过期）
   -- ================================================================
   ELSIF NEW.status IN ('published', 'dead') THEN
 
+    -- R13：终态转移必须来自一个有效 claim（触发器层独立验证）
+    IF OLD.claim_token IS NULL THEN
+      RAISE EXCEPTION '终态(%s)转移必须来自有效 claim，OLD.claim_token 为空', NEW.status;
+    END IF;
+    IF OLD.lease_until IS NULL OR OLD.lease_until <= now() THEN
+      RAISE EXCEPTION '终态(%s)转移要求 OLD.lease_until 未过期', NEW.status;
+    END IF;
     IF NEW.claim_token IS NOT NULL THEN
       RAISE EXCEPTION '终态(%s)转移必须清空 claim_token', NEW.status;
     END IF;
@@ -317,7 +364,6 @@ BEGIN
 
   ELSE
     -- 7) 其他任何 pending → pending 非法组合
-    --    既不是领取（claim 变 + retry 不变）、也不是失败重试（retry+1 + claim 清空）
     RAISE EXCEPTION '非法 pending→pending 操作：既非合法领取也非合法失败重试（retry_diff=%, claim_old=%, claim_new=%）',
       retry_diff, OLD.claim_token, NEW.claim_token;
   END IF;
@@ -326,6 +372,14 @@ BEGIN
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
+
+-- R13-B01 身份安全边界声明（重要，不得夸大为"数据库能证明 Worker 身份"）：
+--   触发器验证的是"该行当前是否附带未过期的 claim 元数据"，它无法知道当前数据库会话
+--   对应哪个 Worker。claim_token 持有者身份由两层保证：
+--     (a) Worker 投递 SQL 的 WHERE claim_token = :my_token —— 只有持令牌的会话能命中行；
+--     (b) cp_worker 数据库凭据仅发放给 ARQ Worker 进程（pg_hba + 连接池 RESET ALL）。
+--   若攻击者已获得 cp_worker 凭据并能读取 claim_token 列，则可伪造该令牌——这属于凭据
+--   泄露威胁，超出 RLS/触发器防护范围，与 §6.6.4 GUC 信任边界同一威胁模型。
 
 CREATE TRIGGER trg_outbox_status_update
   BEFORE UPDATE ON public.outbox_events FOR EACH ROW
@@ -416,11 +470,11 @@ CREATE TRIGGER trg_event_log_status_update
 --    语义：pending → pending（claim_token 被设置或覆盖，retry_count 不变）
 --    并发：FOR UPDATE SKIP LOCKED + 原子条件 UPDATE，仅一个 Worker 成功（影响行数=1）
 --    触发器识别：claim_token 变化 且 retry_count 未递增 → 合法领取
+--    R13-B01：移除显式 updated_at（由 trg_outbox_set_updated_at 自动维护）
 -- ============================================================
 UPDATE public.outbox_events
    SET claim_token  = gen_random_uuid(),
-       lease_until  = now() + interval '30 seconds',
-       updated_at   = now()
+       lease_until  = now() + interval '30 seconds'
  WHERE id = (
          SELECT id FROM public.outbox_events
           WHERE tenant_id  = :tenant_id
@@ -435,6 +489,7 @@ UPDATE public.outbox_events
    AND (lease_until IS NULL OR lease_until < now())
  RETURNING id, claim_token;
 -- 影响行数=0 表示被其他 Worker 抢先领取 或 租约未到期，放弃本轮
+-- updated_at 由 BEFORE UPDATE 触发器自动刷新，cp_worker 无需该列权限
 
 -- ============================================================
 -- B. Worker 投递成功
@@ -447,14 +502,14 @@ UPDATE public.outbox_events
    SET status       = 'published',
        claim_token  = NULL,
        lease_until  = NULL,
-       available_at = NULL,
-       updated_at   = now()
+       available_at = NULL
  WHERE id          = :event_id
    AND tenant_id   = :tenant_id
    AND status      = 'pending'
    AND claim_token = :my_token        -- 必须持有有效 claim
    AND lease_until > now();            -- 租约未过期
 -- 影响行数=0 → claim 已失效（租约过/被新 Worker 重领/事件已被置终态），幂等放弃
+-- updated_at 由触发器自动维护
 
 -- ============================================================
 -- C. Worker 投递失败
@@ -468,13 +523,13 @@ UPDATE public.outbox_events
        last_error   = :error_text,
        available_at = now() + interval '60 seconds',
        claim_token  = NULL,
-       lease_until  = NULL,
-       updated_at   = now()
+       lease_until  = NULL
  WHERE id          = :event_id
    AND tenant_id   = :tenant_id
    AND status      = 'pending'
    AND claim_token = :my_token
    AND lease_until > now();
+-- updated_at 由触发器自动维护
 
 -- ============================================================
 -- D. 重试耗尽转 dead
@@ -485,14 +540,14 @@ UPDATE public.outbox_events
    SET status       = 'dead',
        claim_token  = NULL,
        lease_until  = NULL,
-       available_at = NULL,
-       updated_at   = now()
+       available_at = NULL
  WHERE id          = :event_id
    AND tenant_id   = :tenant_id
    AND status      = 'pending'
    AND retry_count >= :max_retries
    AND claim_token = :my_token
    AND lease_until > now();
+-- updated_at 由触发器自动维护
 ```
 
 ---
@@ -1008,7 +1063,8 @@ ALTER TABLE public.stock_transfers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stock_transfers FORCE ROW LEVEL SECURITY;
 
 -- 读取：来源项目成员、目标项目成员、公司管理员可见
-CREATE POLICY stock_transfers_select ON public.stock_transfers FOR SELECT
+-- R13-I01：显式 TO cp_app, cp_audit_ro（写角色 + 只读审计角色）；cp_worker 不含
+CREATE POLICY stock_transfers_select ON public.stock_transfers FOR SELECT TO cp_app, cp_audit_ro
 USING (
   tenant_id = fn_current_tenant_id()
   AND (
@@ -1019,7 +1075,8 @@ USING (
 );
 
 -- R11 修复：INSERT 必须通过项目范围校验，不允许普通成员创建与自己完全无关的调拨
-CREATE POLICY stock_transfers_insert ON public.stock_transfers FOR INSERT
+-- R13-I01：写操作显式 TO cp_app
+CREATE POLICY stock_transfers_insert ON public.stock_transfers FOR INSERT TO cp_app
 WITH CHECK (
   tenant_id = fn_current_tenant_id()
   AND (
@@ -1031,7 +1088,8 @@ WITH CHECK (
 
 -- R11 修复：UPDATE USING（旧记录必须在项目范围）+ WITH CHECK（新记录也不能移出项目范围）
 -- 防止利用 UPDATE 修改 source_project_id / target_project_id 绕过项目隔离
-CREATE POLICY stock_transfers_update ON public.stock_transfers FOR UPDATE
+-- R13-I01：显式 TO cp_app
+CREATE POLICY stock_transfers_update ON public.stock_transfers FOR UPDATE TO cp_app
 USING (
   tenant_id = fn_current_tenant_id()
   AND (
@@ -1051,7 +1109,8 @@ WITH CHECK (
 
 -- R11 修复：DELETE 必须同时满足项目范围 + 仅 draft/cancelled 状态 + 无 completed 执行记录
 -- 不允许 completed 调拨被删除；已存在执行记录的 draft 也不能删除（FK + 子查询双重约束）
-CREATE POLICY stock_transfers_delete ON public.stock_transfers FOR DELETE
+-- R13-I01：显式 TO cp_app
+CREATE POLICY stock_transfers_delete ON public.stock_transfers FOR DELETE TO cp_app
 USING (
   tenant_id = fn_current_tenant_id()
   AND (
@@ -1067,6 +1126,17 @@ USING (
        AND e.status = 'completed'
   )
 );
+
+-- R13-I01：stock_transfers 表级授权（R12 遗漏，本轮补齐；与 lines/executions 两表对齐）
+-- policy 不赋予任何权限，必须与表级 GRANT 同时成立 cp_app 才能实际写表
+REVOKE ALL ON public.stock_transfers FROM PUBLIC;
+REVOKE ALL ON public.stock_transfers FROM cp_worker;
+REVOKE ALL ON public.stock_transfers FROM cp_audit_ro;
+-- cp_app 可 SELECT/INSERT/UPDATE；DELETE 仅在 RLS delete policy 通过时成立
+-- （draft/cancelled 且无 completed execution），DAC 与 RLS 两层交集生效
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.stock_transfers TO cp_app;
+GRANT SELECT ON public.stock_transfers TO cp_audit_ro;
+-- 不 GRANT TRUNCATE/REFERENCES/TRIGGER；cp_migration 作为表 owner 隐式持有，仅限维护窗口
 ```
 
 ---
@@ -1079,7 +1149,8 @@ ALTER TABLE public.stock_transfer_lines FORCE ROW LEVEL SECURITY;
 
 -- 读取：经 transfer_id 子查询继承调拨单的项目参与范围
 -- 子查询中的 stock_transfers 受其自身 RLS 约束 → 形成"经调拨单继承"，无递归（策略不引用本表自身策略）
-CREATE POLICY stl_select ON public.stock_transfer_lines FOR SELECT
+-- R13-I01：显式 TO cp_app, cp_audit_ro
+CREATE POLICY stl_select ON public.stock_transfer_lines FOR SELECT TO cp_app, cp_audit_ro
 USING (
   tenant_id = fn_current_tenant_id()
   AND EXISTS (
@@ -1093,7 +1164,8 @@ USING (
 );
 
 -- R11 修复：INSERT 必须经 transfer 继承项目范围（不能只校验 tenant_id）
-CREATE POLICY stl_insert ON public.stock_transfer_lines FOR INSERT
+-- R13-I01：显式 TO cp_app
+CREATE POLICY stl_insert ON public.stock_transfer_lines FOR INSERT TO cp_app
 WITH CHECK (
   tenant_id = fn_current_tenant_id()
   AND EXISTS (
@@ -1108,7 +1180,8 @@ WITH CHECK (
 
 -- R12-I01 修复: 删除 transfer_id = OLD.transfer_id(放在 WITH CHECK 里两侧都是 NEW, 永远相等, 是伪约束)
 -- transfer_id / tenant_id 不可变由 fn_check_stl_immutable 触发器保证
-CREATE POLICY stl_update ON public.stock_transfer_lines FOR UPDATE
+-- R13-I01：显式 TO cp_app（R12 遗漏，默认会适用 PUBLIC）
+CREATE POLICY stl_update ON public.stock_transfer_lines FOR UPDATE TO cp_app
 USING (
   tenant_id = fn_current_tenant_id()
   AND EXISTS (
@@ -1152,11 +1225,14 @@ CREATE TRIGGER trg_stl_immutable
   EXECUTE FUNCTION fn_check_stl_immutable();
 
 -- 角色授权(R12-I01 补充: cp_app 才能 UPDATE, cp_worker/audit_ro 不能)
+-- R13-I01：补 PUBLIC 回收（默认 PUBLIC 无表级权限，但显式 REVOKE 防止历史 GRANT 残留）
+REVOKE ALL ON public.stock_transfer_lines FROM PUBLIC;
 REVOKE ALL ON public.stock_transfer_lines FROM cp_worker;
 REVOKE ALL ON public.stock_transfer_lines FROM cp_audit_ro;
 GRANT UPDATE ON public.stock_transfer_lines TO cp_app;
 GRANT SELECT ON public.stock_transfer_lines TO cp_app, cp_audit_ro;
 GRANT INSERT ON public.stock_transfer_lines TO cp_app;
+-- 不授予 DELETE：无 RLS delete policy + 无 GRANT DELETE 双重默认拒绝
 
 -- DELETE：不创建策略 → 明细不可删除（默认拒绝），更正走调拨单状态取消 + 明细行置 cancelled
 ```
@@ -1174,7 +1250,8 @@ GRANT INSERT ON public.stock_transfer_lines TO cp_app;
 ALTER TABLE public.stock_transfer_executions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stock_transfer_executions FORCE ROW LEVEL SECURITY;
 
-CREATE POLICY ste_select ON public.stock_transfer_executions FOR SELECT
+-- R13-I01：SELECT 显式 TO cp_app, cp_audit_ro
+CREATE POLICY ste_select ON public.stock_transfer_executions FOR SELECT TO cp_app, cp_audit_ro
 USING (
   tenant_id = fn_current_tenant_id()
   AND EXISTS (
@@ -1187,7 +1264,8 @@ USING (
   )
 );
 
-CREATE POLICY ste_insert ON public.stock_transfer_executions FOR INSERT
+-- R13-I01：INSERT 显式 TO cp_app
+CREATE POLICY ste_insert ON public.stock_transfer_executions FOR INSERT TO cp_app
 WITH CHECK (
   tenant_id = fn_current_tenant_id()
   AND EXISTS (
@@ -1255,6 +1333,77 @@ GRANT SELECT ON public.stock_transfer_executions TO cp_audit_ro;
 - 缺失 tenant/project_scope 上下文：`fn_current_tenant_id()` 返回 NULL → 所有 USING 不匹配，SELECT 返回 0 行、INSERT WITH CHECK 拒绝；空项目范围（非管理员）仅可见无项目关联记录（调拨场景为 0 行）。
 - 无关项目成员：source/target 均不在 scope 且非管理员 → 不可见；跨租户：tenant_id 不匹配 → 拒绝。
 - 全部为 PERMISSIVE 策略，项目条件用 AND/OR 限定在同一 USING 内，不新增会放宽租户边界的独立 PERMISSIVE 策略；租户隔离（tenant_id=...）作为必要 AND 条件，不会被项目 OR 放宽。
+
+**R13-I01：调拨三表 GRANT/REVOKE 全量核对矩阵（六角色 × 四命令，含继承与 owner）**
+
+对象权限（DAC/GRANT）与行级安全（RLS policy）是两层独立控制，必须同时通过。下表为**对象权限层**事实：
+
+| 表 | 角色 | SELECT | INSERT | UPDATE | DELETE | 依据 |
+|---|---|---|---|---|---|---|
+| stock_transfers | PUBLIC | 否 | 否 | 否 | 否 | `REVOKE ALL ... FROM PUBLIC`（R13 补） |
+| stock_transfers | cp_app | 是 | 是 | 是 | 是（受 delete policy 收敛） | R13 补 GRANT 块；DELETE 仅 draft/cancelled 且无 completed execution 时 RLS 放行 |
+| stock_transfers | cp_worker | 否 | 否 | 否 | 否 | `REVOKE ALL ... FROM cp_worker` |
+| stock_transfers | cp_audit_ro | 是 | 否 | 否 | 否 | 仅 `GRANT SELECT`；BYPASSRLS 只放大行可见性，不产生写权限 |
+| stock_transfers | cp_migration | 是（owner 隐式） | 是 | 是 | 是 | 表 owner，持有全部表级权限且 BYPASSRLS，仅限迁移/维护窗口 |
+| stock_transfers | cp_admin | 否（无直接 GRANT） | 否 | 否 | 否 | 设计不向 cp_admin 授业务表 DML；其 BYPASSRLS 不绕过缺失的对象权限 |
+| stock_transfer_lines | PUBLIC | 否 | 否 | 否 | 否 | R13 补 `REVOKE ALL ... FROM PUBLIC` |
+| stock_transfer_lines | cp_app | 是 | 是 | 是 | 否 | 显式 GRANT SELECT/INSERT/UPDATE；无 DELETE GRANT 且无 delete policy |
+| stock_transfer_lines | cp_worker | 否 | 否 | 否 | 否 | `REVOKE ALL ... FROM cp_worker` |
+| stock_transfer_lines | cp_audit_ro | 是 | 否 | 否 | 否 | 仅 SELECT |
+| stock_transfer_lines | cp_migration | 是（owner） | 是 | 是 | 是 | owner 隐式全权限 + BYPASSRLS，维护窗口 |
+| stock_transfer_lines | cp_admin | 否 | 否 | 否 | 否 | 无直接 GRANT |
+| stock_transfer_executions | PUBLIC | 否 | 否 | 否 | 否 | R12 已有 `REVOKE ALL ... FROM PUBLIC` |
+| stock_transfer_executions | cp_app | 是 | 是 | 是（受限） | 否 | GRANT SELECT,INSERT,UPDATE；update policy 仅放行 pending 行；无 DELETE |
+| stock_transfer_executions | cp_worker | 否 | 否 | 否 | 否 | `REVOKE ALL ... FROM cp_worker` |
+| stock_transfer_executions | cp_audit_ro | 是 | 否 | 否 | 否 | 仅 SELECT |
+| stock_transfer_executions | cp_migration | 是（owner） | 是 | 是 | 是 | owner 隐式 + BYPASSRLS，维护窗口 |
+| stock_transfer_executions | cp_admin | 否 | 否 | 否 | 否 | 无直接 GRANT |
+
+继承与边界说明：
+- 角色继承前提：实施时 `GRANT cp_app TO cp_worker` 之类的成员关系**不得创建**。cp_worker 与 cp_app 是平级独立角色；若实施期误建成员关系，cp_worker 将继承 cp_app 的全部调拨写权限，本矩阵失效——列为实施验收项（真实库 NOT TESTED）。
+- PUBLIC：PostgreSQL 新建表默认对 PUBLIC 无表级 DML 权限（仅 CONNECT/TEMP 在库级），但三表均显式 `REVOKE ALL FROM PUBLIC`，防止模板或历史授权残留。
+- cp_audit_ro：BYPASSRLS 使其 SELECT 不受 policy 行过滤（审计需要），但对象层只有 SELECT，任何写命令在权限检查阶段即被拒绝。
+- cp_migration：表 owner，FORCE ROW LEVEL SECURITY 对 owner 仍受 RLS 约束，但 owner 同时被授予 BYPASSRLS（见 §5.1），故实际可绕过；仅维护窗口使用，迁移脚本不写业务数据。
+- cp_admin：BYPASSRLS 属性不等于对象权限；未 GRANT 即不能 DML。
+- TRUNCATE/REFERENCES/TRIGGER：三表均未授予任何运行角色；owner 隐式持有，限维护窗口。
+- 表 owner 统一为 cp_migration（实施验收项，NOT TESTED）。
+
+**R13-I01：SECURITY INVOKER 触发器与 RLS 可见性核验（跨项目调拨专项）**
+
+事实基线（逐条 grep 核验）：
+1. 当前设计文档中 `ENABLE ROW LEVEL SECURITY` 的业务表只有 users 与调拨三表；`stock_moves`、`stock_batches` **没有任何 RLS POLICY**（仅有 §5.2.1 表类型策略表的分类声明，不等于已启用 RLS）。
+2. `fn_check_move_project()`、`fn_check_execution_completion()`、`fn_check_transfer_pair_complete()` 均未声明 SECURITY DEFINER，即默认 **SECURITY INVOKER**，触发器函数内对其他表的查询以触发语句的调用者（cp_app）权限与 RLS 上下文执行。
+3. 三个 GUC 辅助函数（fn_current_tenant_id 等）是 SECURITY DEFINER，但只读 GUC、不查业务表，不构成可见性放大。
+
+触发器内逐查询的 RLS 过滤分析（调用者 = cp_app）：
+
+| 触发器内查询的表 | 是否启用 RLS | 是否被调用者 RLS 过滤 | 跨项目调拨下的可见性结论 |
+|---|---|---|---|
+| stock_transfer_executions（fn_check_move_project 取 ex_status/ex_line/tr_id） | 是 | 是，受 ste_select 过滤 | ste_select 的 OR 条件：source 或 target 项目在 scope 即可见。执行者对任一参与项目有 scope 即可见该 execution |
+| stock_transfer_lines（取物料/数量/批次） | 是 | 是，受 stl_select 过滤 | 同上，经 transfer 的 OR 项目范围，单侧项目成员可见 |
+| stock_transfers（取状态/仓库/项目） | 是 | 是，受 stock_transfers_select 过滤 | 同上 |
+| stock_batches（取批次项目/仓库，来源批次与目标批次各查一次） | **否（当前无 POLICY）** | 否 | cp_app 持有表级 SELECT 即可见同租户全部批次，跨项目查询不会 NOT FOUND |
+| stock_moves（T7/pair 触发器 count/sum 流水） | **否（当前无 POLICY）** | 否 | 延迟触发器可统计该 execution 的全部 out/in 流水，不存在"只看到部分流水" |
+
+跨项目调拨四种成员形态的结论（基于当前设计）：
+
+| 执行者 scope | 能否完成执行事务 | 依据 |
+|---|---|---|
+| 仅来源项目成员 | 能 | 三调拨表 policy 为 source OR target 单侧命中；批次/流水表无 RLS，目标批次查询不受限 |
+| 仅目标项目成员 | 能 | 同上，OR 条件另一侧命中 |
+| 同时属于两个项目 | 能 | 两侧均命中 |
+| 两个项目均不在 scope（同租户） | 不能 | 三表 policy 全部不匹配，execution INSERT 的 WITH CHECK 即拒绝，事务在第一条写入失败 |
+| 跨租户 | 不能 | 所有 policy 的 tenant_id 必要 AND 条件不匹配；触发器内查询也带 tenant_id 谓词 |
+
+识别出的设计缺口（HOLD，不在本轮擅自扩大权限或改安全模型）：
+- **缺口 G1**：stock_moves、stock_batches 当前无 RLS POLICY。项目级 IMMUTABLE_FACT/PROJECT_LEVEL 表长期裸奔依赖 cp_app 表级 SELECT，同租户内应用后端可读取任意项目批次与流水（应用层 API 授权之外无数据库第二道防线）。是否在 P0-B 实施期为这两张表补 RLS，属于实施范围决策，立 **PD-15 OPEN**。
+- **缺口 G2（条件性风险）**：若未来给 stock_moves 启用项目级 RLS（按 NEW.project_id 单项目 USING），则跨项目调拨事务中：transfer_out 行的触发器去 count transfer_in 流水时，调用者若仅持来源项目 scope，将看不到 target 项目的 in 流水 → count 恒为 0 → 合法调拨被误拒。同理 fn_check_move_project 查目标批次可能 NOT FOUND。
+- **安全的数据库层解决方案（不扩大普通用户权限，作为 PD-15 的预选方案记录）**：将不变量校验触发器函数改造为受控 SECURITY DEFINER——
+  1. 函数 owner = cp_migration（BYPASSRLS），`SET search_path = public`，`REVOKE ALL ON FUNCTION ... FROM PUBLIC`，仅由触发器调用（不授予 EXECUTE 给业务角色也可，触发器以 owner 身份执行）；
+  2. 函数内**不使用**调用者 GUC 做放行判断，只做结构化不变量校验（项目链闭环、一出一入、数量一致、租户一致），所有查询仍带 `tenant_id = NEW.tenant_id` 谓词，租户边界不放松；
+  3. 业务"谁能执行调拨"的授权仍由 cp_app 上下文下的 RLS policy 在 INSERT/UPDATE 入口把关，DEFINER 函数不承担授权判断，只保证可见性不影响不变量校验；
+  4. 普通角色（cp_app/cp_worker）不新增任何表级权限，不满足"扩大普通用户权限"的反模式。
+- 当前状态：在 G1 落地前，现有 SECURITY INVOKER 触发器对跨项目调拨**可正常工作**（证据：被查询的批次/流水表无 RLS，调拨三表 OR 策略单侧命中）；G2 仅在 G1 实施时触发，故本项标记 **DESIGN_REVISED（分析与预案完成）+ NOT TESTED（真实 PostgreSQL 行为未执行）**，不宣称数据库实测 PASS。
 
 **目标批次（R8-I01 §5.4）**：
 - 自动创建（继承物料/成本 unit_cost/目标项目 target_project_id）；编号 DocumentSequence；并发唯一索引防重复；创建失败整体回滚。
@@ -1711,6 +1860,79 @@ CREATE CONSTRAINT TRIGGER trg_execution_completion_reg
 | plant_hours | (tenant_id, project_id, wbs_id) | wbs | (tenant_id, project_id, id) | UNIQUE (tenant_id, project_id, id) |
 | plant_hours | (tenant_id, plant_id) | plants | (tenant_id, id) | UNIQUE (tenant_id, id) |
 
+**R13 全量 FK 逐条静态审计（不沿用历史 57/57 结论，重新计数）**
+
+审计口径：本项目无真实数据库，全部结论为**文档级静态审计**，状态词 DESIGN_PASS（设计文档内证据链闭合）/ UNKNOWN（证据不足，不计 PASS）。审计维度：①源字段存在；②目标字段存在；③目标 UNIQUE/PK 存在；④复合列顺序匹配；⑤NULL 语义；⑥tenant/project 复合键正确。
+
+计数修正：上表实际 **58 条**（R11-B05 新增 actual_costs 自引用 FK 后为 58；历史报告"57/57"为旧计数，R13 起以 58 为准）。
+
+| # | 源表.源字段 → 目标 | ① | ② | ③ | ④ | ⑤NULL 语义 | ⑥租户/项目键 | 结论 |
+|---|---|---|---|---|---|---|---|---|
+| FK-01 | projects(tenant_id,group_id)→project_groups(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | group_id 可空，FK 仅对非空生效，PG MATCH SIMPLE | tenant 复合 | DESIGN_PASS |
+| FK-02 | projects(tenant_id,project_manager_id)→users(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | 经理 NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-03 | project_teams(tenant_id,project_id)→projects(tenant_id,project_id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project | DESIGN_PASS |
+| FK-04 | project_teams(tenant_id,user_id)→users | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-05 | project_teams(tenant_id,role_id)→roles | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-06 | user_roles(tenant_id,user_id)→users | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-07 | user_roles(tenant_id,role_id)→roles | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-08 | user_roles(tenant_id,project_id)→projects | ✓ | ✓ | ✓§10 | ✓ | 公司角色 NULL，项目角色 NOT NULL（05 §3.6.1） | tenant+project | DESIGN_PASS |
+| FK-09 | role_permissions(tenant_id,role_id)→roles | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-10 | role_permissions.permission_id→permissions.id | ✓ | ✓ | PK(id)§10 | 单列 | NOT NULL | GLOBAL_REFERENCE 无 tenant，符合唯一根模型 | DESIGN_PASS |
+| FK-11 | wbs(tenant_id,project_id)→projects | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project | DESIGN_PASS |
+| FK-12 | wbs(tenant_id,project_id,parent_id)→wbs(tenant_id,project_id,id) | ✓ | ✓ | ✓§10 | ✓ | 根节点 parent_id NULL | 自引用，三列同序 | DESIGN_PASS |
+| FK-13 | wbs(tenant_id,owner_id)→users | ✓ | ✓ | ✓§10 | ✓ | 可空 | tenant 复合 | DESIGN_PASS |
+| FK-14 | tasks(tenant_id,project_id,wbs_id)→wbs(tenant_id,project_id,id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project，目标三列同序 | DESIGN_PASS |
+| FK-15 | task_links(...,predecessor_id)→tasks(tenant_id,project_id,id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project | DESIGN_PASS |
+| FK-16 | task_links(...,successor_id)→tasks | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project | DESIGN_PASS |
+| FK-17 | plan_baselines(tenant_id,project_id)→projects | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project | DESIGN_PASS |
+| FK-18 | baseline_items(...,baseline_id)→plan_baselines(tenant_id,project_id,id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project 同序 | DESIGN_PASS |
+| FK-19 | budgets(...,wbs_id)→wbs(tenant_id,project_id,id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project 同序 | DESIGN_PASS |
+| FK-20 | budgets(tenant_id,category_id)→cost_categories(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-21 | budgets(...,baseline_id)→plan_baselines(tenant_id,project_id,id) | ✓ | ✓ | ✓§10 | ✓ | 可空 | tenant+project 同序 | DESIGN_PASS |
+| FK-22 | actual_costs(...,wbs_id)→wbs(tenant_id,project_id,id) | ✓ | ✓ | ✓§10 | ✓ | 可空 | tenant+project 同序 | DESIGN_PASS |
+| FK-23 | actual_costs(...,task_id)→tasks(tenant_id,project_id,id) | ✓ | ✓ | ✓§10 | ✓ | 可空 | tenant+project 同序 | DESIGN_PASS |
+| FK-24 | actual_costs(tenant_id,category_id)→cost_categories | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-25 | purchase_reqs(tenant_id,project_id)→projects | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project | DESIGN_PASS |
+| FK-26 | purchase_reqs(...,wbs_id)→wbs | ✓ | ✓ | ✓§10 | ✓ | 可空 | tenant+project 同序 | DESIGN_PASS |
+| FK-27 | purchase_orders(tenant_id,project_id)→projects | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project | DESIGN_PASS |
+| FK-28 | purchase_orders(tenant_id,supplier_id)→suppliers | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-29 | purchase_orders(tenant_id,warehouse_id)→warehouses | ✓ | ✓ | ✓§10 | ✓ | 可空 | tenant 复合 | DESIGN_PASS |
+| FK-30 | goods_receipts(tenant_id,po_id)→purchase_orders(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-31 | stock_batches(tenant_id,warehouse_id)→warehouses | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-32 | stock_batches(tenant_id,material_id)→materials | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-33 | stock_moves(tenant_id,batch_id)→stock_batches(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-34 | stock_moves(tenant_id,transfer_execution_id)→stock_transfer_executions(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | 非调拨流水 NULL | tenant 复合 | DESIGN_PASS |
+| FK-35 | stock_transfers(tenant_id,source_warehouse_id)→warehouses | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-36 | stock_transfers(tenant_id,target_warehouse_id)→warehouses | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-37 | stock_transfers(tenant_id,source_project_id)→projects(tenant_id,project_id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL（业务字段非项目归属列，类型 TENANT_LEVEL） | tenant+project | DESIGN_PASS |
+| FK-38 | stock_transfers(tenant_id,target_project_id)→projects | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project | DESIGN_PASS |
+| FK-39 | stock_transfer_lines(tenant_id,transfer_id)→stock_transfers(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-40 | stock_transfer_lines(tenant_id,source_batch_id)→stock_batches | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-41 | stock_transfer_lines(tenant_id,material_id)→materials | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-42 | stock_transfer_lines(tenant_id,target_batch_id)→stock_batches | ✓ | ✓ | ✓§10 | ✓ | pending 阶段 NULL，执行前回填 | tenant 复合 | DESIGN_PASS |
+| FK-43 | stock_transfer_executions(tenant_id,transfer_id)→stock_transfers | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-44 | stock_transfer_executions(tenant_id,transfer_id,transfer_line_id)→stock_transfer_lines(tenant_id,transfer_id,id) | ✓ | ✓ | ✓§10（R10-I01-A 键） | ✓三列同序 | NOT NULL | 复合 FK 强制 execution 与 line 同调拨单 | DESIGN_PASS |
+| FK-45 | reversal_requests(tenant_id,project_id)→projects | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project | DESIGN_PASS |
+| FK-46 | reversal_request_lines(tenant_id,project_id)→projects | ✓ | ✓ | ✓§10 | ✓ | NOT NULL（R10-B05） | tenant+project | DESIGN_PASS |
+| FK-47 | actual_costs(tenant_id,reversal_request_id)→reversal_requests(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | normal 行 NULL；reversal 行 NOT NULL（08 §3.1 CHECK） | tenant 复合 | DESIGN_PASS |
+| FK-48 | actual_costs(tenant_id,reversal_of_id)→actual_costs(tenant_id,id)（自引用，R11-B05） | ✓ | ✓ | **见 U-01** | ✓ | normal 行 NULL；reversal 行 NOT NULL | tenant 复合，禁止跨租户冲正 | DESIGN_PASS（附 U-01） |
+| FK-49 | reversal_request_lines(tenant_id,request_id)→reversal_requests(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-50 | reversal_request_lines(tenant_id,original_fact_id)→actual_costs(tenant_id,id) | ✓ | ✓ | **见 U-01** | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS（附 U-01） |
+| FK-51 | reversal_request_lines(tenant_id,reversal_fact_id)→actual_costs(tenant_id,id) | ✓ | ✓ | **见 U-01** | ✓ | 初始 NULL，完成回填 | tenant 复合 | DESIGN_PASS（附 U-01） |
+| FK-52 | material_issue_lines(tenant_id,issue_id)→material_issues(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-53 | material_issue_lines(tenant_id,batch_id)→stock_batches | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-54 | material_issues(tenant_id,project_id,wbs_id)→wbs | ✓ | ✓ | ✓§10 | ✓ | 可空 | tenant+project 同序 | DESIGN_PASS |
+| FK-55 | material_issues(tenant_id,warehouse_id)→warehouses | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-56 | warehouses(tenant_id,project_id)→projects | ✓ | ✓ | ✓§10 | ✓ | 公司仓 NULL；项目仓 CHECK NOT NULL | tenant+project | DESIGN_PASS |
+| FK-57 | plant_hours(tenant_id,project_id,wbs_id)→wbs | ✓ | ✓ | ✓§10 | ✓ | 可空 | tenant+project 同序 | DESIGN_PASS |
+| FK-58 | plant_hours(tenant_id,plant_id)→plants(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+
+审计发现（UNKNOWN 不计 PASS；本轮无 UNKNOWN，以下为文档缺口，非 FK 失败）：
+
+- **U-01（文档缺口，HOLD）**：05 §10 被引用唯一键总表未登记 `actual_costs UNIQUE (tenant_id, id)`，而 FK-48/50/51 三条外键均以它为目标键。actual_costs 主键为 id，`(tenant_id, id)` 唯一性事实上成立（id 单列已唯一），但复合 FK 要求目标存在**显式匹配的 UNIQUE/PK 约束**——PG 不接受仅以单列 PK 作为两列复合 FK 的目标。实施期 Alembic 必须显式创建 `CREATE UNIQUE INDEX uq_actual_costs_tenant_id ON actual_costs (tenant_id, id)`（或等价表约束），否则 FK-48/50/51 DDL 会失败。本轮在 05 §10 补登记该键（见数据字典修订），实施动作仍属 backlog，真实库 NOT TESTED。
+- **U-02（计数修正）**：历史 Round 11/12 报告"57/57 PASS"与清单实际行数不符；R13 重新计数为 58 条，58 条静态 DESIGN_PASS，0 条 UNKNOWN。真实 PostgreSQL 约束创建验证全部 NOT TESTED。
+- **U-03（NULL 语义集中点）**：可空复合 FK（FK-08/12/21/23/26/29/34/42/47/48/51/54/56）依赖 PG 默认 MATCH SIMPLE（任一列 NULL 则整约束跳过）。这些 FK 的源列均为"整组可空"而非"部分列可空"，与 MATCH SIMPLE 语义一致；若实施期出现组内部分 NOT NULL 的列组合，须改 MATCH FULL——列入实施验收（NOT TESTED）。
+
 ---
 
 **ActualCost 冲正四层关系闭合（R11-B05 完整设计）**
@@ -1766,10 +1988,12 @@ Round 11 三个 bug：
 --   UPDATE line 回填时 fact 一定已存在, 找不到 fact 就是非法回填
 CREATE OR REPLACE FUNCTION fn_check_reversal_line_alignment() RETURNS trigger AS $$
 DECLARE
-  v_line_request_id     uuid;  -- INSERT 分支: 来自 request_line.request_id
-  v_line_original_fact  uuid;  -- INSERT 分支: 来自 request_line.original_fact_id
-  v_fact_request_id     uuid;  -- UPDATE 分支: 来自 actual_costs.reversal_request_id
-  v_fact_original_fact  uuid;  -- UPDATE 分支: 来自 actual_costs.reversal_of_id
+  v_line_request_id       uuid;     -- INSERT 分支: 来自 request_line.request_id
+  v_line_original_fact    uuid;     -- INSERT 分支: 来自 request_line.original_fact_id
+  v_line_no               integer;  -- R13-B05: 来自 request_line.line_no
+  v_fact_request_id       uuid;     -- UPDATE 分支: 来自 actual_costs.reversal_request_id
+  v_fact_original_fact    uuid;     -- UPDATE 分支: 来自 actual_costs.reversal_of_id
+  v_fact_idempotency_key  varchar(255); -- R13-B05: 来自 actual_costs.idempotency_key
 BEGIN
   -- ================================================================
   -- 场景 1: BEFORE INSERT actual_costs (新插入 reversal_fact)
@@ -1780,20 +2004,24 @@ BEGIN
     -- (FK reversal_request_id → reversal_requests.id 已保证 FK 存在性,
     --  触发器校验的是 reversal_of_id 与 line.original_fact_id 对齐)
 
-    -- 查找对应的 request_line(同 tenant + 同 request + 同 original_fact)
-    -- 事务顺序保证 line 已在 fact 之前插入 → 找不到就是 bug
-    SELECT request_id, original_fact_id
-      INTO v_line_request_id, v_line_original_fact
+    -- R13-B05 修复：按 idempotency_key 精确定位唯一 request_line。
+    -- 事实依据：08 §3.2 规定 reversal_fact 与 request_line 共享同一幂等键
+    --   reversal:{request_id}:{line_no}，且两表均有 UNIQUE (tenant_id, idempotency_key)，
+    --   故该查询保证至多一行，SELECT INTO 不可能触发 too_many_rows。
+    -- Round 12 旧写法按 (request_id, original_fact_id) 定位，但该组合无 UNIQUE 约束：
+    --   若同一请求内两行引用同一 original_fact（PD-14 OPEN，业务未决），旧写法会抛
+    --   too_many_rows 使整个事务失败；新写法在 PD-14 任一结论下都正确。
+    SELECT request_id, original_fact_id, line_no
+      INTO v_line_request_id, v_line_original_fact, v_line_no
       FROM public.actual_cost_reversal_request_lines
-     WHERE tenant_id        = NEW.tenant_id
-       AND request_id       = NEW.reversal_request_id
-       AND original_fact_id = NEW.reversal_of_id;
+     WHERE tenant_id      = NEW.tenant_id
+       AND idempotency_key = NEW.idempotency_key;
 
     IF NOT FOUND THEN
       -- R12-B05 修复: Round 11 原来允许找不到 line 继续执行(孤立 reversal_fact)
       -- 这违反四层关系闭合原则。事务顺序 line 在 fact 前插入 → 找不到就是非法
-      RAISE EXCEPTION '孤立 reversal_fact 拒绝: 找不到匹配的 request_line (tenant=%, request=%, original_fact=%)——请先插入 request 和 request_line',
-        NEW.tenant_id, NEW.reversal_request_id, NEW.reversal_of_id;
+      RAISE EXCEPTION '孤立 reversal_fact 拒绝: 找不到 idempotency_key=% 的 request_line (tenant=%)——请先插入 request 和 request_line',
+        NEW.idempotency_key, NEW.tenant_id;
     END IF;
 
     -- 双向引用必须精确对齐
@@ -1803,16 +2031,25 @@ BEGIN
     IF NEW.reversal_of_id <> v_line_original_fact THEN
       RAISE EXCEPTION 'reversal_fact.reversal_of_id 必须等于 request_line.original_fact_id';
     END IF;
+    -- R13-B05：幂等键内含 line_no，回查行的 line_no 必须能被键格式解释；
+    -- 共享键 + 双方 UNIQUE 已在约束层证明 line↔fact 一一对应，此处为防御性断言。
+    IF NEW.idempotency_key <> ('reversal:' || NEW.reversal_request_id::text || ':' || v_line_no::text) THEN
+      RAISE EXCEPTION 'reversal_fact 幂等键与 request_line.line_no 不一致: fact=%, line_no=%',
+        NEW.idempotency_key, v_line_no;
+    END IF;
 
-    -- 同一 request_line 只能有一个 reversal_fact
+    -- 同一 request_line 只能有一个 reversal_fact：
+    -- R13-B05：真正的并发保证是 actual_costs 的 UNIQUE (tenant_id, idempotency_key)
+    -- （fact 键与 line 键同值），并发重复 INSERT 在约束层报 SQLSTATE 23505；
+    -- 本 EXISTS 仅提供串行场景下更友好的错误信息，不能替代唯一约束。
     IF EXISTS (
       SELECT 1 FROM public.actual_costs
        WHERE tenant_id = NEW.tenant_id
-         AND reversal_request_id = NEW.reversal_request_id
-         AND reversal_of_id = NEW.reversal_of_id
+         AND idempotency_key = NEW.idempotency_key
          AND id <> NEW.id
     ) THEN
-      RAISE EXCEPTION '同一原事实已存在 reversal_fact, 不允许重复';
+      RAISE EXCEPTION '同一 request_line 已存在 reversal_fact(idempotency_key=%), 不允许重复',
+        NEW.idempotency_key;
     END IF;
 
     RETURN NEW;
@@ -1827,9 +2064,9 @@ BEGIN
   END IF;
 
   IF TG_OP = 'UPDATE' AND NEW.reversal_fact_id IS NOT NULL THEN
-    -- 检查 reversal_fact 是否真实存在、同租户
-    SELECT reversal_request_id, reversal_of_id
-      INTO v_fact_request_id, v_fact_original_fact
+    -- 检查 reversal_fact 是否真实存在、同租户（PK 定位，天然唯一）
+    SELECT reversal_request_id, reversal_of_id, idempotency_key
+      INTO v_fact_request_id, v_fact_original_fact, v_fact_idempotency_key
       FROM public.actual_costs
      WHERE id = NEW.reversal_fact_id AND tenant_id = NEW.tenant_id;
 
@@ -1845,6 +2082,11 @@ BEGIN
     -- 正确变量名是 v_fact_original_fact(来自上面 SELECT actual_costs.reversal_of_id)
     IF v_fact_original_fact <> NEW.original_fact_id THEN
       RAISE EXCEPTION 'reversal_fact.reversal_of_id 必须等于 request_line.original_fact_id';
+    END IF;
+    -- R13-B05：回填时 fact 与 line 的幂等键必须同值，闭合"line 指向的 fact 正是为该 line 生成的 fact"
+    IF v_fact_idempotency_key IS DISTINCT FROM NEW.idempotency_key THEN
+      RAISE EXCEPTION 'reversal_fact.idempotency_key(%) 必须等于 request_line.idempotency_key(%)',
+        v_fact_idempotency_key, NEW.idempotency_key;
     END IF;
 
     RETURN NEW;
@@ -1890,6 +2132,88 @@ Step 6: INSERT outbox_events (reversal_request:{request_id}:completed, ...)
 1. **业务层锁**：按 `original_fact_id` 升序 `FOR UPDATE` 锁定原事实行，防止多请求并发冲正同一原事实
 2. **累计上限**：事务内 `SELECT SUM(ABS(amount)) ... FOR UPDATE` 锁内计算已冲正累计，拒绝超额
 3. **唯一约束**：`UNIQUE (tenant_id, idempotency_key)` 兜底重复提交（request 级 + line 级 + fact 级三层）
+
+**R13-B05：request_line 唯一匹配与四层关系精确闭合**
+
+1. 唯一性事实核验（逐条对照 05 §5.5.1 与 08 §3.2）：
+
+| 键 | 约束 | 结论 |
+|---|---|---|
+| request_line `(tenant_id, request_id, line_no)` | UNIQUE | 同一请求内 line_no 唯一 |
+| request_line `(tenant_id, idempotency_key)` | UNIQUE（键=`reversal:{request_id}:{line_no}`） | 明细行幂等键租户内唯一 |
+| actual_costs `(tenant_id, idempotency_key)` | UNIQUE（reversal 事实与明细行**同键**） | 事实幂等键租户内唯一 |
+| `(tenant_id, request_id, original_fact_id)` | **无 UNIQUE 约束** | 同一请求内两行能否引用同一 original_fact 未被数据库禁止 → PD-14 OPEN |
+
+2. PD-14（OPEN，不替业务决策）：同一 reversal_request 内是否允许多条 line 引用同一 original_fact_id（同请求内拆分冲正）。
+   - 08 §3.2 明确"同一来源行可有多条 reversal（不同请求或不同行）"，已确认跨请求/跨行多冲正合法；但"同一请求内重复引用同一原事实"无显式业务结论。
+   - 在 PD-14 决策前**不得**新增 `UNIQUE (tenant_id, request_id, original_fact_id)`：若业务允许同请求拆分冲正，该约束会错误拒绝合法数据。
+   - Round 12 触发器按 `(request_id, original_fact_id)` SELECT INTO：PD-14 允许重复时会抛 too_many_rows（P0 实现期真实故障路径）。R13 改为按 idempotency_key 定位，在 PD-14 两种结论下均正确，不依赖随机选行。
+
+3. line_no / idempotency_key 关系论证：
+   - line_no 在 request 内唯一（复合 UNIQUE 含 tenant_id），但单独的 line_no 不是全局定位符；idempotency_key 把 request_id 与 line_no 编码进键字符串，租户内唯一，是 fact↔line 的天然共享定位符。
+   - 一个 request_line 至多对应一个 reversal_fact：actual_costs 的 UNIQUE(tenant_id, idempotency_key) 与共享键规则保证（同键只能有一条 fact）；line.reversal_fact_id 回填为单值 FK，不可能指向多条。
+   - 一个 reversal_fact 只属于一个 request_line：fact 的幂等键唯一，且触发器 INSERT 分支按该键查到唯一 line；fact 不保存 line_id 外键，归属关系通过"同键 + reversal_request_id + reversal_of_id"三重对齐证明。
+   - 一个请求允许多个原事实（08 §3.8 多原事实冲正模型，按原事实 id 升序加锁）；同一请求重复引用同一原事实 → PD-14 OPEN。
+
+4. 并发保护（锁对象、锁顺序、冲突后路径，全部给出实际 SQL）：
+
+```sql
+-- 步骤 A：按 original_fact_id 升序锁定原 normal 事实（多原事实时逐行加锁，全局统一锁顺序）
+SELECT id, amount, qty, currency, project_id
+  FROM public.actual_costs
+ WHERE tenant_id = :tenant_id
+   AND id = ANY(:original_fact_ids)
+ ORDER BY id
+ FOR UPDATE;
+
+-- 步骤 B：锁内重算累计已冲正（不更新原事实任何列，reversed_amount 不落库）
+SELECT COALESCE(SUM(ABS(amount)), 0), COALESCE(SUM(ABS(qty)), 0)
+  FROM public.actual_costs
+ WHERE tenant_id = :tenant_id
+   AND reversal_of_id = :original_id;
+-- 超额（本次 + 累计 > 原值）→ 整请求 RAISE EXCEPTION 回滚
+
+-- 步骤 C：插入 line（行级幂等键冲突 → 23505，按幂等读取路径返回既有行）
+INSERT INTO public.actual_cost_reversal_request_lines
+  (tenant_id, project_id, request_id, line_no, original_fact_id,
+   reversal_fact_id, idempotency_key, status, ...)
+VALUES (...)
+ON CONFLICT (tenant_id, idempotency_key) DO NOTHING;  -- 约束名在实施期由 Alembic 命名
+
+-- 步骤 D：插入 reversal fact（与 line 同键；并发重复由 actual_costs UNIQUE 兜底）
+INSERT INTO public.actual_costs (...)
+VALUES (...)
+ON CONFLICT (tenant_id, idempotency_key) DO NOTHING;
+
+-- 步骤 E：幂等读取路径（冲突后读回既有事实，返回 200 语义而非报错）
+SELECT id, amount, qty, status
+  FROM public.actual_costs
+ WHERE tenant_id = :tenant_id AND idempotency_key = :key;
+```
+
+   - 锁对象 = actual_costs 原事实**行锁**（不是请求锁、不是表锁）；锁顺序 = 原事实 id 升序，全系统一致，无死锁。
+   - 两个并发冲正事务：前者持锁完成插入并提交；后者阻塞等待后在锁内重算累计，超额则回滚；若为同一请求的重复提交（同幂等键），步骤 C/D 的 23505 冲突走 DO NOTHING + 步骤 E 幂等读回。
+   - EXISTS 预检（触发器内）只用于友好报错，**不承担**并发唯一性；并发正确性由两条 UNIQUE 约束独立保证，符合"不能只写事务内 FOR UPDATE"的要求。
+
+5. 双向闭合证明（R13 最终态）：
+
+```text
+reversal_requests
+  └── actual_cost_reversal_request_lines (request_id FK, UNIQUE(request_id,line_no), UNIQUE(idempotency_key))
+        ├── original_fact：(tenant_id, original_fact_id) FK → actual_costs(tenant_id, id)
+        └── reversal_fact：(tenant_id, reversal_fact_id) FK → actual_costs(tenant_id, id)，可空→回填
+```
+
+| 闭合条件 | 保证机制 |
+|---|---|
+| tenant_id 四实体一致 | 复合 FK 均含 tenant_id；触发器按 NEW.tenant_id 同租户查询 |
+| project_id 一致 | fn_check_reversal_fact_project（08 §3.3）跨表校验 |
+| request_id 一致 | INSERT/UPDATE 两分支均断言 fact.reversal_request_id = line.request_id |
+| original_fact_id = reversal_of_id | 两分支均断言对齐；fact 侧复合 FK 保证原事实存在且同租户 |
+| reversal_fact_id 双向回指 | line 回填 FK 指向 fact；fact 经共享 idempotency_key 反查唯一 line，UPDATE 分支增加键同值断言 |
+| line_no / idempotency_key 无歧义 | 共享键 + 双方 UNIQUE；line_no 键内编码并做防御性格式断言 |
+| posting_type 正确 | fn_check_reversal_target：源 normal、目标 reversal、禁止冲正 reversal |
+| currency 一致 | 08 §3.3 触发器同币种校验 |
 
 ---
 

@@ -86,6 +86,8 @@ CONSTRAINT chk_actual_costs_amount_sign CHECK (
 | ActualCost 事实 | 事实 idempotency_key | normal：`{source_type}:{source_id}:{source_line_id}:normal`；reversal：`reversal:{request_id}:{line_no}` | `UNIQUE (tenant_id, idempotency_key)` | 事实级幂等 |
 
 > 旧的 `reversal:{reversal_request_id}` 单键规则（Round 4-6）已废弃；ActualCost 事实不再使用部分唯一索引 `uq_actual_costs_reversal_request`，改为与冲正明细行同键。normal 与 reversal 的幂等键空间互不重叠（前缀不同）。
+>
+> **R13-B05 补充**：reversal fact 与 request_line 共享同一 idempotency_key 且双方各有 `UNIQUE (tenant_id, idempotency_key)`，因此数据库触发器按该键精确定位明细行（至多一行），不得按 `(request_id, original_fact_id)` 做 SELECT INTO——该组合无 UNIQUE，在同一请求重复引用同一原事实时会抛 too_many_rows。是否允许该重复场景为 **PD-14 OPEN**，决策前不得新增对应唯一约束。
 
 ### 3.3 约束规则
 

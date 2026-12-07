@@ -1,6 +1,11 @@
-# P0-B 跨文件一致性矩阵（Round 3）
+# P0-B 跨文件一致性矩阵（Round 13 校准版）
 
-> 状态含义：PASS=一致；REVISE=Round 3 已修订并一致；OPEN=未决（业务决策）；NOT TESTED=仅设计层，未执行真实测试。
+> **Round 13 状态口径（权威，覆盖历史章节的旧状态词）**：
+> - DESIGN_PASS=设计文档内证据链闭合且本轮重新核验过；
+> - DESIGN_REVISED=本轮/前轮已按审查意见修订，待负责人验收；
+> - NOT TESTED=仅静态设计层，未在真实 PostgreSQL 执行；
+> - REVISE=仍需修订；HOLD=被外部决策/前置条件阻塞；OPEN=业务未决（见 P0_B_OPEN_DECISIONS）。
+> 历史章节（Round 3~11）出现的 `FIXED`、`DEFECT→FIXED`、`REVISE→PASS` 为旧状态词，**自 Round 13 起一律以文末 Round 12/13 校准表为准**，不得再引用为验收结论。
 > 核对范围：04 / 05 / 06 / 08 / 14。
 
 | 检查项 | 数据库设计 | 数据字典 | RBAC | 成本规则 | Backlog | 结果 |
@@ -117,3 +122,47 @@ Round 3 已修订的全部矛盾项标记 REVISE→PASS；设计层一致。真�
 | FK↔唯一键总表 | §6.5 57 条与 §10 唯一键总表交叉核验 | §10 | - | - | - | PASS |
 | Backlog 无循环 | - | - | - | - | §1 | PASS |
 | PD-06/11/12/13 保持 OPEN | - | - | - | - | - | PASS |
+
+> Round 11 表内"57 条 / 57/57"计数经 Round 13 重新清点为 **58 条**（见 Round 13 校准表 FK 行与 04 §6.5 R13 审计）；旧状态词 DEFECT→FIXED 按文首口径降级理解为 DESIGN_REVISED + NOT TESTED，不构成验收 PASS。
+
+---
+
+## Round 12 校准（设计修订 commit cbb1c57；报告 commit c948541）
+
+| 一致性项 | 04 | 05 | 06 | 08 | 14 | R13 校准状态 |
+|---|---|---|---|---|---|---|
+| Outbox 领取不再强制 retry_count+1（R12 修复 R11 误拒） | §5.1.2 状态机分支重写 | §3.14 | - | - | P0-CORE-09 | DESIGN_REVISED + NOT TESTED |
+| transfer_id 伪 WITH CHECK 约束移除，改 BEFORE UPDATE 不可变触发器 | §6.6.4/§6.6.5 fn_check_stl_immutable | - | - | - | P3-MAT-07 | DESIGN_REVISED + NOT TESTED |
+| ste_update 补 TO cp_app（R12 部分修复，R13 全量补齐） | §6.6.4 | - | - | - | P3-MAT-07 | DESIGN_REVISED + NOT TESTED（R13 扩展为 10 policy 全 TO） |
+| T7 延迟触发器改查数据库当前状态 + cancelled 零流水拒绝 | §6.6.5 fn_check_execution_completion | - | - | - | P3-MAT-07 | DESIGN_REVISED + NOT TESTED |
+| fn_check_reversal_line_alignment 变量声明与孤立事实修复 | §6.6.x 触发器 | §5.5.1 | - | §3 | P2-COST-06 | DESIGN_REVISED + NOT TESTED（R13 再修唯一定位，见下） |
+| Round 12 遗留：updated_at 列级授权冲突 | 四条 Worker SQL 显式写 updated_at 但 GRANT 仅 6 列 | - | - | - | - | **REVISE → R13 已修（DESIGN_REVISED + NOT TESTED）** |
+| Round 12 遗留：租约仅查 IS NULL，可构造过期租约 | §5.1.2 旧触发器 | - | - | - | - | **REVISE → R13 已修** |
+| Round 12 遗留：9 个 policy 中 8 个缺显式 TO 角色 | §6.6.4 | - | - | - | - | **REVISE → R13 已修** |
+
+---
+
+## Round 13 校准（基线 c948541；本轮修订，待负责人审查）
+
+| 一致性项 | 04_DATABASE_DESIGN | 05_DATA_DICTIONARY | 06_RBAC | 08_COST | 14_BACKLOG | 状态 |
+|---|---|---|---|---|---|---|
+| Outbox 状态机（领取/失败/成功/dead/终态封锁） | §5.1.2 R13 增强触发器：lease>now()、首次领取/过期重领前置状态、终态 OLD claim 独立校验 | §3.14 字段定义一致 | - | - | R13-C02 | DESIGN_REVISED + NOT TESTED |
+| Outbox 列级授权（updated_at 方案 B） | §5.1.2 新增 fn_set_outbox_updated_at 触发器；四条 SQL 删除显式 updated_at；cp_worker GRANT 维持 6 列；REVOKE UPDATE FROM PUBLIC/cp_app | - | §5.1.2 角色边界不冲突 | - | R13-C01 | DESIGN_REVISED + NOT TESTED |
+| Outbox 租约校验（禁止过期/伪造租约） | §5.1.2 NEW.lease_until<=now() 拒绝；抢占保护；身份边界声明（DB 不能证明会话=token 持有者） | - | - | - | R13-C02 | DESIGN_REVISED + NOT TESTED |
+| 调拨三表 RLS policy 角色范围 | §6.6.4 10 条 policy 全显式 TO：读 cp_app,cp_audit_ro；写 cp_app | §7.5 表类型 TENANT_LEVEL 一致 | - | - | R13-C03 | DESIGN_REVISED + NOT TESTED |
+| 调拨三表 GRANT/REVOKE 全量矩阵 | §6.6.4 R13 三表×六角色矩阵；补 stock_transfers GRANT 块与 lines PUBLIC REVOKE | - | 与 §5.1 角色定义一致 | - | R13-C03 | DESIGN_REVISED + NOT TESTED |
+| SECURITY INVOKER/RLS 跨项目可见性 | §6.6.4 R13 逐查询分析：批次/流水表现无 RLS；OR 策略单侧命中即可见；G1/G2 缺口 + 受控 DEFINER 预案 | - | - | §6.1 调拨不产生成本 | R13-C04 | DESIGN_REVISED + NOT TESTED；PD-15 **OPEN** |
+| ActualCost 四层关系闭合 | §6.5/R13-B05：触发器改按共享 idempotency_key 精确定位 line；line_no 格式断言；UPDATE 分支键同值断言 | §5.5.1 两条 UNIQUE 与共享键规则一致 | - | §3.2 共享键、§3.6 锁顺序一致 | R13-C06 | DESIGN_REVISED + NOT TESTED |
+| line_no / idempotency_key 唯一性 | 触发器论证 + 闭合证明表 | §5.5.1 UNIQUE(request_id,line_no)、UNIQUE(idempotency_key) | - | §3.2 键格式 reversal:{request_id}:{line_no} | R13-C06 | DESIGN_PASS（文档证据闭合）；真实约束 NOT TESTED |
+| (request_id, original_fact_id) 重复明细 | 不新增 UNIQUE；PD-14 保持 OPEN | §5.5.1 无该唯一键 | - | §3.2 允许同来源行多 reversal | R13-C06 | **OPEN（PD-14）** |
+| 冲正并发保护 | R13 锁对象=原事实行 FOR UPDATE、id 升序、ON CONFLICT DO NOTHING + 幂等读回 SQL | - | - | §3.6 同口径 | R13-C06 | DESIGN_REVISED + NOT TESTED |
+| 全量 FK 逐条审计 | §6.5 R13 表：**58 条**，58 DESIGN_PASS / 0 UNKNOWN（静态）；U-01/U-02/U-03 发现项 | §10 补登 actual_costs UNIQUE(tenant_id,id) | - | - | R13-C05 | DESIGN_PASS（静态）；真实 PG 约束创建 NOT TESTED |
+| 测试编号与状态 | - | - | - | - | 测试计划 T-254~T-286 全部 NOT TESTED | NOT TESTED |
+| PD-06/11/12/13 | 未关闭 | - | - | - | OPEN_DECISIONS 保留 | **OPEN** |
+| PD-14/15（R13 新增） | 04 引用 | - | - | - | OPEN_DECISIONS 登记 | **OPEN** |
+
+### Round 13 矩阵结论
+
+- 本轮修订项统一为 DESIGN_REVISED + NOT TESTED，**没有任何一项被宣布为真实数据库 PASS**；静态证据闭合项使用 DESIGN_PASS 并显式标注 NOT TESTED 的运行时部分。
+- 唯一 OPEN 新增项：PD-14（同请求重复原事实明细）、PD-15（批次/流水 RLS 与 DEFINER 触发器边界）；PD-06/11/12/13 维持 OPEN。
+- 本矩阵不替代修订报告；Git 基线、修改清单与未决问题以 `P0_B_DESIGN_REVIEW_REVISION_REPORT.md` Round 13 章节为准。

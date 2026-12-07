@@ -159,6 +159,19 @@ P3 退出：完整业务闭环可演示，同一单据链可从驾驶舱指标�
 | P5-FX-01 | 多币种和汇率版本 | 财务需求确认 | 汇率历史、本位币重算测试 |
 | P5-PGM-01 | 项目群资源冲突/跨项目 CPM | 项目群需求确认 | 单项目排程不受影响 |
 
+## 6A. Round 13 设计修订的实施约束（仅文档，不改变任务状态）
+
+以下为 R13 设计闭合后，P0-B/P2/P3 实施期必须落实的数据库动作（全部 NOT TESTED，待真实 PostgreSQL 验证）：
+
+| 约束 ID | 关联任务 | 实施动作 | 来源缺陷 |
+|---|---|---|---|
+| R13-C01 | P0-CORE-09 | outbox_events 建表迁移中创建 `fn_set_outbox_updated_at` + `trg_outbox_set_updated_at`（BEFORE UPDATE，先于状态机触发器按名字序执行）；Worker 四条 SQL 不得出现 updated_at；cp_worker 列级 GRANT 仅 6 列（status/retry_count/available_at/last_error/claim_token/lease_until） | R13-B01 |
+| R13-C02 | P0-CORE-09 | `fn_check_outbox_status_update` 按 R13 版实现：领取校验 lease_until>now()、首次领取/过期重领前置状态；失败/终态分支独立校验 OLD.claim_token 非空且 OLD.lease_until 未过期；终态后拒绝任何 UPDATE | R13-B01 |
+| R13-C03 | P0-CORE-08 | 调拨三表 10 条 policy 全部显式 TO（读：cp_app,cp_audit_ro；写：cp_app）；三表 REVOKE ALL FROM PUBLIC/cp_worker/cp_audit_ro；stock_transfers GRANT SELECT,INSERT,UPDATE,DELETE TO cp_app（DELETE 由 RLS 收敛）；验收角色成员关系中不得存在 GRANT cp_app TO cp_worker | R13-I01 |
+| R13-C04 | P3-MAT-07/MAT-08 | 若 PD-15 决策为 stock_moves/stock_batches 启用 RLS，则 fn_check_move_project / fn_check_execution_completion / fn_check_transfer_pair_complete 同步改为受控 SECURITY DEFINER（owner=cp_migration、SET search_path=public、REVOKE PUBLIC EXECUTE、仅结构化不变量校验，不承担授权判断） | R13-I01 / PD-15 |
+| R13-C05 | P2-COST-06 | 迁移中显式创建 `actual_costs UNIQUE (tenant_id, id)`（单列 PK 不能作为复合 FK 目标），否则 reversal_of_id 自引用 FK 与 request_line 两条复合 FK 的 DDL 失败 | R13 FK U-01 |
+| R13-C06 | P2-COST-06 | fn_check_reversal_line_alignment 按 R13 版实现：按共享 idempotency_key 定位 request_line（禁止按 (request_id, original_fact_id) SELECT INTO）；PD-14 决策前不得创建 UNIQUE(tenant_id, request_id, original_fact_id)；并发按原事实 id 升序 FOR UPDATE + ON CONFLICT DO NOTHING + 幂等读回 | R13-B05 / PD-14 |
+
 ## 7. 任务管理规则
 
 1. 每个任务必须包含自动化测试，不允许只靠手工点验。
