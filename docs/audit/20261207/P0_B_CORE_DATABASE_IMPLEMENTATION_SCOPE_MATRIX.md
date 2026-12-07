@@ -5,6 +5,8 @@
 **依据：** `14_IMPLEMENTATION_BACKLOG.md`（CORE-04/06/07/08/09/10/11/12）、`04_DATABASE_DESIGN.md` §4/§5/§6.5、`05_DATA_DICTIONARY.md` §2/§3/§10  
 **性质：** 范围建议；不执行 DDL，不代表开发授权
 
+**技术决定同步（2026-12-07）：** 技术负责人已在唯一主决策文件 `docs/decision/20261207/CONSTRUCTION_G0_FORMAL_OWNER_DECISION_REVIEW_001.md` 中对 GD-04、SCOPE-OPEN-01~05 作出正式技术决定（`TECHNICAL_DECISION_MADE`）：第一批冻结 9 张及迁移顺序、`supplier_id` P0 可空列不建 FK、`companies` 自读 RLS、`audit_logs.actor_id` 可空复合 FK + `ON DELETE SET NULL (actor_id)`、幂等记录 P0 不自动清理。项目负责人签署仍待定，SCOPE 项均未 CLOSED；本矩阵仅同步口径，不构成实施授权。
+
 ---
 
 ## CURRENT BASELINE UPDATE / 最终基线（2026-12-07）
@@ -90,8 +92,8 @@ P0-B 数据库实施分为三批，**P0-B 业务表合计 17 张**：
 2. **`projects.project_id` 是生成列**：`GENERATED ALWAYS AS (id) STORED`，并建 `UNIQUE (tenant_id, project_id)`，供 WBS 等后续复合外键引用。
 3. **`user_roles` 有效成员触发器**：`trg_user_roles_active_membership` 校验 `project_teams` 存在 `left_at IS NULL` 的任职；`project_teams` 离项触发器 `trg_pt_leave_revoke` 撤销对应项目角色。
 4. **RLS 必须新建，不能假定已存在**：`04_DATABASE_DESIGN.md` 自身指出，当前设计文档中 `ENABLE ROW LEVEL SECURITY` 的业务表只有 `users` 与调拨三表；本批 9 张表的策略与 `FORCE RLS` 都要在迁移中显式创建。
-5. **`user_roles.supplier_id`**：P0 仅建可空列、不建 FK；P3 建 `suppliers` 后再补 `(tenant_id, supplier_id)` FK。**此项列为待负责人确认的 OPEN 细节**（若选择 P0 不建列，唯一键需相应调整为 4 列）。
-6. **`companies` 的 RLS**：设计为 TENANT_ROOT 自读策略，不使用 `tenant_id` 复合策略；`cp_app` 不允许写公司主数据。
+5. **`user_roles.supplier_id`**：P0 仅建可空列、不建 FK；P3 建 `suppliers` 后再补 `(tenant_id, supplier_id)` FK。**技术决定（2026-12-07）已作出：保留可空列、不建 FK、P3 补 FK；项目负责人签署待定，非 CLOSED。**
+6. **`companies` 的 RLS**：**技术决定（2026-12-07）为 TENANT_ROOT 自读策略**，不使用 `tenant_id` 复合策略；无有效上下文 0 行、跨租户 0 行；`cp_app` 不允许写公司主数据，公司主数据仅由受控迁移角色或受控管理员维护。项目负责人签署待定。
 
 ---
 
@@ -172,15 +174,17 @@ P0-B 数据库实施分为三批，**P0-B 业务表合计 17 张**：
 
 ---
 
-## 8. 待负责人确认的 OPEN 项
+## 8. SCOPE 技术决定与签署状态（2026-12-07）
 
-| 编号 | 事项 | 影响 | 建议 |
-|---|---|---|---|
-| SCOPE-OPEN-01 | `user_roles.supplier_id` 是否在 P0 建可空列 | 影响唯一键列数与 P3 迁移 | P0 建空列无 FK，保持与 05 一致 |
-| SCOPE-OPEN-02 | `companies` 的 RLS 是否采用自读策略 | 影响租户根可见性 | 采用自读；写操作仅迁移/管理员 |
-| SCOPE-OPEN-03 | `audit_logs.actor_id` 是否加 `(tenant_id, actor_id)` FK | 影响审计写入与用户删除策略 | 建议加可空复合 FK；删用户不级联 |
-| SCOPE-OPEN-04 | `idempotency_records` 的 TTL/归档策略 | 影响表增长 | P0 先不归档，P1 前定策略 |
-| SCOPE-OPEN-05 | 第一批 9 张表是否正式冻结 | 影响 P0-B 启动 | 负责人批准后冻结，变更走新决策 |
+> 以下 5 项均已由技术负责人作出正式技术决定（`TECHNICAL_DECISION_MADE`）；项目负责人签署待定，**均未 CLOSED**。表名、数量、顺序与 GD-04 完全一致。
+
+| 编号 | 事项 | 技术决定（2026-12-07） | 项目负责人签署 | 是否阻塞 B1 |
+|---|---|---|---|---|
+| SCOPE-OPEN-01 | `user_roles.supplier_id` 是否在 P0 建可空列 | 保留可空列、不建 FK；唯一键五列含 `supplier_id`，`NULLS NOT DISTINCT`；P3 补 `(tenant_id, supplier_id)` FK | 待签署；非 CLOSED | 是 |
+| SCOPE-OPEN-02 | `companies` 的 RLS 是否采用自读策略 | 采用租户根自读策略；无上下文/跨租户 0 行；`cp_app` 无 `INSERT/UPDATE/DELETE` | 待签署；非 CLOSED | 是 |
+| SCOPE-OPEN-03 | `audit_logs.actor_id` 是否加 `(tenant_id, actor_id)` FK | 加可空复合 FK `(tenant_id, actor_id) → users(tenant_id, id)`，`ON DELETE SET NULL (actor_id)`；`tenant_id` NOT NULL；系统操作 `actor_id` 可为 NULL；不级联删除审计记录；真实 PG16 必须验证 | 待签署；非 CLOSED | 否（B2） |
+| SCOPE-OPEN-04 | `idempotency_records` 的 TTL/归档策略 | P0 不自动清理；P1 前确定 TTL、归档、清理和保留策略；生产清理机制启用前完成验证 | 待签署；非 CLOSED | 否（B2） |
+| SCOPE-OPEN-05 | 第一批 9 张表是否正式冻结 | 冻结 9 张及迁移顺序：companies → users → roles → permissions → role_permissions → project_groups → projects → project_teams → user_roles | 待签署；非 CLOSED | 是 |
 
 ---
 
@@ -191,4 +195,5 @@ P0-B 数据库实施分为三批，**P0-B 业务表合计 17 张**：
 - 第三批：**3 张附件/导入表**。
 - P0-B 业务表合计：**17 张**。
 - 该范围与 14 Backlog 的 CORE-04/06/09/10/11/12 对齐，并补齐了原审计遗漏的 `project_groups`。
-- 范围冻结前，不得开始 P0-B 迁移；Design Gate 通过前，不得开始任何 P0-B 编码。
+- **技术决定（2026-12-07）：** 第一批 9 张及其顺序已由技术负责人批准冻结；SCOPE-OPEN-01~05 均已作出技术决定，但项目负责人签署待定、均未 CLOSED。
+- 范围冻结的签署与实施授权仍待完成；Design Gate 仍为 `HOLD`，B1/B2/B3 仍为 `NOT AUTHORIZED`。范围技术决定不等于实施授权，范围冻结签署前不得开始 P0-B 迁移；Design Gate 通过前，不得开始任何 P0-B 编码。

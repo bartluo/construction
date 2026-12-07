@@ -202,5 +202,6 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 - 本次 HOLD 定向修订提交：见 `git log -1`（仅设计/审计文档，不改变 Gate 为 PASS）。
 - 当前状态：真实 PG 0 张业务表；设计测试 452 条 0 执行；Design Gate **HOLD**（负责人已作出，未 PASS）。
 - **B1/B2/B3 均未授权**；HOLD 不等于“有条件通过”，PASS 也不自动授权 B2/B3。
-- PD-15：只影响 P3 库存/调拨；不阻塞 B1 第一批 9 表，但在任何库存相关工作前必须决策。
+- PD-15：技术决定已作出（库存表项目级 RLS，2026-12-07），项目负责人签署待定；只影响 P3 库存/调拨，不阻塞 B1 第一批 9 表；库存相关代码与数据库对象实施前仍须完成独立设计及测试审查。
+- GD-01~GD-07、SCOPE-OPEN-01~05、PD-15 技术决定已记录于 `docs/decision/20261207/CONSTRUCTION_G0_FORMAL_OWNER_DECISION_REVIEW_001.md`；项目负责人签署待定；GD-06 为 DEFER、GD-07 维持 HOLD；技术决定不等于实施授权。
 - 远程 GitHub Actions：0 次运行，状态为 `UNVERIFIED / NOT RUN`，不得写成 CI PASS。

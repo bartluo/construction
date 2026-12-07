@@ -5,6 +5,8 @@
 **父提交：** `1c4f3cc525ddea4fde98c7b3190030172a272bc0`
 **性质：** 只读复核 + 最小文档修正；**不是 Design Gate PASS，不是 B1 授权**
 
+> **后续状态说明（2026-12-07）：** 本报告是历史一致性快照，保留原状。技术负责人已随后在唯一主决策文件 `docs/decision/20261207/CONSTRUCTION_G0_FORMAL_OWNER_DECISION_REVIEW_001.md` 中对 GD-01~GD-07、SCOPE-OPEN-01~05、PD-15 作出正式技术决定（`TECHNICAL_DECISION_MADE`）；项目负责人签署待定，SCOPE/PD-15 均未 CLOSED。本报告第 7 节所列 SCOPE/PD-15 “OPEN” 为当时状态，当前技术决定状态以主文件与 2026-12-07 同步后的审计文档为准；Design Gate 仍 HOLD，B1/B2/B3 仍 NOT AUTHORIZED。
+
 ---
 
 ## 1. 本轮基线
