@@ -3,7 +3,7 @@
 > 阶段：Stage 1 / P0-B Design Review Round 3（Design Gate HOLD）
 > 日期：2026-12-06
 > 性质：纯 Markdown 定向修订 + DDL 静态核验 + 跨文档一致性修复
-> 最终状态：**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+> 历史状态（Round 3）：**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**；当前最终状态见 R16-11。
 
 ## 1. 执行摘要
 
@@ -1886,7 +1886,7 @@ RESET ALL（连接归还前，纵深防御）
 
 - 只拿到 cp_app 凭据、没有引导密钥：不能打开上下文；`SET app.tenant_id` 无效；随机 `app.context_token` 查不到行；直接 INSERT registry 无表权限；调用 `fn_context_open` 因哈希不匹配被拒。
 - 只有“数据库凭据 + 引导密钥”同时泄露，攻击者才能伪造上下文；比 R15 的“仅凭据泄露即可伪造”显著收窄。
-- 残余风险：引导密钥必须 TLS 传输、关闭 SQL 参数日志、由 secret manager 注入；`pgcrypto` 必须安装于 `security` schema 并用 `security.digest` 全限定调用；每行策略有一次 registry 主键查找开销；superuser/表 owner 属于数据库平台信任边界；密钥轮换需双密钥窗口；连接池必须使用 session/transaction 模式；`cp_audit_ro` 的 BYPASSRLS 与 RLS 行过滤语义已统一标记为 **OPEN / BLOCKED FOR IMPLEMENTATION**（方案 A/B 待负责人书面决定），不再作为“既有审计边界”直接实施。
+- 残余风险：引导密钥必须 TLS 传输、关闭 SQL 参数日志、由 secret manager 注入；`pgcrypto` 必须安装于 `security` schema 并用 `security.digest` 全限定调用；每行策略有一次 registry 主键查找开销；superuser/表 owner 属于数据库平台信任边界；密钥轮换需双密钥窗口；连接池必须使用 session/transaction 模式；`cp_audit_ro` 已由负责人批准 **方案 A**（无 BYPASSRLS、仅 SELECT、RLS 限 tenant/project），方案 B NOT APPROVED / DEFERRED，实施仍受 AUDIT-D4 限制。
 - **明确架构边界（不伪称已修复）**：数据库不独立证明 `user_id` 属于 `tenant_id` 或用户确有 `project_scope`；这些由可信服务端在签发前从已认证会话与 `users / user_roles / project_teams` 计算。数据库保证的是“上下文由持有引导密钥的服务端签发，token 不可伪造、不可重放、不可跨连接复用”。若负责人要求数据库独立验证用户-租户/项目归属，需在 `fn_context_open` 内增加成员校验，或引入签名上下文/外部 IdP；这是后续架构扩展，不是本轮已实现的能力。
 
 ### R16-1.5 角色权限矩阵
@@ -2096,28 +2096,42 @@ PD-06 / PD-11 / PD-12 / PD-13 / PD-14 / PD-15 / PD-16 / PD-17 / PD-18 / PD-19 **
 
 以上不能并存。两种候选模型：
 
-- **方案 A（推荐）**：无 BYPASSRLS；使用已验证上下文；RLS 限 tenant/project；仅 SELECT；审计范围由服务端授权并签发。符合最小权限。
+- **方案 A（负责人已批准）**：无 BYPASSRLS；使用已验证上下文；RLS 限 tenant/project；仅 SELECT；审计范围由服务端授权并签发。符合最小权限。
 - **方案 B**：保留 BYPASSRLS；跨租户读取授权范围内全部数据；独立部署/独立凭据/Secret Manager；审计导出授权、使用记录、访问控制、异常告警；token 仅作身份/操作关联，不承担行过滤；明确攻破后存在跨租户泄露风险。
 
-**本轮处理：**
+**本轮处理（负责人已批准方案 A）：**
 
-- 不把任一方案写成既定事实；不修改最终权威角色权限矩阵的实质授权值。
-- 04/06/本报告统一标记为 **OPEN / BLOCKED FOR IMPLEMENTATION**，并指向 `docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md`。
-- 推荐方案 A；若负责人选择方案 B，必须提交充分理由与风险控制并书面批准。
-- 新增测试 T-451（方案 A 的租户/项目 RLS 隔离）与 T-452（方案 B 的跨租户导出边界、独立凭据与告警）；全部 `NOT TESTED`。
+- **AUDIT-D1 = APPROVED：方案 A。** `cp_audit_ro` 无 BYPASSRLS、仅 SELECT、RLS 限 tenant/project；必须使用已验证上下文，无有效上下文 fail-closed；不得用作跨租户导出账号或 API/Worker 共享账号。
+- **方案 B = NOT APPROVED / DEFERRED。** 不创建特权导出角色、凭据或配置。
+- **AUDIT-D4：** 设计批准不等于数据库实施授权；仍 BLOCKED，不创建角色/表，不执行 DDL/DML。
+- 历史矛盾保留在本节证据中，仅作为历史问题，不代表当前权威设计。
+- 新增测试 T-451（方案 A 的租户/项目 RLS 隔离）；T-452（方案 B 条件测试）标记为未来条件测试，不得成为当前实施要求；均 `NOT TESTED`。
 
 ### R16-9.3 状态
 
-- TTL-01：`DESIGN_REVISED + NOT TESTED`。
-- AUDIT-01：`OPEN / BLOCKED FOR IMPLEMENTATION`。
-- Design Gate：`HOLD`（负责人已作出）；B1/B2/B3 均未授权。
-- 工作区 clean；未执行 push；远程 main 保持 `10b0a83`。不得把本地 commit 描述为已进入远程 main。
+- TTL-01：`DESIGN_REVISED + STATIC_REVIEW_PASSED + NOT TESTED`（真实 PG 未执行）。
+- AUDIT-01：`AUDIT-D1 APPROVED（方案 A） + DESIGN_SYNCED`；实施 `BLOCKED`（AUDIT-D4）。
+- Design Gate：`HOLD`；B1/B2/B3 均未授权。
+
+### R16-10. 负责人复核结果（2026-12-07）
+
+1. **TTL-01**：静态设计审查通过；`statement_timestamp()` 方案与 STABLE 属性相容；真实 PostgreSQL 测试仍 `NOT TESTED`。
+2. **AUDIT-01**：负责人正式选择 **方案 A**；`cp_audit_ro` **无 BYPASSRLS**、仅 SELECT、RLS 限 tenant/project；方案 A 为当前权威设计。
+3. **方案 B**：**NOT APPROVED / DEFERRED**；不创建特权导出账号。
+4. **AUDIT-D4**：设计决策已批准，数据库实施仍 **BLOCKED**；不创建角色/表，不执行 DDL/DML。
+5. **Design Gate**：仍为 **HOLD**；B1/B2/B3 均 **NOT AUTHORIZED**。
+6. 本报告最终状态更新为 **`DESIGN_GATE_HOLD_AUDIT_A_APPROVED`**；此前各轮历史状态与时间不修改。
+- 上述 R16-10 为负责人复核后的当前状态；此前 R16 各小节记录的“未 push / 远程 10b0a83”是当时历史事实，不删除。
 - 本轮所有测试仍为 NOT TESTED；本文档的 Git 证据不改变测试状态。
 
-## R16-9. 最终状态
+## R16-11. 最终状态（当前）
 
-**DESIGN_REVISION_COMPLETE_PENDING_OWNER_REVIEW**
+**DESIGN_GATE_HOLD_AUDIT_A_APPROVED**
 
+- Design Gate 仍为 **HOLD**；负责人已批准 AUDIT-D1 方案 A，TTL-01 静态设计审查通过。
+- `cp_audit_ro` 当前权威设计：无 BYPASSRLS、仅 SELECT、RLS 限 tenant/project、无有效上下文 fail-closed；方案 B NOT APPROVED / DEFERRED。
+- AUDIT-D4：设计批准 ≠ 实施授权；不创建角色/表，不执行 DDL/DML，不新建 ORM/迁移。
+- 真实 PostgreSQL 测试仍为 0；452 条测试全部 `NOT TESTED`；B1/B2/B3 均 **NOT AUTHORIZED**。
+- 说明：HOLD-001 之前的历史计数为 448 条；T-449~T-452 增补后当前总数为 452 条。
 - 不宣布 P0-B Design Gate PASS；不授权 P0-B Implementation；不宣称真实 PostgreSQL 测试通过。
-- 本轮完成 R16-I01/B01/B02/B03 的文档级修订与 Round 15 Git 证据更正，停止并等待 ChatGPT 项目负责人独立审查。
-- 若独立审查认为上下文真实性方案仍不可执行、四层闭合仍有漏洞、金额数量仍可绕过或 Git 证据不准确，状态应降级为 `DESIGN_REVISION_INCOMPLETE`；若 `pgcrypto`/secret manager 等实施前置无法满足，实施阶段标记 `BLOCKED`。
+- 停止并等待 ChatGPT 项目负责人下一轮独立审查。

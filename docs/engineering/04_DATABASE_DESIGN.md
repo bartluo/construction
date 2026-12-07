@@ -85,14 +85,14 @@
 | `cp_migration` | Alembic 迁移 | 允许 | 允许（表所有者） | 只在迁移/部署窗口使用 |
 | `cp_app` | API 运行账号 | 禁止 | 禁止 | 业务表 owner 分离：表属 `cp_migration`，`cp_app` 仅 DML |
 | `cp_worker` | ARQ Worker 运行账号 | 禁止 | 禁止 | 与 `cp_app` 权限一致，可单独审计 |
-| `cp_audit_ro` | 只读审计账号 | 禁止 | **OPEN（A/B 待决）** | 仅 SELECT；行可见性模型未定，批准前不得实施 |
+| `cp_audit_ro` | 只读审计账号 | 禁止 | **否（AUDIT-D1 方案 A 已批准）** | 仅 SELECT；无 BYPASSRLS；RLS 限租户/项目；无有效上下文 fail-closed |
 | `cp_admin` | 数据库管理员 | 允许 | 允许 | 极少使用，不得作为应用账号 |
 
 约束：
 - 普通应用运行账号 `cp_app` / `cp_worker` **不得**成为业务表所有者或超级用户，**禁止** `BYPASSRLS`。
 - 表所有者与运行账号分离；所有业务表启用 `FORCE ROW LEVEL SECURITY`。
 - 迁移账号 `cp_migration` 是业务表所有者，可绕过 RLS，但仅在迁移窗口使用；迁移脚本不得写入业务数据。
-- `cp_audit_ro` 的 BYPASSRLS 与 RLS 行过滤语义在历史文档中相互矛盾，现统一标记为 **OPEN / BLOCKED FOR IMPLEMENTATION**；必须由负责人在方案 A（RLS 限租户/项目）与方案 B（BYPASSRLS 跨租户导出）之间书面决定，见 `docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md`。
+- **AUDIT-D1（负责人已批准方案 A）**：`cp_audit_ro` **不具有 BYPASSRLS**，仅 SELECT，行可见性受 RLS 约束（tenant/project），必须使用已验证上下文，无有效上下文 fail-closed。不得用作跨租户导出账号或 API/Worker 共享账号。历史文档中“允许 BYPASSRLS / 仍受 RLS”的矛盾仅作为历史问题保留在审计证据中，不再代表当前权威设计。方案 B（BYPASSRLS 跨租户导出）**NOT APPROVED / DEFERRED**；未来独立导出通道需另建角色、独立凭据/部署/授权/日志/告警。见 `docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md`。
 
 ### 5.1.1 不可变事实表权限矩阵（Round 6 完整版，R6-B01）
 
@@ -163,7 +163,7 @@ CREATE TRIGGER trg_audit_logs_immutable
 **边界声明（R6-B01）**：
 - 日常业务角色（cp_app/cp_worker）对 A 类表禁止 UPDATE/DELETE；更正一律追加新事实。
 - RLS 允许写入（WITH CHECK 通过）**不代表** UPDATE/DELETE 合法——对象权限与 RLS 是不同层。
-- `FORCE ROW LEVEL SECURITY` 对所有业务表生效；`cp_migration`（owner）与 `cp_audit_ro`（BYPASSRLS，**是否保留待决**）是仅有的候选绕过角色，且均不用于日常业务写入；`cp_audit_ro` 模型批准前不得实施。
+- `FORCE ROW LEVEL SECURITY` 对所有业务表生效；仅 `cp_migration`（owner）可绕过；`cp_audit_ro` 无 BYPASSRLS，不用于日常业务写入。
 - 表所有者与运行账号分离：表 owner = `cp_migration`（或专用 schema owner），`cp_app`/`cp_worker` 仅 DML，无 DDL。
 - 验收标准：任何 IMMUTABLE_FACT 表不得出现 cp_app 默认拥有 UPDATE/DELETE、cp_worker 无业务理由的 UPDATE/DELETE、只靠应用层禁止修改、触发器函数存在但未注册、事件表白名单不完整。
 
@@ -613,7 +613,7 @@ GRANT UPDATE (status, retry_count, available_at, last_error,
 |---|---|
 | 表所有者 | 业务表 owner = `cp_migration`（或专用 schema owner），**不是** cp_app/cp_worker |
 | cp_migration | 仅迁移/维护窗口使用；有 DDL 与全部 DML；正常业务时段禁用 |
-| BYPASSRLS | 仅 `cp_migration`；`cp_audit_ro` 是否保留为 **OPEN 决策**（方案 A/B）；cp_app/cp_worker 禁止 |
+| BYPASSRLS | 仅 `cp_migration`；`cp_audit_ro` **无 BYPASSRLS**（AUDIT-D1 方案 A）；cp_app/cp_worker 禁止 |
 | FORCE ROW LEVEL SECURITY | 所有业务表启用；即使表所有者执行查询也被策略过滤（除非 BYPASSRLS） |
 | 超级用户 | 不用于任何业务运行；仅数据库管理员操作 |
 | 触发器禁用 | 迁移期间如需禁用触发器（如数据修复），必须：暂停业务写入 → 以 cp_migration 执行 → 重新启用触发器 → 恢复业务写入；全程有审批与审计 |
@@ -722,13 +722,13 @@ CREATE POLICY supplier_quote_scope ON public.inquiry_quotes
 | UPDATE 修改 tenant_id/project_id | 新值不在上下文 | WITH CHECK 拒绝 | 更新失败；另加触发器禁止改写（见 5.4） |
 | 多策略组合 | PERMISSIVE+PERMISSIVE | 按 5.2.0 方案 A 避免 OR 失效 | 单策略保证 AND 语义 |
 | cp_app / cp_worker | 无 BYPASSRLS + FORCE RLS | 即使直接 SQL 也被策略过滤 | 无法绕过 |
-| cp_audit_ro | 只读账号；行可见性模型 OPEN（A/B 待决） | 用于审计导出 | 只读边界；批准前实现 BLOCKED |
+| cp_audit_ro | 只读账号；无 BYPASSRLS；RLS 限 tenant/project | 用于审计查询 | 仅 SELECT；无有效上下文 fail-closed；不得跨租户导出 |
 
 #### 5.2.4 角色权限边界（cp_app / cp_worker / cp_audit_ro）
 
 - `cp_app`：业务表按表授权（默认 SELECT/INSERT，UPDATE/DELETE 仅授予可变主数据与单据表）；**不可变事实表无 UPDATE/DELETE**（见 §5.1.1 逐表矩阵）；无 DDL、无 `BYPASSRLS`、不是表 owner。
 - `cp_worker`：与 cp_app 相同业务表授权；对 `outbox_events`/`business_event_logs` 仅有状态字段列级 UPDATE（白名单见 §5.1.2）；无 DDL。
-- `cp_audit_ro`：仅 SELECT；**行可见性模型 OPEN（方案 A：无 BYPASSRLS、受 RLS 限租户/项目；方案 B：保留 BYPASSRLS 跨租户导出）**。批准前不得作为实现依据，见 `CP_AUDIT_ROLE_ACCESS_DECISION.md`。
+- `cp_audit_ro`：仅 SELECT；**无 BYPASSRLS**（AUDIT-D1 方案 A 已批准）；行可见性由 RLS 限 tenant/project；必须使用已验证上下文，无有效上下文 fail-closed；不得用于跨租户导出或 API/Worker 共享账号。见 `CP_AUDIT_ROLE_ACCESS_DECISION.md`。
 - 上下文权限（R16-I01）：cp_app / cp_worker / cp_audit_ro 仅获得 `public.fn_context_open / fn_context_close / fn_current_*` 的 EXECUTE；对 `security` schema 与 `security.app_contexts / app_context_secrets` **无 USAGE、无 SELECT、无 DML**。`cp_admin` 与 `PUBLIC` 无上下文函数 EXECUTE。`cp_migration` 拥有 `security` schema 与函数，但不调用业务上下文打开。
 
 > 通用原则：**不存在"所有业务表完整 DML"的笼统授权**；每张表的 DML 范围以 §5.1.1/§5.1.2 逐表矩阵为准，可变表（主数据、单据、连接表）的 UPDATE/DELETE 由对应业务规则约束。
@@ -977,7 +977,7 @@ GRANT EXECUTE ON FUNCTION public.fn_context_close(uuid) TO cp_app, cp_worker, cp
 - **TTL 判定时钟（HOLD-001 修正）**：使用 `statement_timestamp()`，即当前 SQL 语句开始时刻。`now()`/`transaction_timestamp()` 固定于事务开始，长事务内不会推进，导致过期 token 仍有效；`clock_timestamp()` 是实时墙上时钟但为 VOLATILE，放进 STABLE 函数会破坏易变性契约并使同一语句内结果漂移。`statement_timestamp()` 为 STABLE，与函数属性相容，并能在事务 A 的下一条独立 SQL 语句开始时判定过期。代价是：在单条语句开始前仍有效的 token，可在该语句执行期间完成；这是以语句为边界的确定性语义。若未来要求语句执行中即时失效，必须改为 `clock_timestamp()` 并把函数标记 VOLATILE，另行评审。
 - **登录角色**：必须直接以 cp_app / cp_worker / cp_audit_ro 登录并持有对应引导密钥；不得用 `SET ROLE` 从其他登录角色切换来调用 `fn_context_open`，否则 `session_user` 不匹配（这是有意的防提权设计）。
 - **Worker**：`cp_worker` 使用自己的引导密钥打开上下文；不得使用 cp_app 密钥。
-- **审计只读**：`cp_audit_ro` 使用自己的引导密钥打开只读上下文；**其行可见性模型当前 OPEN**（方案 A：无 BYPASSRLS、由 RLS 限租户/项目；方案 B：保留 BYPASSRLS 跨租户导出）。在负责人书面批准前，不得把任一方案当作既定事实，相关实现 BLOCKED。见 `docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md`。
+- **审计只读**：`cp_audit_ro` 使用自己的引导密钥打开只读上下文；**无 BYPASSRLS**（AUDIT-D1 方案 A 已批准），行可见性由 RLS 限 tenant/project，无有效上下文 fail-closed；不得用作跨租户导出账号。方案 B 未批准。见 `docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md`。
 
 #### 5.3.3 权限与威胁边界
 
@@ -985,7 +985,7 @@ GRANT EXECUTE ON FUNCTION public.fn_context_close(uuid) TO cp_app, cp_worker, cp
 |---|---|---|---|---|---|
 | cp_app | 按表授权 | 是（自己的密钥） | 是 | 无 | 业务服务 |
 | cp_worker | 按表授权 | 是（自己的密钥） | 是 | 无 | 异步任务 |
-| cp_audit_ro | 仅 SELECT | 是（自己的密钥，`role_scope='audit'`） | 是 | 无 | 行可见性模型 **OPEN**（A/B 待决）；token 用于身份/操作关联，不承担行过滤；批准前不得实施 |
+| cp_audit_ro | 仅 SELECT | 是（自己的密钥，`role_scope='audit'`） | 是 | 无 | **无 BYPASSRLS**；RLS 限 tenant/project；无有效上下文 fail-closed；token 用于身份/操作关联，并参与 RLS |
 | cp_admin | 无业务 DML | 否 | 否 | 无 | 维护/BYPASSRLS，不参与业务 |
 | cp_migration | 迁移 DDL | 否 | 否 | owner | 拥有 schema/表/函数 |
 | PUBLIC | 无 | 无 | 无 | 无 | - |
@@ -1001,7 +1001,7 @@ GRANT EXECUTE ON FUNCTION public.fn_context_close(uuid) TO cp_app, cp_worker, cp
 4. 拥有 superuser/表 owner 的主体可读登记表/密钥哈希，属于数据库平台信任边界；不得把 superuser 当成普通应用调用者。
 5. 引导密钥轮换需要双密钥窗口（旧 token 到期前保留旧哈希）；轮换策略由运维决定，不影响“无密钥不能签发”的结论。
 6. **数据库不独立证明 `user_id` 属于 `tenant_id` 或用户确有 `project_scope`**：这些由可信服务端在调用 `fn_context_open` 前，从已认证会话与 `users / user_roles / project_teams` 计算。数据库保证的是“上下文由持有引导密钥的服务端签发，且 token 不可伪造、不可重放、不可跨连接复用”。若要求数据库独立验证用户-租户/项目归属，需在 `fn_context_open` 内增加成员校验，或引入签名上下文/外部 IdP；这是本方案的明确架构边界，不得伪称数据库已独立证明身份。
-7. 连接池必须使用 session 或 transaction 模式；statement 模式可能在语句间切换 backend，破坏 `backend_pid` 绑定。`cp_audit_ro` 的 BYPASSRLS 是否保留属于 **OPEN 决策**（方案 A/B），上下文 token 不改变该待决状态；其引导密钥必须与业务密钥分开管理。见 `CP_AUDIT_ROLE_ACCESS_DECISION.md`。
+7. 连接池必须使用 session 或 transaction 模式；statement 模式可能在语句间切换 backend，破坏 `backend_pid` 绑定。`cp_audit_ro` **无 BYPASSRLS**（AUDIT-D1 方案 A），上下文 token 参与 RLS 行过滤；其引导密钥必须与业务密钥分开管理。实施仍受 AUDIT-D4 限制（仅设计批准，不授权 DDL）。见 `CP_AUDIT_ROLE_ACCESS_DECISION.md`。
 
 #### 5.3.4 R16-I01 对象注册清单
 
@@ -1322,8 +1322,8 @@ ALTER TABLE public.stock_transfers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stock_transfers FORCE ROW LEVEL SECURITY;
 
 -- 读取：来源项目成员、目标项目成员、公司管理员可见
--- HOLD-001：以下 `TO cp_audit_ro` 策略按方案 A（受 RLS 约束）编写，仅作为草案示例；
--- 方案 B（BYPASSRLS 跨租户导出）未获批准；cp_audit_ro 行可见性模型 OPEN，PD-15 亦未决，禁止据此实施。
+-- HOLD-001：以下 `TO cp_audit_ro` 策略按 AUDIT-D1 方案 A（无 BYPASSRLS、受 RLS 约束）编写；
+-- 方案 B 未批准；PD-15 仍待决，库存/调拨相关实施前必须决策；AUDIT-D4 未授权 DDL。
 -- R13-I01：显式 TO cp_app, cp_audit_ro（写角色 + 只读审计角色）；cp_worker 不含
 CREATE POLICY stock_transfers_select ON public.stock_transfers FOR SELECT TO cp_app, cp_audit_ro
 USING (
@@ -1804,7 +1804,7 @@ R14 对三表全部 10 条 policy 的递归复核结论：
 | stock_transfers | PUBLIC | 否 | 否 | 否 | 否 | `REVOKE ALL ... FROM PUBLIC`（R13 补） |
 | stock_transfers | cp_app | 是 | 是 | 是 | 是（受 delete policy 收敛） | R13 补 GRANT 块；DELETE 仅 draft/cancelled 且无 completed execution 时 RLS 放行 |
 | stock_transfers | cp_worker | 否 | 否 | 否 | 否 | `REVOKE ALL ... FROM cp_worker` |
-| stock_transfers | cp_audit_ro | 是 | 否 | 否 | 否 | 仅 `GRANT SELECT`；BYPASSRLS 只放大行可见性，不产生写权限 |
+| stock_transfers | cp_audit_ro | 是 | 否 | 否 | 否 | 仅 `GRANT SELECT`；无 BYPASSRLS；SELECT 受 RLS 行过滤；不产生写权限 |
 | stock_transfers | cp_migration | 是（owner 隐式） | 是 | 是 | 是 | 表 owner，持有全部表级权限且 BYPASSRLS，仅限迁移/维护窗口 |
 | stock_transfers | cp_admin | 否（无直接 GRANT） | 否 | 否 | 否 | 设计不向 cp_admin 授业务表 DML；其 BYPASSRLS 不绕过缺失的对象权限 |
 | stock_transfer_lines | PUBLIC | 否 | 否 | 否 | 否 | R13 补 `REVOKE ALL ... FROM PUBLIC` |
@@ -1823,7 +1823,7 @@ R14 对三表全部 10 条 policy 的递归复核结论：
 继承与边界说明：
 - 角色继承前提：实施时 `GRANT cp_app TO cp_worker` 之类的成员关系**不得创建**。cp_worker 与 cp_app 是平级独立角色；若实施期误建成员关系，cp_worker 将继承 cp_app 的全部调拨写权限，本矩阵失效——列为实施验收项（真实库 NOT TESTED）。
 - PUBLIC：PostgreSQL 新建表默认对 PUBLIC 无表级 DML 权限（仅 CONNECT/TEMP 在库级），但三表均显式 `REVOKE ALL FROM PUBLIC`，防止模板或历史授权残留。
-- cp_audit_ro：BYPASSRLS 使其 SELECT 不受 policy 行过滤（审计需要），但对象层只有 SELECT，任何写命令在权限检查阶段即被拒绝。
+- cp_audit_ro：无 BYPASSRLS（AUDIT-D1 方案 A）；SELECT 受 RLS 行过滤；对象层只有 SELECT，任何写命令在权限检查阶段即被拒绝。
 - cp_migration：表 owner，FORCE ROW LEVEL SECURITY 对 owner 仍受 RLS 约束，但 owner 同时被授予 BYPASSRLS（见 §5.1），故实际可绕过；仅维护窗口使用，迁移脚本不写业务数据。
 - cp_admin：BYPASSRLS 属性不等于对象权限；未 GRANT 即不能 DML。
 - TRUNCATE/REFERENCES/TRIGGER：三表均未授予任何运行角色；owner 隐式持有，限维护窗口。

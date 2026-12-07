@@ -156,7 +156,7 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 - 数据库设计（57 个实体小节、58 条复合外键、RLS/触发器/函数设计）。
 - 数据字典、RBAC 矩阵（168 个原子权限点、13 类角色）、业务流程、成本规则、CPM、API/前端规范。
 - R3~R16 共 14 轮设计评审修订，含第三项目越权、DEFINER 探测、ActualCost 四层闭合、上下文真实性等修复。
-- 448 条设计测试计划（**全部 NOT TESTED，仅为计划**）。
+- 452 条设计测试计划（**全部 NOT TESTED，仅为计划**）。
 
 ### 9.3 尚未通过
 
@@ -186,7 +186,7 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 4. 至少 30 条真实 PG 隔离/越权/外键测试通过。
 5. 再做认证、RBAC、项目/成员、审计、Outbox；P0 验收后才进入 P1。
 
-> 设计完成不等于程序功能完成；448 条测试计划不等于测试通过；本地测试不等同于远程 CI 通过。详见 `docs/audit/20261207/`。
+> 设计完成不等于程序功能完成；452 条测试计划不等于测试通过；本地测试不等同于远程 CI 通过。详见 `docs/audit/20261207/`。
 >
 > 审计最终基线：本轮复核基线 `2d4d3f2`（2026-12-07）；R16 已入库，Design Gate 为 **HOLD**（未 PASS），真实 PG 仍 0 张业务表。
 
@@ -200,7 +200,7 @@ $env:DATABASE_URL_SYNC='postgresql+psycopg://construction:construction_pwd@local
 - FINAL-003 完成后的复核基线：`15296e3`（39 提交 / 135 文件 / 50 Markdown / 31 Python / 15 TS+TSX）。
 - FINAL-004 完成后的复核基线：`2d4d3f2`（40 提交 / 136 文件 / 51 Markdown / 31 Python / 15 TS+TSX）。
 - 本次 HOLD 定向修订提交：见 `git log -1`（仅设计/审计文档，不改变 Gate 为 PASS）。
-- 当前状态：真实 PG 0 张业务表；设计测试 448+4 条 0 执行；Design Gate **HOLD**（负责人已作出，未 PASS）。
+- 当前状态：真实 PG 0 张业务表；设计测试 452 条 0 执行；Design Gate **HOLD**（负责人已作出，未 PASS）。
 - **B1/B2/B3 均未授权**；HOLD 不等于“有条件通过”，PASS 也不自动授权 B2/B3。
 - PD-15：只影响 P3 库存/调拨；不阻塞 B1 第一批 9 表，但在任何库存相关工作前必须决策。
 - 远程 GitHub Actions：0 次运行，状态为 `UNVERIFIED / NOT RUN`，不得写成 CI PASS。

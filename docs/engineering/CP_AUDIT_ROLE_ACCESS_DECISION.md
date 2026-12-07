@@ -1,6 +1,6 @@
 # CP_AUDIT_ROLE 数据访问模型决策
 
-**状态：** `OPEN / BLOCKED FOR IMPLEMENTATION`
+**状态：** `AUDIT-D1 APPROVED (方案 A) / AUDIT-D4 IMPLEMENTATION BLOCKED`
 **关联：** HOLD-001 AUDIT-01；R16-I01；Design Gate HOLD
 **日期：** 2026-12-07
 **性质：** 决策材料；**不构成实施授权，不宣布任何方案生效**
@@ -21,7 +21,7 @@
 | E-08 | `P0_B_DESIGN_REVIEW_REVISION_REPORT.md` R16-1.5 | `cp_audit_ro`：仅 SELECT，未说明 BYPASSRLS 边界 | 与 04 不一致 |
 | E-09 | `P0_B_DESIGN_CONSISTENCY_MATRIX.md` Round 16 | 未登记 cp_audit_ro 行可见性模型 | 一致性矩阵缺口 |
 
-**结论：** E-01~E-06 不能并存。必须二选一，或明确分阶段：默认方案 A；方案 B 仅在负责人书面批准后启用。
+**结论：** E-01~E-06 不能并存。负责人已正式选择 **方案 A**（AUDIT-D1 APPROVED）；方案 B **NOT APPROVED / DEFERRED**。历史矛盾仅作为审计证据保留，不再代表当前权威设计。
 
 ---
 
@@ -100,7 +100,7 @@
 
 ## 7. 推荐方案
 
-**推荐方案 A。**
+**负责人已批准方案 A（AUDIT-D1 = APPROVED）。**
 
 理由：
 
@@ -109,6 +109,8 @@
 3. 降低凭据泄露的爆炸半径。
 4. 测试可验证：跨租户 0 行、写操作 42501、无上下文 fail-closed。
 5. 若未来确需跨租户导出，再以方案 B 作为独立、受控、可审计的特权通道，而不是默认角色属性。
+
+**方案 B：NOT APPROVED / DEFERRED。** 当前不实施特权导出账号，不创建相关角色、凭据或配置。
 
 **方案 B 的准入条件（若负责人坚持）：**
 
@@ -124,24 +126,24 @@
 
 | 编号 | 决策 | 选项 | 当前状态 |
 |---|---|---|---|
-| AUDIT-D1 | cp_audit_ro 行可见性模型 | 方案 A / 方案 B | **OPEN** |
-| AUDIT-D2 | 若选 B，是否接受跨租户泄露风险 | 接受 / 不接受 | **OPEN** |
-| AUDIT-D3 | 若选 B，独立凭据/部署/告警方案 | 批准 / 打回 | **OPEN** |
-| AUDIT-D4 | 是否允许进入实现 | 允许 / 不允许 | **BLOCKED**（决定前不允许） |
+| AUDIT-D1 | cp_audit_ro 行可见性模型 | 方案 A / 方案 B | **APPROVED：方案 A** |
+| AUDIT-D2 | 若选 B，是否接受跨租户泄露风险 | 接受 / 不接受 | **NOT ACCEPTED**（不接受普通审计账号承担跨租户风险） |
+| AUDIT-D3 | 若选 B，独立凭据/部署/告警方案 | 批准 / 打回 | **DEFERRED**（当前不实施特权导出账号） |
+| AUDIT-D4 | 是否允许进入实现 | 允许 / 不允许 | **设计批准；实施 BLOCKED**（不授权 DDL/DML/角色/表/ORM/迁移） |
 
-**在 AUDIT-D1 书面决定前：**
+**在 AUDIT-D1 书面决定前：** 该时点已结束；当前以方案 A 为权威设计。仍需遵守：
 
-- 不修改最终权威角色权限矩阵的实质授权值；
+- 不把方案 A 的设计批准等同于数据库实施授权；
 - 不创建 `cp_audit_ro` 的 BYPASSRLS/NOBYPASSRLS；
 - 不执行任何审计角色 DDL；
-- 不把方案 A 或 B 写成已批准；
-- 相关实现保持 `OPEN / BLOCKED FOR IMPLEMENTATION`。
+- 不把方案 B 写成已批准；
+- 实施保持 `AUDIT-D4 BLOCKED`。
 
 ---
 
 ## 9. 结论
 
-- 当前矛盾已定位并统一标记为 **OPEN**，不再以“既有 BYPASSRLS”作为既定事实。
-- 推荐方案 A，但 **未批准**；方案 B 需负责人书面批准与风险控制。
-- 在负责人决定前，`cp_audit_ro` 的数据库实现保持 **BLOCKED**。
+- 负责人已正式批准 **方案 A**；`cp_audit_ro` 当前权威设计为：无 BYPASSRLS、仅 SELECT、RLS 限 tenant/project、已验证上下文、无上下文 fail-closed。
+- 方案 B **NOT APPROVED / DEFERRED**；不创建特权导出账号。
+- 设计批准不等于实施授权：AUDIT-D4 保持 **BLOCKED**；不创建数据库角色/表，不执行 DDL/DML。
 - 本文件不构成 Design Gate PASS，也不授权 B1/B2/B3。

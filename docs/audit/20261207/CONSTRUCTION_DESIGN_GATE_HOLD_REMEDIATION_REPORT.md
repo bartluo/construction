@@ -97,9 +97,9 @@
 ### 3.3 本轮处理
 
 - 新增 `docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md`，完整记录证据、A/B 差异、可见范围、凭据边界、威胁模型、测试影响、推荐方案与待批事项。
-- 04/06/修订报告/一致性矩阵统一标记：`cp_audit_ro` 行可见性 **OPEN / BLOCKED FOR IMPLEMENTATION**。
-- **未**把方案 A 或 B 写成已批准；**未**修改最终权威角色权限矩阵的实质授权值。
-- 推荐方案 A；若负责人选择 B，必须书面理由、独立凭据/部署、导出授权、使用记录、异常告警与风险接受。
+- 04/06/修订报告/一致性矩阵统一记录：**AUDIT-D1 APPROVED（方案 A）**；`cp_audit_ro` 无 BYPASSRLS、仅 SELECT、RLS 限 tenant/project；方案 B NOT APPROVED / DEFERRED；实施仍 **BLOCKED**（AUDIT-D4）。
+- 负责人已正式批准 **方案 A**（AUDIT-D1）；未修改最终权威角色权限矩阵的实质授权值，仅同步为方案 A 的边界。
+- 方案 B **NOT APPROVED / DEFERRED**；如未来需要，必须书面理由、独立凭据/部署、导出授权、使用记录、异常告警与风险接受。
 
 ### 3.4 测试
 
@@ -113,7 +113,7 @@
 
 | 文件 | 修改 |
 |---|---|
-| `docs/engineering/04_DATABASE_DESIGN.md` | TTL 改 `statement_timestamp()`；失败关闭矩阵同步；§5.3.2 增加时钟说明；cp_audit_ro 统一标记 OPEN |
+| `docs/engineering/04_DATABASE_DESIGN.md` | TTL 改 `statement_timestamp()`；失败关闭矩阵同步；§5.3.2 增加时钟说明；cp_audit_ro 同步方案 A（无 BYPASSRLS） |
 | `docs/engineering/06_RBAC_PERMISSION_MATRIX.md` | §6 增加 HOLD-001 AUDIT-01 OPEN/BLOCKED 说明；应用层权限点不变 |
 | `docs/engineering/P0_B_DESIGN_REVIEW_REVISION_REPORT.md` | R16-1.2/1.3/1.4 同步 TTL；新增 R16-9 HOLD-001 修正章节 |
 | `docs/engineering/P0_B_DESIGN_CONSISTENCY_MATRIX.md` | 新增 HOLD-001 TTL/AUDIT 行；Round 16 结论补充 |
@@ -132,7 +132,7 @@
 | TTL 是否统一为 `statement_timestamp()` | 04 §5.3.1/§5.2.3、R16 对象表已统一 |
 | 三重绑定/事务失效/一事务一 token | 未改变 |
 | RLS 是否统一引用 `fn_current_*` | 未改变；仍为唯一入口 |
-| cp_audit_ro 是否仍有 RLS/BYPASSRLS 冲突 | 04/06/R16/矩阵已统一为 OPEN，不再并存肯定表述 |
+| cp_audit_ro 是否仍有 RLS/BYPASSRLS 冲突 | 04/06/R16/矩阵已统一为方案 A（无 BYPASSRLS、RLS 限 tenant/project）；历史矛盾仅保留为证据 |
 | 方案 A/B 是否跨文档一致 | 决策文档、04、06、R16、矩阵、测试计划一致 |
 | 未决事项是否仍 OPEN | SCOPE-OPEN-01~05、PD-06/11/12/13/14/15/16/17/18/19 全部 OPEN |
 | 测试是否被标记 PASS | 否；T-410/T-449~T-452 全部 `NOT TESTED` |
@@ -144,10 +144,10 @@
 
 | 编号 | 状态 | 说明 |
 |---|---|---|
-| AUDIT-D1 | OPEN | cp_audit_ro 选择方案 A 或 B |
-| AUDIT-D2 | OPEN | 若选 B，是否接受跨租户泄露风险 |
-| AUDIT-D3 | OPEN | 若选 B，独立凭据/部署/告警方案 |
-| AUDIT-D4 | BLOCKED | 决定前不允许实施审计角色 DDL |
+| AUDIT-D1 | **APPROVED：方案 A** | cp_audit_ro 无 BYPASSRLS、仅 SELECT、RLS 限 tenant/project |
+| AUDIT-D2 | **NOT ACCEPTED** | 不接受普通审计账号承担跨租户泄露风险 |
+| AUDIT-D3 | **DEFERRED** | 当前不实施特权导出账号 |
+| AUDIT-D4 | **设计批准；实施 BLOCKED** | 不创建角色/表，不执行 DDL/DML |
 | SCOPE-OPEN-01 | OPEN | `user_roles.supplier_id` |
 | SCOPE-OPEN-02 | OPEN | `companies` RLS |
 | SCOPE-OPEN-03 | OPEN | `audit_logs.actor_id` 复合外键 |
@@ -157,7 +157,10 @@
 | P0-01 | OPEN / HOLD | Design Gate HOLD，未 PASS |
 | P0-04 | OPEN / BLOCKED | 安全前置未落地 |
 | P1-09 | OPEN / NOT RUN | 远程 CI 0 次运行 |
-| P1-12 | OPEN | 448+4 条测试未执行 |
+| P1-12 | OPEN | 452 条测试未执行 |
+| T-410/T-449/T-450/T-451/T-452 | 全部 NOT TESTED | T-451 为方案 A 必测；T-452 为方案 B 未来条件测试 |
+| 测试总量（T-001~T-452） | 452 | 已执行 0；通过 0；NOT TESTED 452 |
+| GitHub Actions | 0 次运行 | `UNVERIFIED / NOT RUN` |
 
 **PD-15：** 不阻塞 B1 第一批 9 表；库存/调拨/不变量函数实施前必须决策。
 
@@ -185,7 +188,7 @@
 ## 8. 结论
 
 - TTL 缺陷已按 `statement_timestamp()` 修复（设计层），测试 T-410/T-449/T-450 仍 `NOT TESTED`。
-- `cp_audit_ro` 矛盾已统一为 `OPEN / BLOCKED FOR IMPLEMENTATION`；推荐方案 A，但未批准；最终授权矩阵未改写。
+- `cp_audit_ro` 矛盾已统一：负责人批准 **方案 A**（无 BYPASSRLS、仅 SELECT、RLS 限 tenant/project）；方案 B NOT APPROVED / DEFERRED；实施仍 BLOCKED（AUDIT-D4）。
 - 未修改任何程序代码、ORM、迁移、API、前端或生产配置；未执行 DDL/DML。
 - Design Gate 状态为 **HOLD**；B1/B2/B3 均未授权。
 - 本轮提交推送后立即停止，等待负责人再次独立审查。

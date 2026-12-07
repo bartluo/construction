@@ -50,7 +50,7 @@
 | 补充项 N-01 | CLOSED | 本地已不再领先远程（0/0） |
 | 补充项 N-02 | SUPERSEDED | 由 `CONSTRUCTION_POST_AUDIT_RECONCILIATION.md` 记录最终 SHA |
 | BLOCKED | 1 | P0-04 的 R16 上下文实施（依赖 pgcrypto/secret 前置） |
-| NOT TESTED | 448 | P0-B 设计测试计划全部未执行 |
+| NOT TESTED | 452 | P0-B 设计测试计划全部未执行 |
 | UNVERIFIED | 2 | 远程 CI 无运行记录；真实 PG 行为无法确认 |
 
 **状态变化说明：**
@@ -59,9 +59,9 @@
 - `P2-01`：**CLOSED**。`README.md` 已更新为“P0-A 完成 / P0-B 设计待审查 / 业务未开始”的三段式状态。
 - `P2-03`：**SUPERSEDED**。R16 设计原文仍未补 SHA（不修改设计原文），但校准报告已记录 `b998785` 与 `0d7ba5d`；与 N-02 合并。
 - `N-01`：**CLOSED**。`git rev-list --left-right --count origin/main...HEAD` = `0 0`。
-- `P0-01`：**仍 OPEN**。R16 已推送，但负责人审查与 Design Gate 结论仍未完成；不得宣布 PASS。
+- `P0-01`：**仍 OPEN / HOLD**。R16 已推送，负责人已作出 Design Gate HOLD；AUDIT-D1 方案 A 已批准，但设计门禁未 PASS；不得宣布 PASS。
 - `P1-09`：**仍 OPEN / NOT RUN**。`gh run list -R bartluo/construction -L 10` 返回空数组，远程没有任何工作流运行记录。
-- `P0-02`：**仍 OPEN**。真实 PostgreSQL 仍为 0 张业务表，448 条测试仍为 0 执行。
+- `P0-02`：**仍 OPEN**。真实 PostgreSQL 仍为 0 张业务表，452 条测试仍为 0 执行。
 
 ---
 
@@ -81,12 +81,12 @@
 | 编号 | 当前状态 | 复核结论 |
 |---|---|---|
 | P0-01 | OPEN / `HOLD` | R16 已在远程；负责人已作出 Design Gate HOLD；B1/B2/B3 均未授权；不得 PASS |
-| P0-02 | OPEN | 真实 PG 仍 0 张业务表；448 条测试 0 执行 |
+| P0-02 | OPEN | 真实 PG 仍 0 张业务表；452 条测试 0 执行 |
 | P0-03 | OPEN | 0 ORM、0 迁移；04 仍只有 9 个 `CREATE TABLE` 示例 |
 | P0-04 | **OPEN / BLOCKED** | `pgcrypto`、引导密钥、secret manager、TLS、SQL 参数日志均无落地证据 |
 | P0-05 | OPEN / 待决 | PD-15 库存表 RLS 仍未决策 |
 | P1-09 | OPEN / NOT RUN | `gh run list` 返回 `[]`，远程 CI 无运行记录 |
-| P1-12 | OPEN | 448 条测试仍无自动化执行器/覆盖率证据 |
+| P1-12 | OPEN | 452 条测试仍无自动化执行器/覆盖率证据 |
 | P2-01 | CLOSED | README 已更新三段式状态 |
 | P2-02/P2-04~P2-13 | OPEN | 文档一致性/前端/存储/Worker/OpenAPI/性能/依赖扫描等问题仍在 |
 | P2-03 | SUPERSEDED | 由校准报告记录 `b998785`、`0d7ba5d`、`82a4598` |
@@ -105,10 +105,10 @@
 | CLOSED（台账） | 2 | 问题状态 |
 | SUPERSEDED（台账） | 1 | 问题状态 |
 | BLOCKED | 1 | **OPEN 的子集**（P0-04） |
-| NOT TESTED | 448 | **测试用例数**，不是问题数 |
+| NOT TESTED | 452 | **测试用例数**，不是问题数 |
 | UNVERIFIED | 2 | **证据可信度标记**（远程 CI、真实 PG 行为） |
 
-**准确表述：** 台账共 34 项，其中 OPEN 31、CLOSED 2、SUPERSEDED 1；P0-04 同时标记 BLOCKED；448 条是测试用例，2 项是证据标记，均不与问题数相加。
+**准确表述：** 台账共 34 项，其中 OPEN 31、CLOSED 2、SUPERSEDED 1；P0-04 同时标记 BLOCKED；452 条是测试用例，2 项是证据标记，均不与问题数相加。
 
 ---
 
@@ -132,8 +132,8 @@
 
 | 字段 | 内容 |
 |---|---|
-| 问题描述 | P0-B 448 条测试全部 `NOT TESTED`；58 条复合外键 0 条创建；RLS 策略、触发器、函数 0 条在真实 PG 执行；真实库 0 张业务表。 |
-| 发现依据 | `P0_B_DESIGN_REVIEW_TEST_PLAN.md`（448 个 T 编号，Round 15/16 全标 NOT TESTED）；`docker exec ... \dt` → 0 表；`alembic/versions/` 仅 `.gitkeep` |
+| 问题描述 | P0-B 452 条测试全部 `NOT TESTED`；58 条复合外键 0 条创建；RLS 策略、触发器、函数 0 条在真实 PG 执行；真实库 0 张业务表。 |
+| 发现依据 | `P0_B_DESIGN_REVIEW_TEST_PLAN.md`（452 个 T 编号，Round 15/16 全标 NOT TESTED）；`docker exec ... \dt` → 0 表；`alembic/versions/` 仅 `.gitkeep` |
 | 涉及文件 | `docs/engineering/P0_B_DESIGN_REVIEW_TEST_PLAN.md`、`04_DATABASE_DESIGN.md`、`alembic/env.py` |
 | 影响模块 | 数据库、安全、成本、库存、调拨、Outbox |
 | 风险等级 | P0 |
@@ -153,7 +153,7 @@
 | 风险等级 | P0 |
 | 是否阻断后续 | **是** |
 | 解决建议 | 按 14 Backlog 的 P0-CORE-04/06/07/08 顺序，把设计转换为 ORM + Alembic 迁移；先做第一批 9 张身份与组织核心表，再扩展审计/事件/编号/幂等与附件导入；每个迁移必须可 up/down。 |
-| 前置依赖 | P0-01 设计门禁通过 |
+| 前置依赖 | P0-01 设计门禁 HOLD 解除 / Gate PASS + 独立 B1 授权 |
 | 验收标准 | `alembic upgrade head` 在空库成功；`alembic downgrade base` 成功；表/约束/索引数量与 04/05 一致；迁移脚本进入 CI。 |
 
 ### P0-04 可信上下文方案实施前置未满足
@@ -196,12 +196,12 @@
 | P1-04 | RLS 与数据库角色未创建 | 04 §5 设计；真实库无角色/策略 | 租户/项目隔离为零 | 建 cp_app/cp_worker/cp_admin/cp_migration + FORCE RLS | 真实 PG 隔离测试通过 |
 | P1-05 | 不可变事实权限/触发器未实现 | 04 §5.1.1/§5.1.2 设计；无表/触发器 | 成本/库存可被改写 | 建表时同步 REVOKE UPDATE/DELETE + 触发器 | UPDATE/DELETE 被真实拒绝 |
 | P1-06 | 调拨三表复杂逻辑未验证 | R11-R16 反复修订；T-329~T-403 NOT TESTED | 跨项目越权/库存不一致 | 先跑 U1-U6 判定矩阵与 out/in 配对测试 | 全部关键用例真实 PG 通过 |
-| P1-07 | ActualCost 四层/16 项幂等未验证 | R16-B01/B02/B03；T-404~T-448 NOT TESTED | 重复记账/冲正不一致 | 实现四层闭合与延迟触发器 | 16 项幂等用例 + 并发用例通过 |
+| P1-07 | ActualCost 四层/16 项幂等未验证 | R16-B01/B02/B03；T-404~T-452 NOT TESTED | 重复记账/冲正不一致 | 实现四层闭合与延迟触发器 | 16 项幂等用例 + 并发用例通过 |
 | P1-08 | 58 条 FK 未创建；U-01 索引未建 | 04 §6.5 静态清单；05 §10 | 跨租户/项目引用风险 | 迁移中逐条建复合 FK；先建目标唯一键 | 空库建表成功；跨租户插入被拒 |
 | P1-09 | 远程 CI 运行无证据 | `gh run list -R bartluo/construction -L 10` 返回 `[]`；无任何工作流运行记录 | 质量门禁不可信 | 触发或核对 Actions 运行结果 | 远程 CI 有真实运行记录且全绿 |
 | P1-10 | **CLOSED**：本地 5 提交未推送，证据链分裂 | 已推送：`origin/main` = 本地 HEAD = `0d7ba5d` | 已消除 | 无需继续处理 | 已满足 |
 | P1-11 | 10+ 业务决策 OPEN | PD-06/11/12/13/14/15/16/17/18/19 | P2/P3 口径不确定 | 按最迟决策时间逐项确认 | 每项有决策记录或临时默认 |
-| P1-12 | 448 条测试无自动化执行器/覆盖率 | 仅测试计划文档 | 无法回归 | 把测试计划转为 pytest 用例 | 核心用例进入 CI，覆盖率可测 |
+| P1-12 | 452 条测试无自动化执行器/覆盖率 | 仅测试计划文档 | 无法回归 | 把测试计划转为 pytest 用例 | 核心用例进入 CI，覆盖率可测 |
 
 ---
 
@@ -281,7 +281,7 @@
 - ActualCost 四层闭合与 16 项幂等。
 - Outbox 租约/claim 并发。
 - R16 上下文 token 失效/并发/连接池。
-- 448 条 P0-B 测试。
+- 452 条 P0-B 测试。
 
 ### 6.3 未决策（业务）
 
@@ -320,7 +320,7 @@
 | N-07 | ADR 全部 Proposed 但部分已实施 | P2 | ARQ、本地存储 |
 | N-08 | 环境事实过期 | P2 | PG/Redis 已运行 |
 | N-09 | `actual_costs` 复合 FK 目标唯一索引未建 | P1 | U-01 已知 |
-| N-10 | 448 条测试无自动化执行器 | P1 | 计划≠测试 |
+| N-10 | 452 条测试无自动化执行器 | P1 | 计划≠测试 |
 
 ### 6.5 历史遗留
 
@@ -354,9 +354,9 @@
 | 真实环境已验证 | **0** | 无真实 PG 业务测试 |
 | 代码层已解决 | 1（存储路径穿越/日志脱敏/健康检查等基础设施） | 28 个测试通过 |
 | 未实现 | 19 项业务功能 + 认证/RBAC/DB | 0 代码 |
-| 未验证 | 448 条测试、58 FK、全部 RLS/触发器 | 0 执行 |
+| 未验证 | 452 条测试、58 FK、全部 RLS/触发器 | 0 执行 |
 | 未决策 | 19 项 PD + 15 项 OI | 全部 OPEN |
-| NOT TESTED | 448 | P0-B 测试计划 |
+| NOT TESTED | 452 | P0-B 测试计划 |
 | UNVERIFIED | 2 | 远程 CI 无运行记录；真实 PG 行为 |
 
 **结论：** 当前问题台账的最大特征不是“问题多”，而是“所有关键问题都停在设计层、没有进入真实验证”。在 P0-01~P0-05 关闭前，不应开始 P0-B 编码；在 P1-01~P1-12 收敛前，不应进入 P1 进度模块。
