@@ -1,0 +1,1266 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+GD-06 452 条测试映射工具 v2（GD06-452-TEST-MAPPING-REVIEW-FIX-001）
+
+与 001 版的关键差异（针对独立审查发现的六类问题）：
+1. 取消“章节标题命中 RLS/租户/项目 => 自动归属 9 张核心表”的规则；
+   9 表覆盖只允许来自显式 DIRECT/SHARED/REFERENCE 三类关系。
+2. 安全类别只依据该条测试自身的断言/操作/预期文本判定，不读取章节标题。
+3. 阶段归属按“测试组语义 + 实际依赖对象”判定，跨阶段一律 REVIEW。
+4. 设计依据按对象定位到具体文档章节；无法定位则标记 REVIEW。
+5. T-025~T-027 移除 period_closes 误归属。
+6. 所有统计从最终矩阵真实计算，不抄写 001 数字。
+
+本工具只做静态审计，不执行测试、不连接数据库、不修改业务代码。
+"""
+
+import json
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent
+OUT_DIR = TOOLS_DIR.parent
+ROOT = OUT_DIR.parents[2]
+
+PLAN = ROOT / "docs/engineering/P0_B_DESIGN_REVIEW_TEST_PLAN.md"
+V1_JSON = TOOLS_DIR / "gd06_tests_mapped.json"
+
+DOC = {
+    "plan": PLAN,
+    "db": ROOT / "docs/engineering/04_DATABASE_DESIGN.md",
+    "dict": ROOT / "docs/engineering/05_DATA_DICTIONARY.md",
+    "rev": ROOT / "docs/engineering/P0_B_DESIGN_REVIEW_REVISION_REPORT.md",
+    "cost": ROOT / "docs/engineering/08_COST_AGGREGATION_RULES.md",
+    "audit": ROOT / "docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md",
+    "decisions": ROOT / "docs/engineering/P0_B_OPEN_DECISIONS.md",
+}
+
+FIRST_BATCH = [
+    "companies", "users", "roles", "permissions", "role_permissions",
+    "project_groups", "projects", "project_teams", "user_roles",
+]
+
+SEC_CATEGORIES = [
+    "PostgreSQL 角色属性", "NOBYPASSRLS/BYPASSRLS", "RLS",
+    "FORCE ROW LEVEL SECURITY", "租户隔离", "项目隔离",
+    "事务上下文真实性", "上下文 token", "连接池复用与污染",
+    "复合外键", "唯一键/NULLS NOT DISTINCT", "GRANT/REVOKE",
+    "SECURITY DEFINER", "固定 search_path", "函数 EXECUTE 权限",
+    "fail-closed", "触发器/数据库不变量", "审计/幂等", "RBAC/权限边界",
+]
+
+STAGE_ORDER = {"B1": 0, "B2": 1, "P2": 2, "P3": 3, "REVIEW": 9}
+
+# 表 -> 阶段（B1=第一批 9 表与上下文安全原语；B2=P0-B 第二批；P2=成本；P3=库存/调拨；P1=WBS）
+TABLE_STAGE = {}
+for _t in FIRST_BATCH:
+    TABLE_STAGE[_t] = "B1"
+TABLE_STAGE.update({
+    "security.app_contexts": "B1",
+    "audit_logs": "B2", "outbox_events": "B2", "business_event_logs": "B2",
+    "document_sequences": "B2", "idempotency_records": "B2",
+    "approval_instances": "B2", "approval_records": "B2",
+    "actual_costs": "P2", "reversal_requests": "P2", "reversal_request_lines": "P2",
+    "period_closes": "P2", "cost_aggregations": "P2",
+    "stock_moves": "P3", "stock_batches": "P3", "warehouses": "P3",
+    "materials": "P3", "purchase_orders": "P3", "purchase_order_lines": "P3",
+    "suppliers": "P3", "material_issues": "P3", "material_issue_lines": "P3",
+    "stock_transfers": "P3", "stock_transfer_executions": "P3",
+    "stock_transfer_request_lines": "P3", "transfer_request_lines": "P3",
+    "fn_transfer_has_completed_execution": "P3",
+    "wbs_tasks": "P1", "tasks": "P1",
+})
+
+# 对象识别：仅匹配显式标识符/明确中文术语，避免“角色/项目”等自然语言误命中
+OBJECT_PATTERNS = [
+    (r"security\.app_contexts?\b", "security.app_contexts"),
+    (r"\bfn_current_(?:tenant_id|project_scope|context|role_scope)\b", "fn_current_*"),
+    (r"\bfn_context_open\b", "fn_context_open"),
+    (r"\bapp\.context_token\b|\bcontext_token\b", "app.context_token"),
+    (r"\bfn_transfer_has_completed_execution\b", "fn_transfer_has_completed_execution"),
+    (r"\bcompanies\b", "companies"),
+    (r"\busers\b", "users"),
+    (r"\brole_permissions\b", "role_permissions"),
+    (r"\buser_roles\b", "user_roles"),
+    (r"\broles\b", "roles"),
+    (r"\bpermissions\b", "permissions"),
+    (r"\bproject_groups\b", "project_groups"),
+    (r"\bproject_teams\b", "project_teams"),
+    (r"\bprojects\b", "projects"),
+    (r"\baudit_logs\b", "audit_logs"),
+    (r"\boutbox_events\b", "outbox_events"),
+    (r"\bbusiness_event_logs\b", "business_event_logs"),
+    (r"\bdocument_sequences\b", "document_sequences"),
+    (r"\bidempotency_records\b", "idempotency_records"),
+    (r"\bactual_costs\b", "actual_costs"),
+    (r"\breversal_request_lines\b", "reversal_request_lines"),
+    (r"\breversal_requests\b", "reversal_requests"),
+    (r"\bperiod_closes\b", "period_closes"),
+    (r"\bstock_transfer_executions\b", "stock_transfer_executions"),
+    (r"\bstock_transfer_request_lines\b", "stock_transfer_request_lines"),
+    (r"\btransfer_request_lines\b", "transfer_request_lines"),
+    (r"\bstock_transfers\b", "stock_transfers"),
+    (r"\bstock_batches\b", "stock_batches"),
+    (r"\bstock_moves\b", "stock_moves"),
+    (r"\bwarehouses\b", "warehouses"),
+    (r"\bpurchase_orders\b", "purchase_orders"),
+    (r"\bmaterial_issues\b", "material_issues"),
+    (r"\bsuppliers\b", "suppliers"),
+    (r"\bwbs_tasks\b|\bWBS\b", "wbs_tasks"),
+    (r"成员任职|任职历史|离项后重新入项", "project_teams"),
+    (r"项目角色|临时授权", "user_roles"),
+]
+
+# 组标题 -> 阶段（组标题本身携带明确的 Round 语义，不是“章节标题关键词”）
+GROUP_STAGE_RULES = [
+    ("R16-I01", "B1"), ("R16-B01", "P2"), ("R16-B02", "P2"),
+    ("R15-I01", "P3"), ("R15-I02", "P3"), ("R15-I03", "P3"), ("R15-B05", "P2"),
+    ("R14-B01", "B2"), ("R14-I01", "P3"), ("R14-I02", "P3"), ("R14-B05", "P2"),
+    ("R13-B01", "B2"), ("R13-I01", "P3"), ("R13-B05", "P2"),
+    ("R12-B01", "B2"), ("R12-I01", "P3"), ("R12-I02", "P3"), ("R12-B05", "P2"),
+    ("R11-I02", "P3"), ("R11-B05", "P2"),
+    ("R10-I01", "P3"), ("R10-B01", "B2"), ("R10-B05", "P2"),
+    ("R9-B01", "B2"), ("R9-I01", "P3"), ("R9-B05", "P2"),
+    ("R8-B01", "B2"), ("R8-I01", "P3"), ("R8-B05", "P2"),
+    ("事件触发器", "B2"), ("事件重试", "B2"), ("Outbox", "B2"),
+    ("FK 全量审计", "B1"),
+    ("调拨", "P3"), ("T7", "P3"), ("transfer_id", "P3"),
+    ("pending 生命周期", "P3"),
+    ("ActualCost", "P2"), ("冲正", "P2"), ("request_line", "P2"),
+]
+
+SECTION_DEFAULT_STAGE = [
+    ("1.1", "B1"), ("1.2", "B1"), ("1.3", "P2"), ("1.4", "P2"),
+    ("1.5", "B2"), ("1.6", "B2"), ("1.7", "B2"), ("1.8", "B2"),
+    ("1.9", "B2"), ("1.10", "B2"), ("1.11", "B2"),
+    ("Round 11", "B2"), ("Round 12", "B2"), ("Round 13", "B2"),
+    ("Round 14", "B2"), ("Round 15", "B2"), ("Round 16", "B1"),
+]
+
+# ---------------------------------------------------------------------------
+# 逐条人工复核覆盖（独立审查点名的条目 + 明确的跨阶段/静态条目）
+# ---------------------------------------------------------------------------
+# 仅修正阶段（不改其他字段）的条目：依据 §1.5~§1.8 逐条语义判定
+STAGE_ONLY = {
+    "T-015": "B2", "T-022": "P3",
+    "T-029": "B2", "T-030": "P3", "T-031": "P3", "T-032": "P3",
+    "T-033": "P2", "T-034": "P2", "T-035": "P2",
+    "T-037": "B2", "T-038": "B2", "T-039": "P3", "T-040": "P3",
+    "T-041": "P3", "T-042": "P3", "T-043": "P2", "T-044": "P2", "T-045": "P2",
+    "T-047": "B2", "T-048": "B2", "T-049": "P3", "T-050": "P3",
+    "T-051": "P3", "T-052": "P2", "T-053": "P2",
+    "T-055": "B2", "T-056": "P3", "T-057": "P3", "T-058": "P3",
+    "T-059": "P3", "T-060": "P2",
+    "T-252": "P2", "T-253": "P2",
+}
+
+# 人工确认的对象归属（断言未写英文标识符，但语义明确）
+OBJECT_ONLY = {
+    "T-015": ["document_sequences"],
+    "T-022": ["stock_moves"],
+    "T-252": ["actual_costs"],
+    "T-253": ["reversal_request_lines"],
+}
+
+# 人工复核确认置信度为 HIGH 的条目（断言与对象明确）
+CONF_HIGH = {
+    "T-001", "T-003", "T-004", "T-005", "T-007", "T-008", "T-009",
+    "T-010", "T-011", "T-012", "T-013", "T-014", "T-015", "T-025",
+    "T-026", "T-027", "T-251", "T-398", "T-399", "T-449", "T-450",
+}
+
+OVERRIDES = {
+    "T-001": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=[], shared=FIRST_BATCH,
+                  primary="租户隔离", secondary=["RLS"],
+                  conclusion="CORRECT",
+                  note="001 将 9 表列为直接覆盖；002 改为跨表通用 SHARED，不证明逐表独立覆盖。"),
+    "T-002": dict(stage="REVIEW", b1="NO", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=[], shared=[], ref=["projects"],
+                  primary="项目隔离", secondary=["RLS"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="断言依赖 WBS(P1)/ActualCost(P2)/采购单(P3)，非第一批 9 表可独立执行；001 标 B2 不准确。"),
+    "T-003": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=[], shared=[],
+                  primary="事务上下文真实性", secondary=["RLS"],
+                  conclusion="CORRECT",
+                  note="001 将 9 表列为直接覆盖；002 认定仅验证事务级上下文机制，不逐表覆盖。"),
+    "T-004": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=[], shared=[],
+                  primary="连接池复用与污染", secondary=["事务上下文真实性", "上下文 token"],
+                  conclusion="CORRECT",
+                  note="001 将 9 表列为直接覆盖；002 认定仅验证连接池上下文清理，不逐表覆盖。"),
+    "T-005": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=[], shared=FIRST_BATCH,
+                  primary="复合外键", secondary=["租户隔离"],
+                  conclusion="CORRECT",
+                  note="001 将 9 表列为直接覆盖；002 改为跨表通用复合外键机制 SHARED。"),
+    "T-006": dict(stage="REVIEW", b1="REVIEW", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=[], shared=[], ref=["projects"],
+                  primary="复合外键", secondary=["项目隔离"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="断言对象为 WBS/任务（P1 业务表，不在第一批 9 表），001 直接判 B1 YES 无依据；需在 B1 范围审议中重新确认。"),
+    "T-007": dict(stage="B2", b1="NO", type="集成测试（API 层）", need_pg="YES",
+                  direct=[], shared=[], ref=["roles", "permissions", "role_permissions", "user_roles"],
+                  primary="RBAC/权限边界", secondary=[],
+                  conclusion="CORRECT",
+                  note="原始计划 §2 明确 T-007/T-008 属 API 层真实服务测试；001 误标为纯 PostgreSQL 测试并判 B1 YES。数据库 RBAC 基础由 T-280/T-328 等覆盖。"),
+    "T-008": dict(stage="P3", b1="NO", type="集成测试（API 层）", need_pg="YES",
+                  direct=[], shared=[], ref=["projects"],
+                  primary="项目隔离", secondary=["租户隔离"],
+                  conclusion="CORRECT",
+                  note="原始计划 §2 归 API 层；依赖 suppliers（P3）与采购单 API。"),
+    "T-009": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=[], shared=FIRST_BATCH,
+                  primary="RLS", secondary=["租户隔离", "项目隔离"],
+                  conclusion="CORRECT",
+                  note="001 将 9 表列为直接覆盖；002 改为 RLS 策略组合机制的跨表 SHARED。"),
+    "T-010": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=[], shared=FIRST_BATCH,
+                  primary="fail-closed", secondary=["RLS", "事务上下文真实性", "项目隔离"],
+                  conclusion="CORRECT",
+                  note="001 将 9 表列为直接覆盖；002 改为失败关闭机制的跨表 SHARED。"),
+    "T-011": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=[], shared=FIRST_BATCH,
+                  primary="触发器/数据库不变量", secondary=["RLS", "租户隔离", "项目隔离"],
+                  conclusion="CORRECT",
+                  note="001 将 9 表列为直接覆盖；002 改为 WITH CHECK + 触发器的跨表 SHARED。"),
+    "T-012": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=[], shared=FIRST_BATCH,
+                  primary="PostgreSQL 角色属性",
+                  secondary=["NOBYPASSRLS/BYPASSRLS", "RLS", "FORCE ROW LEVEL SECURITY"],
+                  conclusion="CORRECT",
+                  note="001 将 9 表列为直接覆盖；002 改为角色属性/FORCE RLS 的跨表 SHARED（pg_roles + 属性核验）。"),
+    "T-013": dict(stage="B1", b1="YES", type="静态检查", need_pg="NO",
+                  direct=[], shared=FIRST_BATCH,
+                  primary="复合外键", secondary=["唯一键/NULLS NOT DISTINCT"],
+                  conclusion="CORRECT",
+                  note="001 将 9 表列为直接覆盖；002 明确为 DDL 静态核验（跨表 SHARED），不是逐表运行时覆盖。"),
+    "T-014": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=["projects"], shared=[], ref=[],
+                  primary="复合外键", secondary=["唯一键/NULLS NOT DISTINCT"],
+                  conclusion="ACCEPT",
+                  note="projects.project_id 生成列的直接覆盖；wbs 引用子断言依赖 P1（B1 可先验证生成列部分）。"),
+    "T-025": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=["project_teams"], shared=[], ref=["user_roles"],
+                  primary="唯一键/NULLS NOT DISTINCT", secondary=["触发器/数据库不变量"],
+                  conclusion="CORRECT",
+                  note="001 误挂 period_closes；002 依据“离项后重新入项/仅一条有效任职”归 project_teams 直接覆盖，并引用 user_roles。"),
+    "T-026": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=["project_teams", "user_roles"], shared=[], ref=[],
+                  primary="触发器/数据库不变量", secondary=["RBAC/权限边界"],
+                  conclusion="CORRECT",
+                  note="001 误挂 period_closes；002 依据 left_at 触发器使项目角色失效，归 project_teams + user_roles 直接覆盖。"),
+    "T-027": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  direct=["user_roles"], shared=[], ref=[],
+                  primary="RBAC/权限边界", secondary=["触发器/数据库不变量"],
+                  conclusion="CORRECT",
+                  note="001 误挂 period_closes；002 依据 scope_end 到期过滤，归 user_roles 直接覆盖。"),
+    "T-028": dict(stage="REVIEW", b1="NO", type="权限负向测试", need_pg="YES",
+                  primary="触发器/数据库不变量", secondary=["GRANT/REVOKE"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="同时覆盖 actual_costs(P2)/stock_moves(P3)/audit_logs(B2)，跨阶段，不能在单一阶段完整执行。"),
+    "T-036": dict(stage="REVIEW", b1="NO", type="权限负向测试", need_pg="YES",
+                  primary="GRANT/REVOKE", secondary=["触发器/数据库不变量"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="actual_costs(P2) 与 stock_moves(P3) 跨阶段，需拆分或按 P3 整体执行。"),
+    "T-046": dict(stage="REVIEW", b1="NO", type="权限负向测试", need_pg="YES",
+                  primary="GRANT/REVOKE", secondary=["触发器/数据库不变量"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="逐表覆盖 actual_costs/stock_moves/audit_logs，跨 P2/P3/B2。"),
+    "T-054": dict(stage="REVIEW", b1="NO", type="权限负向测试", need_pg="YES",
+                  primary="GRANT/REVOKE", secondary=["触发器/数据库不变量"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="“A 类表”含 actual_costs/stock_moves/audit_logs，跨 P2/P3/B2；001 标 B2 不准确。"),
+    "T-203": dict(stage="REVIEW", b1="NO", type="安全审计", need_pg="NO",
+                  primary="SECURITY DEFINER", secondary=["函数 EXECUTE 权限", "fail-closed"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="威胁模型条目依赖 P3 调拨函数对象，静态审计与真实函数执行需分开。"),
+    "T-251": dict(stage="B1", b1="YES", type="静态检查", need_pg="NO",
+                  direct=[], shared=FIRST_BATCH,
+                  primary="复合外键", secondary=["唯一键/NULLS NOT DISTINCT"],
+                  conclusion="CORRECT",
+                  note="58 条 FK 的静态逐条核对；对 9 表为 SHARED 静态覆盖，不是运行时直接验证。"),
+    "T-397": dict(stage="P3", b1="NO", type="静态检查", need_pg="NO",
+                  primary="RLS", secondary=["FORCE ROW LEVEL SECURITY"],
+                  conclusion="CORRECT",
+                  note="调拨三表 pg_policies 静态比对，依赖 P3 表。"),
+    "T-398": dict(stage="B1", b1="YES", type="静态检查", need_pg="NO",
+                  direct=[], shared=FIRST_BATCH,
+                  primary="复合外键", secondary=[],
+                  conclusion="CORRECT",
+                  note="58 条 FK 静态审计；对 9 表为 SHARED 静态覆盖。"),
+    "T-399": dict(stage="B1", b1="YES", type="静态检查", need_pg="NO",
+                  direct=[], shared=FIRST_BATCH,
+                  primary="唯一键/NULLS NOT DISTINCT", secondary=["复合外键"],
+                  conclusion="CORRECT",
+                  note="唯一键总表静态交叉核对；对 9 表为 SHARED 静态覆盖。"),
+    "T-400": dict(stage="P2", b1="NO", type="静态检查", need_pg="NO",
+                  primary="审计/幂等", secondary=["触发器/数据库不变量"],
+                  conclusion="ACCEPT",
+                  note="08 成本归集与 Backlog 的静态一致性核对，属 P2。"),
+    "T-409": dict(stage="REVIEW", b1="REVIEW", type="真实 PostgreSQL 测试", need_pg="YES",
+                  primary="SECURITY DEFINER", secondary=["fail-closed", "事务上下文真实性"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="无 token 调用 P3 调拨函数返回 fail-closed 哨兵：上下文断言属 B1，函数对象属 P3，需拆分。"),
+    "T-414": dict(stage="REVIEW", b1="REVIEW", type="权限负向测试", need_pg="YES",
+                  primary="函数 EXECUTE 权限", secondary=["GRANT/REVOKE", "SECURITY DEFINER"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="EXECUTE 权限断言依赖 P3 函数 fn_transfer_has_completed_execution 的存在。"),
+    "T-415": dict(stage="REVIEW", b1="REVIEW", type="权限负向测试", need_pg="YES",
+                  primary="函数 EXECUTE 权限", secondary=["GRANT/REVOKE"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="PUBLIC/无授权角色调用 P3 函数，依赖 P3 对象。"),
+    "T-416": dict(stage="REVIEW", b1="REVIEW", type="真实 PostgreSQL 测试", need_pg="YES",
+                  primary="SECURITY DEFINER", secondary=["事务上下文真实性", "项目隔离"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="B1 上下文真实性与 P3 调拨函数 EXISTS 断言混合；建议拆为 B1 上下文测试 + P3 集成测试。"),
+    "T-417": dict(stage="REVIEW", b1="REVIEW", type="真实 PostgreSQL 测试", need_pg="YES",
+                  primary="SECURITY DEFINER", secondary=["RLS", "项目隔离"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="依赖 stock_transfers/函数（P3）且含 RLS DELETE 断言；跨阶段 REVIEW。"),
+    "T-418": dict(stage="REVIEW", b1="REVIEW", type="真实 PostgreSQL 测试", need_pg="YES",
+                  primary="SECURITY DEFINER", secondary=["RLS", "事务上下文真实性"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="直接调用与 policy 内调用一致性依赖 P3 调拨表与函数；跨阶段 REVIEW。"),
+    "T-449": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  primary="上下文 token", secondary=["事务上下文真实性", "fail-closed"],
+                  conclusion="CORRECT",
+                  note="HOLD-001 TTL-01：设计依据应为 R16-9.1（TTL-01），001 未精确引用。"),
+    "T-450": dict(stage="B1", b1="YES", type="真实 PostgreSQL 测试", need_pg="YES",
+                  primary="上下文 token", secondary=["事务上下文真实性"],
+                  conclusion="CORRECT",
+                  note="HOLD-001 TTL-01：clock_timestamp/statement_timestamp/now 语义对照。"),
+    "T-451": dict(stage="B1", b1="REVIEW", type="真实 PostgreSQL 测试", need_pg="YES",
+                  primary="RLS", secondary=["GRANT/REVOKE", "租户隔离", "项目隔离", "fail-closed"],
+                  conclusion="CORRECT", confidence="MEDIUM",
+                  note="HOLD-001 AUDIT-01 方案 A：保持待审议候选（非 B1 YES）；001 直接判 YES 且设计依据不准。"),
+    "T-452": dict(stage="REVIEW", b1="NO", type="真实 PostgreSQL 测试", need_pg="YES",
+                  primary="审计/幂等", secondary=["NOBYPASSRLS/BYPASSRLS"],
+                  conclusion="CORRECT",
+                  note="HOLD-001 AUDIT-01 方案 B：未批准、延期，仅作条件测试；不得进入当前 B1 必须执行范围。"),
+}
+
+# 需要人工标记 REVIEW 的设计依据缺口（无法定位到具体设计章节）
+BASIS_REVIEW_IDS = {"T-002", "T-006"}
+
+
+def norm_id(cell):
+    m = re.search(r"T-(\d+)", cell or "")
+    if not m:
+        return None
+    return "T-%03d" % int(m.group(1))
+
+
+def split_row(line):
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [c.strip() for c in s.split("|")]
+
+
+def is_sep(line):
+    return bool(re.match(r"^\|[\s\-:|]+\|$", line.strip()))
+
+
+def parse_plan(path):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    records = []
+    h2 = h3 = h4 = bold = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        st = line.strip()
+        if st.startswith("## "):
+            h2, h3, h4, bold = st[3:].strip(), "", "", ""
+        elif st.startswith("### "):
+            h3, h4, bold = st[4:].strip(), "", ""
+        elif st.startswith("#### "):
+            h4, bold = st[5:].strip(), ""
+        elif re.match(r"^\*\*[^*].*\*\*$", st):
+            bold = st.strip("*").strip()
+
+        if st.startswith("|") and i + 1 < len(lines) and is_sep(lines[i + 1]):
+            header = split_row(st)
+            i += 2
+            rows = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                rows.append(split_row(lines[i]))
+                i += 1
+            for cells in rows:
+                tid = norm_id(cells[0]) if cells else None
+                if not tid:
+                    continue
+                raw = {}
+                for h, c in zip(header, cells):
+                    raw[h] = c
+                records.append(build_record(tid, header, cells, raw, h2, h3, h4, bold))
+            continue
+        i += 1
+    return records
+
+
+def build_record(tid, header, cells, raw, h2, h3, h4, bold):
+    def col(*names):
+        for n in names:
+            if n in raw and raw[n]:
+                return raw[n]
+        return ""
+
+    name = col("测试", "名称")
+    synthesized = False
+    scenario_col = col("场景")
+    scenario = scenario_col or col("初始数据")
+    operation = col("SQL 操作", "操作")
+    assertion = col("关键断言", "预期结果", "预期")
+    if not name:
+        if scenario_col:
+            name = scenario_col
+        else:
+            # 无“测试/名称/场景”列时只能合成名称，必须显式标记（校验器 A6）
+            name = scenario or operation or assertion
+            synthesized = True
+    name = name.replace("**", "").strip()
+    section = " / ".join([x for x in (h2, h3) if x])
+    group = h4 or bold
+    return {
+        "id": tid,
+        "num": int(tid.split("-")[1]),
+        "name": name,
+        "synthesized_name": synthesized,
+        "assertion": assertion,
+        "scenario": scenario,
+        "operation": operation,
+        "layer": col("层级", "真实 PG", "需要PG"),
+        "role": col("角色"),
+        "category_raw": col("类别"),
+        "defect": col("缺陷", "来源"),
+        "status_raw": col("状态"),
+        "section": section,
+        "group": group,
+        "raw": raw,
+    }
+
+
+def detect_objects(rec):
+    text = " ".join([rec["name"], rec["scenario"], rec["operation"],
+                     rec["assertion"], rec["category_raw"]])
+    found = []
+    for pat, obj in OBJECT_PATTERNS:
+        if re.search(pat, text, re.IGNORECASE):
+            if obj not in found:
+                found.append(obj)
+    return found
+
+
+def group_stage(rec):
+    g = rec["group"]
+    for key, stage in GROUP_STAGE_RULES:
+        if key.lower() in g.lower():
+            return stage
+    return None
+
+
+def section_stage(rec):
+    sec = rec["section"]
+    for key, stage in SECTION_DEFAULT_STAGE:
+        if re.search(r"(^|[\s/])" + re.escape(key) + r"(\s|$)", sec):
+            return stage
+    return "REVIEW"
+
+
+def stage_for(rec, objs):
+    ov = OVERRIDES.get(rec["id"], {})
+    if ov.get("stage"):
+        return ov["stage"]
+    if rec["id"] in STAGE_ONLY:
+        return STAGE_ONLY[rec["id"]]
+    gs = group_stage(rec)
+    if gs:
+        return gs
+    cands = {TABLE_STAGE[o] for o in objs if o in TABLE_STAGE and TABLE_STAGE[o] != "P1"}
+    if len(cands) == 1:
+        return cands.pop()
+    if len(cands) > 1:
+        return "REVIEW"
+    return section_stage(rec)
+
+
+def test_type_for(rec, objs):
+    ov = OVERRIDES.get(rec["id"], {})
+    if ov.get("type"):
+        return ov["type"]
+    layer = rec["layer"]
+    text = " ".join([rec["name"], rec["scenario"], rec["operation"], rec["assertion"]])
+    if layer:
+        if "静态" in layer or "设计审查" in layer:
+            return "静态检查"
+        if "并发" in layer:
+            return "并发测试"
+        if "API" in layer:
+            return "集成测试（API 层）"
+        return "真实 PostgreSQL 测试"
+    if re.search(r"静态|DDL 静态|清单核对", text):
+        return "静态检查"
+    if re.search(r"并发|双会话|锁顺序|死锁|TOCTOU", text):
+        return "并发测试"
+    if re.search(r"403|404|API", text):
+        return "集成测试（API 层）"
+    if re.search(r"被拒|拒绝|42501|无权限|无权|越权|只读|不可见|0 行", text):
+        return "权限负向测试"
+    return "真实 PostgreSQL 测试"
+
+
+SEC_KEYWORDS = {
+    "PostgreSQL 角色属性": r"pg_roles|角色属性|rolbypassrls|cp_app 无 BYPASSRLS",
+    "NOBYPASSRLS/BYPASSRLS": r"BYPASSRLS",
+    "RLS": r"\bRLS\b|policy|策略|WITH CHECK|USING",
+    "FORCE ROW LEVEL SECURITY": r"FORCE ROW LEVEL SECURITY|FORCE RLS",
+    "租户隔离": r"tenant_id|租户|跨租户",
+    "项目隔离": r"project_scope|project_id|跨项目|项目隔离|仓库项目|批次项目|项目仓|项目归属|调拨|领料单|采购订单",
+    "事务上下文真实性": r"上下文|context|set_config|fn_current",
+    "上下文 token": r"token|TTL|ttl",
+    "连接池复用与污染": r"连接池|backend|pool|归还连接",
+    "复合外键": r"复合外键|外键|\bFK\b|reversal_of_id",
+    "唯一键/NULLS NOT DISTINCT": r"唯一键|唯一约束|UNIQUE|NULLS NOT DISTINCT|唯一索引|部分唯一|重复插入|取号|单号|序列",
+    "GRANT/REVOKE": r"GRANT|REVOKE|42501",
+    "SECURITY DEFINER": r"SECURITY DEFINER|DEFINER",
+    "固定 search_path": r"search_path",
+    "函数 EXECUTE 权限": r"EXECUTE|执行权限",
+    "fail-closed": r"fail-closed|失败关闭|哨兵",
+    "触发器/数据库不变量": r"触发器|trigger|不可变|冻结|数据库不变量|约束|\bCHECK\b|库存扣减|原子|回滚|配对|状态机|状态迁移|状态转换|非法转换|终态|租约|超卖|恰好|两行|禁改|一致性",
+    "审计/幂等": r"幂等|idempot|request_id|审计|冲正|事件|Outbox|payload|重复提交|重试|死信|去重|409",
+    "RBAC/权限边界": r"RBAC|越权|403|404|角色权限|权限边界|可见性",
+}
+
+
+def security_fallback(rec):
+    """关键词未命中时，仅依据该条测试自身的操作/预期文本推断类别。
+
+    不使用章节标题、不使用测试编号区间，避免 001 版的“标题关键词污染”。
+    """
+    text = " ".join([rec["name"], rec["operation"], rec["assertion"]])
+    if re.search(r"影响 0 行", text):
+        return "审计/幂等", "推断：断言为条件更新影响行数（幂等放弃语义）"
+    if re.search(r"不可见|可见|(?:SELECT|查询)[^。；]{0,8}0 行", text):
+        return "RLS", "推断：预期为行可见性结果，由 RLS 策略决定"
+    if re.search(r"23505|唯一|重复插入", text):
+        return "唯一键/NULLS NOT DISTINCT", "推断：预期为唯一性冲突/唯一索引拒绝"
+    if re.search(r"42501|无权限|权限拒绝|cp_app|cp_worker|cp_audit_ro", text):
+        return "GRANT/REVOKE", "推断：预期涉及数据库角色权限拒绝"
+    if re.search(r"拒绝|被拒|回滚|fn_check_|\bT7\b|pair|不匹配|不存在", text):
+        return "触发器/数据库不变量", "推断：预期由触发器/约束函数拒绝，属数据库不变量强制"
+    if re.search(r"影响 0 行|claim|lease|幂等", text):
+        return "审计/幂等", "推断：预期为条件更新影响行数/幂等语义"
+    return None, ""
+
+
+def security_for(rec):
+    ov = OVERRIDES.get(rec["id"], {})
+    text = " ".join([rec["name"], rec["scenario"], rec["operation"],
+                     rec["assertion"], rec["category_raw"]])
+    matched = [c for c in SEC_CATEGORIES if re.search(SEC_KEYWORDS[c], text, re.IGNORECASE)]
+    if ov.get("primary"):
+        return (ov["primary"], ov.get("secondary") or [], matched,
+                "人工复核归类：" + ov["primary"], "manual")
+    if matched:
+        primary = matched[0]
+        return (primary, [c for c in matched if c != primary][:6], matched,
+                "断言/操作命中：" + "、".join(matched), "keyword")
+    fb, fb_basis = security_fallback(rec)
+    if fb:
+        return fb, [], [fb], fb_basis, "inference"
+    return "NONE", [], [], "断言未涉及 19 类安全机制（不适用）", "na"
+
+
+def design_basis_for(rec, objs, primary):
+    items = []
+    section_token = PLAN_REF.get(rec["id"]) or rec["group"] or rec["section"].split(" / ")[-1]
+    items.append(("plan", section_token, "原始测试计划 §" + section_token))
+
+    def add(key, token, label):
+        if all(t != token for _, t, _ in items):
+            items.append((key, token, label))
+
+    # 9 表直接/共享覆盖
+    ov = OVERRIDES.get(rec["id"], {})
+    if ov.get("direct") or ov.get("shared"):
+        add("db", "4.3 关键实体租户归属", "04 §4.3 租户归属")
+        for t in (ov.get("direct") or [])[:2]:
+            add("dict", DICT_TOKEN[t], "05 " + DICT_TOKEN[t])
+
+    if any(o in ("fn_current_*", "fn_context_open", "app.context_token", "security.app_contexts") for o in objs) \
+            or rec["id"] in ("T-449", "T-450", "T-451", "T-452"):
+        add("db", "5.3 请求上下文生命周期与数据库层真实性", "04 §5.3 R16-I01")
+        add("rev", "R16-1. R16-I01", "修订报告 R16-I01")
+    if rec["id"] in ("T-449", "T-450"):
+        add("rev", "R16-9.1 TTL 语义修复", "修订报告 R16-9.1（TTL-01）")
+        add("rev", "TTL-01", "TTL-01")
+    if rec["id"] in ("T-451", "T-452"):
+        add("audit", "AUDIT-01", "HOLD-001 AUDIT-01")
+        add("audit", "AUDIT-D1", "AUDIT-D1 方案 A")
+    if rec["id"] == "T-452":
+        add("audit", "方案 B", "AUDIT-01 方案 B（未批准）")
+
+    if "RLS" in (primary,) or any("RLS" in s for s in [primary]):
+        add("db", "5.2 RLS 策略设计", "04 §5.2 RLS")
+    if primary == "fail-closed":
+        add("db", "5.2.3 失败关闭场景矩阵", "04 §5.2.3")
+    if primary in ("GRANT/REVOKE", "PostgreSQL 角色属性"):
+        add("db", "5.1 数据库角色边界", "04 §5.1 角色边界")
+
+    for o in objs:
+        if o == "actual_costs":
+            add("cost", "3. ActualCost 多行幂等与冲正模型", "08 §3 成本冲正")
+        elif o in ("reversal_requests", "reversal_request_lines"):
+            add("cost", "3. ActualCost 多行幂等与冲正模型", "08 §3 成本冲正")
+        elif o == "period_closes":
+            add("cost", "5. 期间和月结", "08 §5 月结")
+            add("dict", "3.15 period_closes", "05 §3.15")
+        elif o == "outbox_events":
+            add("db", "5.1.2 有限状态更新表字段白名单", "04 §5.1.2 状态白名单")
+            add("dict", "3.14 outbox_events", "05 §3.14")
+        elif o == "business_event_logs":
+            add("db", "5.1.2 有限状态更新表字段白名单", "04 §5.1.2 状态白名单")
+            add("dict", "3.14 outbox_events", "05 §3.14")
+        elif o == "audit_logs":
+            add("db", "5.1.1 不可变事实表权限矩阵", "04 §5.1.1")
+        elif o == "document_sequences":
+            add("dict", "3.10 document_sequences", "05 §3.10")
+        elif o == "idempotency_records":
+            add("dict", "3.13 idempotency_records", "05 §3.13")
+        elif o in ("stock_transfers", "stock_transfer_executions", "stock_transfer_request_lines",
+                   "transfer_request_lines"):
+            add("db", "6.6.4 库存调拨事务模型", "04 §6.6.4")
+        elif o == "stock_moves":
+            add("db", "6.6.4 库存调拨事务模型", "04 §6.6.4")
+            add("decisions", "PD-15", "PD-15 库存表 RLS（技术决定）")
+        elif o == "stock_batches":
+            add("decisions", "PD-15", "PD-15 库存表 RLS（技术决定）")
+        elif o == "warehouses":
+            add("db", "6.6.1 仓库分类规则", "04 §6.6.1")
+        elif o == "purchase_orders":
+            add("db", "6.6.2 采购订单", "04 §6.6.2")
+        elif o == "material_issues":
+            add("db", "6.6.3 领料单", "04 §6.6.3")
+        elif o == "suppliers":
+            add("db", "5.2.2 供应商范围策略", "04 §5.2.2")
+        elif o == "fn_transfer_has_completed_execution":
+            add("rev", "R15-3. R15-I02", "修订报告 R15-I02")
+            add("db", "5.3.4 R16-I01 对象注册清单", "04 §5.3.4")
+        elif o in ("projects", "project_teams", "user_roles") and not (ov.get("direct") or ov.get("shared")):
+            add("dict", DICT_TOKEN[o], "05 " + DICT_TOKEN[o])
+
+    # 按测试组补充修订报告定位（T-449~T-452 使用 HOLD-001 分组，不沿用同表的 R16-B02）
+    g = PLAN_REF.get(rec["id"]) or rec["group"]
+    for key, token in [
+        ("调拨", "R8-I01"), ("ActualCost", "R16-B01"), ("冲正", "R16-B02"),
+        ("Outbox", "R14-B01"), ("事件", "R12-B01"), ("request_line", "R14-B05"),
+        ("R13-I01", "R13-I01"), ("R14-I01", "R14-I01"), ("R15-I01", "R15-I01"),
+        ("R15-I03", "R15-I03"), ("R15-B05", "R15-B05"), ("R16-I01", "R16-I01"),
+    ]:
+        if key in g:
+            add("rev", token, "修订报告 " + token)
+
+    # 断言中显式标注的 Round 缺陷编号（如 R4-B02/R5-I01）作为具体设计依据
+    m = re.search(r"R\d+-[A-Z]\d+", " ".join([rec["name"], rec["assertion"], g]))
+    if m:
+        add("rev", m.group(0), "修订报告 " + m.group(0))
+
+    if rec["id"] in BASIS_REVIEW_IDS:
+        return items, True
+    return items, False
+
+
+DICT_TOKEN = {
+    "companies": "3.1 companies", "users": "3.2 users", "roles": "3.3 roles",
+    "permissions": "3.3 roles", "role_permissions": "3.3 roles",
+    "project_groups": "3.4 project_groups", "projects": "3.5 projects",
+    "project_teams": "3.6 project_teams", "user_roles": "3.6.1 user_roles",
+}
+
+
+def build():
+    records = parse_plan(PLAN)
+    v1 = {r["id"]: r for r in json.loads(V1_JSON.read_text(encoding="utf-8"))}
+    out = []
+    for rec in records:
+        tid = rec["id"]
+        ov = OVERRIDES.get(tid, {})
+        objs = ov.get("objects") or OBJECT_ONLY.get(tid) or detect_objects(rec)
+        stage = stage_for(rec, objs)
+        ttype = test_type_for(rec, objs)
+        need_pg = ov.get("need_pg") or ("NO" if ttype == "静态检查" else "YES")
+        primary, secondary, matched, sec_basis, sec_basis_type = security_for(rec)
+
+        direct = ov.get("direct", [])
+        shared = ov.get("shared", [])
+        ref = ov.get("ref", [])
+        if not ov:
+            ref = [o for o in objs if o in FIRST_BATCH and o not in direct and o not in shared]
+
+        if ov.get("b1"):
+            b1 = ov["b1"]
+        elif stage == "B1" and ttype in ("真实 PostgreSQL 测试", "静态检查", "权限负向测试", "并发测试"):
+            b1 = "YES"
+        elif stage == "REVIEW":
+            b1 = "REVIEW"
+        else:
+            b1 = "NO"
+
+        basis_items, basis_review = design_basis_for(rec, objs, primary)
+
+        if ov.get("confidence"):
+            conf = ov["confidence"]
+        elif tid in CONF_HIGH:
+            conf = "HIGH"
+        elif basis_review:
+            conf = "LOW"
+        elif stage == "REVIEW":
+            conf = "MEDIUM"
+        elif not objs and not group_stage(rec):
+            conf = "MEDIUM"
+        else:
+            conf = "HIGH"
+
+        conclusion = ov.get("conclusion")
+        if stage == "REVIEW" or basis_review:
+            conclusion = "REVIEW"
+        elif not conclusion:
+            conclusion = "ACCEPT"
+
+        note = ov.get("note", "")
+        if basis_review:
+            note = (note + " " if note else "") + "设计依据无法定位到具体章节，标记 REVIEW。"
+
+        out.append({
+            "id": tid,
+            "num": rec["num"],
+            "plan_row_id": rec["raw"].get("编号", ""),
+            "name": rec["name"],
+            "synthesized_name": rec["synthesized_name"],
+            "assertion": rec["assertion"],
+            "scenario": rec["scenario"],
+            "operation": rec["operation"],
+            "role": rec["role"],
+            "layer": rec["layer"],
+            "section": rec["section"],
+            "plan_ref": PLAN_REF.get(tid) or rec["group"] or rec["section"],
+            "group": rec["group"],
+            "objects": objs,
+            "direct_tables": direct,
+            "shared_tables": shared,
+            "reference_tables": ref,
+            "stage": stage,
+            "test_type": ttype,
+            "need_pg": need_pg,
+            "b1_candidate": b1,
+            "security_primary": primary,
+            "security_secondary": secondary,
+            "security_matched": matched,
+            "security_na": [c for c in SEC_CATEGORIES if c not in matched and c != primary],
+            "security_basis": sec_basis,
+            "security_basis_type": sec_basis_type,
+            "design_basis": [{"doc": k, "token": t, "label": l} for k, t, l in basis_items],
+            "dependencies": dependency_text(tid, stage, objs),
+            "exec_status": "NOT TESTED",
+            "confidence": conf,
+            "review_conclusion": conclusion,
+            "review_note": note.strip(),
+            "v1": {
+                "stage": v1.get(tid, {}).get("stage", ""),
+                "b1_candidate": v1.get(tid, {}).get("b1_candidate", ""),
+                "test_type": v1.get(tid, {}).get("test_type", ""),
+                "first_batch": v1.get(tid, {}).get("first_batch", ""),
+                "b1_categories": v1.get(tid, {}).get("b1_categories", ""),
+                "design_basis": v1.get(tid, {}).get("design_basis", ""),
+                "confidence": v1.get(tid, {}).get("confidence", ""),
+            },
+        })
+    return out
+
+
+def dependency_text(tid, stage, objs):
+    if tid == "T-006":
+        return "依赖 P1 WBS/任务表（非第一批 9 表）"
+    if tid == "T-002":
+        return "依赖 P1 WBS + P2 actual_costs + P3 purchase_orders"
+    if tid in ("T-409", "T-414", "T-415", "T-416", "T-417", "T-418"):
+        return "依赖 P3 fn_transfer_has_completed_execution / stock_transfers"
+    if tid == "T-452":
+        return "方案 B 未批准（延期）；仅条件测试，禁止进入当前 B1"
+    if tid == "T-451":
+        return "方案 A 待审议候选；不冻结 B1 子集"
+    if stage == "REVIEW":
+        return "跨阶段或对象不唯一，需人工确认"
+    return "无（不依赖未决决策）"
+
+
+# 原始计划内的真实分组（T-449~T-452 与 R16-B02 同表，但缺陷列明确归属 HOLD-001 分组）
+PLAN_REF = {
+    "T-449": "HOLD-001 TTL-01", "T-450": "HOLD-001 TTL-01",
+    "T-451": "HOLD-001 AUDIT-01", "T-452": "HOLD-001 AUDIT-01",
+}
+
+DOC_FILE = {
+    "plan": "P0_B_DESIGN_REVIEW_TEST_PLAN.md",
+    "db": "04_DATABASE_DESIGN.md",
+    "dict": "05_DATA_DICTIONARY.md",
+    "rev": "P0_B_DESIGN_REVIEW_REVISION_REPORT.md",
+    "cost": "08_COST_AGGREGATION_RULES.md",
+    "audit": "CP_AUDIT_ROLE_ACCESS_DECISION.md",
+    "decisions": "P0_B_OPEN_DECISIONS.md",
+}
+
+# 9 张表的设计不变量（用于缺口报告“未覆盖设计不变量”列）
+TABLE_INVARIANTS = {
+    "companies": "租户根实体主键、公司编码租户内唯一、租户 RLS 隔离、禁止跨租户引用",
+    "users": "用户归属租户、登录标识租户内唯一、离职禁用、租户 RLS",
+    "roles": "角色码租户内唯一、系统角色禁删、租户 RLS",
+    "permissions": "权限码唯一、权限-角色绑定完整性、租户 RLS",
+    "role_permissions": "复合主键 (role_id, permission_id)、级联删除、租户一致性",
+    "project_groups": "项目组归属公司、组内项目唯一、项目组范围 RLS",
+    "projects": "project_id 生成列恒等 id、项目归属组/公司、状态机、项目 RLS",
+    "project_teams": "同一时间仅一条有效任职、left_at 触发器、成员唯一",
+    "user_roles": "scope_end 过期过滤、授予唯一、离项撤销项目角色",
+}
+
+
+def esc(v):
+    s = str(v if v is not None else "")
+    s = s.replace("|", "/").replace("\r", " ").replace("\n", " ").strip()
+    return s or "—"
+
+
+def cats_of(t):
+    return set([t["security_primary"]] + list(t["security_secondary"]))
+
+
+def render_basis(t):
+    return "；".join("%s §%s" % (DOC_FILE[b["doc"]], b["token"]) for b in t["design_basis"])
+
+
+def v1_summary(t):
+    v = t["v1"]
+    fb = v.get("first_batch") or ""
+    if fb.count("、") >= 8:
+        fb = "全部 9 表"
+    elif fb in ("", "NONE"):
+        fb = "无"
+    basis = v.get("design_basis") or ""
+    if len(basis) > 70:
+        basis = basis[:70] + "…"
+    return "阶段=%s；B1=%s；类型=%s；9表=%s；安全类别=%s；依据=%s；置信度=%s" % (
+        v.get("stage") or "—", v.get("b1_candidate") or "—", v.get("test_type") or "—",
+        fb, v.get("b1_categories") or "—", basis or "—", v.get("confidence") or "—")
+
+
+def table_stats(tests, tbl):
+    direct = [t for t in tests if tbl in t["direct_tables"]]
+    shared = [t for t in tests if tbl in t["shared_tables"]]
+    ref = [t for t in tests if tbl in t["reference_tables"]]
+
+    def text(t):
+        return t["name"] + " " + t["assertion"]
+
+    return {
+        "direct": len(direct), "shared": len(shared), "reference": len(ref),
+        "direct_ids": [t["id"] for t in direct],
+        "shared_ids": [t["id"] for t in shared],
+        "ref_ids": [t["id"] for t in ref],
+        "pg": len([t for t in direct if t["test_type"] != "静态检查"]),
+        "static": len([t for t in direct if t["test_type"] == "静态检查"]),
+        "neg": len([t for t in direct if t["test_type"] == "权限负向测试"]),
+        "rls": len([t for t in direct if "RLS" in cats_of(t)]),
+        "noctx": len([t for t in direct
+                      if re.search(r"无上下文|空 scope|缺 tenant_id|缺 project_scope", text(t))]),
+        "xtenant": len([t for t in direct if "跨租户" in text(t)]),
+        "xproject": len([t for t in direct if "跨项目" in text(t)]),
+        "cfk": len([t for t in direct if "复合外键" in cats_of(t)]),
+        "uq": len([t for t in direct if "唯一键/NULLS NOT DISTINCT" in cats_of(t)]),
+        "perm": len([t for t in direct if "RBAC/权限边界" in cats_of(t)]),
+        "invariants": TABLE_INVARIANTS[tbl],
+    }
+
+
+def compute_stats(tests):
+    sec_primary = Counter(t["security_primary"] for t in tests)
+    sec_secondary = Counter(c for t in tests for c in t["security_secondary"])
+    sec_cover = Counter()
+    for t in tests:
+        for c in cats_of(t):
+            if c in SEC_CATEGORIES:
+                sec_cover[c] += 1
+    return {
+        "stage": Counter(t["stage"] for t in tests),
+        "b1": Counter(t["b1_candidate"] for t in tests),
+        "type": Counter(t["test_type"] for t in tests),
+        "conf": Counter(t["confidence"] for t in tests),
+        "conclusion": Counter(t["review_conclusion"] for t in tests),
+        "sec_primary": sec_primary,
+        "sec_secondary": sec_secondary,
+        "sec_cover": sec_cover,
+        "tables": {tbl: table_stats(tests, tbl) for tbl in FIRST_BATCH},
+    }
+
+
+def md_table(header, rows):
+    out = ["| " + " | ".join(header) + " |",
+           "|" + "|".join(["---"] * len(header)) + "|"]
+    for r in rows:
+        out.append("| " + " | ".join(esc(c) for c in r) + " |")
+    return out
+
+
+def write_matrix(tests, stats, path):
+    L = []
+    L.append("# GD06 452 条测试映射矩阵 002")
+    L.append("")
+    L.append("> **Supersedes 001 for current mapping review; 001 retained as historical snapshot.**")
+    L.append(">")
+    L.append("> 本文件为 G0 静态设计审计产物，**未执行任何测试**；452 条全部为 `NOT TESTED`。")
+    L.append(">")
+    L.append("> 表覆盖三分类定义（只有第一类可计入逐表直接覆盖）：")
+    L.append(">")
+    L.append("> - `DIRECT_TABLE_COVERAGE`：直接验证该表的约束、RLS、权限、触发器或数据库不变量。")
+    L.append("> - `SHARED_SECURITY_MECHANISM`：验证共享上下文、RLS 函数、连接池等安全机制，未逐表验证；单独统计，不得重复计入 9 表各自直接覆盖。")
+    L.append("> - `REFERENCE_ONLY`：测试仅引用该表或使用相关 ID，不构成对该表的覆盖。")
+    L.append(">")
+    L.append("> 「不适用类别」列仅标注数量与结论，完整 19 类逐项不适用清单见 `gd06_tests_mapped_002.json` 的 `security_na` 字段。")
+    L.append("")
+    L.append("## 0. 元信息")
+    L.append("")
+    L += md_table(["项", "值"], [
+        ["任务编号", "GD06-452-TEST-MAPPING-REVIEW-FIX-001"],
+        ["审查基线", "7db3bd21fd5ccc2b49e034bc5994778452c20cc8"],
+        ["原始来源", "docs/engineering/P0_B_DESIGN_REVIEW_TEST_PLAN.md"],
+        ["生成方式", "docs/audit/20261207/tools/gd06_mapping_tool_v2.py（静态解析，统计真实计算）"],
+        ["执行状态", "0 执行 / 0 通过 / 0 失败 / 0 跳过 / 452 NOT TESTED"],
+    ])
+    L.append("")
+    L.append("## 1. 452 条映射明细")
+    L.append("")
+    header = ["测试编号", "测试名称", "名称来源", "原始断言", "原始章节", "测试类型", "阶段",
+              "B1 候选", "DIRECT 覆盖表", "SHARED 覆盖表", "REFERENCE 表", "主安全类别",
+              "次安全类别", "不适用类别", "归类依据", "设计依据", "依赖约束", "执行状态",
+              "置信度", "复核结论", "复核说明", "001 版映射摘要"]
+    L.append("| " + " | ".join(header) + " |")
+    L.append("|" + "|".join(["---"] * len(header)) + "|")
+    for t in tests:
+        na = ("全部 19 类（无安全机制断言证据）" if t["security_primary"] == "NONE"
+              else "其余 %d 类（无断言证据）" % len([c for c in SEC_CATEGORIES if c not in cats_of(t)]))
+        row = [
+            t["id"], t["name"], "合成" if t["synthesized_name"] else "原始",
+            t["assertion"],
+            t["section"] + (" / " + t["plan_ref"] if t["plan_ref"] and t["plan_ref"] not in t["section"] else ""),
+            t["test_type"], t["stage"], t["b1_candidate"],
+            "、".join(t["direct_tables"]) or "0",
+            "、".join(t["shared_tables"]) or "0",
+            "、".join(t["reference_tables"]) or "0",
+            t["security_primary"], "、".join(t["security_secondary"]) or "—", na,
+            t["security_basis"], render_basis(t), t["dependencies"], t["exec_status"],
+            t["confidence"], t["review_conclusion"], t["review_note"] or "—", v1_summary(t),
+        ]
+        L.append("| " + " | ".join(esc(c) for c in row) + " |")
+    L.append("")
+    L.append("## 2. 统计摘要（从第 1 节真实计算）")
+    L.append("")
+    L.append("### 2.1 阶段分布")
+    L.append("")
+    L += md_table(["阶段", "数量"],
+                  [[k, stats["stage"][k]] for k in ["B1", "B2", "P2", "P3", "REVIEW"]])
+    L.append("")
+    L.append("### 2.2 B1 候选分布")
+    L.append("")
+    L += md_table(["B1 候选", "数量"],
+                  [[k, stats["b1"][k]] for k in ["YES", "NO", "REVIEW"]])
+    L.append("")
+    L.append("### 2.3 测试类型分布")
+    L.append("")
+    L += md_table(["测试类型", "数量"], [[k, v] for k, v in sorted(stats["type"].items())])
+    L.append("")
+    L.append("### 2.4 第一批 9 张表覆盖分类")
+    L.append("")
+    L += md_table(["表", "DIRECT", "SHARED", "REFERENCE"],
+                  [[tbl, stats["tables"][tbl]["direct"], stats["tables"][tbl]["shared"],
+                    stats["tables"][tbl]["reference"]] for tbl in FIRST_BATCH])
+    L.append("")
+    path.write_text("\n".join(L) + "\n", encoding="utf-8")
+
+
+def write_gap(tests, stats, v1tests, path):
+    L = []
+    L.append("# GD06 452 条测试覆盖缺口报告 002")
+    L.append("")
+    L.append("> **Supersedes 001 for current mapping review; 001 retained as historical snapshot.**")
+    L.append(">")
+    L.append("> 本报告全部数字由 `gd06_mapping_tool_v2.py` 从 002 矩阵真实计算，未抄写 001 版数字。")
+    L.append("> 本报告为静态设计审计结论，**不执行任何测试**，不构成 B1 授权。")
+    L.append("")
+    L.append("## 1. 阶段分布")
+    L.append("")
+    L += md_table(["阶段", "数量"],
+                  [[k, stats["stage"][k]] for k in ["B1", "B2", "P2", "P3", "REVIEW"]])
+    L.append("")
+    L.append("## 2. B1 候选分布")
+    L.append("")
+    L += md_table(["B1 候选", "数量"],
+                  [[k, stats["b1"][k]] for k in ["YES", "NO", "REVIEW"]])
+    L.append("")
+    L.append("## 3. 测试类型分布")
+    L.append("")
+    L += md_table(["测试类型", "数量"], [[k, v] for k, v in sorted(stats["type"].items())])
+    L.append("")
+    L.append("## 4. 19 类安全基线统计")
+    L.append("")
+    rows = []
+    for i, c in enumerate(SEC_CATEGORIES, 1):
+        rows.append([i, c, stats["sec_primary"][c], stats["sec_secondary"][c],
+                     stats["sec_cover"][c]])
+    rows.append([20, "（不适用：NONE）", stats["sec_primary"]["NONE"], 0, 0])
+    L += md_table(["序号", "安全类别", "主类别测试数", "次类别测试数", "覆盖测试数"], rows)
+    L.append("")
+    L.append("## 5. 第一批 9 张表逐表覆盖统计")
+    L.append("")
+    L.append("> 只有 DIRECT 列计入“逐表直接覆盖”。SHARED 为共享安全机制覆盖，单独统计，不得折算为 9 张表各自的直接覆盖。")
+    L.append("")
+    header = ["表", "DIRECT", "SHARED", "REFERENCE", "真实PG", "静态", "权限负向",
+              "专项RLS", "无上下文", "跨租户负向", "跨项目负向", "复合FK", "唯一键",
+              "权限边界", "未覆盖设计不变量"]
+    rows = []
+    for tbl in FIRST_BATCH:
+        s = stats["tables"][tbl]
+        rows.append([tbl, s["direct"], s["shared"], s["reference"], s["pg"], s["static"],
+                     s["neg"], s["rls"], s["noctx"], s["xtenant"], s["xproject"],
+                     s["cfk"], s["uq"], s["perm"], s["invariants"]])
+    L += md_table(header, rows)
+    L.append("")
+    L.append("## 6. 9 张表覆盖测试明细")
+    L.append("")
+    L.append("| 表 | DIRECT 测试编号 | SHARED 测试编号 | REFERENCE 测试编号 |")
+    L.append("|---|---|---|---|")
+    for tbl in FIRST_BATCH:
+        s = stats["tables"][tbl]
+        L.append("| %s | %s | %s | %s |" % (
+            tbl, "、".join(s["direct_ids"]) or "无（0）",
+            "、".join(s["shared_ids"]) or "无（0）",
+            "、".join(s["ref_ids"]) or "无（0）"))
+    L.append("")
+    L.append("## 7. 跨阶段 REVIEW 清单")
+    L.append("")
+    L.append("| 测试编号 | 测试名称 | 阶段 | B1 候选 | 依赖约束 | 复核说明 |")
+    L.append("|---|---|---|---|---|---|")
+    for t in tests:
+        if t["stage"] == "REVIEW":
+            L.append("| %s | %s | %s | %s | %s | %s |" % (
+                t["id"], esc(t["name"]), t["stage"], t["b1_candidate"],
+                esc(t["dependencies"]), esc(t["review_note"] or "—")))
+    L.append("")
+    L.append("## 8. 与 001 版差异")
+    L.append("")
+    v1stage = Counter(t.get("stage", "") for t in v1tests)
+    v1b1 = Counter(t.get("b1_candidate", "") for t in v1tests)
+    v1fb = len([t for t in v1tests if t.get("first_batch") not in ("", "NONE", None)])
+    v1rls = len([t for t in v1tests if "RLS" in (t.get("b1_categories") or "")])
+    L.append("| 维度 | 001 版 | 002 版 |")
+    L.append("|---|---|---|")
+    L.append("| B1 阶段条数 | %d | %d |" % (v1stage["B1"], stats["stage"]["B1"]))
+    L.append("| B2 阶段条数 | %d | %d |" % (v1stage["B2"], stats["stage"]["B2"]))
+    L.append("| REVIEW 条数 | %d | %d |" % (v1stage["REVIEW"], stats["stage"]["REVIEW"]))
+    L.append("| B1 候选 YES | %d | %d |" % (v1b1["YES"], stats["b1"]["YES"]))
+    L.append("| B1 候选 REVIEW | %d | %d |" % (v1b1["REVIEW"], stats["b1"]["REVIEW"]))
+    L.append("| 被计入第一批 9 表覆盖的测试数 | %d | DIRECT %d / SHARED %d / REFERENCE %d |" % (
+        v1fb,
+        len([t for t in tests if t["direct_tables"]]),
+        len([t for t in tests if t["shared_tables"]]),
+        len([t for t in tests if t["reference_tables"]])))
+    L.append("| 标注 RLS 类别的测试数 | %d | %d |" % (
+        v1rls, stats["sec_cover"]["RLS"]))
+    L.append("")
+    L.append("## 9. 覆盖缺口结论")
+    L.append("")
+    zero = [tbl for tbl in FIRST_BATCH if stats["tables"][tbl]["direct"] == 0]
+    L.append("1. 第一批 9 张表中，**DIRECT 直接覆盖为 0** 的表共 %d 张：%s。" % (
+        len(zero), "、".join(zero) if zero else "无"))
+    L.append("2. 9 张表的直接覆盖测试仅来自：%s。" % "；".join(
+        "%s（%s）" % (tbl, "、".join(stats["tables"][tbl]["direct_ids"]))
+        for tbl in FIRST_BATCH if stats["tables"][tbl]["direct"]))
+    L.append("3. 001 版把通用 RLS/租户/项目隔离测试计入全部 9 张表，导致逐表覆盖数量被高估；002 版将这些测试降级为 SHARED_SECURITY_MECHANISM，不证明逐表独立覆盖。")
+    L.append("4. 跨阶段 REVIEW %d 条，需在 B1 范围审议中确认拆分方式（尤其 T-416~T-418 的 B1 上下文断言与 P3 调拨函数断言）。" % stats["stage"]["REVIEW"])
+    L.append("5. T-452（AUDIT-01 方案 B）未获批准，不得进入当前 B1 必须执行范围；T-451（方案 A）保持待审议候选。")
+    L.append("")
+    L.append("## 10. 执行状态声明")
+    L.append("")
+    L.append("| 项目 | 状态 |")
+    L.append("|---|---|")
+    L.append("| 测试执行 / 通过 / 失败 / 跳过 | 0 / 0 / 0 / 0 |")
+    L.append("| NOT TESTED | 452 |")
+    L.append("| 真实 PostgreSQL 业务表 | 0 |")
+    L.append("| GD-06 / GD-07 | DEFER / HOLD |")
+    L.append("| B1/B2/B3 | NOT AUTHORIZED |")
+    L.append("")
+    path.write_text("\n".join(L) + "\n", encoding="utf-8")
+
+
+def diff_v1(t):
+    v = t["v1"]
+    probs, fixes = [], []
+    if v.get("stage") and v["stage"] != t["stage"]:
+        probs.append("001 阶段 %s 与依赖对象不符" % v["stage"])
+        fixes.append("阶段改为 %s" % t["stage"])
+    if v.get("b1_candidate") and v["b1_candidate"] != t["b1_candidate"]:
+        probs.append("001 B1 判定 %s 缺少依据" % v["b1_candidate"])
+        fixes.append("B1 改为 %s" % t["b1_candidate"])
+    if v.get("test_type") and v["test_type"] != t["test_type"]:
+        probs.append("001 测试类型 %s 与原始分层不符" % v["test_type"])
+        fixes.append("类型改为 %s" % t["test_type"])
+    v1fb = v.get("first_batch") or ""
+    if v1fb and v1fb != "NONE" and not t["direct_tables"]:
+        probs.append("001 将 9 表计为直接覆盖")
+        fixes.append("改为 SHARED/REFERENCE，不计直接覆盖")
+    v1cats = set([x for x in re.split(r"[；;]", v.get("b1_categories") or "") if x])
+    extra = v1cats - cats_of(t)
+    if extra:
+        probs.append("001 安全类别含无断言支撑项（%s）" % "、".join(sorted(extra)))
+        fixes.append("主类别改为 %s" % t["security_primary"])
+    if v.get("confidence") and v["confidence"] != t["confidence"]:
+        probs.append("001 置信度 %s" % v["confidence"])
+        fixes.append("置信度改为 %s" % t["confidence"])
+    if not probs:
+        return "未发现问题", "维持 001 判定（对象/断言一致）"
+    return "；".join(probs), "；".join(fixes)
+
+
+def write_review_log(tests, path):
+    L = []
+    L.append("# GD06 452 条测试映射人工复核记录 001")
+    L.append("")
+    L.append("> 对应 002 版矩阵；001 版矩阵保留为历史审计快照，未被删除或覆盖。")
+    L.append(">")
+    L.append("> 复核结论取值：`ACCEPT`（维持 001）/ `CORRECT`（已修正）/ `REVIEW`（依据不足，需人工/范围审议确认）。")
+    L.append("> 本记录不含测试执行结果，全部条目执行状态为 `NOT TESTED`。")
+    L.append("")
+    L.append("## 1. 复核结论分布")
+    L.append("")
+    c = Counter(t["review_conclusion"] for t in tests)
+    L += md_table(["复核结论", "数量"], [[k, c[k]] for k in ["ACCEPT", "CORRECT", "REVIEW"]])
+    L.append("")
+    L.append("## 2. 逐条复核记录")
+    L.append("")
+    L.append("| 测试编号 | 001 版映射 | 复核结论 | 发现问题 | 修正内容 | 原始依据 | 设计依据 | 阶段判断 | 复核理由 | 置信度 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    for t in tests:
+        probs, fixes = diff_v1(t)
+        reason = t["review_note"] or "断言、对象、阶段与原始计划一致，维持 001 判定。"
+        L.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            t["id"], esc(v1_summary(t)), t["review_conclusion"], esc(probs), esc(fixes),
+            esc("P0_B_DESIGN_REVIEW_TEST_PLAN.md §%s（原文 %s）" % (t["plan_ref"], t["plan_row_id"])),
+            esc(render_basis(t)), t["stage"], esc(reason), t["confidence"]))
+    L.append("")
+    path.write_text("\n".join(L) + "\n", encoding="utf-8")
+
+
+def write_completion(tests, stats, path):
+    c = stats["conclusion"]
+    L = []
+    L.append("# GD06 452 条测试映射独立复核完成报告 001")
+    L.append("")
+    L.append("> 任务：GD06-452-TEST-MAPPING-REVIEW-FIX-001（G0 静态设计审计）")
+    L.append("> 审查基线：`7db3bd21fd5ccc2b49e034bc5994778452c20cc8`")
+    L.append("> 002 版说明：`Supersedes 001 for current mapping review; 001 retained as historical snapshot.`")
+    L.append("")
+    L.append("## 1. 完成范围")
+    L.append("")
+    L.append("| 序号 | 事项 | 结果 |")
+    L.append("|---|---|---|")
+    L.append("| 1 | 452 条逐条复核记录 | 已完成（452/452） |")
+    L.append("| 2 | 9 表覆盖三分类重建 | 已完成（DIRECT/SHARED/REFERENCE） |")
+    L.append("| 3 | 安全类别去除标题关键词污染 | 已完成（改为断言/操作判定 + 人工归类） |")
+    L.append("| 4 | 阶段归属与 B1 候选修正 | 已完成 |")
+    L.append("| 5 | T-025~T-027 移除 period_closes 误归属 | 已完成 |")
+    L.append("| 6 | T-449~T-452 设计依据修正（TTL-01 / AUDIT-01） | 已完成 |")
+    L.append("| 7 | 静态校验器真实对账 | 已完成（gd06_validate_v2.py） |")
+    L.append("")
+    L.append("## 2. 复核结论分布")
+    L.append("")
+    L += md_table(["复核结论", "数量"],
+                  [[k, c[k]] for k in ["ACCEPT", "CORRECT", "REVIEW"]])
+    L.append("")
+    L.append("## 3. 关键修正")
+    L.append("")
+    L.append("1. **取消 9 表全量强制归属**：T-001/003/004/005/009/010/011/012/013/251/398/399 由 DIRECT 降级为 SHARED 或仅验证共享机制；T-003/T-004 不覆盖任何表。")
+    L.append("2. **T-006 改为 REVIEW**：断言对象为 WBS/任务（P1，非第一批 9 表），001 判 B1 YES 无依据。")
+    L.append("3. **T-007 改为 API 层集成测试**：依据原始计划 §2 分层，不再视为纯 PostgreSQL 测试，B1 改为 NO。")
+    L.append("4. **T-416~T-418 改为 REVIEW**：B1 上下文真实性断言与 P3 调拨函数断言混合，需拆分。")
+    L.append("5. **T-449/T-450 指向 TTL-01；T-451/T-452 指向 AUDIT-01**；T-452（方案 B）明确不得进入 B1 YES。")
+    L.append("6. **T-025~T-027 移除 period_closes**，改按 project_teams / user_roles 直接覆盖。")
+    L.append("")
+    L.append("## 4. 覆盖缺口（002 核心发现）")
+    L.append("")
+    zero = [tbl for tbl in FIRST_BATCH if stats["tables"][tbl]["direct"] == 0]
+    L.append("- 9 张表中 DIRECT 直接覆盖为 0 的表：%s。" % ("、".join(zero) if zero else "无"))
+    L.append("- 001 版把通用安全测试折算为 9 表各自直接覆盖，002 版不再重复计算。")
+    L.append("- 因此当前 B1 范围审议不能以“9 表已全覆盖”为前提。")
+    L.append("")
+    L.append("## 5. 未决与 REVIEW 条目")
+    L.append("")
+    for t in tests:
+        if t["review_conclusion"] == "REVIEW":
+            L.append("- `%s` %s：%s" % (t["id"], t["name"], t["review_note"] or "需人工确认"))
+    L.append("")
+    L.append("## 6. 执行与状态声明")
+    L.append("")
+    L.append("| 项目 | 状态 |")
+    L.append("|---|---|")
+    L.append("| 测试执行 / 通过 / 失败 / 跳过 | 0 / 0 / 0 / 0 |")
+    L.append("| NOT TESTED | 452 |")
+    L.append("| GD-06 / GD-07 / Design Gate | DEFER / HOLD / HOLD |")
+    L.append("| B1/B2/B3 | NOT AUTHORIZED |")
+    L.append("| ORM/Alembic/DDL/DML | NOT AUTHORIZED |")
+    L.append("| 真实 PG 业务表 | 0 |")
+    L.append("| 项目负责人签署 | 待签署 |")
+    L.append("")
+    L.append("本报告仅完成映射复核，**不代表 GD-06 已转批准，也不代表 B1 已获授权**。")
+    L.append("")
+    path.write_text("\n".join(L) + "\n", encoding="utf-8")
+
+
+def main():
+    tests = build()
+    ids = [t["id"] for t in tests]
+    assert len(ids) == 452, "解析到 %d 条测试，应为 452" % len(ids)
+    assert len(set(ids)) == 452, "测试编号重复"
+    stats = compute_stats(tests)
+
+    payload = {
+        "meta": {
+            "task": "GD06-452-TEST-MAPPING-REVIEW-FIX-001",
+            "baseline": "7db3bd21fd5ccc2b49e034bc5994778452c20cc8",
+            "plan": "docs/engineering/P0_B_DESIGN_REVIEW_TEST_PLAN.md",
+            "supersedes": "Supersedes 001 for current mapping review; 001 retained as historical snapshot.",
+            "execution": "0 executed / 0 passed / 0 failed / 0 skipped / 452 NOT TESTED",
+        },
+        "tests": tests,
+    }
+    (TOOLS_DIR / "gd06_tests_mapped_002.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    v1tests = json.loads(V1_JSON.read_text(encoding="utf-8"))
+    write_matrix(tests, stats, OUT_DIR / "GD06_452_TEST_MAPPING_MATRIX_002.md")
+    write_gap(tests, stats, v1tests, OUT_DIR / "GD06_452_TEST_COVERAGE_GAP_REPORT_002.md")
+    write_review_log(tests, OUT_DIR / "GD06_452_TEST_MAPPING_REVIEW_LOG_001.md")
+    write_completion(tests, stats, OUT_DIR / "GD06_452_TEST_MAPPING_REVIEW_COMPLETION_REPORT_001.md")
+    print("mapped", len(tests))
+    print("stage", dict(stats["stage"]))
+    print("b1", dict(stats["b1"]))
+    print("conclusion", dict(stats["conclusion"]))
+    print("sec_primary", dict(stats["sec_primary"]))
+
+
+if __name__ == "__main__":
+    main()
