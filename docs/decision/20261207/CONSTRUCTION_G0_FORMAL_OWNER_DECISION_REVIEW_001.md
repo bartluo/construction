@@ -9,7 +9,7 @@
 | 字段 | 内容 |
 |---|---|
 | 文件编号 | G0-DECISION-REVIEW-001 |
-| 文件版本 | v2.1（技术决定正式记录 + GD-06 B1 候选范围负责人审议材料） |
+| 文件版本 | v2.2（技术决定正式记录 + GD-06 B1 候选范围负责人审议材料 + 签署前审计材料补正） |
 | 编制日期 | 2026-12-07 |
 | 本轮审议材料更新日期 | 2026-12-12 |
 | 技术决定记录日期 | 2026-12-07 |
@@ -42,6 +42,8 @@
 | 历史参考 HEAD | 编制基线 `7781078`；R1 修订基线 `97866a4`；本轮基线 `08e9266` |
 
 **本轮负责人决策包更新基线记录（2026-12-12）：** 任务编号为 `CONSTRUCTION-GD06-OWNER-DECISION-PACKAGE-UPDATE-001`；本轮起始基线为 `1892966978f37e4037779b545985e8ec2c43971c`（当前 HEAD 与 `origin/main` 一致，父提交 `22447e72bdf5d84b865d290e2f7cce464b12ce45`，提交信息 `docs(audit): close GD06 H16 final result validation`）。该基线仅用于本轮负责人决策包更新的起点记录，**不覆盖**上方 0.1 表中的历史基线 `08e9266a70f35b44a8b86f6c2741c292db7a956d`。
+
+**本轮材料补正基线记录（2026-12-12）：** 任务编号为 `CONSTRUCTION-GD06-OWNER-DECISION-PACK-MATERIAL-CORRECTION-001`；本轮起始基线为 `5522a4c2e74e3aba76efd9cf795a42ee8ed7df49`（与 `origin/main` 一致，父提交 `bd750e69c451a97daa0713b09f77ad58323cd3bf`，提交信息 `docs(audit): add GD06 owner decision pre-signature audit 001`）。本轮依据签署前独立审计报告 `docs/audit/20261212/GD06_OWNER_DECISION_PRE_SIGNATURE_AUDIT_001.md`（结论 CONDITIONAL PASS）仅对本文件作材料补正（F-01~F-05）；该补正不改变任何技术决定、签署状态、授权状态与测试状态，也**不覆盖**上方任何历史基线。
 
 ### 0.2 源文件读取与版本记录
 
@@ -320,7 +322,7 @@
 
 | 方案 | 内容 | 技术影响 |
 |---|---|---|
-| A（技术决定） | DEFER：先完成 452 条测试映射，再另行技术审议 | 覆盖面可先审查；冻结时点后移；B1 范围可控 |
+| A（技术决定，2026-12-07 历史记录） | DEFER：先完成 452 条测试映射，再另行技术审议（映射已于 2026-12-12 完成；452 条仍全部 NOT TESTED，映射完成不等于测试执行完成） | 覆盖面可先审查；冻结时点后移；B1 范围可控 |
 | B | 本轮立即冻结子集 | 决策快，但可能在未核对覆盖的情况下遗漏安全/隔离用例 |
 | C | B1 执行全部 452 条 | 超出 B1 范围；混入 B2/B3/P3 测试，验收边界失控 |
 
@@ -435,7 +437,7 @@
 | T-416 | `PROPOSED_SPLIT` | B1 上下文由 T-404/T-408 覆盖；真实 EXISTS 留 P3 |
 | T-417 | `PROPOSED_SPLIT` | B1 保留项目 scope 真实性；剩余 P3 调拨断言留 P3 |
 | T-418 | `PROPOSED_SPLIT` | B1 保留上下文来源唯一性与伪 GUC 无效；TR1/EX1 留 P3 |
-| T-451 | `PROPOSED_REVIEW` | AUDIT-01 方案 A 待审议；不自动升为 YES，不改变 AUDIT-01 批准状态 |
+| T-451 | `PROPOSED_REVIEW` | AUDIT-01 方案 A 对应测试待审议（方案 A 设计已批准，但 T-451 的 B1 范围未定）；不自动升为 YES，不改变 AUDIT-D1 方案 A 已批准、方案 B 未批准的状态 |
 
 证据：`docs/audit/20261212/GD06_B1_8_REVIEW_TESTS_DISPOSITION_001.md` §1、T-451；`docs/audit/20261212/GD06_B1_CANDIDATE_SCOPE_REVIEW_001.md` §3。
 
@@ -445,30 +447,80 @@
 
 | 分类 | 表 | 缺口摘要 |
 |---|---|---|
-|DIRECT=0（6 张）| companies、users、roles、permissions、role_permissions、project_groups | 核心不变量没有 DIRECT 证据；现有覆盖仅来自 SHARED 安全机制或静态核验；均需新增逐表直接测试设计 |
-|部分 DIRECT（3 张）| projects | 仅有生成列相关 DIRECT，复合外键、唯一键等仍缺直接证据 |
-|部分 DIRECT（3 张）| project_teams | 有任职历史/撤权相关 DIRECT，但 `role_id` 冲突影响可执行定义，复合外键等仍缺直接证据 |
-|部分 DIRECT（3 张）| user_roles | 有 scope/任职相关 DIRECT，但五列 NULLS NOT DISTINCT 唯一键、项目级 RLS 等仍缺直接证据 |
+| DIRECT=0 | companies | 无 DIRECT 证据；现有覆盖仅来自 SHARED 安全机制（RLS 通用用例）或静态核验；需新增自读 RLS 等逐表直接测试设计 |
+| DIRECT=0 | users | 无 DIRECT 证据；现有覆盖仅来自 SHARED 安全机制或静态核验；需新增逐表直接测试设计 |
+| DIRECT=0 | roles | 无 DIRECT 证据；现有覆盖仅来自 SHARED 安全机制或静态核验；需新增逐表直接测试设计 |
+| DIRECT=0 | permissions | 无 DIRECT 证据；现有覆盖仅来自 SHARED 安全机制或静态核验；需新增逐表直接测试设计 |
+| DIRECT=0 | role_permissions | 无 DIRECT 证据；现有覆盖仅来自 SHARED 安全机制或静态核验；需新增逐表直接测试设计 |
+| DIRECT=0 | project_groups | 无 DIRECT 证据；现有覆盖仅来自 SHARED 安全机制或静态核验；需新增逐表直接测试设计 |
+| 部分 DIRECT | projects | 仅有生成列相关 DIRECT（T-014 拆分后 B1 子项），复合外键、唯一键等仍缺直接证据 |
+| 部分 DIRECT | project_teams | 有任职历史/撤权相关 DIRECT（T-025、T-026 条件项），但 `role_id` 冲突影响可执行定义，复合外键等仍缺直接证据 |
+| 部分 DIRECT | user_roles | 有 scope/任职相关 DIRECT（T-026 条件项、T-027），但五列 `NULLS NOT DISTINCT` 唯一键、项目级 RLS 等仍缺直接证据 |
+
+**统计口径：** 第一批 9 表中 **6 张 `DIRECT=0`**（companies、users、roles、permissions、role_permissions、project_groups），**3 张为部分 DIRECT**（projects、project_teams、user_roles）；每行只对应一张表，逐表标注，不再以合并方式标注“部分 DIRECT（3 张）”。`DIRECT`、`SHARED`、`REFERENCE`、`STATIC` 四类证据类型相互独立，不得合并计数、不得互相替代。
 
 新增测试须另行编号、设计和审查，不得篡改原 452 条测试。证据：`docs/audit/20261212/GD06_FIRST_9_TABLE_DIRECT_COVERAGE_GAP_REVIEW_001.md` §1、§2；`GD06_B1_CANDIDATE_SCOPE_REVIEW_001.md` §3。
 
-### 2A.8 T-451 与 T-452 状态
+### 2A.8 T-451 与 T-452 状态（含 AUDIT-D1 决策边界）
 
 | 编号 | 当前状态 | 边界 |
 |---|---|---|
-| T-451 | AUDIT-01 方案 A，**待审议候选** | 不得自动升为 YES；A~E 子场景须逐项审议；不改变 AUDIT-01 已批准方案 A 的既有状态 |
-| T-452 | AUDIT-01 方案 B，**未批准** | 不进入当前 B1 必须范围；未来如需采用必须重新进行独立决策 |
+| AUDIT-D1（历史设计决定） | **已批准：方案 A**（`cp_audit_ro` 在租户/项目范围内审计只读，无 `BYPASSRLS`，无有效上下文 fail-closed） | 该批准的对象是**角色访问控制设计方案 A 本身**；不包含任何 B1 测试范围决定，也不构成实施授权 |
+| AUDIT-D1 方案 B | **NOT APPROVED / DEFERRED**（跨租户特权审计导出） | 未批准；不得以候选审议结果改变其批准状态；未来如需采用必须重新进行独立决策 |
+| T-451 | AUDIT-01 方案 A 对应测试，**待审议候选**（B1 候选范围未定） | T-451 是否纳入 B1 测试候选范围，是**另一项独立决定**；T-451 不因方案 A 已批准而自动获得 YES；A~E 子场景须逐项审议 |
+| T-452 | AUDIT-01 方案 B 对应测试，**未批准** | 不进入当前 B1 必须范围；未来如需采用必须重新进行独立决策 |
 
-证据：`GD06_B1_8_REVIEW_TESTS_DISPOSITION_001.md` T-451、T-452；`docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md`；本文件第 5 节历史决策。
+**必须区分（F-02 语义澄清）：**
 
-### 2A.9 `project_teams.role_id` 阻断
+1. AUDIT-D1 已批准的是**角色访问控制设计方案 A**；这是历史设计决定，不是测试范围决定。
+2. 方案 B **未批准**，且保持未批准状态。
+3. T-451 是否纳入 B1 测试候选范围，是**独立于 AUDIT-D1 的另一项决定**，须由 D-07 单独审议。
+4. T-451 **不得**因方案 A 已批准而自动获得 YES；方案 A 的设计批准只说明 T-451 所测对象的设计方向成立，不说明该测试属于 B1。
+5. D-07 只审议**测试范围**（T-451 是否进入 B1 候选、A~E 子场景如何处理），**不重新审议** AUDIT-D1 已批准的设计决定；不得借 D-07 变更或推翻 AUDIT-D1。
 
-- `docs/engineering/05_DATA_DICTIONARY.md` §3.6 字段清单未列 `role_id`。
-- `docs/engineering/04_DATABASE_DESIGN.md` §6.5 涉及 `project_teams (tenant_id, role_id) → roles (tenant_id, id)` 复合外键。
-- 该冲突影响 T-026 类撤权测试的可执行定义，继续作为设计门禁前阻断项。
-- 本轮不自行增加字段、删除外键或修改数据库设计。
+证据：`GD06_B1_8_REVIEW_TESTS_DISPOSITION_001.md` T-451、T-452；`docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md`（方案 A 已批准、方案 B NOT APPROVED）；本文件第 5 节历史决策。
 
-证据：`GD06_B1_CANDIDATE_SCOPE_REVIEW_001.md` §3、§4 B-05；`GD06_FIRST_9_TABLE_DIRECT_COVERAGE_GAP_REVIEW_001.md` §2；04/05 设计文档。
+### 2A.9 `project_teams.role_id` 冲突（证据、影响与两个设计选择）
+
+**证据对照（04 / 05 / 06 三份文档实际内容）：**
+
+| 文档 | 位置 | 实际内容 | 结论 |
+|---|---|---|---|
+| 04 数据库设计 | §6.5 复合外键清单 | `project_teams (tenant_id, role_id) → roles (tenant_id, id)`，目标唯一键 `UNIQUE (tenant_id, id)` | 04 认定该列存在 |
+| 04 数据库设计 | §6.5 FK 结论表 FK-05 | `project_teams(tenant_id,role_id)→roles`，NULL 语义 `NOT NULL`，结论 **DESIGN_PASS** | 04 已判定该外键通过设计审查 |
+| 05 数据字典 | §3.6 字段清单 | `tenant_id、project_id、user_id、joined_at、left_at NULL、is_owner boolean` | **缺少 `role_id`** |
+| 05 数据字典 | §3.6 外键清单 | 仅 `(tenant_id, project_id)→projects`、`(tenant_id, user_id)→users` | **无 roles 外键** |
+| 05 数据字典 | §3.6 生命周期 | 离项保留历史；对应项目角色的 `user_roles` 由撤销流程终止（见 06） | 撤权由 `user_roles` 承担 |
+| 06 RBAC 权限矩阵 | §2 职责划分 | `project_teams` = 项目任职/成员关系权威；`user_roles` = 角色授权；项目角色行的 `(tenant_id, user_id, project_id)` 必须存在于 `project_teams` | 任职与授权职责分离 |
+| 06 RBAC 权限矩阵 | §2 权威规则 4 | 用户离开项目：`project_teams.left_at` 置非空，同时终止该项目下全部项目角色（`user_roles.revoked_at` 置当前时间，历史保留） | 离项撤权通过 `user_roles.revoked_at`，**未使用** `project_teams.role_id` |
+
+**冲突性质：** 04 将 `role_id` 作为 `project_teams` 的 `NOT NULL` 复合外键并判定 DESIGN_PASS；05 的字段清单与外键清单均不含该列；06 的职责划分与离项撤权语义均不需要该列。三者不可同时为真。
+
+**影响分析：**
+
+1. **对第一批 9 表 DDL 定稿的影响：** `project_teams` 属于 SCOPE-OPEN-05 冻结的第一批 9 表；字段清单（05）与外键清单（04）不一致，DDL 无法定稿。若按 05 建表，FK-05 因源列不存在而无法创建，04 的 DESIGN_PASS 结论失去支撑。
+2. **对 T-013-STATIC 的影响：** 其“设计文档一致性”核验目标在 04 与 05 不一致时自相矛盾，静态核验无法给出单一结论。
+3. **对 T-026 的影响：** T-026（离项撤权）的可执行定义取决于撤权由 `user_roles.revoked_at` 承担（05 §3.6、06 §2 规则 4）还是由 `project_teams.role_id` 承担（04 FK-05）。方向未定前，T-026 只能保持条件候选，不得自动升为 MUST。
+4. **对第一批 9 表 DIRECT 测试设计的影响：** 缺口报告 §2 对 `project_teams` 的建议 DIRECT 断言假设复合外键指向 projects、users、roles；该假设受本冲突影响，新增 DIRECT 测试设计在方向未定前不得定稿。T-025（有效任职唯一性）不直接依赖 `role_id`，但仍须与最终字段清单保持一致。
+5. **文档统一要求：** 需同时统一 04 §6.5 复合外键清单与 FK 结论表、05 §3.6 字段与外键清单、06 §2 职责划分与一致性规则，并同步更新缺口报告对应断言；任何单份文档的单独修改都会制造新的不一致。
+
+**两个独立设计选择（供负责人审议，均未获批）：**
+
+| 方案 | 内容 | 需要同步的文档与后果 |
+|---|---|---|
+| 方案 A | **删除** 04 §6.5 的 `project_teams (tenant_id, role_id) → roles` 行及 FK 结论表中的 FK-05，与现有 05 §3.6（无 `role_id`）和 06 §2（任职与授权分离、离项撤权通过 `user_roles.revoked_at`）的职责模型统一 | 需重开 04 的 FK 结论（FK-05 的 DESIGN_PASS 撤销）；任职-角色一致性仍由 06 §2 规则 3 保证；`project_teams` 字段与外键与 05 完全一致 |
+| 方案 B | **保留** `role_id`：在 05 §3.6 补充 `role_id` 字段与 `(tenant_id, role_id)→roles(tenant_id, id)` 外键，并在 06 §2 明确“任职与角色一致性”规则（`project_teams.role_id` 与 `user_roles` 项目角色必须一致，离项时二者同步终止） | 需同步修改 05 字段/外键清单与 06 一致性规则，并重新判定 04 的 FK-05 DESIGN_PASS 是否仍然成立；缺口报告对 `project_teams` 的 DIRECT 断言须相应调整 |
+
+**必须明确：**
+
+- 方案 A 与方案 B **均尚未获得本轮新的负责人批准**，二者都只是待审议的设计选择。
+- 本轮**不得擅自选择方案**；不得把任一技术建议表述为负责人决定。
+- 本轮**不修改任何设计文档**：04、05、06 及缺口报告均保持原样。
+- 方案选择属于 **D-10** 的负责人决定范围；**D-04** 对 T-026 的处理依赖 D-10 的设计方向（见 2A.13）。
+
+**本轮边界：** 不自行增加字段、不删除外键、不修改数据库设计；该冲突继续作为 Design Gate 前的设计阻断项。
+
+证据：`GD06_B1_CANDIDATE_SCOPE_REVIEW_001.md` §3、§4 B-05；`GD06_FIRST_9_TABLE_DIRECT_COVERAGE_GAP_REVIEW_001.md` §2；`docs/engineering/04_DATABASE_DESIGN.md` §6.5（复合外键清单、FK-05 结论行）；`docs/engineering/05_DATA_DICTIONARY.md` §3.6；`docs/engineering/06_RBAC_PERMISSION_MATRIX.md` §2。
 
 ### 2A.10 FIX-004 独立复核证据
 
@@ -495,10 +547,10 @@
 | D-04 | 条件候选 | 审议 T-026、T-251、T-398 的条件候选处理，并保留各自前置条件；不得自动升级为 MUST | 可要求补充条件、降级或退回复审；不得跳过前置条件直接纳入必须范围 | 三项均存在未关闭前置依赖，自动升级会造成不可执行或口径冲突 | `GD06_B1_27_YES_TESTS_REVIEW_001.md` §1；`GD06_B1_CANDIDATE_TEST_SCOPE_MATRIX_001.md` §1 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
 | D-05 | 跨阶段测试拆分 | 审议 T-013 静态与真实 PG 拆分、T-014 的 projects 与 P1 WBS 引用拆分、T-399 的 B1 目标唯一键与 P3 例外拆分、T-409/T-416/T-417/T-418 的 B1 上下文断言与 P3 调拨断言拆分；不得擅自改变正式测试编号 | 可要求调整拆分边界或退回技术复审；不得合并跨阶段断言 | 防止 P1/P3 对象或断言提前进入 B1，保持正式编号稳定 | `GD06_B1_8_REVIEW_TESTS_DISPOSITION_001.md` §1；`GD06_B1_CANDIDATE_TEST_SCOPE_MATRIX_001.md` §1、§1.1 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
 | D-06 | 排除项 | 审议 T-006、T-414、T-415、T-452 不进入当前 B1 必须范围；T-452 方案 B 未批准状态必须保持 | 可要求补充排除理由或另行决策；不得在未批准状态下纳入 B1 | 上述项依赖 P1/P3 对象或未被批准的方案 B，当前不具备 B1 必须执行条件 | `GD06_B1_8_REVIEW_TESTS_DISPOSITION_001.md` §1；`GD06_B1_CANDIDATE_TEST_SCOPE_MATRIX_001.md` §1 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
-| D-07 | T-451 AUDIT-01 方案 A | 审议 T-451 作为方案 A 的 B1 候选范围，保持待审议；不得自动写成批准或 YES。A 跨租户隔离：tenant A 审计上下文读取 tenant B 数据应 0 行。B 同租户跨项目隔离：tenant A/project P1 读取 P2 数据应 0 行。C 无有效上下文：`cp_audit_ro` 无有效上下文应 0 行且 fail-closed。D 写权限隔离：INSERT/UPDATE/DELETE 被拒，SQLSTATE `42501`。E 合法项目读取：有效 tenant/project 上下文读取本项目数据应允许 | 可要求调整 A~E 子场景、暂缓或退回复审；不得自动升 YES | 方案 A 已为历史批准方案，但 T-451 的 B1 候选范围仍需负责人逐项确认 | `GD06_B1_8_REVIEW_TESTS_DISPOSITION_001.md` T-451；`docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md`；本文件第 5 节 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
+| D-07 | T-451 AUDIT-01 方案 A | 审议 T-451 作为方案 A 的 B1 候选范围，保持待审议；**AUDIT-D1 已批准的是设计方案 A 本身，方案 B 未批准；T-451 是否纳入 B1 候选范围是独立决定，不因方案 A 已批准而自动获得 YES；本项只审议测试范围，不重新审议 AUDIT-D1 已批准的设计决定**。A 跨租户隔离：tenant A 审计上下文读取 tenant B 数据应 0 行。B 同租户跨项目隔离：tenant A/project P1 读取 P2 数据应 0 行。C 无有效上下文：`cp_audit_ro` 无有效上下文应 0 行且 fail-closed。D 写权限隔离：INSERT/UPDATE/DELETE 被拒，SQLSTATE `42501`。E 合法项目读取：有效 tenant/project 上下文读取本项目数据应允许 | 可要求调整 A~E 子场景、暂缓或退回复审；不得自动升 YES；不得借本项变更 AUDIT-D1 设计批准 | 方案 A 设计已获历史批准，但 T-451 的 B1 候选范围仍需负责人逐项确认，两者不得混同 | `GD06_B1_8_REVIEW_TESTS_DISPOSITION_001.md` T-451；`docs/engineering/CP_AUDIT_ROLE_ACCESS_DECISION.md`；本文件 2A.8、第 5 节 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
 | D-08 | T-452 AUDIT-01 方案 B | 保持方案 B 未批准；不进入当前 B1 必须范围；未来如需采用必须重新独立决策 | 只能由负责人另行发起独立决策；本轮不得纳入 | 方案 B 未获批准，不得以候选审议结果改变其批准状态 | `GD06_B1_8_REVIEW_TESTS_DISPOSITION_001.md` T-452；004 矩阵；本文件第 5 节 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
 | D-09 | 第一批 9 表 DIRECT 覆盖补测 | 审议新增逐表直接测试设计：六张 DIRECT=0 表为 companies、users、roles、permissions、role_permissions、project_groups；三张部分 DIRECT 表为 projects、project_teams、user_roles；新增测试另行编号、设计和审查，不篡改原 452 条测试 | 可要求补充缺口清单、调整设计或退回复审；不得把 SHARED/REFERENCE 当作 DIRECT | 共享机制不等于逐表直接覆盖，核心不变量需 DIRECT 证据 | `GD06_FIRST_9_TABLE_DIRECT_COVERAGE_GAP_REVIEW_001.md` §1、§2；`GD06_B1_CANDIDATE_SCOPE_REVIEW_001.md` §3 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
-| D-10 | `project_teams.role_id` 文档冲突 | 审议要求在 Design Gate 前解决 05 数据字典 §3.6 未列 `role_id` 与 04 数据库设计 §6.5 复合外键的不一致；继续作为设计阻断；本轮不自行增加字段、删除外键或修改数据库设计 | 可要求补充影响分析或退回设计修订；不得在本轮直接改设计 | 字段定义冲突影响撤权测试可执行定义，属设计门禁阻断项 | `GD06_B1_CANDIDATE_SCOPE_REVIEW_001.md` §3、§4；`GD06_FIRST_9_TABLE_DIRECT_COVERAGE_GAP_REVIEW_001.md` §2；04/05 设计文档 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
+| D-10 | `project_teams.role_id` 文档冲突与设计方向 | 审议三份文档冲突：04 §6.5 将 `project_teams(tenant_id, role_id)→roles` 定为 `NOT NULL` 复合外键（FK-05，结论 DESIGN_PASS）；05 §3.6 字段清单与外键清单均无 `role_id`；06 §2 明确 `project_teams` 负责任职、`user_roles` 负责角色授权，离项撤权通过 `user_roles.revoked_at` 终止。该冲突影响 T-026 可执行定义、第一批 9 表 DDL 定稿与 DIRECT 测试设计，并须统一 04/05/06 三份文档及缺口报告断言。两个独立设计选择（**均未获批**）：**方案 A** 删除 04 的 `project_teams.role_id` 及 FK-05，与现有 05、06 的职责模型统一；**方案 B** 保留 `role_id`，在 05 补充字段及外键，并在 06 明确任职与角色一致性规则 | 可选择方案 A、方案 B，或要求补充影响分析、退回设计修订；不得由编制人代选，不得在本轮修改任何设计文档 | 字段定义冲突使 DDL 与 DIRECT 测试无法定稿，属 Design Gate 前设计阻断项；两个方向均需负责人决定 | `GD06_B1_CANDIDATE_SCOPE_REVIEW_001.md` §3、§4；`GD06_FIRST_9_TABLE_DIRECT_COVERAGE_GAP_REVIEW_001.md` §2；本文件 2A.9；04 §6.5、05 §3.6、06 §2 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
 | D-11 | SCOPE-OPEN-01/02/05 负责人签署 | 审议 SCOPE-OPEN-01 `user_roles.supplier_id`、SCOPE-OPEN-02 `companies` RLS、SCOPE-OPEN-05 第一批 9 表冻结；技术决定已作出不等于负责人签署；不得自动关闭任何 SCOPE 项 | 可逐项签署、退回或要求补充材料；不得批量自动关闭 | 三项均为 B1 直接测试前置，签署状态决定范围能否冻结 | `GD06_B1_CANDIDATE_DECISION_CHECKLIST_001.md` D-11；本文件 §3.1、§3.2、§3.5、GD-04 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
 | D-12 | 静态校验边界 | 审议接受 FIX-004 静态校验 58 PASS 的边界：只证明文件、编号、分类、状态和审议材料一致；不代表真实 PostgreSQL 测试通过、不代表 Design Gate PASS、不代表 B1 授权 | 可要求补充校验或退回复审；不得把静态 PASS 解释为实施证据 | 静态一致性与真实数据库行为证据不可互相替代 | `GD06_B1_CANDIDATE_SCOPE_REVIEW_001.md` §6、§8；`tools/gd06_b1_scope_review_validator_v1_result.json` | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
 | D-13 | T-013 拆分审议决定 | 单独审议是否接受 T-013-STATIC、T-013-PG，以及是否将 T-013-PG 纳入 B1 候选；PG 子项必须等待 B1 和数据库实施授权；两个子项均不是新增正式测试编号 | 可拒绝拆分、要求另行编号设计或退回复审；不得在未授权时执行 PG 子项 | T-013 原断言混合静态核验与真实空库建表，需分离证据性质并保持正式编号稳定 | `GD06_B1_27_YES_TESTS_REVIEW_001.md` T-013；`GD06_B1_CANDIDATE_TEST_SCOPE_MATRIX_001.md` §1、§1.1 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 | 待负责人填写与签署（未签署） |
@@ -518,6 +570,25 @@
 | D-01~D-13 | 全部待负责人填写与签署 | 否 |
 | 452 条测试 | 全部 NOT TESTED | 否 |
 | 业务数据库表 / 业务 ORM / Alembic 业务迁移 | 0 / 0 / 0 | 否 |
+
+### 2A.13 决策依赖关系
+
+> 本节只说明 D-01~D-13 之间的**决定先后关系**。依赖关系不产生任何实施授权，不改变任何签署状态，也不替代任何独立决定；前置项未完成时，后续项不得视为已具备决定条件。
+
+| 决策 | 依赖对象 | 依赖性质 | 前置项未完成时的处理 |
+|---|---|---|---|
+| D-02（21 条真实 PostgreSQL 必须候选） | D-01 候选范围决定；D-11 相关 SCOPE 决定 | D-02 的候选范围建立在 D-01 的分类结论之上；执行前置授权与 SCOPE 签署相关（D-11） | 保持待审议；不得先行认定 21 条已被接受为范围，也不得据此执行 |
+| D-04（条件候选 T-026 / T-251 / T-398） | D-10 对 `role_id` 冲突的设计方向决定 | T-026 的前置条件即 `project_teams.role_id` 冲突解决，方向由 D-10 决定 | T-026 保持条件候选，不得升为 MUST；T-251/T-398 按各自前置条件处理 |
+| D-05（跨阶段拆分） | D-11；SCOPE-OPEN-05；PD-15 的适用边界及负责人签署 | T-014 拆分后的 B1 子项依赖第一批 9 表冻结（SCOPE-OPEN-05）；T-399/T-409/T-416~418 的 P3 断言依赖 PD-15 适用边界与签署 | 拆分建议保留，但不得据此把 P3 断言并入 B1，也不得视为 SCOPE-OPEN-05 或 PD-15 已 CLOSED |
+| D-07（T-451 测试范围） | AUDIT-01 对应范围的正式签署确认 | T-451 的 B1 范围须在 AUDIT-01 对应范围取得正式签署确认后才具备决定基础；AUDIT-D1 对设计方案 A 的批准**不等于**该范围确认 | T-451 保持待审议候选，不得自动升为 YES |
+
+**说明：**
+
+1. 决策依赖只说明决定的先后关系，**不自动产生任何实施授权**；B1/B2/B3、ORM/Alembic、DDL/DML 仍为 `NOT AUTHORIZED`。
+2. 依赖关系不改变 D-01~D-13 的任何签署状态（全部 `待填写`），也不改变 GD-06 `DEFER`、GD-07 `HOLD`、G0 `HOLD`。
+3. 若前置项被负责人 REJECT 或 DEFER，依赖它的后续项随之保持待审议，不得由编制人或 AI 推定结论。
+4. 依赖关系不重新审议 AUDIT-D1 已批准的设计方案 A，也不改变方案 B 未批准的状态。
+5. SCOPE-OPEN-01~05 与 PD-15 当前为“技术决定已作出、项目负责人签署待定、非 CLOSED”；依赖它们的决定不得被解释为已完成签署。
 
 ---
 
@@ -667,7 +738,7 @@
 | GD-03 | `companies` RLS | 批准 A：自读策略、`cp_app` 无写权 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | GD-04 | 第一批 9 张表 | 冻结 9 张及迁移顺序；增删须重新决策 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | GD-05 | 阶段条件拆分 | 批准 G0/G1/B1/G2 条件拆分；真实 PG 验证不得删除 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
-| GD-06 | B1 测试子集 | **DEFER**：不冻结；先完成 452 条测试映射 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
+| GD-06 | B1 测试子集 | **DEFER**：不冻结；452 条测试映射已于 2026-12-12 完成（映射完成 ≠ 测试执行完成；452 条仍全部 NOT TESTED），负责人仍待逐项审议 D-01~D-13 | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | GD-07 | Design Gate | **维持 HOLD**；独立 Gate 复核前不得 PASS | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | SCOPE-OPEN-01 | `user_roles.supplier_id` | P0 可空列、不建 FK、P3 补 FK；非 CLOSED | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | SCOPE-OPEN-02 | `companies` RLS | 自读 RLS；`cp_app` 无写权；非 CLOSED | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
@@ -676,15 +747,15 @@
 | SCOPE-OPEN-05 | 第一批 9 表冻结 | 冻结 9 张，与 GD-04 完全一致；非 CLOSED | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | PD-15 | 库存表项目级 RLS | 启用项目级 RLS；不纳入 B1 9 表；不授权库存/调拨实施；非 CLOSED | 待填写 | 待选择 | 待填写 | 待填写 | 待签署 |
 | D-01 | 候选范围分类 | 技术建议（非负责人决定）：27 YES 分类 21/3/3，不等于 B1 授权 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
-| D-02 | B1 真实 PG 必须候选 | 技术建议（非负责人决定）：21 条候选；接受范围后仍需 G1 授权 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
+| D-02 | B1 真实 PG 必须候选 | 技术建议（非负责人决定）：21 条候选；接受范围后仍需 G1 授权；依赖 D-01 与 D-11（见 2A.13） | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
 | D-03 | T-013-STATIC 静态候选 | 技术建议（非负责人决定）：内部静态子项；不新增编号、不计入 452、不冒充 PG | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
-| D-04 | 条件候选 | 技术建议（非负责人决定）：T-026/T-251/T-398 保留前置条件，不自动升 MUST | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
-| D-05 | 跨阶段拆分 | 技术建议（非负责人决定）：T-013/T-014/T-399/T-409/T-416/T-417/T-418 拆分，正式编号不变 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
+| D-04 | 条件候选 | 技术建议（非负责人决定）：T-026/T-251/T-398 保留前置条件，不自动升 MUST；T-026 依赖 D-10 设计方向（见 2A.13） | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
+| D-05 | 跨阶段拆分 | 技术建议（非负责人决定）：T-013/T-014/T-399/T-409/T-416/T-417/T-418 拆分，正式编号不变；依赖 D-11、SCOPE-OPEN-05 与 PD-15 适用边界（见 2A.13） | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
 | D-06 | 排除项 | 技术建议（非负责人决定）：T-006/T-414/T-415/T-452 不进入当前 B1 必须范围 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
-| D-07 | T-451 方案 A | 技术建议（非负责人决定）：方案 A 待审议候选，A~E 子场景逐项审议，不自动升 YES | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
+| D-07 | T-451 方案 A | 技术建议（非负责人决定）：方案 A 设计已批准，但 T-451 是否纳入 B1 范围待审议；A~E 子场景逐项审议，不自动升 YES；依赖 AUDIT-01 对应范围签署确认（见 2A.13） | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
 | D-08 | T-452 方案 B | 技术建议（非负责人决定）：方案 B 未批准，不进入 B1，未来须独立决策 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
 | D-09 | 首批 9 表 DIRECT 补测 | 技术建议（非负责人决定）：六张 DIRECT=0、三张部分 DIRECT 另编号设计，不改 452 原计划 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
-| D-10 | `project_teams.role_id` 冲突 | 技术建议（非负责人决定）：Design Gate 前解决，继续作为设计阻断 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
+| D-10 | `project_teams.role_id` 冲突 | 技术建议（非负责人决定）：两个设计选择均未获批——方案 A 删除 04 的 `role_id` 与 FK-05；方案 B 保留 `role_id` 并在 05/06 补字段、外键与一致性规则；Design Gate 前解决，继续作为设计阻断 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
 | D-11 | SCOPE-OPEN-01/02/05 签署 | 技术建议（非负责人决定）：技术决定不等于签署，不自动关闭 SCOPE 项 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
 | D-12 | 静态校验边界 | 技术建议（非负责人决定）：FIX-004 58 PASS 仅为一致性证据，非 PG PASS/Gate PASS/B1 授权 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
 | D-13 | T-013 拆分决定 | 技术建议（非负责人决定）：STATIC/PG 为内部子项；PG 等待 B1 与数据库实施授权 | 待填写 | 待填写 | 待填写 | 待填写 | 待填写 |
@@ -734,17 +805,22 @@
 | 7 | 复合 FK 删除行为完全一致 | 通过（本文件与决策包、范围矩阵均为 `(tenant_id, actor_id) → users(tenant_id, id)` + `ON DELETE SET NULL (actor_id)`；`tenant_id` NOT NULL；不级联删除审计） |
 | 8 | G0/G1/B1/G2 阶段边界完全一致 | 通过（本文件、决策包 §B.1、下一阶段建议 §3.0 同口径） |
 | 9 | 452 条测试仍不得标记为通过 | 通过（0 执行、452 NOT TESTED，未改为通过） |
-| 10 | GD-06 保持 DEFER | 通过（未冻结子集，要求先完成映射） |
+| 10 | GD-06 保持 DEFER | 通过（未冻结子集；452 条测试映射已于 2026-12-12 完成，但 452 条仍全部 NOT TESTED，映射完成不得表述为测试执行完成） |
 | 11 | GD-07 保持 HOLD | 通过（未改为 PASS） |
 | 12 | 所有未决定 PD/OI 保持原状态 | 通过（PD-15 外全部 PD 与原状态一致；OI-01~15 全部 OPEN） |
 | 13 | 项目负责人签署状态真实保留 | 通过（全部待填写/待签署，无虚构签名或日期） |
 | 14 | 无任何代码或数据库修改 | 通过（本轮仅文档修改；`git status` 变更见交付报告） |
 | 15 | 文档引用、表格、Markdown 格式检查 | 通过（实际执行结果见交付报告；未执行项标注 NOT RUN） |
-| 16 | v2.1 版本与本轮基线记录 | 通过（历史基线 `08e9266` 保留；本轮起始基线 `1892966` 独立记录） |
+| 16 | v2.2 版本与本轮基线记录 | 通过（历史基线 `08e9266` 保留；决策包更新基线 `1892966` 与材料补正基线 `5522a4c` 独立记录，互不覆盖） |
 | 17 | D-01~D-13 完整纳入且负责人栏空白 | 通过（13/13 项均有决定、类型、理由、日期、签署栏，全部 `待填写`） |
 | 18 | 452 映射统计与拆分口径 | 通过（452、YES=27、REVIEW=8、NO=417；27 YES 为 21/3/3；36 主矩阵 SPLIT=7，未混用） |
 | 19 | T-013、T-451/T-452、role_id、9 表覆盖缺口 | 通过（按现有审议文件记录，未改历史状态或编号） |
 | 20 | FIX-004 证据边界与状态保护 | 通过（58 PASS 仅静态一致性；GD-06 DEFER、GD-07 HOLD、G0 HOLD、B1/B2/B3 NOT AUTHORIZED 未改变） |
+| 21 | F-01 补正完整性 | 通过（2A.9 已纳入 04 §6.5 与 FK-05 DESIGN_PASS、05 §3.6 缺 `role_id`、06 §2 职责划分与 `user_roles.revoked_at` 离项撤权语义、T-026 与 9 表 DDL 及 DIRECT 设计影响、三文档统一要求；方案 A / 方案 B 并列，均标注未获批且未代选） |
+| 22 | F-02 语义歧义消除 | 通过（2A.8、2A.6、D-07 与 6.1 汇总均明确：方案 A 设计已批准、方案 B 未批准、T-451 范围为独立决定、不自动升 YES、D-07 不重新审议 AUDIT-D1） |
+| 23 | F-03 决策依赖关系 | 通过（新增 2A.13：D-02→D-01/D-11；D-04→D-10；D-05→D-11/SCOPE-OPEN-05/PD-15；D-07→AUDIT-01 范围签署；明确依赖不产生实施授权） |
+| 24 | F-04 旧口径统一 | 通过（6.1 GD-06 行、8.10、GD-06 方案 A 行均标注映射已于 2026-12-12 完成且 452 条仍全部 NOT TESTED；未把映射完成表述为测试执行完成） |
+| 25 | F-05 DIRECT 统计表修复 | 通过（2A.7 改为逐表 9 行：6 张 `DIRECT=0`、3 张部分 DIRECT；不再出现“部分 DIRECT（3 张）”；DIRECT/SHARED/REFERENCE/STATIC 保持独立） |
 
 ---
 
@@ -761,6 +837,7 @@
 - 技术决定已作出不代表任何代码或数据库对象已经实现；所有实现与验证均需等待独立 Gate 复核与实施授权。
 - 本轮仅更新唯一主决策文件；候选审议原文件、FIX-004 校验器与结果 JSON、004 映射与原始 452 条测试计划均作为证据保留，未被覆盖。
 - D-01~D-13 全部为待负责人审议事项；本轮未选择任何决定类型，未填写负责人理由、日期或签署。
+- 本轮材料补正（F-01~F-05）只修改本文件：`04_DATABASE_DESIGN.md`、`05_DATA_DICTIONARY.md`、`06_RBAC_PERMISSION_MATRIX.md`、原始 452 条测试计划、004 JSON、候选测试矩阵与全部历史审计证据均保持原样，未修改。
 - T-013-STATIC 与 T-013-PG 仅为内部子项标识；T-013-PG 未获授权执行，本轮未创建数据库、未执行 DDL、未连接真实数据库。
 
 ---
