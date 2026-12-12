@@ -49,6 +49,15 @@ EXPECTED_STATUS_COUNTS = {
     "PROPOSED_SPLIT": 3,
 }
 EXPECTED_SPLIT_IDS = {"T-013", "T-014", "T-399"}
+EXPECTED_MATRIX_SPLIT_IDS = {
+    "T-013",
+    "T-014",
+    "T-399",
+    "T-409",
+    "T-416",
+    "T-417",
+    "T-418",
+}
 REQUIRED_STATUS = {
     "GD-06": "DEFER",
     "GD-07": "HOLD",
@@ -530,6 +539,37 @@ def main() -> int:
             for phrase in ("B1 AUTHORIZED", "B1 已授权", "DDL 已执行", "已创建测试数据库", "空库建表成功证据已保存")
         ),
         "项目授权状态未改变且无真实执行宣称",
+    )
+
+    matrix_split_ids = {
+        tid for tid, row in scope_rows.items() if row["审议状态"] == "PROPOSED_SPLIT"
+    }
+    matrix_yes_split_ids = matrix_split_ids & candidate_ids
+    matrix_review_split_ids = matrix_split_ids & review_ids
+    summary_match = re.search(r"拆分测试[：:]\s*(\d+)\s*条（([^）]+)）", matrix_text)
+    summary_split_ids = (
+        set(re.findall(r"T-\d{3}", summary_match.group(2))) if summary_match else set()
+    )
+    stale_split_count = any(
+        re.search(r"拆分测试[：:]\s*6\s*条", text)
+        for text in (total_text, yes_text, review_text, gap_text, matrix_text, decision_text)
+    )
+    check(
+        "H15",
+        len(scope_rows) == 36
+        and len(matrix_split_ids) == 7
+        and matrix_split_ids == EXPECTED_MATRIX_SPLIT_IDS
+        and len(split_ids) == 3
+        and split_ids == EXPECTED_SPLIT_IDS
+        and matrix_yes_split_ids == split_ids
+        and matrix_review_split_ids == {"T-409", "T-416", "T-417", "T-418"}
+        and not (matrix_review_split_ids & candidate_ids)
+        and all(tid in review_ids for tid in matrix_review_split_ids)
+        and summary_match is not None
+        and int(summary_match.group(1)) == 7
+        and summary_split_ids == EXPECTED_MATRIX_SPLIT_IDS
+        and not stale_split_count,
+        "36 条主矩阵拆分测试=7 且 27 条 YES 拆分=3；4 条 REVIEW 拆分不混入 YES，汇总编号与实际分类一致",
     )
 
     executed_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")

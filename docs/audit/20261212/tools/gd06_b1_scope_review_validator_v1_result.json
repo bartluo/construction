@@ -7,9 +7,9 @@
   "python_executable": "D:\\Program Files\\Python\\Python312\\python.exe",
   "environment": "Windows-11-10.0.26300-SP0 Windows",
   "working_directory": "D:\\construction",
-  "executed_at": "2026-12-12T17:11:08+08:00",
+  "executed_at": "2026-12-12T17:36:05+08:00",
   "exit_code": 0,
-  "PASS": 56,
+  "PASS": 57,
   "FAIL": 0,
   "failures": [],
   "checks": [
@@ -68,7 +68,8 @@
     "H11",
     "H12",
     "H13",
-    "H14"
+    "H14",
+    "H15"
   ],
   "notes": [
     "静态校验只证明文件、编号、分类、状态与 T-013 测试性质拆分声明一致。",
