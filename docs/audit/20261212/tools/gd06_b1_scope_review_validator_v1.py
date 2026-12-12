@@ -33,6 +33,28 @@ SCOPE_REVIEW_BASELINE = "8c0cedfa32e5646784c03399a41467a3659113d1"
 FIX_TASK = "GD06-B1-CANDIDATE-SCOPE-REVIEW-FIX-002"
 FIX_TASK_BASE = "52f604639163606cfd279099bd40511ee4a49f26"
 CURRENT_BASELINE = SCOPE_REVIEW_BASELINE
+FIX_TASK_EXECUTED_AT = "2026-12-12T17:36:05+08:00"
+FIX003_EXECUTED_AT = "2026-12-12T17:47:37+08:00"
+EXPECTED_BASELINE_FIELDS = {
+    "scope_review_baseline": SCOPE_REVIEW_BASELINE,
+    "fix_task": FIX_TASK,
+    "fix_task_base": FIX_TASK_BASE,
+}
+EXPECTED_TOTAL_CHECKS = 58
+EXPECTED_PASS = 58
+EXPECTED_FAIL = 0
+EXPECTED_AG_CHECKS = (
+    "A1", "A2", "A3", "A4", "A5", "A6", "A7",
+    "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8",
+    "C1", "C2", "C3", "C4", "C5",
+    "D1", "D2", "D3",
+    "D4-T-409", "D4-T-416", "D4-T-417", "D4-T-418",
+    "D5", "D6",
+    "E1", "E2", "E3", "E4",
+    "F1", "F2", "F3", "F4",
+    "G1", "G2", "G3", "G4", "G5",
+)
+EXPECTED_H_CHECKS = tuple(f"H{i}" for i in range(1, 17))
 
 REVIEW_IDS = {"T-006", "T-409", "T-414", "T-415", "T-416", "T-417", "T-418", "T-451"}
 TABLES_9 = {
@@ -107,11 +129,17 @@ def read(path: Path) -> str:
 
 
 def upsert_execution_time(text: str, executed_at: str) -> str:
-    replacement = f"- 本次 FIX-003 执行时间：`{executed_at}`。"
-    pattern = re.compile(r"(?m)^- 本次 FIX-003 执行时间：`[^`]*`。$")
+    replacement = f"- 本次 FIX-004 执行时间：`{executed_at}`。"
+    pattern = re.compile(r"(?m)^- 本次 FIX-004 执行时间：`[^`]*`。$")
     if pattern.search(text):
         return pattern.sub(replacement, text, count=1)
     return text.rstrip() + "\n" + replacement + "\n"
+
+
+def report_field_value(text: str, field: str) -> str | None:
+    pattern = re.compile(r"(?m)^- `" + re.escape(field) + r"`：`([^`]+)`")
+    match = pattern.search(text)
+    return match.group(1).strip() if match else None
 
 
 def git(*args: str) -> str:
@@ -595,13 +623,17 @@ def main() -> int:
         "36 条主矩阵拆分测试=7 且 27 条 YES 拆分=3；4 条 REVIEW 拆分不混入 YES，汇总编号与实际分类一致",
     )
 
+    baseline_fields = {
+        "scope_review_baseline": SCOPE_REVIEW_BASELINE,
+        "fix_task": FIX_TASK,
+        "fix_task_base": FIX_TASK_BASE,
+    }
+
     def build_result() -> dict:
         return {
             "validator": RESULT_JSON.name,
-            "scope_review_baseline": SCOPE_REVIEW_BASELINE,
+            **baseline_fields,
             "previous_baseline": PREVIOUS_BASELINE,
-            "fix_task": FIX_TASK,
-            "fix_task_base": FIX_TASK_BASE,
             "command": "python " + " ".join(sys.argv),
             "python_version": sys.version.replace("\n", " "),
             "python_executable": sys.executable,
@@ -620,49 +652,122 @@ def main() -> int:
             ],
         }
 
-    RESULT_JSON.write_text(
-        json.dumps(build_result(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    h16_result = json.loads(read(RESULT_JSON))
-    report_trace_ok = (
+    expected_check_ids = list(EXPECTED_AG_CHECKS) + list(EXPECTED_H_CHECKS)
+    expected_total_checks = len(expected_check_ids)
+    planned_checks = list(CHECKS) + ["H16"]
+    planned_pass = PASS + 1
+    planned_fail = FAIL
+
+    report_history_ok = (
         "H1–H15" in total_text
         and "57 项" in total_text
         and "PASS=57" in total_text
         and "FAIL=0" in total_text
-        and f"本次 FIX-003 执行时间：`{executed_at}`" in total_text
-        and h16_result.get("executed_at") == executed_at
+        and f"FIX-002 校验执行时间：`{FIX_TASK_EXECUTED_AT}`" in total_text
     )
-    count_ok = (
-        isinstance(h16_result.get("checks"), list)
-        and len(h16_result["checks"])
-        == h16_result.get("PASS", -1) + h16_result.get("FAIL", -1)
-        and len(CHECKS) == PASS + FAIL
+    report_current_ok = (
+        "H1–H16" in total_text
+        and "58 项" in total_text
+        and "PASS=58" in total_text
+        and "FAIL=0" in total_text
+        and "FIX-003 当前执行结果" in total_text
+        and f"FIX-003 当前执行结果：退出码 `0`；PASS=58；FAIL=0；执行时间 `{FIX003_EXECUTED_AT}`" in total_text
+        and f"本次 FIX-004 执行时间：`{executed_at}`" in total_text
     )
-    baseline_ok = (
-        h16_result.get("scope_review_baseline") == SCOPE_REVIEW_BASELINE
-        and h16_result.get("fix_task") == FIX_TASK
-        and h16_result.get("fix_task_base") == FIX_TASK_BASE
-        and "scope_review_baseline" in total_text
-        and "fix_task_base" in total_text
+    report_baseline_ok = (
+        all(
+            report_field_value(total_text, field) == value
+            for field, value in baseline_fields.items()
+        )
+        and report_field_value(total_text, "previous_baseline") == PREVIOUS_BASELINE
+    )
+    final_expectation_ok = (
+        expected_total_checks == EXPECTED_TOTAL_CHECKS
+        and EXPECTED_PASS == EXPECTED_TOTAL_CHECKS - EXPECTED_FAIL
+        and EXPECTED_FAIL == 0
+        and planned_checks == expected_check_ids
+        and planned_pass == EXPECTED_PASS
+        and planned_fail == EXPECTED_FAIL
+        and len(planned_checks) == planned_pass + planned_fail
+        and set(EXPECTED_AG_CHECKS).issubset(planned_checks)
+        and all(check_id in planned_checks for check_id in EXPECTED_H_CHECKS)
+        and PASS == EXPECTED_PASS - 1
+        and FAIL == EXPECTED_FAIL
+        and "H16" not in CHECKS
+        and baseline_fields == EXPECTED_BASELINE_FIELDS
     )
     stale_ok = (
         not any(
             re.search(pattern, total_text)
             for pattern in (r"PASS\s*=\s*56", r"合计\s*56\s*项", r"H1[–-]H14")
         )
-        and h16_result.get("PASS") != 56
+        and planned_pass != 56
     )
     check(
         "H16",
-        report_trace_ok and count_ok and baseline_ok and stale_ok,
-        "FIX-002 的 57 项结果、三类基线与执行时间可追溯，H16 计入后无旧 56 项口径",
+        report_history_ok
+        and report_current_ok
+        and report_baseline_ok
+        and final_expectation_ok
+        and stale_ok,
+        "FIX-002 57 项历史结果、三类基线实际值、FIX-004 最终 58 项预期与 A1–H16 完整性均通过",
     )
 
     result = build_result()
     RESULT_JSON.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     SCOPE_REPORT.write_text(total_text, encoding="utf-8")
-    print(f"RESULT exit_code={result['exit_code']} PASS={PASS} FAIL={FAIL}")
-    return result["exit_code"]
+
+    post_failures: list[str] = []
+    disk_result = json.loads(read(RESULT_JSON))
+    disk_checks = disk_result.get("checks")
+    if not isinstance(disk_checks, list):
+        post_failures.append("checks 字段不是列表")
+    else:
+        if len(disk_checks) != EXPECTED_TOTAL_CHECKS:
+            post_failures.append(f"checks 数量={len(disk_checks)}，预期 {EXPECTED_TOTAL_CHECKS}")
+        if len(disk_checks) != disk_result.get("PASS", -1) + disk_result.get("FAIL", -1):
+            post_failures.append("checks 数量与 PASS+FAIL 不一致")
+        if not set(EXPECTED_AG_CHECKS).issubset(disk_checks):
+            post_failures.append("A–G 原有检查项缺失")
+        if not all(check_id in disk_checks for check_id in EXPECTED_H_CHECKS):
+            post_failures.append("H1–H16 未全部存在")
+    if disk_result.get("PASS") != EXPECTED_PASS:
+        post_failures.append(f"PASS={disk_result.get('PASS')}，预期 {EXPECTED_PASS}")
+    if disk_result.get("FAIL") != EXPECTED_FAIL:
+        post_failures.append(f"FAIL={disk_result.get('FAIL')}，预期 {EXPECTED_FAIL}")
+    if disk_result.get("exit_code") != 0:
+        post_failures.append(f"exit_code={disk_result.get('exit_code')}，预期 0")
+    if disk_result.get("failures") != []:
+        post_failures.append("failures 非空")
+    if disk_result.get("executed_at") != executed_at:
+        post_failures.append("最终 JSON 执行时间不等于本轮实际执行时间")
+    for field, value in EXPECTED_BASELINE_FIELDS.items():
+        if disk_result.get(field) != value:
+            post_failures.append(f"JSON {field} 值错误")
+    if disk_result.get("previous_baseline") != PREVIOUS_BASELINE:
+        post_failures.append("JSON previous_baseline 值错误")
+
+    report_after = read(SCOPE_REPORT)
+    for field, value in EXPECTED_BASELINE_FIELDS.items():
+        if report_field_value(report_after, field) != value:
+            post_failures.append(f"总报告 {field} 名称或值错误")
+    if report_field_value(report_after, "previous_baseline") != PREVIOUS_BASELINE:
+        post_failures.append("总报告 previous_baseline 名称或值错误")
+    if f"本次 FIX-004 执行时间：`{disk_result.get('executed_at')}`" not in report_after:
+        post_failures.append("总报告 FIX-004 执行时间与最终 JSON 不一致")
+
+    if post_failures:
+        result["exit_code"] = 1
+        result["post_verification"] = {"status": "FAIL", "failures": post_failures}
+        RESULT_JSON.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print("RESULT POST_VERIFY_FAIL " + "; ".join(post_failures))
+        return 1
+
+    print(
+        f"RESULT POST_VERIFY=PASS exit_code=0 PASS={disk_result['PASS']} "
+        f"FAIL={disk_result['FAIL']} checks={len(disk_checks)}"
+    )
+    return 0
 
 
 if __name__ == "__main__":
