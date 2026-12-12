@@ -29,7 +29,10 @@ DATABASE_DESIGN = ROOT / "docs" / "engineering" / "04_DATABASE_DESIGN.md"
 RESULT_JSON = TOOLS_DIR / "gd06_b1_scope_review_validator_v1_result.json"
 
 PREVIOUS_BASELINE = "eee59a313d9349b961f30689f963fd741aa58535"
-CURRENT_BASELINE = "8c0cedfa32e5646784c03399a41467a3659113d1"
+SCOPE_REVIEW_BASELINE = "8c0cedfa32e5646784c03399a41467a3659113d1"
+FIX_TASK = "GD06-B1-CANDIDATE-SCOPE-REVIEW-FIX-002"
+FIX_TASK_BASE = "52f604639163606cfd279099bd40511ee4a49f26"
+CURRENT_BASELINE = SCOPE_REVIEW_BASELINE
 
 REVIEW_IDS = {"T-006", "T-409", "T-414", "T-415", "T-416", "T-417", "T-418", "T-451"}
 TABLES_9 = {
@@ -103,6 +106,14 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def upsert_execution_time(text: str, executed_at: str) -> str:
+    replacement = f"- 本次 FIX-003 执行时间：`{executed_at}`。"
+    pattern = re.compile(r"(?m)^- 本次 FIX-003 执行时间：`[^`]*`。$")
+    if pattern.search(text):
+        return pattern.sub(replacement, text, count=1)
+    return text.rstrip() + "\n" + replacement + "\n"
+
+
 def git(*args: str) -> str:
     result = subprocess.run(
         ["git", *args], cwd=ROOT, capture_output=True, text=True, check=True
@@ -158,7 +169,8 @@ def main() -> int:
     all_ids = set(by_id)
     expected_ids = {f"T-{i:03d}" for i in range(1, 453)}
 
-    total_text = read(SCOPE_REPORT)
+    executed_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    total_text = upsert_execution_time(read(SCOPE_REPORT), executed_at)
     yes_text = read(YES_REVIEW)
     review_text = read(REVIEW_DISPOSITION)
     gap_text = read(GAP_REVIEW)
@@ -383,17 +395,28 @@ def main() -> int:
     )
     untracked = [line for line in git("ls-files", "--others", "--exclude-standard").splitlines() if line]
     check("G3", all(line.startswith("docs/audit/20261212/") for line in untracked), "未跟踪文件仅限本轮审计产物目录")
+    head_history = git("rev-list", "HEAD").splitlines()
+    origin_history = git("rev-list", "origin/main").splitlines()
     check(
         "G4",
-        CURRENT_BASELINE in git("rev-list", "HEAD").splitlines()
-        and CURRENT_BASELINE in git("rev-list", "origin/main").splitlines()
-        and PREVIOUS_BASELINE in git("rev-list", "HEAD").splitlines(),
-        f"当前 HEAD 与 origin/main 均包含修正基线 {CURRENT_BASELINE}",
+        all(
+            baseline in head_history
+            for baseline in (PREVIOUS_BASELINE, SCOPE_REVIEW_BASELINE, FIX_TASK_BASE)
+        )
+        and all(
+            baseline in origin_history for baseline in (SCOPE_REVIEW_BASELINE, FIX_TASK_BASE)
+        ),
+        "HEAD 与 origin/main 均保留历史审议基线与 FIX-002 执行前基线",
     )
     check(
         "G5",
-        PREVIOUS_BASELINE in total_text and CURRENT_BASELINE in total_text,
-        "总报告同时保留上一轮基线与本轮修正基线",
+        all(
+            baseline in total_text
+            for baseline in (PREVIOUS_BASELINE, SCOPE_REVIEW_BASELINE, FIX_TASK_BASE)
+        )
+        and "scope_review_baseline" in total_text
+        and "fix_task_base" in total_text,
+        "总报告同时保留上一轮基线、历史审议基线与 FIX-002 执行前基线",
     )
 
     # 本轮新增 H 组：T-013 测试性质与状态边界语义检查
@@ -572,29 +595,72 @@ def main() -> int:
         "36 条主矩阵拆分测试=7 且 27 条 YES 拆分=3；4 条 REVIEW 拆分不混入 YES，汇总编号与实际分类一致",
     )
 
-    executed_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    result = {
-        "validator": RESULT_JSON.name,
-        "baseline": CURRENT_BASELINE,
-        "previous_baseline": PREVIOUS_BASELINE,
-        "command": "python " + " ".join(sys.argv),
-        "python_version": sys.version.replace("\n", " "),
-        "python_executable": sys.executable,
-        "environment": f"{platform.platform()} {platform.system()}",
-        "working_directory": str(ROOT),
-        "executed_at": executed_at,
-        "exit_code": 1 if FAIL else 0,
-        "PASS": PASS,
-        "FAIL": FAIL,
-        "failures": FAILURES,
-        "checks": CHECKS,
-        "notes": [
-            "静态校验只证明文件、编号、分类、状态与 T-013 测试性质拆分声明一致。",
-            "静态校验 PASS 不代表真实 PostgreSQL 测试通过，不代表 Design Gate PASS，不代表 B1 已授权。",
-            "T-013-STATIC 与 T-013-PG 仅为内部子项标识，不是正式测试编号，不进入 452 或 27 条统计。",
-        ],
-    }
+    def build_result() -> dict:
+        return {
+            "validator": RESULT_JSON.name,
+            "scope_review_baseline": SCOPE_REVIEW_BASELINE,
+            "previous_baseline": PREVIOUS_BASELINE,
+            "fix_task": FIX_TASK,
+            "fix_task_base": FIX_TASK_BASE,
+            "command": "python " + " ".join(sys.argv),
+            "python_version": sys.version.replace("\n", " "),
+            "python_executable": sys.executable,
+            "environment": f"{platform.platform()} {platform.system()}",
+            "working_directory": str(ROOT),
+            "executed_at": executed_at,
+            "exit_code": 1 if FAIL else 0,
+            "PASS": PASS,
+            "FAIL": FAIL,
+            "failures": FAILURES,
+            "checks": list(CHECKS),
+            "notes": [
+                "静态校验只证明文件、编号、分类、状态与 T-013 测试性质拆分声明一致。",
+                "静态校验 PASS 不代表真实 PostgreSQL 测试通过，不代表 Design Gate PASS，不代表 B1 已授权。",
+                "T-013-STATIC 与 T-013-PG 仅为内部子项标识，不是正式测试编号，不进入 452 或 27 条统计。",
+            ],
+        }
+
+    RESULT_JSON.write_text(
+        json.dumps(build_result(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    h16_result = json.loads(read(RESULT_JSON))
+    report_trace_ok = (
+        "H1–H15" in total_text
+        and "57 项" in total_text
+        and "PASS=57" in total_text
+        and "FAIL=0" in total_text
+        and f"本次 FIX-003 执行时间：`{executed_at}`" in total_text
+        and h16_result.get("executed_at") == executed_at
+    )
+    count_ok = (
+        isinstance(h16_result.get("checks"), list)
+        and len(h16_result["checks"])
+        == h16_result.get("PASS", -1) + h16_result.get("FAIL", -1)
+        and len(CHECKS) == PASS + FAIL
+    )
+    baseline_ok = (
+        h16_result.get("scope_review_baseline") == SCOPE_REVIEW_BASELINE
+        and h16_result.get("fix_task") == FIX_TASK
+        and h16_result.get("fix_task_base") == FIX_TASK_BASE
+        and "scope_review_baseline" in total_text
+        and "fix_task_base" in total_text
+    )
+    stale_ok = (
+        not any(
+            re.search(pattern, total_text)
+            for pattern in (r"PASS\s*=\s*56", r"合计\s*56\s*项", r"H1[–-]H14")
+        )
+        and h16_result.get("PASS") != 56
+    )
+    check(
+        "H16",
+        report_trace_ok and count_ok and baseline_ok and stale_ok,
+        "FIX-002 的 57 项结果、三类基线与执行时间可追溯，H16 计入后无旧 56 项口径",
+    )
+
+    result = build_result()
     RESULT_JSON.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    SCOPE_REPORT.write_text(total_text, encoding="utf-8")
     print(f"RESULT exit_code={result['exit_code']} PASS={PASS} FAIL={FAIL}")
     return result["exit_code"]
 

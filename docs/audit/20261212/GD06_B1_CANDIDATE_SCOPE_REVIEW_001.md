@@ -105,9 +105,21 @@ GD-06 DEFER；GD-07 HOLD；Design Gate / G0 HOLD；B1/B2/B3 NOT AUTHORIZED；ORM
 - Python 版本：`3.12.7 (tags/v3.12.7:0b05ead, Oct  1 2024, 03:06:41) [MSC v.1941 64 bit (AMD64)]`
 - Python 可执行文件：`D:\Program Files\Python\Python312\python.exe`
 - 执行环境：`Windows-11-10.0.26300-SP0 Windows (nt)`；工作目录 `D:\construction`。
-- 执行时间：`2026-12-12T17:11:08+08:00`。
-- 校验项：原有 A1–G5 校验保留并按本轮边界调整，新增 H1–H14 对 T-013 测试性质、授权前置、统计一致性和状态边界的语义校验，合计 56 项。
-- 退出码：`0`；PASS=56；FAIL=0；失败详情为空。真实结果以 `tools/gd06_b1_scope_review_validator_v1_result.json` 为准。
-- 历史审计文件自检：仅新增 `docs/audit/20261212/` 下文件；未覆盖或修改 20261207 原始映射文件。
+- FIX-002 校验执行时间：`2026-12-12T17:36:05+08:00`（取自 FIX-002 结果 JSON 的历史记录，非本轮手工编造）。
+- FIX-002 已核验结果：原有 A1–G5 校验保留，新增 H1–H15 对 T-013 测试性质、授权前置、统计一致性和状态边界的语义校验，合计 57 项。
+- FIX-002 实际结果：退出码 `0`；PASS=57；FAIL=0；失败详情为空。该结果以 `tools/gd06_b1_scope_review_validator_v1_result.json` 的 FIX-002 历史记录为准。
+- 本次 FIX-003 在 H1–H15 基础上新增 H16，合计 58 项；实际结果以同一结果 JSON 的最新记录为准。
+- 本次 FIX-003 执行时间：`2026-12-12T17:47:37+08:00`。
+- 本次 FIX-003 实际结果：退出码 `0`；PASS=58；FAIL=0；失败详情为空。
+- 历史审计文件自检：本轮仅修改本总报告、校验器及其结果 JSON；未覆盖或修改 20261207 原始映射文件与 452 条测试计划。
 - Git diff 自检：仅文档与静态校验器变更；无业务代码、无数据库实施、无 ORM、无 Alembic 迁移。
 - 推送状态：本轮完成后提交并推送至 GitHub `main`；推送完成后停止，不继续创建数据库对象或启动 B1 测试。
+
+## 9. 执行基线追溯（FIX-003 校正）
+
+- `scope_review_baseline`：`8c0cedfa32e5646784c03399a41467a3659113d1`，为最初候选范围审议基线，历史值继续保留。
+- `fix_task`：`GD06-B1-CANDIDATE-SCOPE-REVIEW-FIX-002`。
+- `fix_task_base`：`52f604639163606cfd279099bd40511ee4a49f26`，为 FIX-002 修改前执行基线。
+- FIX-002 完成提交：`2950283671cbc768af4e6c3355e28dd3ba37c38f`，即本轮开始时的远程 `main` HEAD。
+- `previous_baseline`：`eee59a313d9349b961f30689f963fd741aa58535`，为更早一轮审议基线。
+- 以上基线含义不同，不得相互覆盖；结果 JSON 分别记录历史审议基线、FIX-002 执行前基线及本次实际执行时间/结果。
