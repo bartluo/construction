@@ -1,7 +1,7 @@
 # GD06 B1 候选范围独立审议总报告 001
 
-> 任务编号：GD06-B1-CANDIDATE-SCOPE-REVIEW-001  
-> 审议性质：004 版测试映射完成后的 B1 候选范围独立技术审议  
+> 任务编号：GD06-B1-CANDIDATE-SCOPE-REVIEW-001；修正任务：GD06-B1-CANDIDATE-SCOPE-REVIEW-FIX-001
+> 审议性质：004 版测试映射完成后的 B1 候选范围独立技术审议；本轮只修正 T-013 测试性质
 > 项目状态：GD-06 DEFER；GD-07 HOLD；Design Gate / G0 HOLD；B1/B2/B3 NOT AUTHORIZED  
 > 本报告不是实施授权、不是 Design Gate PASS、不是测试执行结果、不冻结最终 B1 测试子集。
 
@@ -9,12 +9,15 @@
 
 - 仓库：`https://github.com/bartluo/construction.git`
 - 分支：`main`
-- 任务指定基线 commit：`eee59a313d9349b961f30689f963fd741aa58535`
+- 上一轮审议基线 commit：`eee59a313d9349b961f30689f963fd741aa58535`
+- 本轮修正基线及当前远程 `main` HEAD：`8c0cedfa32e5646784c03399a41467a3659113d1`
 - 本轮开始时重新执行 `git fetch origin main` 后核验：
-  - 本地 `HEAD` = `eee59a313d9349b961f30689f963fd741aa58535`
-  - `origin/main` = `eee59a313d9349b961f30689f963fd741aa58535`
-  - 基线之后无新增提交；工作树干净。
+  - 本地 `HEAD` = `8c0cedfa32e5646784c03399a41467a3659113d1`
+  - `origin/main` = `8c0cedfa32e5646784c03399a41467a3659113d1`
+  - `eee59a313d9349b961f30689f963fd741aa58535` 至 `8c0cedfa32e5646784c03399a41467a3659113d1` 的新增提交为 `docs(audit): add GD-06 B1 candidate scope review 001`，差异仅限 `docs/audit/20261212/` 新增审议文件；004 映射与核心工程文档未变。
+  - 本轮修正开始前工作树无与本轮无关变更。
 - 审议以远程 `main` 实际文件内容为准，未采用此前 WorkBuddy 自述报告作为事实来源。
+- 本轮只修正测试性质，不改变 004 映射、452 条 YES/REVIEW/NO 统计、原始测试计划或项目状态边界。
 
 ## 2. 004 JSON 独立重算结果
 
@@ -39,9 +42,10 @@
 ## 3. 技术结论
 
 1. **不能把 27 条 YES 自动等同于最终 B1 必须执行清单。** 逐条审议后建议：
-   - `PROPOSED_MUST` 22 条：其中真实 PostgreSQL 21 条，静态检查 1 条（T-013）。
+   - `PROPOSED_MUST` 21 条：全部为真实 PostgreSQL 测试；T-013 已从 MUST 移出。
    - `PROPOSED_CONDITIONAL` 3 条：T-026、T-251、T-398。
-   - `PROPOSED_SPLIT` 2 条：T-014、T-399。
+   - `PROPOSED_SPLIT` 3 条：T-013、T-014、T-399；T-013 的混合测试性质是本轮修正重点。
+   - 本轮只修正测试性质，不改变 004 映射、452 条 YES/REVIEW/NO 统计或项目状态边界。
 2. **8 条 REVIEW 全部形成独立结论：**
    - T-006 从 B1 排除，保留至 P1。
    - T-409、T-416、T-417、T-418 必须拆分；P3 调拨函数和 `stock_transfers` 断言不得提前进入 B1。
@@ -50,8 +54,9 @@
 3. **T-452 继续作为 AUDIT-01 方案 B 未批准条件测试，不得进入当前 B1 必须范围。**
 4. **共享机制不等于逐表直接覆盖。** 004 中 T-001、T-003、T-004、T-005、T-009、T-010、T-011、T-012、T-013 等 SHARED/STATIC 证据不得升级为 9 表 DIRECT。
 5. **第一批 9 表均需补直接测试建议。** 六张表完全没有 DIRECT；三张已有 DIRECT 的表仍缺复合外键、唯一键、部分唯一索引或项目级 RLS 直接证据。
-6. **新增阻断项：** `project_teams.role_id` 在数据字典字段清单中缺失，但在复合外键清单和范围矩阵中要求存在；影响 T-026 类撤权测试的可执行定义。此项为本轮新发现，不回写 004 基线。
+6. **新增阻断项：** `project_teams.role_id` 在数据字典字段清单中缺失，但在复合外键清单和范围矩阵中要求存在；项目角色撤销依赖 role_id 语义，影响 T-026 类撤权测试的可执行定义。此项为本轮新发现，不回写 004 基线。
 7. **本轮不授权 B1。** 所有 `PROPOSED_MUST` 均以实施授权、Design Gate 解除 HOLD 和负责人签署为前提。
+8. **T-013 必须按测试性质拆分审议：** 原断言同时包含“DDL 静态核验”与“空库建表成功”。`T-013-STATIC` 为静态 DDL/文档核验，不连接 PostgreSQL、不得宣称空库建表成功；`T-013-PG` 为真实 PostgreSQL 16 空库建表验证，必须等待 B1 与数据库实施授权，本轮禁止创建测试库、执行 DDL 或连接真实数据库。两者只是内部子项标识，不是新增正式测试编号，也不计入 27 条或 452 条统计；正式编号及原始计划待负责人后续审议。
 
 ## 4. 阻断项与决策依赖
 
@@ -65,6 +70,7 @@
 | B-06 | PD-15 与调拨域未签署 | 阻止 P3 调拨函数和 `stock_transfers` 实施 | T-409、T-414~T-418 的 P3 部分保持 P3 |
 | B-07 | AUDIT-01 方案 A 待审议、方案 B 未批准 | T-451 待审议，T-452 排除 | 由负责人单独作出范围决定 |
 | B-08 | T-251/T-398/T-399 全量静态审计跨阶段 | 可能把 P1/P2/P3 静态项误纳入 B1 | 先拆出首批 9 表子集并确认静态门禁边界 |
+| B-09 | T-013 原断言混合静态核验与空库建表成功 | 静态证据与真实 PG 证据不可互相替代 | 接受 T-013 原编号 `PROPOSED_SPLIT`；子项分别列出前置条件与授权；PG 子项未授权不得执行 |
 
 ## 5. 本轮产物
 
@@ -85,6 +91,7 @@
 - 静态校验 PASS 不代表真实 PostgreSQL 测试通过。
 - 静态校验 PASS 不代表 Design Gate PASS。
 - 静态校验 PASS 不代表 B1 已授权、已执行或已冻结。
+- T-013-PG 本轮没有真实 PASS 证据；任何建表输出、错误、退出码与结构证据只能在独立授权后采集。
 - 任何真实数据库行为仍须在独立授权后执行，并保存真实测试证据。
 
 ## 7. 必须保持的项目状态
@@ -97,8 +104,10 @@ GD-06 DEFER；GD-07 HOLD；Design Gate / G0 HOLD；B1/B2/B3 NOT AUTHORIZED；ORM
 - 实际执行命令：`python docs/audit/20261212/tools/gd06_b1_scope_review_validator_v1.py`
 - Python 版本：`3.12.7 (tags/v3.12.7:0b05ead, Oct  1 2024, 03:06:41) [MSC v.1941 64 bit (AMD64)]`
 - Python 可执行文件：`D:\Program Files\Python\Python312\python.exe`
-- 执行环境：`Windows-11-10.0.26300-SP0`，`nt`；工作目录 `D:\construction`。
-- 执行时间、退出码、PASS/FAIL 数量与失败详情：以 `tools/gd06_b1_scope_review_validator_v1_result.json` 为准；最近一次真实执行结果为退出码 `0`、`PASS=33`、`FAIL=0`、失败详情为空。
+- 执行环境：`Windows-11-10.0.26300-SP0 Windows (nt)`；工作目录 `D:\construction`。
+- 执行时间：`2026-12-12T17:11:08+08:00`。
+- 校验项：原有 A1–G5 校验保留并按本轮边界调整，新增 H1–H14 对 T-013 测试性质、授权前置、统计一致性和状态边界的语义校验，合计 56 项。
+- 退出码：`0`；PASS=56；FAIL=0；失败详情为空。真实结果以 `tools/gd06_b1_scope_review_validator_v1_result.json` 为准。
 - 历史审计文件自检：仅新增 `docs/audit/20261212/` 下文件；未覆盖或修改 20261207 原始映射文件。
 - Git diff 自检：仅文档与静态校验器变更；无业务代码、无数据库实施、无 ORM、无 Alembic 迁移。
 - 推送状态：本轮完成后提交并推送至 GitHub `main`；推送完成后停止，不继续创建数据库对象或启动 B1 测试。

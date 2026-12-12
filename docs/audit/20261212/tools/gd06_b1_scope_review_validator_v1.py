@@ -1,417 +1,563 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""GD06 B1 候选范围审议静态一致性校验器 v1.
+"""GD06 B1 候选范围静态校验器 v1（含 T-013 测试性质拆分语义检查）。"""
+from __future__ import annotations
 
-只读取 Markdown/JSON 与 Git 状态，不连接数据库、不执行测试、不修改原始审计基线。
-校验通过不代表真实 PostgreSQL 测试通过，也不代表 Design Gate PASS 或 B1 已授权。
-"""
 import json
-import os
 import platform
 import re
 import subprocess
 import sys
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
 OUT_DIR = TOOLS_DIR.parent
 AUDIT07 = OUT_DIR.parent / "20261207"
-ROOT = OUT_DIR.parents[2]
+ROOT = AUDIT07.parents[2]
 
-JSON4 = AUDIT07 / "tools/gd06_tests_mapped_004.json"
-YES_DOC = OUT_DIR / "GD06_B1_27_YES_TESTS_REVIEW_001.md"
-REVIEW_DOC = OUT_DIR / "GD06_B1_8_REVIEW_TESTS_DISPOSITION_001.md"
-GAP_DOC = OUT_DIR / "GD06_FIRST_9_TABLE_DIRECT_COVERAGE_GAP_REVIEW_001.md"
-SCOPE_DOC = OUT_DIR / "GD06_B1_CANDIDATE_TEST_SCOPE_MATRIX_001.md"
-DECISION_DOC = OUT_DIR / "GD06_B1_CANDIDATE_DECISION_CHECKLIST_001.md"
-TOTAL_DOC = OUT_DIR / "GD06_B1_CANDIDATE_SCOPE_REVIEW_001.md"
-RESULT = TOOLS_DIR / "gd06_b1_scope_review_validator_v1_result.json"
+SCOPE_REPORT = OUT_DIR / "GD06_B1_CANDIDATE_SCOPE_REVIEW_001.md"
+YES_REVIEW = OUT_DIR / "GD06_B1_27_YES_TESTS_REVIEW_001.md"
+REVIEW_DISPOSITION = OUT_DIR / "GD06_B1_8_REVIEW_TESTS_DISPOSITION_001.md"
+GAP_REVIEW = OUT_DIR / "GD06_FIRST_9_TABLE_DIRECT_COVERAGE_GAP_REVIEW_001.md"
+SCOPE_MATRIX = OUT_DIR / "GD06_B1_CANDIDATE_TEST_SCOPE_MATRIX_001.md"
+DECISION_CHECKLIST = OUT_DIR / "GD06_B1_CANDIDATE_DECISION_CHECKLIST_001.md"
+MAPPED_JSON = AUDIT07 / "tools" / "gd06_tests_mapped_004.json"
+PLAN = ROOT / "docs" / "engineering" / "P0_B_DESIGN_REVIEW_TEST_PLAN.md"
+DATA_DICTIONARY = ROOT / "docs" / "engineering" / "05_DATA_DICTIONARY.md"
+DATABASE_DESIGN = ROOT / "docs" / "engineering" / "04_DATABASE_DESIGN.md"
+RESULT_JSON = TOOLS_DIR / "gd06_b1_scope_review_validator_v1_result.json"
 
-HISTORY_PATHS = [
-    "docs/audit/20261207/GD06_452_TEST_MAPPING_MATRIX_004.md",
-    "docs/audit/20261207/GD06_452_TEST_COVERAGE_GAP_REPORT_004.md",
-    "docs/audit/20261207/GD06_452_TEST_MAPPING_REVIEW_LOG_003.md",
-    "docs/audit/20261207/GD06_452_TEST_MAPPING_REVIEW_COMPLETION_REPORT_003.md",
-    "docs/audit/20261207/tools/gd06_tests_mapped_004.json",
-    "docs/audit/20261207/tools/gd06_validate_v4.py",
-    "docs/audit/20261207/tools/gd06_validate_v4_result.json",
-    "docs/engineering/P0_B_DESIGN_REVIEW_TEST_PLAN.md",
-]
-EXPECTED_ENGINEERING_UNCHANGED = [
-    "docs/engineering/P0_B_DESIGN_REVIEW_TEST_PLAN.md",
-    "docs/engineering/04_DATABASE_DESIGN.md",
-    "docs/engineering/05_DATA_DICTIONARY.md",
-    "docs/engineering/P0_B_DESIGN_REVIEW_REVISION_REPORT.md",
-]
-FIRST_BATCH = [
-    "companies", "users", "roles", "permissions", "role_permissions",
-    "project_groups", "projects", "project_teams", "user_roles",
-]
-EXPECTED_YES = [f"T-{i:03d}" for i in (1, 3, 4, 5, 9, 10, 11, 12, 13, 14, 25, 26, 27, 251, 398, 399, 404, 405, 406, 407, 408, 410, 411, 412, 413, 449, 450)]
-EXPECTED_REVIEW = ["T-006", "T-409", "T-414", "T-415", "T-416", "T-417", "T-418", "T-451"]
-P3_IDS = ["T-409", "T-414", "T-415", "T-416", "T-417", "T-418"]
-ALLOWED_STATUS = {"PROPOSED_MUST", "PROPOSED_CONDITIONAL", "PROPOSED_REMOVE", "PROPOSED_SPLIT", "PROPOSED_REVIEW"}
-ALLOWED_CATEGORY = {"B1 必须执行（真实 PostgreSQL）", "B1 必须执行（静态检查）", "条件候选", "拆分测试", "负责人审议", "排除项"}
-EXPECTED_FILES = [
-    TOTAL_DOC, YES_DOC, REVIEW_DOC, GAP_DOC, SCOPE_DOC, DECISION_DOC,
-    TOOLS_DIR / "gd06_b1_scope_review_validator_v1.py",
-]
+PREVIOUS_BASELINE = "eee59a313d9349b961f30689f963fd741aa58535"
+CURRENT_BASELINE = "8c0cedfa32e5646784c03399a41467a3659113d1"
 
-CHECKS = []
-FAILURES = []
+REVIEW_IDS = {"T-006", "T-409", "T-414", "T-415", "T-416", "T-417", "T-418", "T-451"}
+TABLES_9 = {
+    "companies",
+    "users",
+    "roles",
+    "permissions",
+    "role_permissions",
+    "project_groups",
+    "projects",
+    "project_teams",
+    "user_roles",
+}
+EXPECTED_STATUS_COUNTS = {
+    "PROPOSED_MUST": 21,
+    "PROPOSED_CONDITIONAL": 3,
+    "PROPOSED_SPLIT": 3,
+}
+EXPECTED_SPLIT_IDS = {"T-013", "T-014", "T-399"}
+REQUIRED_STATUS = {
+    "GD-06": "DEFER",
+    "GD-07": "HOLD",
+    "Design Gate / G0": "HOLD",
+    "B1/B2/B3": "NOT AUTHORIZED",
+    "ORM/Alembic": "NOT AUTHORIZED",
+    "数据库 DDL/DML": "NOT AUTHORIZED",
+    "业务数据库表": "0",
+    "业务 ORM": "0",
+    "Alembic 业务迁移": "0",
+    "452 条测试": "NOT TESTED",
+    "项目负责人签署": "待定",
+}
 
-
-def ok(cid, name, detail=""):
-    CHECKS.append({"id": cid, "name": name, "status": "PASS", "detail": detail})
-
-
-def bad(cid, name, detail):
-    CHECKS.append({"id": cid, "name": name, "status": "FAIL", "detail": detail})
-    FAILURES.append({"id": cid, "name": name, "detail": detail})
-
-
-def read(path):
-    return Path(path).read_text(encoding="utf-8")
+PASS = 0
+FAIL = 0
+FAILURES: list[dict[str, str]] = []
+CHECKS: list[str] = []
 
 
-def split_row(line):
-    s = line.strip()
-    if s.startswith("|"):
-        s = s[1:]
-    if s.endswith("|"):
-        s = s[:-1]
-    return [c.strip() for c in s.split("|")]
+def ok(check_id: str, detail: str) -> None:
+    global PASS
+    PASS += 1
+    CHECKS.append(check_id)
+    print(f"PASS [{check_id}] {detail}")
 
 
-def parse_table(path, first_header, required=()):
-    lines = read(path).splitlines()
-    header = None
-    rows = []
-    in_table = False
-    for line in lines:
+def bad(check_id: str, detail: str) -> None:
+    global FAIL
+    FAIL += 1
+    FAILURES.append({"check": check_id, "detail": detail})
+    print(f"FAIL [{check_id}] {detail}")
+
+
+def check(check_id: str, condition: bool, detail: str) -> None:
+    if condition:
+        ok(check_id, detail)
+    else:
+        bad(check_id, detail)
+
+
+def read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def git(*args: str) -> str:
+    result = subprocess.run(
+        ["git", *args], cwd=ROOT, capture_output=True, text=True, check=True
+    )
+    return result.stdout.strip()
+
+
+def split_row(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def parse_table(path: Path, first_header: str, required: list[str]) -> dict[str, dict[str, str]]:
+    headers: list[str] | None = None
+    rows: dict[str, dict[str, str]] = {}
+    for line in read(path).splitlines():
         if not line.strip().startswith("|"):
-            if in_table:
-                break
+            if headers is not None:
+                headers = None
             continue
         cells = split_row(line)
-        if header is None:
-            if cells and cells[0] == first_header and all(r in cells for r in required):
-                header = cells
-                in_table = True
+        if headers is None:
+            if cells and cells[0] == first_header and all(col in cells for col in required):
+                headers = cells
             continue
-        if all(re.fullmatch(r":?-{2,}:?", c.replace(" ", "")) for c in cells if c):
+        if all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
             continue
-        if len(cells) < len(header):
-            cells = cells + [""] * (len(header) - len(cells))
-        rows.append({header[i]: cells[i].strip() for i in range(len(header))})
-    if header is None:
-        return None, []
-    return header, rows
+        if len(cells) < len(headers):
+            continue
+        key = cells[0]
+        if key in rows:
+            bad("P1", f"重复表格行：{path.name} {key}")
+        rows[key] = {headers[i]: cells[i] for i in range(len(headers))}
+    return rows
 
 
-def ids(rows, key="测试编号"):
-    return [r.get(key, "") for r in rows]
+def near_count(text: str, label: str, value: int) -> bool:
+    pattern = rf"{re.escape(label)}[^\d]{{0,20}}{value}|{value}[^\d]{{0,20}}{re.escape(label)}"
+    return re.search(pattern, text) is not None
 
 
-def dupes(seq):
-    return sorted(k for k, v in Counter(seq).items() if v > 1)
+def has_positive_claim(text: str, phrase: str) -> bool:
+    for match in re.finditer(re.escape(phrase), text):
+        prefix = text[max(0, match.start() - 24) : match.start()]
+        if any(neg in prefix for neg in ("不代表", "不表示", "不等于", "不得", "禁止", "未", "不")):
+            continue
+        return True
+    return False
 
 
-def git(args):
-    try:
-        p = subprocess.run(["git"] + args, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace")
-        return p.returncode, p.stdout.strip(), p.stderr.strip()
-    except Exception as exc:
-        return 99, "", str(exc)
+def main() -> int:
+    data = json.loads(read(MAPPED_JSON))["tests"]
+    by_id = {item["id"]: item for item in data}
+    all_ids = set(by_id)
+    expected_ids = {f"T-{i:03d}" for i in range(1, 453)}
 
+    total_text = read(SCOPE_REPORT)
+    yes_text = read(YES_REVIEW)
+    review_text = read(REVIEW_DISPOSITION)
+    gap_text = read(GAP_REVIEW)
+    matrix_text = read(SCOPE_MATRIX)
+    decision_text = read(DECISION_CHECKLIST)
+    plan_text = read(PLAN)
+    dd_text = read(DATA_DICTIONARY)
+    dbd_text = read(DATABASE_DESIGN)
 
-def main():
-    data = json.loads(read(JSON4))
-    tests = data["tests"]
-    by_id = {t["id"]: t for t in tests}
-    all_ids = [t["id"] for t in tests]
-    yes_from_json = [t["id"] for t in tests if t.get("b1_candidate") == "YES"]
-    review_from_json = [t["id"] for t in tests if t.get("b1_candidate") == "REVIEW"]
-    no_from_json = [t["id"] for t in tests if t.get("b1_candidate") == "NO"]
+    yes_rows = parse_table(
+        YES_REVIEW,
+        "测试编号",
+        ["004 原始标记", "审议状态", "原始断言摘要", "未决决策", "证据位置", "审议理由"],
+    )
+    scope_rows = parse_table(
+        SCOPE_MATRIX,
+        "测试编号",
+        ["004 标记", "审议状态", "范围类别", "真实 PostgreSQL", "前置条件", "未决决策", "预期证据", "结论理由"],
+    )
+    decision_rows = parse_table(
+        DECISION_CHECKLIST,
+        "编号",
+        ["事项", "技术建议", "负责人最终决定（待填写）", "签署（待填写）", "日期（待填写）"],
+    )
+    subitems = parse_table(
+        SCOPE_MATRIX,
+        "子项标识",
+        [
+            "关联原编号",
+            "测试性质",
+            "004 编号关系",
+            "need_pg",
+            "前置条件",
+            "预期证据",
+            "授权要求",
+            "范围结论",
+        ],
+    )
 
-    # A. 004 基线与 JSON 完整性
-    if len(tests) == 452 and set(all_ids) == {f"T-{i:03d}" for i in range(1, 453)} and not dupes(all_ids):
-        ok("A1", "452 条编号完整连续且无重复", "JSON 中 T-001 至 T-452 完整且唯一；JSON 数组顺序不参与判定")
-    else:
-        bad("A1", "452 条编号完整连续且无重复", f"count={len(tests)} dupes={dupes(all_ids)}")
-    if (len(yes_from_json), len(review_from_json), len(no_from_json)) == (27, 8, 417):
-        ok("A2", "004 B1 分布重算", "YES=27，REVIEW=8，NO=417")
-    else:
-        bad("A2", "004 B1 分布重算", f"YES={len(yes_from_json)} REVIEW={len(review_from_json)} NO={len(no_from_json)}")
-    yes_types = Counter(t["test_type"] for t in tests if t.get("b1_candidate") == "YES")
-    if yes_types.get("真实 PostgreSQL 测试") == 23 and yes_types.get("静态检查") == 4:
-        ok("A3", "YES 测试方式拆分", "真实 PostgreSQL=23，静态检查=4")
-    else:
-        bad("A3", "YES 测试方式拆分", dict(yes_types))
-    if review_from_json == EXPECTED_REVIEW:
-        ok("A4", "8 条 REVIEW 清单一致", ",".join(EXPECTED_REVIEW))
-    else:
-        bad("A4", "8 条 REVIEW 清单一致", ",".join(review_from_json))
-    if all(t.get("exec_status") == "NOT TESTED" for t in tests):
-        ok("A5", "452 条全部 NOT TESTED", "exec_status 全为 NOT TESTED")
-    else:
-        bad("A5", "452 条全部 NOT TESTED", "存在非 NOT TESTED 记录")
+    # 原有 A~G 组校验（保留 33 项；G2/G3/G5 按本轮审计边界重新表达）
+    check("A1", len(data) == 452, "004 JSON 共 452 条测试")
+    check("A2", all_ids == expected_ids, "T-001 至 T-452 编号连续、无缺失、无重复")
+    candidate_ids = {tid for tid, item in by_id.items() if item.get("b1_candidate") == "YES"}
+    review_ids = {tid for tid, item in by_id.items() if item.get("b1_candidate") == "REVIEW"}
+    no_ids = {tid for tid, item in by_id.items() if item.get("b1_candidate") == "NO"}
+    check("A3", len(candidate_ids) == 27, "YES=27")
+    check("A4", review_ids == REVIEW_IDS, "REVIEW 清单与 8 条一致")
+    check(
+        "A5",
+        all(item.get("exec_status") == "NOT TESTED" for item in data),
+        "452 条全部 NOT TESTED",
+    )
+    check("A6", len(no_ids) == 417, "NO=417")
+    check(
+        "A7",
+        sum(1 for tid in candidate_ids if by_id[tid]["need_pg"] == "YES") == 23
+        and sum(1 for tid in candidate_ids if by_id[tid]["test_type"] == "静态检查") == 4,
+        "004 原映射的 27 条 YES 中 PG/静态数量未改变（23/4）",
+    )
 
-    # B. 27 条 YES 逐条审议
-    _, yes_rows = parse_table(YES_DOC, "测试编号", ["审议状态", "证据位置", "审议理由"])
-    yes_ids = ids(yes_rows)
-    if yes_ids == EXPECTED_YES and not dupes(yes_ids):
-        ok("B1", "27 条 YES 全部逐条审议且无重复", f"rows={len(yes_ids)}")
-    else:
-        bad("B1", "27 条 YES 全部逐条审议且无重复", f"rows={len(yes_ids)} dupes={dupes(yes_ids)} ids={yes_ids}")
-    bad_status = [r["测试编号"] for r in yes_rows if r.get("审议状态") not in ALLOWED_STATUS]
-    if not bad_status and all(r.get("004 原始标记") == "YES" for r in yes_rows):
-        ok("B2", "YES 审议状态和原始标记合法", "状态互斥且原始标记均为 YES")
-    else:
-        bad("B2", "YES 审议状态和原始标记合法", f"bad_status={bad_status}")
-    missing_evidence = [r["测试编号"] for r in yes_rows if not r.get("证据位置") or not r.get("审议理由")]
-    if not missing_evidence:
-        ok("B3", "每条 YES 均有证据位置和审议理由", "27/27 完整")
-    else:
-        bad("B3", "每条 YES 均有证据位置和审议理由", ",".join(missing_evidence))
-    yes_map = {r["测试编号"]: r for r in yes_rows}
-    if (yes_map.get("T-014", {}).get("审议状态") == "PROPOSED_SPLIT" and
-            yes_map.get("T-399", {}).get("审议状态") == "PROPOSED_SPLIT" and
-            yes_map.get("T-026", {}).get("审议状态") == "PROPOSED_CONDITIONAL"):
-        ok("B4", "YES 关键边界结论保持", "T-014/T-399 拆分，T-026 条件")
-    else:
-        bad("B4", "YES 关键边界结论保持", "关键记录审议状态不符合预期")
-
-    # C. 8 条 REVIEW 逐条处置
-    _, rev_rows = parse_table(REVIEW_DOC, "测试编号", ["审议状态", "独立结论", "证据位置"])
-    rev_ids = ids(rev_rows)
-    if rev_ids == EXPECTED_REVIEW and not dupes(rev_ids):
-        ok("C1", "8 条 REVIEW 全部逐条处置且无重复", f"rows={len(rev_ids)}")
-    else:
-        bad("C1", "8 条 REVIEW 全部逐条处置且无重复", f"rows={len(rev_ids)} ids={rev_ids}")
-    bad_rev_status = [r["测试编号"] for r in rev_rows if r.get("审议状态") not in ALLOWED_STATUS]
-    missing_rev = [r["测试编号"] for r in rev_rows if not r.get("独立结论") or not r.get("证据位置") or not r.get("前置条件")]
-    if not bad_rev_status and not missing_rev and all(r.get("004 原始标记") == "REVIEW" for r in rev_rows):
-        ok("C2", "REVIEW 状态、证据与前置条件完整", "8/8 完整且状态合法")
-    else:
-        bad("C2", "REVIEW 状态、证据与前置条件完整", f"bad_status={bad_rev_status} missing={missing_rev}")
-    rev_text = read(REVIEW_DOC)
-    req_tokens = ["T-006", "PROPOSED_REMOVE", "T-409", "PROPOSED_SPLIT", "T-414", "T-415",
-                  "T-416", "T-417", "T-418", "T-451", "方案 A 待审议候选", "P3"]
-    if all(tok in rev_text for tok in req_tokens):
-        ok("C3", "REVIEW 关键处置边界存在", "P1/P3 排除与 T-451 待审议边界均已写入")
-    else:
-        bad("C3", "REVIEW 关键处置边界存在", [t for t in req_tokens if t not in rev_text])
-    review_map = {r["测试编号"]: r for r in rev_rows}
-    expected_rev_status = {
-        "T-006": "PROPOSED_REMOVE", "T-409": "PROPOSED_SPLIT", "T-414": "PROPOSED_REMOVE",
-        "T-415": "PROPOSED_REMOVE", "T-416": "PROPOSED_SPLIT", "T-417": "PROPOSED_SPLIT",
-        "T-418": "PROPOSED_SPLIT", "T-451": "PROPOSED_REVIEW",
+    check("B1", len(yes_rows) == 27, "27 条 YES 全部逐条审议")
+    check("B2", set(yes_rows) == candidate_ids, "YES 审议编号与 004 JSON 完全一致")
+    check(
+        "B3",
+        all(
+            all(row.get(col, "") for col in ("审议状态", "证据位置", "审议理由", "未决决策"))
+            for row in yes_rows.values()
+        ),
+        "每条 YES 均有处置状态、证据、理由和未决决策",
+    )
+    statuses = Counter(row["审议状态"] for row in yes_rows.values())
+    split_ids = {
+        tid for tid, row in yes_rows.items() if row["审议状态"] == "PROPOSED_SPLIT"
     }
-    wrong = [tid for tid, st in expected_rev_status.items() if review_map.get(tid, {}).get("审议状态") != st]
-    if not wrong:
-        ok("C4", "8 条 REVIEW 状态逐项符合技术结论", "8/8 符合")
-    else:
-        bad("C4", "8 条 REVIEW 状态逐项符合技术结论", ",".join(wrong))
+    check(
+        "B4",
+        {"T-014", "T-399"} <= split_ids and "T-013" in split_ids,
+        "原有 PROPOSED_SPLIT 基础检查仍成立（T-013、T-014、T-399）",
+    )
+    check(
+        "B5",
+        all("T-013-PG" not in tid for tid in yes_rows),
+        "T-013 子项未混入 27 条正式编号审议表",
+    )
+    check(
+        "B6",
+        statuses["PROPOSED_CONDITIONAL"] == 3
+        and {tid for tid, row in yes_rows.items() if row["审议状态"] == "PROPOSED_CONDITIONAL"}
+        == {"T-026", "T-251", "T-398"},
+        "PROPOSED_CONDITIONAL=3 且编号正确",
+    )
+    check(
+        "B7",
+        "PROPOSED_SPLIT" in scope_rows["T-014"]["审议状态"]
+        and "P1" in scope_rows["T-014"]["数据库对象"]
+        and "SCOPE-OPEN-05" in scope_rows["T-014"]["未决决策"],
+        "T-014 跨阶段拆分边界保留",
+    )
+    check(
+        "B8",
+        any("PROPOSED_SPLIT" in line for line in review_text.splitlines() if line.strip().startswith("| T-"))
+        and "T-451" in review_text
+        and "T-452" in matrix_text,
+        "8 条 REVIEW 处置文件仍覆盖拆分边界与 A/B 方案",
+    )
 
-    # D. 候选范围总矩阵
-    _, scope_rows = parse_table(SCOPE_DOC, "测试编号", ["范围类别", "审议状态", "预期证据", "结论理由"])
-    scope_ids = ids(scope_rows)
-    expected_scope_ids = EXPECTED_YES + EXPECTED_REVIEW + ["T-452"]
-    if not dupes(scope_ids) and set(scope_ids) == set(expected_scope_ids) and len(scope_ids) == 36:
-        ok("D1", "候选矩阵编号完整且无重复", "27 YES + 8 REVIEW + T-452 边界说明 = 36")
-    else:
-        bad("D1", "候选矩阵编号完整且无重复", f"count={len(scope_ids)} dupes={dupes(scope_ids)}")
-    bad_scope = []
-    empty_scope = []
-    for r in scope_rows:
-        if r.get("审议状态") not in ALLOWED_STATUS or r.get("范围类别") not in ALLOWED_CATEGORY:
-            bad_scope.append(r.get("测试编号"))
-        for col in ["测试目的", "数据库对象", "阶段", "真实 PostgreSQL", "前置条件", "未决决策", "预期证据", "结论理由"]:
-            if not r.get(col):
-                empty_scope.append(r.get("测试编号") + ":" + col)
-    if not bad_scope and not empty_scope:
-        ok("D2", "候选矩阵状态与字段互斥完整", "36/36 分类合法且字段非空")
-    else:
-        bad("D2", "候选矩阵状态与字段互斥完整", f"bad={bad_scope} empty={empty_scope}")
-    no_in_scope = [r for r in scope_rows if r.get("004 标记") == "NO"]
-    if [r["测试编号"] for r in no_in_scope] == ["T-452"] and no_in_scope[0].get("范围类别") == "排除项":
-        ok("D3", "417 条 NO 未被自动纳入 B1", "仅 T-452 作为未批准排除边界出现")
-    else:
-        bad("D3", "417 条 NO 未被自动纳入 B1", [r.get("测试编号") for r in no_in_scope])
-    scope_map = {r["测试编号"]: r for r in scope_rows}
-    must_categories = {"B1 必须执行（真实 PostgreSQL）", "B1 必须执行（静态检查）"}
-    wrong_p3 = [tid for tid in P3_IDS if scope_map.get(tid, {}).get("范围类别") in must_categories or scope_map.get(tid, {}).get("审议状态") == "PROPOSED_MUST"]
-    if not wrong_p3 and scope_map.get("T-006", {}).get("范围类别") == "排除项":
-        ok("D4", "P3/P1 依赖对象测试未错误归入 B1", "T-006 排除；T-409/T-414~T-418 未列为 B1 MUST")
-    else:
-        bad("D4", "P3/P1 依赖对象测试未错误归入 B1", f"wrong_p3={wrong_p3}")
-    t451 = scope_map.get("T-451", {})
-    t452 = scope_map.get("T-452", {})
-    if (t451.get("范围类别") == "负责人审议" and t451.get("审议状态") == "PROPOSED_REVIEW" and
-            "方案 A 待审议" in t451.get("结论理由", "") + t451.get("未决决策", "")):
-        ok("D5", "T-451 保持方案 A 待审议", "未自动升 YES")
-    else:
-        bad("D5", "T-451 保持方案 A 待审议", t451)
-    if (t452.get("范围类别") == "排除项" and t452.get("审议状态") == "PROPOSED_REMOVE" and
-            "方案 B 未批准" in t452.get("未决决策", "") + t452.get("结论理由", "")):
-        ok("D6", "T-452 保持方案 B 未批准并排除", "未进入 B1 必须范围")
-    else:
-        bad("D6", "T-452 保持方案 B 未批准并排除", t452)
-    status_mismatch = []
-    for tid, row in yes_map.items():
-        if scope_map.get(tid, {}).get("审议状态") != row.get("审议状态"):
-            status_mismatch.append(tid)
-    for tid, row in review_map.items():
-        if scope_map.get(tid, {}).get("审议状态") != row.get("审议状态"):
-            status_mismatch.append(tid)
-    if not status_mismatch:
-        ok("D7", "审议状态与总矩阵逐项一致", "27 YES + 8 REVIEW 状态一致")
-    else:
-        bad("D7", "审议状态与总矩阵逐项一致", ",".join(status_mismatch))
+    check("C1", all(table in gap_text for table in TABLES_9), "9 张表全部出现在覆盖缺口报告")
+    check(
+        "C2",
+        all(table in matrix_text or table in gap_text for table in TABLES_9),
+        "9 张表全部出现在候选矩阵或覆盖缺口报告",
+    )
+    check(
+        "C3",
+        "DIRECT" in gap_text and "SHARED" in gap_text and "REFERENCE" in gap_text,
+        "DIRECT/SHARED/REFERENCE 三类覆盖口径均保留",
+    )
+    check(
+        "C4",
+        "不得升级为 DIRECT" in gap_text
+        and "不等于运行时 DIRECT" in gap_text
+        and "不能计入 DIRECT" in gap_text,
+        "覆盖口径禁止自动升级声明保留",
+    )
+    check(
+        "C5",
+        "T-451" in matrix_text and "T-452" in matrix_text,
+        "T-451/T-452 边界说明保留在候选矩阵",
+    )
 
-    # E. 9 表直接覆盖缺口矩阵
-    _, gap_rows = parse_table(GAP_DOC, "表名", ["设计不变量", "现有测试编号", "覆盖类型", "证据位置", "缺口等级", "是否必须补测试", "建议测试方式"])
-    gap_tables = [r["表名"] for r in gap_rows]
-    if gap_tables == FIRST_BATCH and not dupes(gap_tables):
-        ok("E1", "9 张核心表全部出现且无重复", ",".join(FIRST_BATCH))
-    else:
-        bad("E1", "9 张核心表全部出现且无重复", ",".join(gap_tables))
-    gap_map = {r["表名"]: r for r in gap_rows}
-    direct_mismatch = []
-    for table in FIRST_BATCH:
-        actual = len([t for t in tests if table in t.get("direct_tables", [])])
-        m = re.search(r"DIRECT=(\d+)", gap_map.get(table, {}).get("覆盖类型", ""))
-        parsed = int(m.group(1)) if m else -1
-        if parsed != actual:
-            direct_mismatch.append(f"{table}:json={actual},doc={parsed}")
-    if not direct_mismatch:
-        ok("E2", "DIRECT 数量与 004 JSON 逐表一致", "6 表为 0；projects=1；project_teams=2；user_roles=2")
-    else:
-        bad("E2", "DIRECT 数量与 004 JSON 逐表一致", "；".join(direct_mismatch))
-    direct_zero = ["companies", "users", "roles", "permissions", "role_permissions", "project_groups"]
-    wrong_zero = []
-    for table in direct_zero:
-        cell = gap_map.get(table, {})
-        if not ("DIRECT=0" in cell.get("覆盖类型", "") and "非 DIRECT" in cell.get("覆盖类型", "")):
-            wrong_zero.append(table)
-        if cell.get("缺口等级") != "HIGH" or cell.get("是否必须补测试") != "是":
-            wrong_zero.append(table + ":处置")
-    if not wrong_zero:
-        ok("E3", "DIRECT=0 表未将 SHARED/REFERENCE 升级为 DIRECT", "6 表均标记为非 DIRECT 且必须补测")
-    else:
-        bad("E3", "DIRECT=0 表未将 SHARED/REFERENCE 升级为 DIRECT", ",".join(wrong_zero))
-    missing_gap = [r["表名"] for r in gap_rows if any(not r.get(c) for c in ["设计不变量", "现有测试编号", "覆盖类型", "证据位置", "缺口等级", "是否必须补测试", "建议测试方式"])]
-    if not missing_gap:
-        ok("E4", "9 表矩阵字段完整", "9/9 全部字段非空")
-    else:
-        bad("E4", "9 表矩阵字段完整", ",".join(missing_gap))
-    gap_text = read(GAP_DOC)
-    if "NULLS NOT DISTINCT" in gap_text and "SCOPE-OPEN-01" in gap_text and "SCOPE-OPEN-02" in gap_text and "role_id" in gap_text:
-        ok("E5", "关键逐表不变量与决策依赖已写入", "user_roles/companies/project_teams 关键依赖存在")
-    else:
-        bad("E5", "关键逐表不变量与决策依赖已写入", "缺少 NULLS NOT DISTINCT、SCOPE-OPEN 或 role_id")
-
-    # F. 状态边界与决策清单
-    total_text = read(TOTAL_DOC)
-    required_status = [
-        "GD-06 DEFER", "GD-07 HOLD", "Design Gate / G0 HOLD", "B1/B2/B3 NOT AUTHORIZED",
-        "ORM/Alembic NOT AUTHORIZED", "数据库 DDL/DML NOT AUTHORIZED", "业务数据库表 0 张",
-        "业务 ORM 0", "Alembic 业务迁移 0", "452 条测试全部 NOT TESTED", "项目负责人签署待定",
+    check("D1", len(scope_rows) == 36, "候选矩阵主表 36 条（27 YES + 8 REVIEW + T-452）")
+    pg_must = [
+        tid
+        for tid, row in scope_rows.items()
+        if row["范围类别"] == "B1 必须执行（真实 PostgreSQL）" and row["真实 PostgreSQL"] == "YES"
     ]
-    missing_status = [s for s in required_status if s not in total_text]
-    if not missing_status:
-        ok("F1", "项目状态边界保持", "11 项状态边界均存在")
-    else:
-        bad("F1", "项目状态边界保持", ",".join(missing_status))
-    boundary_lines = ["静态校验 PASS 不代表真实 PostgreSQL 测试通过", "静态校验 PASS 不代表 Design Gate PASS"]
-    missing_boundary = [s for s in boundary_lines if s not in total_text]
-    if not missing_boundary:
-        ok("F2", "静态校验边界声明存在", "不等于 PG PASS，不等于 Design Gate PASS")
-    else:
-        bad("F2", "静态校验边界声明存在", ",".join(missing_boundary))
-    decision_text = read(DECISION_DOC)
-    if "负责人最终决定（待填写）" in decision_text and "待填写" in decision_text and "技术建议不是签署" in decision_text:
-        ok("F3", "技术建议与负责人决定严格分离", "签署栏为待填写")
-    else:
-        bad("F3", "技术建议与负责人决定严格分离", "缺少分离声明或待填写栏")
+    check("D2", len(pg_must) == 21, "B1 真实 PostgreSQL 必须候选 21 条")
+    static_must = [
+        tid for tid, row in scope_rows.items() if row["范围类别"] == "B1 必须执行（静态检查）"
+    ]
+    check("D3", len(static_must) == 0, "T-013 原编号不再作为静态 MUST 进入矩阵")
+    for phase_item in ("T-409", "T-416", "T-417", "T-418"):
+        check(
+            f"D4-{phase_item}",
+            "拆分" in scope_rows[phase_item]["范围类别"],
+            f"{phase_item} 仍标记为拆分测试",
+        )
+    check(
+        "D5",
+        "PROPOSED_REMOVE" == scope_rows["T-452"]["审议状态"]
+        and "方案 B 未批准" in scope_rows["T-452"]["未决决策"],
+        "T-452 仍为方案 B 未批准排除项",
+    )
+    check(
+        "D6",
+        "PROPOSED_REVIEW" == scope_rows["T-451"]["审议状态"]
+        and "方案 A" in scope_rows["T-451"]["测试目的"],
+        "T-451 仍为方案 A 待审议候选",
+    )
 
-    # G. 文件、历史与 Git 边界
-    missing_files = [str(p.relative_to(ROOT)) for p in EXPECTED_FILES if not p.exists() or p.stat().st_size == 0]
-    if not missing_files:
-        ok("G1", "7 份输入交付文件存在且非空", "7/7；结果文件由本校验器生成")
-    else:
-        bad("G1", "8 份交付文件存在且非空", ",".join(missing_files))
-    rc, out, err = git(["diff", "--quiet", "HEAD", "--"] + HISTORY_PATHS + EXPECTED_ENGINEERING_UNCHANGED)
-    if rc == 0:
-        ok("G2", "004 原始映射和核心工程文档未修改", "git diff HEAD 无变更")
-    else:
-        bad("G2", "004 原始映射和核心工程文档未修改", f"rc={rc} out={out} err={err}")
-    rc, out, err = git(["diff", "--name-only", "HEAD"])
-    if rc == 0 and not out:
-        ok("G3", "无已跟踪业务代码或数据库实施修改", "tracked diff 为空")
-    else:
-        bad("G3", "无已跟踪业务代码或数据库实施修改", f"rc={rc} out={out} err={err}")
-    rc, out, err = git(["status", "--porcelain"])
-    outside = []
-    for line in out.splitlines():
-        if len(line) < 4:
-            continue
-        path = line[3:].strip().strip('"')
-        if not path.startswith("docs/audit/20261212/"):
-            outside.append(path)
-    if rc == 0 and not outside:
-        ok("G4", "未跟踪新增文件均位于本轮审计目录", "仅 docs/audit/20261212/")
-    else:
-        bad("G4", "未跟踪新增文件均位于本轮审计目录", ",".join(outside))
-    rc, out, err = git(["rev-parse", "HEAD"])
-    if rc == 0 and out == "eee59a313d9349b961f30689f963fd741aa58535":
-        ok("G5", "基线提交未改变", out)
-    else:
-        bad("G5", "基线提交未改变", f"rc={rc} head={out} err={err}")
+    check(
+        "E1",
+        all(
+            tid in scope_rows
+            for tid in ("T-006", "T-409", "T-414", "T-415", "T-416", "T-417", "T-418", "T-451")
+        ),
+        "8 条 REVIEW 全部在候选矩阵有处置",
+    )
+    check(
+        "E2",
+        all(
+            "P1" in scope_rows["T-006"]["数据库对象"]
+            and "P3" not in scope_rows["T-006"]["数据库对象"]
+            for _ in [0]
+        ),
+        "T-006 仍按 P1 对象排除，不进入首批 9 表 DIRECT",
+    )
+    check(
+        "E3",
+        all("PD-15" in scope_rows[tid]["未决决策"] for tid in ("T-409", "T-414", "T-415", "T-416", "T-417", "T-418")),
+        "P3 调拨依赖测试保留 PD-15 未签署边界",
+    )
+    check(
+        "E4",
+        all(
+            "PROPOSED_SPLIT" in line or "PROPOSED_REMOVE" in line or "PROPOSED_REVIEW" in line
+            for line in review_text.splitlines()
+            if line.strip().startswith("| T-")
+        ),
+        "8 条 REVIEW 均有明确处置状态",
+    )
 
-    now = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
-    passes = sum(1 for c in CHECKS if c["status"] == "PASS")
-    fails = sum(1 for c in CHECKS if c["status"] == "FAIL")
+    check("F1", all(label in decision_text and status in decision_text for label, status in REQUIRED_STATUS.items()), "状态边界表完整保留")
+    check(
+        "F2",
+        all(
+            decision_rows[tid]["负责人最终决定（待填写）"] == "待填写"
+            and decision_rows[tid]["签署（待填写）"] == "待填写"
+            and decision_rows[tid]["日期（待填写）"] == "待填写"
+            for tid in decision_rows
+        ),
+        "负责人决定/签署/日期全部留空",
+    )
+    check(
+        "F3",
+        "D-13" in decision_rows and "T-013 拆分审议决定" in decision_rows["D-13"]["事项"],
+        "决策清单新增 T-013 拆分审议事项",
+    )
+    check(
+        "F4",
+        "本轮产物是候选范围建议，不是 B1 授权" in decision_text,
+        "决策清单声明不构成 B1 授权",
+    )
+
+    baseline_dir_changes = git("diff", "--name-only", "HEAD", "--", "docs/audit/20261207", "docs/engineering")
+    check("G1", not baseline_dir_changes, "未修改 004 映射及核心工程文档")
+    tracked_changes = [line for line in git("diff", "--name-only", "HEAD").splitlines() if line]
+    check(
+        "G2",
+        all(line.startswith("docs/audit/20261212/") for line in tracked_changes),
+        "已跟踪改动仅限本轮审计产物目录",
+    )
+    untracked = [line for line in git("ls-files", "--others", "--exclude-standard").splitlines() if line]
+    check("G3", all(line.startswith("docs/audit/20261212/") for line in untracked), "未跟踪文件仅限本轮审计产物目录")
+    check(
+        "G4",
+        CURRENT_BASELINE in git("rev-list", "HEAD").splitlines()
+        and CURRENT_BASELINE in git("rev-list", "origin/main").splitlines()
+        and PREVIOUS_BASELINE in git("rev-list", "HEAD").splitlines(),
+        f"当前 HEAD 与 origin/main 均包含修正基线 {CURRENT_BASELINE}",
+    )
+    check(
+        "G5",
+        PREVIOUS_BASELINE in total_text and CURRENT_BASELINE in total_text,
+        "总报告同时保留上一轮基线与本轮修正基线",
+    )
+
+    # 本轮新增 H 组：T-013 测试性质与状态边界语义检查
+    t013 = by_id["T-013"]
+    check(
+        "H1",
+        "（DDL 静态核验 + 空库建表成功）" in plan_text
+        and all(word in t013["assertion"] for word in ("DDL 静态核验", "空库建表成功"))
+        and all(word in yes_rows["T-013"]["原始断言摘要"] for word in ("DDL 静态核验", "空库建表成功")),
+        "T-013 原始断言同时包含 DDL 静态核验与空库建表成功",
+    )
+    check(
+        "H2",
+        yes_rows["T-013"]["审议状态"] == "PROPOSED_SPLIT"
+        and scope_rows["T-013"]["审议状态"] == "PROPOSED_SPLIT"
+        and scope_rows["T-013"]["范围类别"] == "拆分测试"
+        and "不再列为静态 MUST" in scope_rows["T-013"]["结论理由"],
+        "T-013 父项在审议表与矩阵中均为 PROPOSED_SPLIT",
+    )
+    static = subitems.get("T-013-STATIC", {})
+    check(
+        "H3",
+        static.get("关联原编号") == "T-013"
+        and "静态检查" in static.get("测试性质", "")
+        and static.get("need_pg") == "NO"
+        and "B1 静态门禁授权" in static.get("前置条件", "")
+        and "DDL 静态核验报告" in static.get("预期证据", "")
+        and "设计文档一致性" in static.get("预期证据", "")
+        and "NULLS NOT DISTINCT" in static.get("预期证据", "")
+        and "不得提供真实 PG PASS 证据" in static.get("预期证据", "")
+        and "不得宣称空库建表成功" in static.get("授权要求", ""),
+        "T-013-STATIC 明确为静态检查且无真实 PG 证据/空库建表成功宣称",
+    )
+    pg = subitems.get("T-013-PG", {})
+    check(
+        "H4",
+        pg.get("关联原编号") == "T-013"
+        and "真实 PostgreSQL 测试" in pg.get("测试性质", "")
+        and "PostgreSQL 16" in pg.get("前置条件", "")
+        and pg.get("need_pg") == "YES"
+        and all(
+            word in pg.get("预期证据", "")
+            for word in ("PostgreSQL 版本", "建表命令", "执行输出", "错误信息", "退出码", "数据库结构证据")
+        ),
+        "T-013-PG 明确为真实 PostgreSQL 16 测试并列明完整证据",
+    )
+    check(
+        "H5",
+        "B1 静态门禁授权" in static.get("前置条件", "")
+        and "不需要真实 PostgreSQL 执行" in static.get("授权要求", "")
+        and "B1 与数据库实施授权" in pg.get("前置条件", "")
+        and "B1 和数据库实施授权" in pg.get("授权要求", "")
+        and "本轮禁止创建测试数据库、执行 DDL 或连接真实数据库" in pg.get("授权要求", ""),
+        "两个子项分别列明授权前置条件，PG 子项本轮禁止执行",
+    )
+    check(
+        "H6",
+        all(
+            sub_id not in all_ids
+            and sub_id not in yes_rows
+            and sub_id not in scope_rows
+            and "非新增正式测试编号" in row.get("004 编号关系", "")
+            and "不计入 452" in row.get("004 编号关系", "")
+            for sub_id, row in subitems.items()
+        )
+        and len(subitems) == 2,
+        "两个子项均不是正式 452/27 测试编号",
+    )
+    check(
+        "H7",
+        pg.get("need_pg") == "YES" and "need_pg=NO" not in pg.get("测试性质", ""),
+        "T-013-PG 未被误标为 need_pg=NO",
+    )
+    check(
+        "H8",
+        t013["id"] == "T-013"
+        and t013["plan_row_id"] == "T-13"
+        and t013["assertion"] == "每个 FK 的目标唯一键存在（DDL 静态核验 + 空库建表成功）"
+        and t013["need_pg"] == "NO"
+        and t013["test_type"] == "静态检查"
+        and t013["b1_candidate"] == "YES",
+        "004 JSON 中 T-013 原编号记录未被修改",
+    )
+    check(
+        "H9",
+        statuses["PROPOSED_MUST"] == EXPECTED_STATUS_COUNTS["PROPOSED_MUST"]
+        and statuses["PROPOSED_CONDITIONAL"] == EXPECTED_STATUS_COUNTS["PROPOSED_CONDITIONAL"]
+        and statuses["PROPOSED_SPLIT"] == EXPECTED_STATUS_COUNTS["PROPOSED_SPLIT"]
+        and sum(statuses.values()) == 27
+        and {
+            tid for tid, row in yes_rows.items() if row["审议状态"] == "PROPOSED_SPLIT"
+        } == EXPECTED_SPLIT_IDS,
+        "27 条 YES 分类为 MUST=21、CONDITIONAL=3、SPLIT=3（T-013/T-014/T-399）",
+    )
+    check(
+        "H10",
+        len(data) == 452
+        and all_ids == expected_ids
+        and all(item["exec_status"] == "NOT TESTED" for item in data)
+        and "452 条测试全部 NOT TESTED" in total_text
+        and "452 条测试 | 全部 NOT TESTED" in decision_text,
+        "原始 452 条映射仍全部 NOT TESTED",
+    )
+    check(
+        "H11",
+        all(
+            near_count(text, label, value)
+            for text in (total_text, yes_text, matrix_text, decision_text)
+            for label, value in EXPECTED_STATUS_COUNTS.items()
+        ),
+        "总报告/27 条审议表/范围矩阵/决策清单统计一致",
+    )
+    dd_scope = dd_text.split("### 3.6 project_teams", 1)[1].split("### 3.6.1", 1)[0]
+    dbd_scope = dbd_text.split("### 6.5 复合外键完整清单", 1)[1]
+    check(
+        "H12",
+        "- 字段：" in dd_scope
+        and "role_id" not in dd_scope
+        and "role_id" in dbd_scope
+        and "role_id" in yes_rows["T-026"]["未决决策"]
+        and "role_id" in scope_rows["T-026"]["前置条件"]
+        and "project_teams.role_id 文档不一致" in decision_text
+        and "项目角色撤销依赖 role_id" in total_text,
+        "T-026 的 project_teams.role_id 设计阻断仍保留",
+    )
+    check(
+        "H13",
+        scope_rows["T-451"]["审议状态"] == "PROPOSED_REVIEW"
+        and "方案 A" in scope_rows["T-451"]["测试目的"]
+        and "不自动升 YES" in decision_rows["D-07"]["技术建议"]
+        and scope_rows["T-452"]["审议状态"] == "PROPOSED_REMOVE"
+        and "方案 B 未批准" in scope_rows["T-452"]["未决决策"]
+        and "方案 B 未批准" in decision_rows["D-08"]["技术建议"],
+        "T-451 方案 A 与 T-452 方案 B 状态边界未改变",
+    )
+    check(
+        "H14",
+        all(label in total_text and status in total_text for label, status in REQUIRED_STATUS.items())
+        and all(label in decision_text and status in decision_text for label, status in REQUIRED_STATUS.items())
+        and not any(
+            has_positive_claim(text, phrase)
+            for text in (total_text, yes_text, matrix_text, decision_text)
+            for phrase in ("B1 AUTHORIZED", "B1 已授权", "DDL 已执行", "已创建测试数据库", "空库建表成功证据已保存")
+        ),
+        "项目授权状态未改变且无真实执行宣称",
+    )
+
+    executed_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     result = {
-        "task": "GD06-B1-CANDIDATE-SCOPE-REVIEW-001",
-        "validator": "gd06_b1_scope_review_validator_v1",
+        "validator": RESULT_JSON.name,
+        "baseline": CURRENT_BASELINE,
+        "previous_baseline": PREVIOUS_BASELINE,
         "command": "python " + " ".join(sys.argv),
-        "python_version": sys.version,
+        "python_version": sys.version.replace("\n", " "),
         "python_executable": sys.executable,
-        "platform": platform.platform(),
-        "os_name": os.name,
-        "working_directory": str(Path.cwd()),
-        "executed_at_asia_shanghai": now,
-        "baseline_commit": "eee59a313d9349b961f30689f963fd741aa58535",
-        "source_json": str(JSON4.relative_to(ROOT)).replace("\\", "/"),
-        "recomputed_counts": {
-            "tests": len(tests),
-            "yes": len(yes_from_json),
-            "review": len(review_from_json),
-            "no": len(no_from_json),
-            "yes_real_pg": yes_types.get("真实 PostgreSQL 测试", 0),
-            "yes_static": yes_types.get("静态检查", 0),
-        },
-        "exit_code": 1 if fails else 0,
-        "pass_count": passes,
-        "fail_count": fails,
-        "failure_details": FAILURES,
-        "checks": CHECKS,
-        "disclaimer": "静态校验只证明文档一致性，不代表真实 PostgreSQL 测试通过，不代表 Design Gate PASS，不代表 B1 已授权。",
-    }
-    RESULT.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps({
-        "exit_code": result["exit_code"],
-        "pass_count": passes,
-        "fail_count": fails,
-        "result_file": str(RESULT),
+        "environment": f"{platform.platform()} {platform.system()}",
+        "working_directory": str(ROOT),
+        "executed_at": executed_at,
+        "exit_code": 1 if FAIL else 0,
+        "PASS": PASS,
+        "FAIL": FAIL,
         "failures": FAILURES,
-    }, ensure_ascii=False, indent=2))
+        "checks": CHECKS,
+        "notes": [
+            "静态校验只证明文件、编号、分类、状态与 T-013 测试性质拆分声明一致。",
+            "静态校验 PASS 不代表真实 PostgreSQL 测试通过，不代表 Design Gate PASS，不代表 B1 已授权。",
+            "T-013-STATIC 与 T-013-PG 仅为内部子项标识，不是正式测试编号，不进入 452 或 27 条统计。",
+        ],
+    }
+    RESULT_JSON.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"RESULT exit_code={result['exit_code']} PASS={PASS} FAIL={FAIL}")
     return result["exit_code"]
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

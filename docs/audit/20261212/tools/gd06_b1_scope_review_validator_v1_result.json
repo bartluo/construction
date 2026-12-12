@@ -1,226 +1,78 @@
 {
-  "task": "GD06-B1-CANDIDATE-SCOPE-REVIEW-001",
-  "validator": "gd06_b1_scope_review_validator_v1",
+  "validator": "gd06_b1_scope_review_validator_v1_result.json",
+  "baseline": "8c0cedfa32e5646784c03399a41467a3659113d1",
+  "previous_baseline": "eee59a313d9349b961f30689f963fd741aa58535",
   "command": "python docs/audit/20261212/tools/gd06_b1_scope_review_validator_v1.py",
   "python_version": "3.12.7 (tags/v3.12.7:0b05ead, Oct  1 2024, 03:06:41) [MSC v.1941 64 bit (AMD64)]",
   "python_executable": "D:\\Program Files\\Python\\Python312\\python.exe",
-  "platform": "Windows-11-10.0.26300-SP0",
-  "os_name": "nt",
+  "environment": "Windows-11-10.0.26300-SP0 Windows",
   "working_directory": "D:\\construction",
-  "executed_at_asia_shanghai": "2026-12-12T16:49:04+08:00",
-  "baseline_commit": "eee59a313d9349b961f30689f963fd741aa58535",
-  "source_json": "docs/audit/20261207/tools/gd06_tests_mapped_004.json",
-  "recomputed_counts": {
-    "tests": 452,
-    "yes": 27,
-    "review": 8,
-    "no": 417,
-    "yes_real_pg": 23,
-    "yes_static": 4
-  },
+  "executed_at": "2026-12-12T17:11:08+08:00",
   "exit_code": 0,
-  "pass_count": 33,
-  "fail_count": 0,
-  "failure_details": [],
+  "PASS": 56,
+  "FAIL": 0,
+  "failures": [],
   "checks": [
-    {
-      "id": "A1",
-      "name": "452 条编号完整连续且无重复",
-      "status": "PASS",
-      "detail": "JSON 中 T-001 至 T-452 完整且唯一；JSON 数组顺序不参与判定"
-    },
-    {
-      "id": "A2",
-      "name": "004 B1 分布重算",
-      "status": "PASS",
-      "detail": "YES=27，REVIEW=8，NO=417"
-    },
-    {
-      "id": "A3",
-      "name": "YES 测试方式拆分",
-      "status": "PASS",
-      "detail": "真实 PostgreSQL=23，静态检查=4"
-    },
-    {
-      "id": "A4",
-      "name": "8 条 REVIEW 清单一致",
-      "status": "PASS",
-      "detail": "T-006,T-409,T-414,T-415,T-416,T-417,T-418,T-451"
-    },
-    {
-      "id": "A5",
-      "name": "452 条全部 NOT TESTED",
-      "status": "PASS",
-      "detail": "exec_status 全为 NOT TESTED"
-    },
-    {
-      "id": "B1",
-      "name": "27 条 YES 全部逐条审议且无重复",
-      "status": "PASS",
-      "detail": "rows=27"
-    },
-    {
-      "id": "B2",
-      "name": "YES 审议状态和原始标记合法",
-      "status": "PASS",
-      "detail": "状态互斥且原始标记均为 YES"
-    },
-    {
-      "id": "B3",
-      "name": "每条 YES 均有证据位置和审议理由",
-      "status": "PASS",
-      "detail": "27/27 完整"
-    },
-    {
-      "id": "B4",
-      "name": "YES 关键边界结论保持",
-      "status": "PASS",
-      "detail": "T-014/T-399 拆分，T-026 条件"
-    },
-    {
-      "id": "C1",
-      "name": "8 条 REVIEW 全部逐条处置且无重复",
-      "status": "PASS",
-      "detail": "rows=8"
-    },
-    {
-      "id": "C2",
-      "name": "REVIEW 状态、证据与前置条件完整",
-      "status": "PASS",
-      "detail": "8/8 完整且状态合法"
-    },
-    {
-      "id": "C3",
-      "name": "REVIEW 关键处置边界存在",
-      "status": "PASS",
-      "detail": "P1/P3 排除与 T-451 待审议边界均已写入"
-    },
-    {
-      "id": "C4",
-      "name": "8 条 REVIEW 状态逐项符合技术结论",
-      "status": "PASS",
-      "detail": "8/8 符合"
-    },
-    {
-      "id": "D1",
-      "name": "候选矩阵编号完整且无重复",
-      "status": "PASS",
-      "detail": "27 YES + 8 REVIEW + T-452 边界说明 = 36"
-    },
-    {
-      "id": "D2",
-      "name": "候选矩阵状态与字段互斥完整",
-      "status": "PASS",
-      "detail": "36/36 分类合法且字段非空"
-    },
-    {
-      "id": "D3",
-      "name": "417 条 NO 未被自动纳入 B1",
-      "status": "PASS",
-      "detail": "仅 T-452 作为未批准排除边界出现"
-    },
-    {
-      "id": "D4",
-      "name": "P3/P1 依赖对象测试未错误归入 B1",
-      "status": "PASS",
-      "detail": "T-006 排除；T-409/T-414~T-418 未列为 B1 MUST"
-    },
-    {
-      "id": "D5",
-      "name": "T-451 保持方案 A 待审议",
-      "status": "PASS",
-      "detail": "未自动升 YES"
-    },
-    {
-      "id": "D6",
-      "name": "T-452 保持方案 B 未批准并排除",
-      "status": "PASS",
-      "detail": "未进入 B1 必须范围"
-    },
-    {
-      "id": "D7",
-      "name": "审议状态与总矩阵逐项一致",
-      "status": "PASS",
-      "detail": "27 YES + 8 REVIEW 状态一致"
-    },
-    {
-      "id": "E1",
-      "name": "9 张核心表全部出现且无重复",
-      "status": "PASS",
-      "detail": "companies,users,roles,permissions,role_permissions,project_groups,projects,project_teams,user_roles"
-    },
-    {
-      "id": "E2",
-      "name": "DIRECT 数量与 004 JSON 逐表一致",
-      "status": "PASS",
-      "detail": "6 表为 0；projects=1；project_teams=2；user_roles=2"
-    },
-    {
-      "id": "E3",
-      "name": "DIRECT=0 表未将 SHARED/REFERENCE 升级为 DIRECT",
-      "status": "PASS",
-      "detail": "6 表均标记为非 DIRECT 且必须补测"
-    },
-    {
-      "id": "E4",
-      "name": "9 表矩阵字段完整",
-      "status": "PASS",
-      "detail": "9/9 全部字段非空"
-    },
-    {
-      "id": "E5",
-      "name": "关键逐表不变量与决策依赖已写入",
-      "status": "PASS",
-      "detail": "user_roles/companies/project_teams 关键依赖存在"
-    },
-    {
-      "id": "F1",
-      "name": "项目状态边界保持",
-      "status": "PASS",
-      "detail": "11 项状态边界均存在"
-    },
-    {
-      "id": "F2",
-      "name": "静态校验边界声明存在",
-      "status": "PASS",
-      "detail": "不等于 PG PASS，不等于 Design Gate PASS"
-    },
-    {
-      "id": "F3",
-      "name": "技术建议与负责人决定严格分离",
-      "status": "PASS",
-      "detail": "签署栏为待填写"
-    },
-    {
-      "id": "G1",
-      "name": "7 份输入交付文件存在且非空",
-      "status": "PASS",
-      "detail": "7/7；结果文件由本校验器生成"
-    },
-    {
-      "id": "G2",
-      "name": "004 原始映射和核心工程文档未修改",
-      "status": "PASS",
-      "detail": "git diff HEAD 无变更"
-    },
-    {
-      "id": "G3",
-      "name": "无已跟踪业务代码或数据库实施修改",
-      "status": "PASS",
-      "detail": "tracked diff 为空"
-    },
-    {
-      "id": "G4",
-      "name": "未跟踪新增文件均位于本轮审计目录",
-      "status": "PASS",
-      "detail": "仅 docs/audit/20261212/"
-    },
-    {
-      "id": "G5",
-      "name": "基线提交未改变",
-      "status": "PASS",
-      "detail": "eee59a313d9349b961f30689f963fd741aa58535"
-    }
+    "A1",
+    "A2",
+    "A3",
+    "A4",
+    "A5",
+    "A6",
+    "A7",
+    "B1",
+    "B2",
+    "B3",
+    "B4",
+    "B5",
+    "B6",
+    "B7",
+    "B8",
+    "C1",
+    "C2",
+    "C3",
+    "C4",
+    "C5",
+    "D1",
+    "D2",
+    "D3",
+    "D4-T-409",
+    "D4-T-416",
+    "D4-T-417",
+    "D4-T-418",
+    "D5",
+    "D6",
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "G1",
+    "G2",
+    "G3",
+    "G4",
+    "G5",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+    "H7",
+    "H8",
+    "H9",
+    "H10",
+    "H11",
+    "H12",
+    "H13",
+    "H14"
   ],
-  "disclaimer": "静态校验只证明文档一致性，不代表真实 PostgreSQL 测试通过，不代表 Design Gate PASS，不代表 B1 已授权。"
+  "notes": [
+    "静态校验只证明文件、编号、分类、状态与 T-013 测试性质拆分声明一致。",
+    "静态校验 PASS 不代表真实 PostgreSQL 测试通过，不代表 Design Gate PASS，不代表 B1 已授权。",
+    "T-013-STATIC 与 T-013-PG 仅为内部子项标识，不是正式测试编号，不进入 452 或 27 条统计。"
+  ]
 }

@@ -1,6 +1,6 @@
 # GD06 B1 候选测试范围总矩阵 001
 
-> 任务编号：GD06-B1-CANDIDATE-SCOPE-REVIEW-001  
+> 任务编号：GD06-B1-CANDIDATE-SCOPE-REVIEW-001；修正任务：GD06-B1-CANDIDATE-SCOPE-REVIEW-FIX-001
 > 输入范围：004 JSON 的 27 条 YES、8 条 REVIEW，以及必须单独说明边界的 T-452。  
 > 本矩阵是技术建议，不是实施授权，不是测试执行结果，不冻结最终 B1 子集。
 
@@ -25,7 +25,7 @@
 | T-010 | YES | PROPOSED_MUST | B1 必须执行（真实 PostgreSQL） | 缺失或空上下文 fail-closed | 9 表 SHARED RLS | B1 | YES | B1-01/B1-02 实施授权 | 无 | 缺 tenant_id、缺 scope、空 scope 均 0 行或拒绝 | 属于 B1 失败关闭基线 |
 | T-011 | YES | PROPOSED_MUST | B1 必须执行（真实 PostgreSQL） | WITH CHECK 加触发器双防线 | 9 表 SHARED | B1 | YES | B1-01/B1-02 实施授权 | 无 | 修改 tenant_id 或 project_id 被拒 | 共享数据库不变量 |
 | T-012 | YES | PROPOSED_MUST | B1 必须执行（真实 PostgreSQL） | cp_app 无 BYPASSRLS，FORCE RLS 生效 | 数据库角色属性 | B1 | YES | B1-02 角色与表实施授权 | 无 | 负向 DML 与角色属性证据 | B1 角色属性边界 |
-| T-013 | YES | PROPOSED_MUST | B1 必须执行（静态检查） | FK 目标唯一键存在 | 首批 9 表 SHARED | B1 静态检查 | NO | B1 静态门禁授权 | 无 | DDL 静态核验与空库建表结果 | 只作静态证据，不升级 DIRECT |
+| T-013 | YES | PROPOSED_SPLIT | 拆分测试 | 原断言同时要求 FK 目标唯一键 DDL 静态核验与空库建表成功，须分为静态子项与真实 PG 子项 | 首批 9 表 SHARED | B1 静态核验；B1 真实 PG 子项待授权 | YES（仅 T-013-PG 子项） | 拆分；T-013-STATIC 需静态门禁授权；T-013-PG 需 B1 与数据库实施授权、PG16 隔离空库 | 负责人需审议是否接受拆分及是否将 PG 子项纳入 B1 候选 | 静态：DDL/设计文档一致性报告；PG：版本、命令、输出、错误、退出码、结构证据（本轮无 PG 证据） | 原编号不再列为静态 MUST；子项不是新增正式编号 |
 | T-014 | YES | PROPOSED_SPLIT | 拆分测试 | projects.project_id 生成列恒等；P1 WBS 引用 | projects DIRECT；wbs_tasks 为 P1 | B1 加 P1 | YES（拆分后 B1 部分） | 拆分；SCOPE-OPEN-05 签署；P1 不在 B1 | SCOPE-OPEN-05 | 生成列真实 PG 断言；P1 断言另列 | 原编号不得原样进入 B1 |
 | T-025 | YES | PROPOSED_MUST | B1 必须执行（真实 PostgreSQL） | 同一时间仅一条有效任职 | project_teams | B1 | YES | B1-01 实施授权 | 无 | 有效任职唯一性冲突与重新入项新记录 | 首批表 DIRECT 建议 |
 | T-026 | YES | PROPOSED_CONDITIONAL | 条件候选 | 离项后项目角色立即失效 | project_teams、user_roles | B1 | YES | 解决 project_teams.role_id 文档不一致 | role_id 复合 FK 文档冲突 | 触发器撤权真实 PG 证据 | 目的属于 B1，但文档阻断未解决 |
@@ -54,12 +54,23 @@
 | T-451 | REVIEW | PROPOSED_REVIEW | 负责人审议 | AUDIT-01 方案 A 审计只读边界 | cp_audit_ro 与首批 RLS 表 | B1 候选 | YES | AUDIT-01 范围签署；B1-01/B1-02 授权；cp_audit_ro 如获准创建 | AUDIT-01 方案 A 待审议 | A/B/C/D/E 子场景证据 | 保持待审议候选，不自动升 YES |
 | T-452 | NO | PROPOSED_REMOVE | 排除项 | AUDIT-01 方案 B 跨租户审计导出 | cp_audit_ro-export 独立凭据 | 条件测试 | YES（未批准条件测试） | 方案 B 获正式批准并完成独立部署审批 | AUDIT-01 方案 B 未批准 | 未来条件设计证据 | 不得进入当前 B1 必须范围 |
 
+## 1.1 T-013 内部子项审议（不计入 452 正式编号）
+
+> T-013-STATIC 与 T-013-PG 仅为本轮候选范围审议的内部子项标识，不是新增正式测试编号，不进入上方 36 条主表、27 条 YES 或 452 条统计。正式测试编号和原始计划仍待负责人后续审议。
+
+| 子项标识 | 关联原编号 | 测试性质 | 004 编号关系 | need_pg | 前置条件 | 预期证据 | 授权要求 | 范围结论 |
+|---|---|---|---|---|---|---|---|---|
+| T-013-STATIC | T-013 | 静态检查 | 非新增正式测试编号；不计入 452，也不计入 27 条原编号统计 | NO | B1 静态门禁授权；设计文档与获准建表 DDL 可用 | DDL 静态核验报告；源字段存在、目标字段存在、目标唯一键存在、复合唯一键列序匹配、NULLS NOT DISTINCT 语义及设计文档一致性记录；不得提供真实 PG PASS 证据 | 不需要真实 PostgreSQL 执行；不得宣称空库建表成功 | 静态检查候选，待负责人审议 |
+| T-013-PG | T-013 | 真实 PostgreSQL 测试 | 非新增正式测试编号；不计入 452，也不计入 27 条原编号统计 | YES | B1 与数据库实施授权；PostgreSQL 16；独立、空白、隔离的测试数据库 | PostgreSQL 版本、建表命令、执行输出、错误信息、退出码、数据库结构证据；首批 9 表依赖顺序、FK 目标唯一键解析与复合 FK 列序正确性的真实证据 | 必须等待 B1 和数据库实施授权；本轮禁止创建测试数据库、执行 DDL 或连接真实数据库 | 真实 PG 候选，未授权不得执行 |
+
 ## 2. 数量汇总
 
-- 表中候选记录 36 条：27 条 YES、8 条 REVIEW、1 条必须说明边界的 NO（T-452）。
-- 建议列为 B1 必须执行：真实 PostgreSQL 21 条，静态检查 1 条。
+- 主表候选记录 36 条：27 条 YES、8 条 REVIEW、1 条必须说明边界的 NO（T-452）；T-013 原编号已改列 `PROPOSED_SPLIT`。
+- 27 条 YES 原编号分类：PROPOSED_MUST=21、PROPOSED_CONDITIONAL=3、PROPOSED_SPLIT=3（T-013、T-014、T-399）。
+- 建议列为 B1 必须执行：真实 PostgreSQL 21 条；静态检查不再以 T-013 原编号列入 MUST，仅 T-013-STATIC 作为内部静态子项候选。
 - 条件候选：3 条（T-026、T-251、T-398）。
 - 拆分测试：6 条（T-014、T-399、T-409、T-416、T-417、T-418；T-399 为静态范围拆分，其余为跨阶段拆分）。
+- T-013 内部子项：T-013-STATIC（静态检查候选）与 T-013-PG（真实 PG 候选）均不是新增正式编号，不进入 36 条主表、27 条或 452 条统计；静态子项不得提供真实 PG PASS 证据，PG 子项必须等待授权。
 - 排除项：4 条（T-006、T-414、T-415、T-452）。
 - 负责人审议：1 条（T-451）。
 - 上述分类不包含 417 条 NO 的自动纳入；除 T-452 边界说明外，其余 NO 不在本候选矩阵内。
