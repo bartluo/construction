@@ -6,11 +6,13 @@ on:
     paths:
       - "apps/web/**"
       - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
       - ".github/workflows/frontend.yml"
   pull_request:
     paths:
       - "apps/web/**"
       - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
       - ".github/workflows/frontend.yml"
 
 jobs:

@@ -4,8 +4,7 @@ packages:
   - 'apps/web'
   - 'packages/*'
 
-# pnpm 11 将构建脚本审批配置放在 workspace 清单
-onlyBuiltDependencies:
-  - esbuild
+# pnpm 11 将构建脚本审批配置放在 workspace 清单。
+# 仅显式放行确有原生构建需求的依赖，不使用全局放行。
 allowBuilds:
-  esbuild: set this to true or false
+  esbuild: true
