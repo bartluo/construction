@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 
 import "./globals.css";
-import { AppNav } from "@/components/app-nav";
+import { AppProviders } from "@/components/providers/app-providers";
 
 export const metadata: Metadata = {
   title: "Construction PM",
@@ -13,8 +13,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="zh-CN">
       <body className="min-h-screen antialiased">
-        <AppNav />
-        <main className="container py-8">{children}</main>
+        <AppProviders>{children}</AppProviders>
       </body>
     </html>
   );

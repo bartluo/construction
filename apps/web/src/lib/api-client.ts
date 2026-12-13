@@ -1,7 +1,8 @@
 /**
  * 统一 API Client。
  * - Base URL 仅来自构建期环境变量，不硬编码生产地址；
- * - 统一超时与错误结构，解析后端 { error, request_id } 约定。
+ * - 统一超时与错误结构，解析后端 { error, request_id } 约定；
+ * - 支持 GET/POST/PUT/PATCH/DELETE，并透传 X-Request-Id 以便前后端关联日志。
  */
 
 export interface ApiErrorBody {
@@ -32,24 +33,65 @@ export interface ApiClientOptions {
   timeoutMs?: number;
 }
 
+export type ApiMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+export interface ApiRequestOptions extends ApiClientOptions {
+  method?: ApiMethod;
+  body?: unknown;
+  headers?: Record<string, string>;
+  requestId?: string;
+  signal?: AbortSignal;
+}
+
 const DEFAULT_TIMEOUT_MS = 8000;
+
+const DEFAULT_ERROR_CODE: Record<number, string> = {
+  400: "VALIDATION_ERROR",
+  401: "UNAUTHENTICATED",
+  403: "PERMISSION_DENIED",
+  404: "NOT_FOUND",
+  409: "CONFLICT",
+  422: "BUSINESS_RULE_VIOLATED",
+  429: "RATE_LIMITED",
+  500: "INTERNAL_ERROR",
+};
 
 export function getApiBaseUrl(): string {
   return process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") ?? "";
 }
 
-export async function apiGet<T>(
+/**
+ * 生成请求 ID。优先使用 crypto.randomUUID，测试环境或旧浏览器下降级。
+ */
+export function createRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export async function apiRequest<T>(
   path: string,
-  options: ApiClientOptions = {},
+  options: ApiRequestOptions = {},
 ): Promise<T> {
   const baseUrl = options.baseUrl ?? getApiBaseUrl();
+  const method = options.method ?? "GET";
+  const requestId = options.requestId ?? createRequestId();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const abortFromCaller = () => controller.abort();
+  options.signal?.addEventListener("abort", abortFromCaller);
 
   try {
     const response = await fetch(`${baseUrl}${path}`, {
-      method: "GET",
-      headers: { Accept: "application/json" },
+      method,
+      headers: {
+        Accept: "application/json",
+        "X-Request-Id": requestId,
+        ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...options.headers,
+      },
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
       signal: controller.signal,
     });
 
@@ -57,9 +99,9 @@ export async function apiGet<T>(
       const body = (await response.json().catch(() => ({}))) as ApiErrorBody;
       throw new ApiClientError(
         response.status,
-        body.error?.code ?? "HTTP_ERROR",
+        body.error?.code ?? DEFAULT_ERROR_CODE[response.status] ?? "HTTP_ERROR",
         body.error?.message ?? `请求失败：${response.status}`,
-        body.request_id,
+        body.request_id ?? requestId,
       );
     }
 
@@ -69,11 +111,80 @@ export async function apiGet<T>(
       throw error;
     }
     if (error instanceof DOMException && error.name === "AbortError") {
-      throw new ApiClientError(408, "TIMEOUT", "API 请求超时");
+      throw new ApiClientError(408, "TIMEOUT", "API 请求超时", requestId);
     }
-    throw new ApiClientError(502, "NETWORK_ERROR", "无法连接 API 服务");
+    throw new ApiClientError(502, "NETWORK_ERROR", "无法连接 API 服务", requestId);
   } finally {
     clearTimeout(timer);
+    options.signal?.removeEventListener("abort", abortFromCaller);
+  }
+}
+
+export function apiGet<T>(path: string, options: ApiClientOptions = {}): Promise<T> {
+  return apiRequest<T>(path, { ...options, method: "GET" });
+}
+
+/**
+ * 将未知异常归一为 ApiClientError，供 UI 统一处理。
+ */
+export function toApiClientError(error: unknown): ApiClientError {
+  if (error instanceof ApiClientError) {
+    return error;
+  }
+  const message = error instanceof Error ? error.message : "未知错误";
+  return new ApiClientError(500, "INTERNAL_ERROR", message);
+}
+
+export interface ApiErrorDescription {
+  title: string;
+  description: string;
+  requestId?: string;
+}
+
+/**
+ * 401/403/404/500 等状态的统一用户提示。仅做展示，不改变后端授权结果。
+ */
+export function describeApiError(error: unknown): ApiErrorDescription {
+  const apiError = toApiClientError(error);
+
+  switch (apiError.status) {
+    case 401:
+      return {
+        title: "未登录或登录已失效",
+        description: "请重新登录后再访问该功能。",
+        requestId: apiError.requestId,
+      };
+    case 403:
+      return {
+        title: "没有访问权限",
+        description: "当前账号缺少所需权限或数据范围，如需开通请联系管理员。",
+        requestId: apiError.requestId,
+      };
+    case 404:
+      return {
+        title: "资源不存在",
+        description: "请求的资源不存在，或当前账号无权查看。",
+        requestId: apiError.requestId,
+      };
+    case 500:
+      return {
+        title: "服务内部错误",
+        description: "服务端处理失败，请稍后重试；若持续出现请凭请求 ID 联系管理员。",
+        requestId: apiError.requestId,
+      };
+    case 502:
+    case 408:
+      return {
+        title: "无法连接服务",
+        description: "网络不可达或服务未启动，请稍后重试。",
+        requestId: apiError.requestId,
+      };
+    default:
+      return {
+        title: "请求失败",
+        description: apiError.message,
+        requestId: apiError.requestId,
+      };
   }
 }
 
