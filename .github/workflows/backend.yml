@@ -98,5 +98,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # docker-compose.yml 的服务通过 env_file 引用 .env，而 .env 不入库；
+      # 校验语法时用 .env.example 生成一份占位文件，不涉及任何真实密钥。
+      - name: Prepare placeholder env file
+        run: cp .env.example .env
       - name: Validate docker compose
         run: docker compose config --quiet
