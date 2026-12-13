@@ -5,6 +5,8 @@
 > **项目负责人决定状态（分项，不得统一表述）：** D-01、D-10、D-11（含 SCOPE-OPEN-01、SCOPE-OPEN-02、SCOPE-OPEN-05 与 PD-15）、D-12 已于 **2026-12-13 会话中由项目负责人明确批准**，记录见 §2A.9.5、§2A.11、§3、第 4 节与 §6.1；上述各项的**签署凭证仍为 `PENDING`（待补），不等于已完成正式签章**。GD-01~GD-03、GD-05~GD-07、SCOPE-OPEN-03、SCOPE-OPEN-04、D-02~D-09、D-13 等尚未决定的项，其负责人决定、理由、日期与签署栏**继续保持 `待填写`/`待签署`**。
 >
 > 技术决定不等于项目负责人批准，项目负责人批准不等于实施授权，不等于已实现或已验证；本文件中的任何批准记录均**不构成** DDL、ORM、数据库实施或 B1/B2/B3 授权。
+>
+> **2026-12-14 治理纠偏（`B1-GOVERNANCE-CORRECTION-001`）：** 此前 §2A.12 曾将 B1 与 ORM/Alembic、DDL/DML 标为 `AUTHORIZED`，其依据（`docs/decision/20261213/B1_IMPLEMENTATION_AUTHORIZATION_001.md` 所记"会话授权"）**无法核实**。现统一恢复为：**B1/B2/B3 = `NOT AUTHORIZED`；ORM/Alembic、DDL/DML = `NOT AUTHORIZED`；GD-06 = `DEFER`；GD-07 = `HOLD`；G0/Design Gate = `HOLD`**。此前已在提交 `ed1937d` 中执行数据库实施，属"实施已执行、授权未核实"，作为技术证据保留但**不代表授权、验收或可部署**。用户要求加快开发不构成数据库实施授权。
 
 ---
 
@@ -13,10 +15,11 @@
 | 字段 | 内容 |
 |---|---|
 | 文件编号 | G0-DECISION-REVIEW-001 |
-| 文件版本 | v2.3（技术决定正式记录 + GD-06 B1 候选范围负责人审议材料 + 签署前审计材料补正 + 第一批负责人决策记录（D-01/D-10/D-11/D-12）与文档同步） |
+| 文件版本 | v2.4（v2.3 + 2026-12-14 B1 治理纠偏：B1/ORM/Alembic/DDL/DML 恢复 `NOT AUTHORIZED`，GD-06 `DEFER`、GD-07 `HOLD`、G0 `HOLD` 全篇统一） |
 | 编制日期 | 2026-12-07 |
 | 本轮审议材料更新日期 | 2026-12-12 |
 | 负责人决策记录落库日期 | 2026-12-13（D-01、D-10、D-11、D-12；签署凭证 PENDING） |
+| 最近纠偏日期 | 2026-12-14（`B1-GOVERNANCE-CORRECTION-001`：授权证据纠偏 + 实施冻结） |
 | 技术决定记录日期 | 2026-12-07 |
 | 对应项目 | Construction（工程建设项目管理系统） |
 | 对应审议阶段 | G0 / Design Gate Review（当前为 HOLD） |
@@ -28,7 +31,7 @@
 | 独立技术复核结论 | **待复核**（本轮记录技术决定，不代替独立复核） |
 | 项目负责人签署 | **部分已决定（2026-12-13），签署凭证全部 `PENDING`**：D-01、D-10、D-11（SCOPE-OPEN-01/02/05、PD-15）、D-12 已获明确批准但未取得签署凭证；其余项仍 `待签署`（见第 6 节） |
 | 生效日期 | **未生效**（无任何签署凭证；生效日期待正式签章后另行记录，本文件不预填） |
-| 文件状态 | **TECHNICAL_DECISION_MADE — PARTIAL OWNER DECISION RECORDED（D-01/D-10/D-11/D-12）— OWNER SIGNATURE PENDING** |
+| 文件状态 | **TECHNICAL_DECISION_MADE — PARTIAL OWNER DECISION RECORDED（D-01/D-10/D-11/D-12）— OWNER SIGNATURE PENDING — B1/B2/B3 & ORM/Alembic/DDL/DML NOT AUTHORIZED（2026-12-14 纠偏）** |
 
 **状态声明：** 本文件已记录技术负责人正式技术决定，并已记录项目负责人于 2026-12-13 会话中对 D-01、D-10、D-11、D-12 的明确批准（含 SCOPE-OPEN-01、SCOPE-OPEN-02、SCOPE-OPEN-05 与 PD-15 的逐项批准）；上述批准均**未取得签署凭证（`PENDING`）**，不得视为正式签章完成，其余事项仍未取得项目负责人批准。本文件仍未取得独立技术负责人复核结论，不构成 Design Gate PASS，不构成 B1/B2/B3 实施授权，不构成任何数据库实施许可。任何技术方案获批或负责人批准，不代表其代码或数据库对象已经实现或验证。
 
@@ -155,6 +158,8 @@
 | B2 | **NOT AUTHORIZED** | 同上 |
 | B3 | **NOT AUTHORIZED** | 同上 |
 | GitHub Actions | **0 次运行**（`UNVERIFIED / NOT RUN`） | 已登录 GitHub 账号 `bartluo` 后执行 `gh run list -R bartluo/construction -L 10 --json ...`，返回 `[]`；仓库存在 `backend.yml`、`frontend.yml` 两个工作流文件，但无运行记录 |
+
+> **2026-12-14 只读复核补注（`B1-GOVERNANCE-CORRECTION-001`）：** 上表"PostgreSQL 16 真实验证 / 业务数据库表 / 业务 ORM / Alembic 业务迁移 / GitHub Actions"各行记录的是 **2026-12-07 本轮快照**，作为历史事实保留不改写。此后提交 `ed1937d` 已在授权依据**未核实**的情况下执行了 B1 实施：`public` 出现九张业务表与 `alembic_version=b1_0001_core`、`cp_app/cp_worker/cp_migration` 三个角色，CI Run `49130013231` 已成功。**这些实施事实不改变 B1/B2/B3 = `NOT AUTHORIZED` 的状态**，属于"实施已执行、授权未核实、暂不验收、不可部署"。详见 `docs/reports/B1_GOVERNANCE_CORRECTION_001_REPORT.md`。
 
 **当前状态结论：**
 
@@ -625,15 +630,17 @@
 | GD-06 | DEFER，等待负责人正式审议 | 否 |
 | GD-07 | HOLD | 否 |
 | Design Gate / G0 | HOLD | 否 |
-| B1 | **AUTHORIZED**（2026-12-13 会话授权，签署凭证 PENDING；范围见 `docs/decision/20261213/B1_IMPLEMENTATION_AUTHORIZATION_001.md`） | 是（仅授权记录；GD-06/GD-07/G0 状态未变） |
+| B1 | **NOT AUTHORIZED**（2026-12-14 纠偏：此前的"会话授权"无法核实，`B1_IMPLEMENTATION_AUTHORIZATION_001.md` 已改为 `NOT VERIFIED / NOT AUTHORIZED`） | 是（纠偏：AUTHORIZED → NOT AUTHORIZED） |
 | B2/B3 | NOT AUTHORIZED | 否 |
-| ORM/Alembic | AUTHORIZED（仅限 B1 授权范围内：首批九表 + RLS 上下文基础设施） | 是（范围受 B1 授权记录约束） |
-| DDL/DML | AUTHORIZED（仅限 B1 授权范围内的 DDL 与测试库 DML） | 是（范围受 B1 授权记录约束） |
+| ORM/Alembic | **NOT AUTHORIZED**（2026-12-14 纠偏：此前标为 AUTHORIZED，依据无法核实） | 是（纠偏：AUTHORIZED → NOT AUTHORIZED） |
+| DDL/DML | **NOT AUTHORIZED**（2026-12-14 纠偏：此前标为 AUTHORIZED，依据无法核实；实施已在授权未核实时执行，见下注） | 是（纠偏：AUTHORIZED → NOT AUTHORIZED） |
 | SCOPE-OPEN-01~05 | 01/02/05 项目负责人已批准（2026-12-13，签署凭证 PENDING）；03/04 项目负责人签署待定；全部非 CLOSED | 是（仅决策记录与文档同步；未 CLOSED） |
 | PD-15 | 项目负责人已批准（2026-12-13，签署凭证 PENDING）；非 CLOSED | 是（仅决策记录；未 CLOSED） |
 | D-01~D-13 | D-01/D-10/D-11/D-12 已批准（2026-12-13，签署凭证 PENDING）；D-02~D-09、D-13 仍待填写 | 是（仅前四项决策记录） |
 | 452 条测试 | 全部 NOT TESTED | 否 |
 | 业务数据库表 / 业务 ORM / Alembic 业务迁移 | 0 / 0 / 0 | 否 |
+
+> **2026-12-14 纠偏注（`B1-GOVERNANCE-CORRECTION-001`）：** 上表"0 / 0 / 0"为 2026-12-13 本轮快照，保留为历史事实。此后提交 `ed1937d` 已在授权依据**未核实**的情况下执行 B1 实施（九表、迁移、RLS、角色均已落地于开发库与 CI 临时库）。该实施事实**不改变** B1/B2/B3 与 ORM/Alembic、DDL/DML 的 `NOT AUTHORIZED` 状态；GD-06 `DEFER`、GD-07 `HOLD`、G0/Design Gate `HOLD` 亦不变。本实施属"实施已执行、授权未核实、暂不验收、不可部署"。
 
 ### 2A.13 决策依赖关系
 
@@ -910,6 +917,7 @@
 - 本轮材料补正（F-01~F-05）只修改本文件：`04_DATABASE_DESIGN.md`、`05_DATA_DICTIONARY.md`、`06_RBAC_PERMISSION_MATRIX.md`、原始 452 条测试计划、004 JSON、候选测试矩阵与全部历史审计证据均保持原样，未修改。
 - 本轮 F-01 语义修正（`CONSTRUCTION-GD06-F01-SEMANTIC-CORRECTION-002`）同样只修改本文件的 2A.9、D-04、D-10、2A.13、6.1 与第 8 节自检；仅澄清“字段/外键冲突”与“离项撤权机制”为两个不同问题，未选择方案 A 或 B，未改设计文档，未改变任何授权或签署状态。
 - T-013-STATIC 与 T-013-PG 仅为内部子项标识；T-013-PG 未获授权执行，本轮未创建数据库、未执行 DDL、未连接真实数据库。
+- **2026-12-14 治理纠偏轮次（`B1-GOVERNANCE-CORRECTION-001`）**：本轮仅修改治理文件（本文件、`docs/decision/20261213/B1_IMPLEMENTATION_AUTHORIZATION_001.md`、`docs/reports/P0_B1_DATABASE_IMPLEMENTATION_001_REPORT.md`）并新增纠偏报告；**未修改任何业务代码、ORM、迁移、数据库角色或 RLS，未执行任何 DDL/DML，未连接数据库执行写操作，未执行 downgrade**。本轮将此前误标的 B1 与 ORM/Alembic、DDL/DML `AUTHORIZED` 纠正为 `NOT AUTHORIZED`，统一 GD-06 `DEFER`、GD-07 `HOLD`、G0/Design Gate `HOLD`；如实记录 `ed1937d` 的实施已在授权未核实情况下执行，保留其技术证据但标为"暂不验收、不可部署"；未伪造任何签名、审批编号或日期。
 
 ---
 
@@ -920,9 +928,10 @@
 3. **Design Gate 仍为 HOLD。** G0 自身未解决的设计阻断、证据缺口及负责人决策记录仍须复核；B1/G2 的真实 PG 测试尚未执行不能单独作为 G0 不通过的理由。
 4. **GD-06 保持 DEFER。** 452 条测试映射已完成；GD-06 B1 候选范围审议材料已完成；FIX-004 独立技术复核已完成；B1 测试子集尚未正式冻结；项目负责人仅对 D-01、D-10、D-11、D-12 作出决定（D-11 为逐项批准），**尚未对 D-02~D-09、D-13 作出决定**；不得将技术审议通过或上述批准表述为 B1 授权或 GD-06 已完成。
 5. **真实 PostgreSQL 验证仍为 0**（业务表 0、ORM 0、迁移 0、452 条测试 0 执行、GitHub Actions 0 次运行）。该状态属于 **B1/G2 实施与验收证据**；本文件完整保留真实 PG 验证要求，未删除、未降级。
+   - **2026-12-14 纠偏注：** 上句为 2026-12-13 前快照。此后提交 `ed1937d` 已在授权未核实时执行 B1 实施，开发库与 CI 临时库均有九表与迁移 `b1_0001_core`，CI Run `49130013231` 成功；但**正式实施授权未核实**，故本项**不能**据此视为 B1/G2 已验收，B1 仍为 `NOT AUTHORIZED`。452 条正式测试仍为 `NOT TESTED`（14 项 B1 验证测试为独立编号，未并入 452 条）。
 6. **PD-15 已作出技术决定并经项目负责人批准（2026-12-13，签署凭证 `PENDING`），未关闭；** PD-15 为独立议题，不属于 SCOPE-OPEN-01/02/05；PD-01~05、PD-06~14、PD-16~19 等业务决策仍为 OPEN，本文件未替项目负责人作出决定。
 7. **C-08 真实 PostgreSQL 测试环境未在本轮单独决定**，保持 OPEN；其方案仍待后续 G1 前置确认。
 
 ---
 
-**文件结束。文件状态：`TECHNICAL_DECISION_MADE — PARTIAL OWNER DECISION RECORDED（D-01/D-10/D-11/D-12，2026-12-13）— OWNER SIGNATURE PENDING`。**
+**文件结束。文件状态：`TECHNICAL_DECISION_MADE — PARTIAL OWNER DECISION RECORDED（D-01/D-10/D-11/D-12，2026-12-13）— OWNER SIGNATURE PENDING — B1/B2/B3 & ORM/Alembic/DDL/DML NOT AUTHORIZED（2026-12-14 纠偏）；GD-06 DEFER / GD-07 HOLD / G0 HOLD`。**
