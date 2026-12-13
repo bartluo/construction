@@ -7,7 +7,7 @@
 | 执行基线 HEAD（父提交） | `59a94f3c0474a3addefdf093c5c44cdab3f1895f` |
 | 目标分支 | `main` |
 | 仓库 | `https://github.com/bartluo/construction.git` |
-| 本轮实施提交 SHA | 见 §8（提交后回填；本报告随同一提交推送） |
+| 本轮实施提交 SHA | `ed1937d99d2151120af958b90eee2f8152b3e68c` |
 | 执行方 | 编码代理（AI） |
 | 报告日期 | 2026-12-13 |
 
@@ -152,7 +152,7 @@ alembic downgrade base && alembic upgrade head → 循环成功
 |---|---|
 | 工作流 | [backend.yml](../../.github/workflows/backend.yml) |
 | 新增步骤 | `alembic upgrade head`；`alembic downgrade base && alembic upgrade head && alembic current` |
-| CI Run ID | 见提交后回填（本报告随实施提交推送，Run 完成后由负责人/执行方补录） |
+| CI Run ID | `49130013231`（backend-ci，push main，**success**） |
 
 ---
 
@@ -171,7 +171,6 @@ alembic downgrade base && alembic upgrade head → 循环成功
 - 签署凭证 `PENDING`（由项目负责人补填，执行方不得代填）。
 - 有效成员一致性数据库强制机制（D-10 第 ④ 项）仍待独立审议；未实现相关触发器与三列复合外键。
 - 库存表项目级 RLS 仅记录设计边界，未实施（B2/B3 未授权）。
-- CI Run ID 待本提交触发后回填。
 
 ---
 
@@ -180,4 +179,5 @@ alembic downgrade base && alembic upgrade head → 循环成功
 | 项 | 内容 |
 |---|---|
 | 父提交 SHA | `59a94f3c0474a3addefdf093c5c44cdab3f1895f` |
-| 实施提交 SHA | 见 `git log -1`（本报告与代码同提交） |
+| 实施提交 SHA | `ed1937d99d2151120af958b90eee2f8152b3e68c` |
+| CI Run ID | `49130013231`（success） |
