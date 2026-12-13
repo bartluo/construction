@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -25,6 +27,16 @@ class AppException(Exception):
         super().__init__(message)
         self.message = message
         self.details = details or []
+
+
+class UnauthenticatedError(AppException):
+    http_status = 401
+    error_code = "UNAUTHENTICATED"
+
+
+class ForbiddenError(AppException):
+    http_status = 403
+    error_code = "PERMISSION_DENIED"
 
 
 class NotFoundError(AppException):
@@ -102,11 +114,14 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def _handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
         # 堆栈只记录到服务端日志，对外仅返回 request_id 便于追踪
-        request.app.state.logger.exception("unhandled exception: %s", type(exc).__name__)
+        logger = getattr(request.app.state, "logger", None) or logging.getLogger("construction_pm")
+        logger.exception("unhandled exception: %s", type(exc).__name__)
+        # 500 由 ServerErrorMiddleware 在最外层处理，需显式回填 X-Request-ID
         return JSONResponse(
             status_code=500,
             content=_error_body(
                 "INTERNAL_ERROR",
                 "服务内部错误，请凭 request_id 联系管理员",
             ),
+            headers={"X-Request-ID": get_request_id()},
         )

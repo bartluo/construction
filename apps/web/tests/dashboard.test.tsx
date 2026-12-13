@@ -17,10 +17,13 @@ describe("工作台", () => {
   it("展示环境与真实健康检查结果，且不虚构业务数据", async () => {
     vi.stubGlobal("fetch", () =>
       Promise.resolve(
-        new Response(JSON.stringify({ status: "ok", env: "test" }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
+        new Response(
+          JSON.stringify({ data: { status: "ok", env: "test" }, request_id: "req-dashboard" }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
       ),
     );
 

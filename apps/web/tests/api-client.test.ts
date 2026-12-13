@@ -12,7 +12,10 @@ describe("API Client", () => {
       "fetch",
       vi.fn().mockResolvedValue({
         ok: true,
-        json: async () => ({ status: "ok", app: "Construction PM" }),
+        json: async () => ({
+          data: { status: "ok", app: "Construction PM" },
+          request_id: "req-health",
+        }),
       }),
     );
 

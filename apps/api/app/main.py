@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -19,34 +21,45 @@ from app.infrastructure.db import create_engine, create_session_factory
 from app.infrastructure.redis_client import create_redis_client
 from app.infrastructure.storage import build_storage
 
+# 客户端可透传的 request id 白名单：防止换行/控制字符注入日志
+_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    settings = get_settings()
-    configure_logging(settings.log_level)
-    engine = create_engine(settings.database_url)
-    session_factory = create_session_factory(engine)
-    redis_client = create_redis_client(settings.redis_url)
-    storage = build_storage(settings.storage_backend, settings.storage_root)
-    state_holder.current = AppState(
-        settings=settings,
-        engine=engine,
-        session_factory=session_factory,
-        redis=redis_client,
-        storage=storage,
-    )
-    app.state.logger = logging.getLogger("construction_pm")
-    app.state.logger.info("api startup complete env=%s", settings.app_env)
-    try:
-        yield
-    finally:
-        await redis_client.aclose()
-        await engine.dispose()
-        app.state.logger.info("api shutdown complete")
+
+def _resolve_request_id(header_value: str | None) -> str:
+    if header_value and _REQUEST_ID_PATTERN.match(header_value):
+        return header_value
+    return new_request_id()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """应用工厂。测试可传入独立 Settings 构造应用。"""
+    effective_settings = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        configure_logging(effective_settings.log_level)
+        logger = logging.getLogger("construction_pm")
+        engine = create_engine(effective_settings.database_url)
+        session_factory = create_session_factory(engine)
+        redis_client = create_redis_client(effective_settings.redis_url)
+        storage = build_storage(effective_settings.storage_backend, effective_settings.storage_root)
+        state_holder.current = AppState(
+            settings=effective_settings,
+            engine=engine,
+            session_factory=session_factory,
+            redis=redis_client,
+            storage=storage,
+        )
+        app.state.logger = logger
+        logger.info("api startup complete env=%s", effective_settings.app_env)
+        try:
+            yield
+        finally:
+            await redis_client.aclose()
+            await engine.dispose()
+            state_holder.current = None
+            logger.info("api shutdown complete")
+
     app = FastAPI(
         title="Construction PM API",
         version=__version__,
@@ -54,7 +67,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url="/docs",
         openapi_url="/api/v1/openapi.json",
     )
-    effective_settings = settings or get_settings()
+    app.state.settings = effective_settings
 
     app.add_middleware(
         CORSMiddleware,
@@ -62,14 +75,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID"],
     )
 
     @app.middleware("http")
     async def request_context_middleware(request: Request, call_next):
-        request_id = request.headers.get("X-Request-ID") or new_request_id()
+        request_id = _resolve_request_id(request.headers.get("X-Request-ID"))
         set_request_id(request_id)
+        started = time.perf_counter()
         response = await call_next(request)
+        duration_ms = round((time.perf_counter() - started) * 1000, 2)
         response.headers["X-Request-ID"] = request_id
+        logging.getLogger("construction_pm.request").info(
+            "request completed method=%s path=%s status=%s duration_ms=%s",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+        )
         return response
 
     register_exception_handlers(app)

@@ -10,7 +10,8 @@ import json
 from functools import lru_cache
 from typing import Annotated
 
-from pydantic import Field, field_validator
+from fastapi import Request
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -42,6 +43,9 @@ class Settings(BaseSettings):
     storage_backend: str = Field(default="local")
     storage_root: str = Field(default="./storage/data")
 
+    # 仅测试环境可显式开启的测试身份；生产环境禁止开启（见 model_validator）
+    enable_test_auth: bool = Field(default=False)
+
     @field_validator("app_env")
     @classmethod
     def _validate_env(cls, value: str) -> str:
@@ -69,9 +73,29 @@ class Settings(BaseSettings):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
 
+    @model_validator(mode="after")
+    def _validate_environment_boundaries(self) -> Settings:
+        """环境边界校验：生产环境不允许通配 CORS，也不允许启用测试身份。"""
+        if self.app_env == "production":
+            if not self.cors_allowed_origins:
+                raise ValueError("生产环境必须显式配置 CORS_ALLOWED_ORIGINS，不能为空")
+            if "*" in self.cors_allowed_origins:
+                raise ValueError("生产环境禁止 CORS_ALLOWED_ORIGINS 包含通配符 *")
+        if self.enable_test_auth and self.app_env != "test":
+            raise ValueError("ENABLE_TEST_AUTH 只允许在 APP_ENV=test 时启用")
+        return self
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """缓存单例配置，测试中可用 get_settings.cache_clear() 重置。"""
     # 字段由环境变量/.env 注入，mypy 无法识别 pydantic-settings 的填充机制
     return Settings()  # type: ignore[call-arg]
+
+
+def get_request_settings(request: Request) -> Settings:
+    """优先使用应用实例上的配置（支持 create_app(settings=...)），否则回退环境变量单例。"""
+    settings = getattr(request.app.state, "settings", None)
+    if isinstance(settings, Settings):
+        return settings
+    return get_settings()

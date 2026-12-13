@@ -54,6 +54,7 @@ const DEFAULT_ERROR_CODE: Record<number, string> = {
   422: "BUSINESS_RULE_VIOLATED",
   429: "RATE_LIMITED",
   500: "INTERNAL_ERROR",
+  503: "SERVICE_UNAVAILABLE",
 };
 
 export function getApiBaseUrl(): string {
@@ -122,6 +123,39 @@ export async function apiRequest<T>(
 
 export function apiGet<T>(path: string, options: ApiClientOptions = {}): Promise<T> {
   return apiRequest<T>(path, { ...options, method: "GET" });
+}
+
+/**
+ * 统一成功响应信封（docs/engineering/10_API_CONVENTIONS.md）：
+ * 单个资源 `{ data, request_id }`，列表额外带 `page`。
+ */
+export interface ApiEnvelope<T> {
+  data: T;
+  request_id?: string;
+  page?: {
+    next_cursor?: string | null;
+    limit?: number;
+    has_more?: boolean;
+  };
+}
+
+/**
+ * 读取成功信封并解包 data。结构不符时抛出 INVALID_RESPONSE，
+ * 不猜测、不补全、不返回伪造数据。
+ */
+export async function apiGetEnvelope<T>(
+  path: string,
+  options: Omit<ApiRequestOptions, "method" | "body"> = {},
+): Promise<ApiEnvelope<T>> {
+  const body = await apiGet<unknown>(path, options);
+  if (body === null || typeof body !== "object" || !("data" in body)) {
+    const requestId =
+      typeof body === "object" && body !== null && "request_id" in body
+        ? String((body as { request_id?: unknown }).request_id)
+        : undefined;
+    throw new ApiClientError(502, "INVALID_RESPONSE", "响应结构不符合 API 约定", requestId);
+  }
+  return body as ApiEnvelope<T>;
 }
 
 /**
@@ -195,6 +229,24 @@ export interface HealthResponse {
   version?: string;
 }
 
-export function fetchHealth(options?: ApiClientOptions): Promise<HealthResponse> {
-  return apiGet<HealthResponse>("/api/v1/health", options);
+export interface ReadinessResponse {
+  status: string;
+  dependencies: Record<string, string>;
+}
+
+/**
+ * 存活探针：GET /api/v1/health/live（后端不可用时抛出 ApiClientError）。
+ */
+export async function fetchHealth(options?: ApiClientOptions): Promise<HealthResponse> {
+  const envelope = await apiGetEnvelope<HealthResponse>("/api/v1/health/live", options);
+  return envelope.data;
+}
+
+/**
+ * 就绪探针：GET /api/v1/health/ready。
+ * 依赖不可用时后端返回 503，此处如实抛错，不伪造"已就绪"。
+ */
+export async function fetchReadiness(options?: ApiClientOptions): Promise<ReadinessResponse> {
+  const envelope = await apiGetEnvelope<ReadinessResponse>("/api/v1/health/ready", options);
+  return envelope.data;
 }
