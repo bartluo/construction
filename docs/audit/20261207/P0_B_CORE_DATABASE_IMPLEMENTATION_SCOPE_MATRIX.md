@@ -186,6 +186,8 @@ P0-B 数据库实施分为三批，**P0-B 业务表合计 17 张**：
 | SCOPE-OPEN-04 | `idempotency_records` 的 TTL/归档策略 | P0 不自动清理；P1 前确定 TTL、归档、清理和保留策略；生产清理机制启用前完成验证 | 待签署；非 CLOSED | 否（B2） |
 | SCOPE-OPEN-05 | 第一批 9 张表是否正式冻结 | 冻结 9 张及迁移顺序：companies → users → roles → permissions → role_permissions → project_groups → projects → project_teams → user_roles | 待签署；非 CLOSED | 是 |
 
+**当前状态说明（2026-12-13，上表为 2026-12-07 历史时点）：** 项目负责人已批准 SCOPE-OPEN-01、SCOPE-OPEN-02、SCOPE-OPEN-05（05 为**有条件批准**）与 PD-15，**签署凭证 `PENDING`，均未 CLOSED**；SCOPE-OPEN-03、SCOPE-OPEN-04 仍为签署待定。其中 SCOPE-OPEN-05 的实际冻结边界**仅为首批 9 张表的名称、数量与迁移顺序**，**不冻结**字段、主键、外键、索引、触发器与约束细节，并明确排除 `project_teams.role_id` 与 FK-05；有效成员关系数据库强制机制仍须独立审议。本矩阵未把任何字段、外键或约束细节写成已冻结，也不构成 DDL、ORM 或 B1/B2/B3 实施授权。
+
 ---
 
 ## 9. 结论
