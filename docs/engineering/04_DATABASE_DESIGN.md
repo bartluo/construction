@@ -1127,7 +1127,7 @@ CREATE TABLE public.actual_costs (
 |---|---|
 | projects → project_groups | `(tenant_id, group_id)` → `project_groups (tenant_id, id)` |
 | projects → users（manager） | `(tenant_id, project_manager_id)` → `users (tenant_id, id)` |
-| project_teams → projects/users/roles | `(tenant_id, project_id)`、`(tenant_id, user_id)`、`(tenant_id, role_id)` |
+| project_teams → projects/users | `(tenant_id, project_id)`、`(tenant_id, user_id)`（D-10 方案 A：`project_teams` 不设 `role_id`，无 `project_teams → roles` 外键） |
 | user_roles → users/roles/projects | `(tenant_id, user_id)`、`(tenant_id, role_id)`；项目角色额外 `(tenant_id, project_id)` |
 | wbs → projects / parent wbs | `(tenant_id, project_id)`；父子 `(tenant_id, project_id, parent_id)` 指向同表 `(tenant_id, project_id, id)` |
 | tasks → wbs | `(tenant_id, project_id, wbs_id)` |
@@ -2691,13 +2691,14 @@ R15 之前的设计缺口：`fn_check_stl_immutable` 允许在 `pending→execut
 
 以下为全部复合外键映射。**目标唯一键列 = 目标表必须存在的 UNIQUE/PRIMARY KEY**，均已并入对应数据字典表定义。
 
+> **D-10 决策（项目负责人批准方案 A，2026-12-13 会话内明确批准；签署凭证 PENDING）**：`project_teams` 不设 `role_id` 字段，原 `project_teams(tenant_id, role_id) → roles` 外键（FK-05）已撤销，其原 `DESIGN_PASS` 一并撤销；项目角色归属统一由 `user_roles` 表达。本清单已同步删除该行；FK 审计表中 FK-05 保留为 `REMOVED` 记录，编号不复用。**该决策不构成 DDL、ORM/Alembic 或任何实施授权。**
+
 | 源表 | 源字段 | 目标表 | 目标字段 | 目标唯一键 |
 |---|---|---|---|---|
 | projects | (tenant_id, group_id) | project_groups | (tenant_id, id) | UNIQUE (tenant_id, id) |
 | projects | (tenant_id, project_manager_id) | users | (tenant_id, id) | UNIQUE (tenant_id, id) |
 | project_teams | (tenant_id, project_id) | projects | (tenant_id, project_id) | UNIQUE (tenant_id, project_id) |
 | project_teams | (tenant_id, user_id) | users | (tenant_id, id) | UNIQUE (tenant_id, id) |
-| project_teams | (tenant_id, role_id) | roles | (tenant_id, id) | UNIQUE (tenant_id, id) |
 | user_roles | (tenant_id, user_id) | users | (tenant_id, id) | UNIQUE (tenant_id, id) |
 | user_roles | (tenant_id, role_id) | roles | (tenant_id, id) | UNIQUE (tenant_id, id) |
 | user_roles | (tenant_id, project_id) | projects | (tenant_id, project_id) | UNIQUE (tenant_id, project_id)（可空，公司角色 NULL） |
@@ -2758,13 +2759,15 @@ R15 之前的设计缺口：`fn_check_stl_immutable` 允许在 `pending→execut
 
 计数修正：上表实际 **58 条**（R11-B05 新增 actual_costs 自引用 FK 后为 58；历史报告"57/57"为旧计数，R13 起以 58 为准）。
 
+**D-10 后的计数**：项目负责人于 2026-12-13 批准方案 A，撤销 FK-05（`project_teams(tenant_id, role_id) → roles`）后，**有效复合外键为 57 条**（58 − 1）；FK-05 编号不复用，审计表中保留 `REMOVED` 记录。57 条均为文档级静态 `DESIGN_PASS`，真实 PostgreSQL 约束创建验证全部 `NOT TESTED`。
+
 | # | 源表.源字段 → 目标 | ① | ② | ③ | ④ | ⑤NULL 语义 | ⑥租户/项目键 | 结论 |
 |---|---|---|---|---|---|---|---|---|
 | FK-01 | projects(tenant_id,group_id)→project_groups(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | group_id 可空，FK 仅对非空生效，PG MATCH SIMPLE | tenant 复合 | DESIGN_PASS |
 | FK-02 | projects(tenant_id,project_manager_id)→users(tenant_id,id) | ✓ | ✓ | ✓§10 | ✓ | 经理 NOT NULL | tenant 复合 | DESIGN_PASS |
 | FK-03 | project_teams(tenant_id,project_id)→projects(tenant_id,project_id) | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant+project | DESIGN_PASS |
 | FK-04 | project_teams(tenant_id,user_id)→users | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
-| FK-05 | project_teams(tenant_id,role_id)→roles | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
+| FK-05 | ~~project_teams(tenant_id,role_id)→roles~~（已撤销，编号不复用） | — | — | — | — | — | — | **REMOVED**（D-10 方案 A 批准，2026-12-13；原 DESIGN_PASS 已撤销） |
 | FK-06 | user_roles(tenant_id,user_id)→users | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
 | FK-07 | user_roles(tenant_id,role_id)→roles | ✓ | ✓ | ✓§10 | ✓ | NOT NULL | tenant 复合 | DESIGN_PASS |
 | FK-08 | user_roles(tenant_id,project_id)→projects | ✓ | ✓ | ✓§10 | ✓ | 公司角色 NULL，项目角色 NOT NULL（05 §3.6.1） | tenant+project | DESIGN_PASS |
@@ -2822,7 +2825,7 @@ R15 之前的设计缺口：`fn_check_stl_immutable` 允许在 `pending→execut
 审计发现（UNKNOWN 不计 PASS；本轮无 UNKNOWN，以下为文档缺口，非 FK 失败）：
 
 - **U-01（文档缺口，HOLD）**：05 §10 被引用唯一键总表未登记 `actual_costs UNIQUE (tenant_id, id)`，而 FK-48/50/51 三条外键均以它为目标键。actual_costs 主键为 id，`(tenant_id, id)` 唯一性事实上成立（id 单列已唯一），但复合 FK 要求目标存在**显式匹配的 UNIQUE/PK 约束**——PG 不接受仅以单列 PK 作为两列复合 FK 的目标。实施期 Alembic 必须显式创建 `CREATE UNIQUE INDEX uq_actual_costs_tenant_id ON actual_costs (tenant_id, id)`（或等价表约束），否则 FK-48/50/51 DDL 会失败。本轮在 05 §10 补登记该键（见数据字典修订），实施动作仍属 backlog，真实库 NOT TESTED。
-- **U-02（计数修正）**：历史 Round 11/12 报告"57/57 PASS"与清单实际行数不符；R13 重新计数为 58 条，58 条静态 DESIGN_PASS，0 条 UNKNOWN。真实 PostgreSQL 约束创建验证全部 NOT TESTED。
+- **U-02（计数修正）**：历史 Round 11/12 报告"57/57 PASS"与清单实际行数不符；R13 重新计数为 58 条，58 条静态 DESIGN_PASS，0 条 UNKNOWN。真实 PostgreSQL 约束创建验证全部 NOT TESTED。**D-10（2026-12-13）撤销 FK-05 后，有效复合外键为 57 条；58 为撤销前计数，FK-05 编号不复用。**
 - **U-03（NULL 语义集中点）**：可空复合 FK（FK-08/12/21/23/26/29/34/42/47/48/51/54/56）依赖 PG 默认 MATCH SIMPLE（任一列 NULL 则整约束跳过）。这些 FK 的源列均为"整组可空"而非"部分列可空"，与 MATCH SIMPLE 语义一致；若实施期出现组内部分 NOT NULL 的列组合，须改 MATCH FULL——列入实施验收（NOT TESTED）。
 
 ---

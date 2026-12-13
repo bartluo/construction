@@ -112,7 +112,7 @@
 ### 3.6 project_teams【CONNECTION_TABLE】
 
 - 职责：**项目任职/成员关系权威记录**（谁在哪个项目任职）；支持多次任职历史。
-- 字段：tenant_id、project_id、user_id、joined_at、left_at NULL、is_owner boolean。
+- 字段：tenant_id、project_id、user_id、joined_at、left_at NULL、is_owner boolean。**不含 `role_id`**（D-10 决策，2026-12-13：项目负责人批准方案 A，`project_teams` 不设 `role_id`，不建立 `project_teams → roles` 外键；项目角色归属由 `user_roles` 表达）。
 - 外键：`(tenant_id, project_id)` 指向 projects；`(tenant_id, user_id)` 指向 users。
 - **唯一约束（Round 3，I03）**：`CREATE UNIQUE INDEX uq_pt_active ON project_teams (tenant_id, project_id, user_id) WHERE left_at IS NULL;` —— 同一时间只能存在一条有效任职；离项后 left_at 非空，允许重新入项生成新记录。
 - 生命周期：离项保留历史记录（left_at 非空），不删除。用户离开项目后，对应项目角色的 user_roles 由撤销流程终止（见 06 文档）。
@@ -123,11 +123,11 @@
 - 字段：tenant_id、user_id、role_id、project_id NULL（公司角色 NULL，项目角色必填）、supplier_id NULL（供应商角色，P3 起）、scope_start/scope_end、granted_by、revoked_at。
 - 唯一：`(tenant_id, user_id, role_id, project_id, supplier_id)` 用 `NULLS NOT DISTINCT`（PG16 可用）。
 - **有效成员约束（Round 3，I04）**：项目角色行（project_id NOT NULL）必须存在一条对应 `(tenant_id, project_id, user_id)` 且 `left_at IS NULL` 的 project_teams 有效任职。
-  - 复合外键职责：`(tenant_id, user_id)`、`(tenant_id, role_id)`、`(tenant_id, project_id)` 保证同租户/同项目引用存在（目标唯一键见 04 §6.5）。
-  - **触发器职责**：`trg_user_roles_active_membership` 在 INSERT/UPDATE 时校验有效任职存在，否则拒绝；`project_teams` 离项时（left_at 从 NULL→非空）触发 `trg_pt_leave_revoke`，将该用户该项目下未撤销的项目角色 `revoked_at` 置为当前时间（角色立即失效）。
+  - 复合外键职责：`(tenant_id, user_id)`、`(tenant_id, role_id)`、`(tenant_id, project_id)` 保证同租户/同项目引用存在（目标唯一键见 04 §6.5）。以上均为 `user_roles` **自身**的外键；`project_teams` 不设 `role_id`（D-10 方案 A），**当前文档未定义指向 `project_teams` 的三列普通复合外键**。
+  - **触发器设计意图（未实现、未验证、未授权，实现方向待审议）**：`trg_user_roles_active_membership` 拟在 INSERT/UPDATE 时校验有效任职存在，否则拒绝；`project_teams` 离项时（left_at 从 NULL→非空）拟触发 `trg_pt_leave_revoke`，将该用户该项目下未撤销的项目角色 `revoked_at` 置为当前时间（角色立即失效）。两者均仅有文档设计意图，**尚无 DDL、未在真实 PostgreSQL 验证**。
   - 临时授权过期：授权检查过滤 `scope_end < now()` 的行；到期不自动删除（保留审计）。
   - 重新入项：生成新 project_teams 记录后，可重新授权新 user_roles 行。
-  - **不得只依赖 API 层检查**：上述触发器在数据库层强制。
+  - **有效任职一致性的数据库强制机制尚未决定**：D-10 已明确该机制须独立审议；在机制决定前，不得描述为已由数据库强制，也不得据本文档创建无设计依据的普通复合外键。
 - 规则：公司角色和项目角色用 scope_type 区分；用户可跨项目任职；供应商角色仅能绑定 supplier_id（P3）。
 
 ### 3.7 audit_logs【IMMUTABLE_FACT】
@@ -497,7 +497,7 @@ erDiagram
 | 表 | 引用键 | 说明 |
 |---|---|---|
 | users | UNIQUE (tenant_id, id) | 供 projects/project_teams/user_roles/wbs 引用 |
-| roles | UNIQUE (tenant_id, id) | 供 project_teams/user_roles/role_permissions 引用 |
+| roles | UNIQUE (tenant_id, id) | 供 user_roles/role_permissions 引用（`project_teams` 不引用，D-10 方案 A） |
 | project_groups | UNIQUE (tenant_id, id) | 供 projects 引用 |
 | projects | UNIQUE (tenant_id, project_id) | project_id 为生成列（=id），供 wbs/plan_baselines/项目级引用 |
 | suppliers | UNIQUE (tenant_id, id) | 供 purchase_orders/inquiry_quotes/sub_contracts 引用 |

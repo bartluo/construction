@@ -29,13 +29,13 @@
 
 | 表 | 职责 | 说明 |
 |---|---|---|
-| project_teams | **项目任职/成员关系权威**：用户在哪些项目任职 | 唯一 `(tenant_id, project_id, user_id)`；is_owner 标记项目经理；left_at 表示离项 |
+| project_teams | **项目任职/成员关系权威**：用户在哪些项目任职 | 部分唯一索引 `uq_pt_active (tenant_id, project_id, user_id) WHERE left_at IS NULL` 保证同一时间仅一条有效任职；is_owner 标记项目经理；left_at 表示离项（离项后可重新入项生成新记录）；**不含 `role_id`**（D-10 方案 A） |
 | user_roles | **角色授权**：用户拥有哪些角色及其数据范围 | 公司角色 project_id=NULL；项目角色 project_id 必填且必须存在于该用户的 project_teams |
 
 权威规则：
 1. **用户进入项目的必要条件**：必须先有 project_teams 记录（任职）才能获得项目角色授权。
 2. **项目成员必须拥有项目角色**：是——项目角色授权是成员可执行项目内操作的来源；但成员身份（能否看到项目）由 project_teams 决定。
-3. **一致性约束**：user_roles 的项目角色行，其 `(tenant_id, user_id, project_id)` 必须存在于 project_teams；由应用服务在授权变更时校验，数据库用复合外键 + 触发器辅助。
+3. **一致性约束**：user_roles 的项目角色行，其 `(tenant_id, user_id, project_id)` 必须存在于 project_teams；**由应用服务在授权变更时校验**。数据库层的强制机制（普通复合外键或触发器）当前没有可成立的设计依据：`uq_pt_active` 为部分唯一索引，不能作为普通外键引用目标；05 §3.6.1 提出的 `trg_user_roles_active_membership` 仅为设计意图，未创建、未验证、未授权。D-10 已明确该机制须**独立审议**，结论未定。
 4. **用户离开项目**：project_teams.left_at 置为非空，同时终止该项目下全部项目角色（user_roles.revoked_at 置为当前时间，历史保留）。
 5. **公司级角色覆盖项目范围**：公司级角色（scope_type=company）不受项目任职限制，其项目范围 = 全部项目（服务端签发全量 `project_scope` 的已验证上下文 token，而非直接注入 `app.project_scope` GUC）。
 6. **临时授权**：user_roles.scope_start/scope_end 定义有效期；到期自动失效，授权检查时过滤过期行。
