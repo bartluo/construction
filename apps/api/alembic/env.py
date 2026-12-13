@@ -1,8 +1,7 @@
 """Alembic 运行环境。
 
-P0-A 只建立可运行的空迁移框架：
 - URL 从环境变量读取，不写入密码；
-- target_metadata 为 None（尚无业务 ORM 模型），后续阶段再注册。
+- target_metadata 指向首批九张表的声明基类（P0-B1 已授权范围）。
 """
 
 from __future__ import annotations
@@ -10,16 +9,17 @@ from __future__ import annotations
 import os
 from logging.config import fileConfig
 
-from alembic import context
 from sqlalchemy import engine_from_config, pool
+
+from alembic import context
+from app.infrastructure.models import Base
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# P0-A：无业务模型；P0-B 起在此汇聚各模块 metadata
-target_metadata = None
+target_metadata = Base.metadata
 
 
 def _database_url() -> str:

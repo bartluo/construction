@@ -625,9 +625,10 @@
 | GD-06 | DEFER，等待负责人正式审议 | 否 |
 | GD-07 | HOLD | 否 |
 | Design Gate / G0 | HOLD | 否 |
-| B1/B2/B3 | NOT AUTHORIZED | 否 |
-| ORM/Alembic | NOT AUTHORIZED | 否 |
-| DDL/DML | NOT AUTHORIZED | 否 |
+| B1 | **AUTHORIZED**（2026-12-13 会话授权，签署凭证 PENDING；范围见 `docs/decision/20261213/B1_IMPLEMENTATION_AUTHORIZATION_001.md`） | 是（仅授权记录；GD-06/GD-07/G0 状态未变） |
+| B2/B3 | NOT AUTHORIZED | 否 |
+| ORM/Alembic | AUTHORIZED（仅限 B1 授权范围内：首批九表 + RLS 上下文基础设施） | 是（范围受 B1 授权记录约束） |
+| DDL/DML | AUTHORIZED（仅限 B1 授权范围内的 DDL 与测试库 DML） | 是（范围受 B1 授权记录约束） |
 | SCOPE-OPEN-01~05 | 01/02/05 项目负责人已批准（2026-12-13，签署凭证 PENDING）；03/04 项目负责人签署待定；全部非 CLOSED | 是（仅决策记录与文档同步；未 CLOSED） |
 | PD-15 | 项目负责人已批准（2026-12-13，签署凭证 PENDING）；非 CLOSED | 是（仅决策记录；未 CLOSED） |
 | D-01~D-13 | D-01/D-10/D-11/D-12 已批准（2026-12-13，签署凭证 PENDING）；D-02~D-09、D-13 仍待填写 | 是（仅前四项决策记录） |

@@ -16,7 +16,11 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011"]
+# B1 测试内联 SQL 字符串（与 DDL 对齐），不强制 100 列
+"tests/test_b1_database.py" = ["B011", "E501"]
 "alembic/*" = ["E402"]
+# 迁移文件内联 SQL 字符串（DDL/策略）由设计文档原文决定换行，不强制 100 列
+"alembic/versions/*" = ["E402", "E501"]
 # 本地存储适配器的职责就是封装阻塞磁盘 IO，MinIO 适配器未来替换为真异步实现
 "app/infrastructure/storage/local.py" = ["ASYNC240"]
 

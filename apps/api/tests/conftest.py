@@ -11,7 +11,10 @@ from pathlib import Path
 
 # 顶部先行设置：对应 docker-compose.yml 中暴露的本地开发端口
 os.environ.setdefault("APP_ENV", "test")
-os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://construction:construction_pwd@localhost:5442/construction_pm")
+os.environ.setdefault(
+    "DATABASE_URL",
+    "postgresql+asyncpg://construction:construction_pwd@localhost:5442/construction_pm",
+)
 os.environ.setdefault(
     "DATABASE_URL_SYNC",
     "postgresql+psycopg://construction:construction_pwd@localhost:5442/construction_pm",
