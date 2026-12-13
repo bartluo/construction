@@ -40,7 +40,7 @@ P0-B 数据库实施分为三批，**P0-B 业务表合计 17 张**：
 2. CORE-06 明确 3 张：`projects`、`project_groups`、`project_teams`。
 3. 6 + 3 = **9**；原审计建议的 8 张漏掉了 `project_groups`。
 4. `project_groups` 不能省略：`projects.group_id` 的 FK-01 以 `project_groups (tenant_id, id)` 为目标唯一键；没有它，`projects` 无法按 04 设计建表。
-5. `user_roles` 不能先于 `projects` / `project_teams`：它依赖 `(tenant_id, project_id)` 复合外键与有效任职触发器。
+5. `user_roles` 不能先于 `projects` / `project_teams`：它依赖指向 `projects` 的 `(tenant_id, project_id)` 复合外键（`user_roles` 自身外键）。有效项目成员关系的**数据库强制校验机制尚未最终确定**（D-10，须独立审议），不得据此推定具体触发器或外键形态。
 
 **安全上下文对象不属于业务表：** `security.app_context_secrets`、`security.app_contexts` 及 `fn_context_open/close`、`fn_current_*` 属于 B1-02 安全基线迁移，不计入 17 张业务表。
 
@@ -69,8 +69,8 @@ P0-B 数据库实施分为三批，**P0-B 业务表合计 17 张**：
 - `permissions` 是全局表，无租户依赖；`role_permissions` 依赖 `roles` + `permissions`。
 - `project_groups` 依赖 `companies` + `users`。
 - `projects` 依赖 `companies` + `project_groups` + `users`。
-- `project_teams` 依赖 `projects` + `users` + `roles`。
-- `user_roles` 依赖 `users` + `roles` + `projects` + `project_teams`（触发器校验有效任职）。
+- `project_teams` 依赖 `projects` + `users`（**D-10 方案 A：`project_teams` 不设 `role_id`，不依赖 `roles`**；此前“依赖 `roles`”仅来自已撤销的 FK-05）。
+- `user_roles` 依赖 `users` + `roles` + `projects` + `project_teams`（有效任职的数据库强制机制待独立审议，见 §2.3 第 3 条）。
 
 ### 2.2 范围矩阵
 
@@ -83,14 +83,14 @@ P0-B 数据库实施分为三批，**P0-B 业务表合计 17 张**：
 | `role_permissions` | core | 角色-权限映射 | `PRIMARY KEY (tenant_id, role_id, permission_id)` | `(tenant_id, role_id) → roles(tenant_id, id)`；`permission_id → permissions(id)` | **是**：租户级 | 5 | T-07、T-13 |
 | `project_groups` | core | 项目群；MVP 保留实体，不做跨项目 CPM | `UNIQUE (tenant_id, id)`、`UNIQUE (tenant_id, code)` | `(tenant_id) → companies(id)`；`(tenant_id, manager_id) → users(tenant_id, id)` | **是**：租户级 | 6 | T-01、T-05、T-06 |
 | `projects` | core | 项目主数据与统一项目身份 | `PRIMARY KEY (id)`、`UNIQUE (tenant_id, id)`、`UNIQUE (tenant_id, project_id)`、`UNIQUE (tenant_id, code)` | `(tenant_id, group_id) → project_groups(tenant_id, id)`；`(tenant_id, project_manager_id) → users(tenant_id, id)` | **是**：项目级 | 7 | T-02、T-06、T-14 |
-| `project_teams` | core | 项目成员任职历史；离项不删除 | `UNIQUE (tenant_id, id)`；部分唯一 `(tenant_id, project_id, user_id) WHERE left_at IS NULL` | `(tenant_id, project_id) → projects(tenant_id, project_id)`；`(tenant_id, user_id) → users(tenant_id, id)`；`(tenant_id, role_id) → roles(tenant_id, id)` | **是**：项目级 | 8 | T-06、T-25、T-26 |
+| `project_teams` | core | 项目成员任职历史；离项不删除；**不含 `role_id`**（D-10 方案 A，2026-12-13） | `UNIQUE (tenant_id, id)`；部分唯一 `(tenant_id, project_id, user_id) WHERE left_at IS NULL` | `(tenant_id, project_id) → projects(tenant_id, project_id)`；`(tenant_id, user_id) → users(tenant_id, id)`（**无 `project_teams → roles` 外键**；原 FK-05 `(tenant_id, role_id) → roles(tenant_id, id)` 已撤销，编号不复用） | **是**：项目级 | 8 | T-06、T-25、T-26 |
 | `user_roles` | core | 角色授权记录；项目角色只对有效任职生效 | `UNIQUE (tenant_id, id)`；`UNIQUE NULLS NOT DISTINCT (tenant_id, user_id, role_id, project_id, supplier_id)` | `(tenant_id, user_id) → users`；`(tenant_id, role_id) → roles`；`(tenant_id, project_id) → projects`；`supplier_id` P0 不建 FK（P3） | **是**：租户级 + 项目级（公司角色 `project_id NULL`） | 9 | T-07、T-25、T-26、T-27 |
 
 ### 2.3 关键约束说明
 
 1. **复合外键目标键必须先建**：`UNIQUE (tenant_id, id)` 等键必须与 FK 在同一次迁移中先创建，不能只建单列 PK。
 2. **`projects.project_id` 是生成列**：`GENERATED ALWAYS AS (id) STORED`，并建 `UNIQUE (tenant_id, project_id)`，供 WBS 等后续复合外键引用。
-3. **`user_roles` 有效成员触发器**：`trg_user_roles_active_membership` 校验 `project_teams` 存在 `left_at IS NULL` 的任职；`project_teams` 离项触发器 `trg_pt_leave_revoke` 撤销对应项目角色。
+3. **`user_roles` 有效任职校验机制（未决定）**：`trg_user_roles_active_membership` 与 `trg_pt_leave_revoke` 仅为 **05 §3.6.1 的设计意图**，**未创建、未验证、未授权**；D-10 已明确该数据库强制机制须**独立审议**，结论未定。在机制决定前，不得将其描述为已实现，也不得据此创建新的外键、触发器或替代字段。
 4. **RLS 必须新建，不能假定已存在**：`04_DATABASE_DESIGN.md` 自身指出，当前设计文档中 `ENABLE ROW LEVEL SECURITY` 的业务表只有 `users` 与调拨三表；本批 9 张表的策略与 `FORCE RLS` 都要在迁移中显式创建。
 5. **`user_roles.supplier_id`**：P0 仅建可空列、不建 FK；P3 建 `suppliers` 后再补 `(tenant_id, supplier_id)` FK。**技术决定（2026-12-07）已作出：保留可空列、不建 FK、P3 补 FK；项目负责人签署待定，非 CLOSED。**
 6. **`companies` 的 RLS**：**技术决定（2026-12-07）为 TENANT_ROOT 自读策略**，不使用 `tenant_id` 复合策略；无有效上下文 0 行、跨租户 0 行；`cp_app` 不允许写公司主数据，公司主数据仅由受控迁移角色或受控管理员维护。项目负责人签署待定。
@@ -163,10 +163,10 @@ P0-B 数据库实施分为三批，**P0-B 业务表合计 17 张**：
 ## 7. 验收标准（第一批）
 
 1. `alembic upgrade head` 在空 PostgreSQL 16 成功，`downgrade base` 成功。
-2. `\dt` 显示 9 张表；`pg_constraint` 显示 FK-01~FK-10 与目标唯一键。
+2. `\dt` 显示 9 张表；`pg_constraint` 显示本批**有效**复合外键与目标唯一键（**FK-05 已撤销（D-10），不计入**）。
 3. `projects.project_id` 恒等于 `id`；`UNIQUE (tenant_id, project_id)` 存在。
-4. `user_roles` 有效任职触发器生效：无有效 `project_teams` 行时拒绝项目角色。
-5. `project_teams.left_at` 置位后，对应 `user_roles` 项目角色立即失效。
+4. `user_roles` 有效任职的数据库强制机制：**验收条款待机制独立审议决定后定义**；当前不得声明已验证或已实现。
+5. `project_teams.left_at` 置位后对应项目角色失效的行为验收，同样待第 4 条机制决定后定义。
 6. RLS：无上下文 SELECT 0 行；伪造 `app.*` GUC 无效；跨租户/跨项目写入被拒。
 7. `cp_app` 对 `companies`/`permissions` 无写权限；`cp_admin` 无业务 DML。
 8. 至少 T-01~T-15、T-25~T-27、T-404~T-413 中与第一批相关的用例真实通过。
