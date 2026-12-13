@@ -9,7 +9,7 @@
 | 执行基线 HEAD（父提交） | `8a0610dbb59d3b9fede6de710cf316f771943683` |
 | 目标分支 | `main` |
 | 仓库 | `https://github.com/bartluo/construction.git` |
-| 本轮纠偏提交 SHA | 见 §8（提交后回填） |
+| 本轮纠偏提交 SHA | `3003e967360ae2004aeda84da14cbea33bd43d33` |
 | 执行方 | 编码代理（AI） |
 | 报告日期 | 2026-12-14 |
 
@@ -134,4 +134,5 @@
 | 项 | 内容 |
 |---|---|
 | 父提交 SHA | `8a0610dbb59d3b9fede6de710cf316f771943683` |
-| 纠偏提交 SHA | 见 `git log -1`（本报告与三个治理文件同提交） |
+| 纠偏提交 SHA | `3003e967360ae2004aeda84da14cbea33bd43d33`（三个治理文件 + 本报告同提交） |
+| 纠偏提交信息 | `docs(governance): correct B1 authorization to NOT AUTHORIZED and freeze implementation` |
