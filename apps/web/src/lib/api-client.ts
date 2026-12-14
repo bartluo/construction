@@ -1211,8 +1211,6 @@ export interface ReceiptInput {
   lines: Array<{
     order_line_id: string;
     received_quantity: string;
-    accepted_quantity?: string;
-    rejected_quantity?: string;
     note?: string;
   }>;
 }

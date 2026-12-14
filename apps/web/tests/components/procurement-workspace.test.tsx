@@ -260,6 +260,25 @@ const receipt: api.Receipt = {
   updated_at: "2026-03-09T00:00:00Z",
 };
 
+const pendingReceipt: api.Receipt = {
+  ...receipt,
+  id: "rc2",
+  batch_no: 2,
+  received_on: "2026-03-10",
+  delivery_no: "DN-002",
+  status: "pending",
+  lines: [
+    {
+      ...receiptLine,
+      received_quantity: "20.000",
+      accepted_quantity: "0.000",
+      rejected_quantity: "0.000",
+    },
+  ],
+  acceptances: [],
+  updated_at: "2026-03-10T00:00:00Z",
+};
+
 const orderDetail: api.OrderDetail = {
   ...order,
   request: approvedRequest,
@@ -393,7 +412,7 @@ function defaultMocks() {
   vi.mocked(api.getProcurementOrder).mockResolvedValue({ data: orderDetail });
   vi.mocked(api.updateProcurementOrder).mockResolvedValue(order);
   vi.mocked(api.changeProcurementOrderStatus).mockResolvedValue(order);
-  vi.mocked(api.listProcurementReceipts).mockResolvedValue({ data: [receipt] });
+  vi.mocked(api.listProcurementReceipts).mockResolvedValue({ data: [receipt, pendingReceipt] });
   vi.mocked(api.registerProcurementReceipt).mockResolvedValue(receipt);
   vi.mocked(api.acceptProcurementReceipt).mockResolvedValue(receipt);
   vi.mocked(api.registerProcurementReturn).mockResolvedValue(receipt);
@@ -570,7 +589,7 @@ describe("采购工作区", () => {
     expect(within(section).getByText("版本 2 · 报价总额 50,000.00")).toBeInTheDocument();
   });
 
-  it("分批到货登记与验收：展示订单数量、累计到货、合格与待到货", async () => {
+  it("到货登记与验收分离：只登记数量、覆盖全部明细、失败保留表单", async () => {
     await renderWorkspace();
     const section = await screen.findByRole("region", { name: "到货与验收" });
     fireEvent.change(within(section).getByLabelText("到货订单"), { target: { value: "po1" } });
@@ -583,38 +602,77 @@ describe("采购工作区", () => {
 
     fireEvent.click(within(section).getByRole("button", { name: "登记到货" }));
     const form = await within(section).findByRole("form", { name: "到货登记表单" });
+    expect(within(form).queryByLabelText("到货第1行合格数量")).toBeNull();
+    expect(within(form).queryByLabelText("到货第1行不合格数量")).toBeNull();
     fireEvent.change(within(form).getByLabelText("到货第1行数量"), { target: { value: "20" } });
-    fireEvent.change(within(form).getByLabelText("到货第1行合格数量"), { target: { value: "15" } });
-    fireEvent.change(within(form).getByLabelText("到货第1行不合格数量"), {
-      target: { value: "10" },
-    });
-    fireEvent.submit(form);
-    expect(
-      await within(section).findByText(/合格与不合格数量之和不得超过到货数量/),
-    ).toBeInTheDocument();
-    expect(api.registerProcurementReceipt).not.toHaveBeenCalled();
-
-    fireEvent.change(within(form).getByLabelText("到货第1行不合格数量"), { target: { value: "5" } });
     fireEvent.submit(form);
     await waitFor(() => expect(api.registerProcurementReceipt).toHaveBeenCalledTimes(1));
     expect(api.registerProcurementReceipt).toHaveBeenCalledWith(
       "p1",
       "po1",
       expect.objectContaining({
+        lines: [expect.objectContaining({ order_line_id: "ol1", received_quantity: "20" })],
+      }),
+    );
+    const registerPayload = vi.mocked(api.registerProcurementReceipt).mock.calls[0][2];
+    expect(registerPayload.lines[0]).not.toHaveProperty("accepted_quantity");
+    expect(registerPayload.lines[0]).not.toHaveProperty("rejected_quantity");
+    expect(
+      await within(section).findByText(/已登记待验收批次 1/),
+    ).toBeInTheDocument();
+
+    const receipts = within(section).getByRole("table", { name: "到货批次列表" });
+    expect(within(receipts).getByText("第 2 批")).toBeInTheDocument();
+    const pendingRow = within(receipts).getByText("第 2 批").closest("tr") as HTMLElement;
+    fireEvent.click(within(pendingRow).getByRole("button", { name: "登记验收" }));
+    const acceptForm = await within(section).findByRole("form", { name: "验收表单" });
+    expect(within(acceptForm).getByText("20")).toBeInTheDocument();
+
+    fireEvent.change(within(acceptForm).getByLabelText("验收第1行合格数量"), {
+      target: { value: "15" },
+    });
+    fireEvent.submit(acceptForm);
+    expect(
+      await within(section).findByText(/合计必须等于待验收 20\.000/),
+    ).toBeInTheDocument();
+    expect(api.acceptProcurementReceipt).not.toHaveBeenCalled();
+
+    vi.mocked(api.acceptProcurementReceipt).mockRejectedValueOnce(
+      new api.ApiClientError(422, "BUSINESS_RULE", "验收失败", "req-1"),
+    );
+    fireEvent.change(within(acceptForm).getByLabelText("验收第1行不合格数量"), {
+      target: { value: "5" },
+    });
+    fireEvent.submit(acceptForm);
+    await waitFor(() => expect(api.acceptProcurementReceipt).toHaveBeenCalledTimes(1));
+    expect(within(section).getByText("验收失败，请检查数量后重试")).toBeInTheDocument();
+    expect(within(section).getByRole("form", { name: "验收表单" })).toBeInTheDocument();
+    expect(
+      within(section).getByLabelText("验收第1行合格数量"),
+    ).toHaveValue("15");
+    expect(
+      within(section).getByLabelText("验收第1行不合格数量"),
+    ).toHaveValue("5");
+
+    fireEvent.submit(within(section).getByRole("form", { name: "验收表单" }));
+    await waitFor(() => expect(api.acceptProcurementReceipt).toHaveBeenCalledTimes(2));
+    expect(api.acceptProcurementReceipt).toHaveBeenLastCalledWith(
+      "p1",
+      "rc2",
+      expect.objectContaining({
         lines: [
           expect.objectContaining({
             order_line_id: "ol1",
-            received_quantity: "20",
             accepted_quantity: "15",
             rejected_quantity: "5",
           }),
         ],
       }),
     );
+    expect(await within(section).findByText(/批次 1 验收结果/)).toBeInTheDocument();
 
-    const receipts = within(section).getByRole("table", { name: "到货批次列表" });
-    expect(within(receipts).getByText("第 1 批")).toBeInTheDocument();
-    fireEvent.click(within(receipts).getByRole("button", { name: "登记退货" }));
+    const firstRow = within(receipts).getByText("第 1 批").closest("tr") as HTMLElement;
+    fireEvent.click(within(firstRow).getByRole("button", { name: "登记退货" }));
     const returnForm = await within(section).findByRole("form", { name: "退货表单" });
     fireEvent.change(within(returnForm).getByLabelText("退货第1行数量"), { target: { value: "2" } });
     fireEvent.submit(returnForm);

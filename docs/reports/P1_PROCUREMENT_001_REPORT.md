@@ -207,3 +207,62 @@ UI 统一复用现有 `Button`/`ConfirmDialog`/`DataTable`/`StatusBadge`/`EmptyS
 - 最终代码 HEAD（最后一个代码提交）：`c9184a24ce659594b53ecb9042b5728575f0a962`
 - 实施报告主体提交 SHA：`dd59810f0ef140472afd7d7a3602525ed5c86f3f`
 - SHA 回填提交：本次回填提交自身的 SHA 无法写入其自身内容，以推送后远程 `main` 的 `git log` 核验为准。
+
+## 十三、P1-PROCUREMENT-FIX-01 修复记录
+
+### 13.1 基线与范围
+
+- 修复基线：`git fetch origin --prune` 后 `origin/main` == `4d8040248ec2fd6de3fa35df91cd6e5896bc6bca`，工作区干净，无他人更新。
+- 仅修复含税金额口径、到货登记与验收分离、完整批次验收三项问题；未重做采购模块，未修改已验收的项目管理/WBS/成本模块。
+- 数据库治理红线和治理状态保持不变（见第十节）。
+
+### 13.2 含税金额口径修复
+
+- `unit_price` 统一定义为不含税单价，`tax_rate` 为百分比；缺税率按 0% 处理。
+- 新增统一金额计算：单条含税金额 = `unit_price × quantity × (1 + tax_rate / 100)`，每条以 `ROUND_HALF_UP` 独立舍入到分；总金额累加已舍入明细，禁止先汇总再舍入。
+- 报价、比价、采购订单、采购台账统一使用同一含税金额；订单单价与税率强制继承选定报价版本，传入不一致的订单税率或单价直接拒绝。
+- 报价修订仍以深拷贝保留历史金额与税率快照，修改报价不改写旧版本金额。
+
+### 13.3 到货登记与验收分离修复
+
+- 登记接口拒绝携带非零 `accepted_quantity` / `rejected_quantity`；新批次合格与不合格数量均为 0，状态固定 `pending`。
+- 到货登记只增加订单合格到货前的数量并累计到货；`accepted_quantity` / `rejected_quantity` 仅由验收接口更新。
+- `pending_quantity` 语义统一为“已到货但待验收”数量：登记时增加，完整验收时减少；订单 `received` 需全部明细到齐、全部批次验收完成且合格数量等于订单数量。
+- 前端登记表单仅录入到货数量、送货单号、日期和备注，登记后显示待验收批次；验收表单逐条展示待验收数量并要求合格与不合格合计严格相等。
+
+### 13.4 完整批次验收修复
+
+- 验收请求必须覆盖当前批次全部明细，不允许遗漏或重复；每条明细必须属于当前批次和订单。
+- 每条明细强制 `accepted_quantity + rejected_quantity = received_quantity`，小于或大于实际到货数量均拒绝。
+- 所有校验在写入前完成；任一明细失败不更新订单、批次、验收历史或状态。
+- 完整验收后批次才结束；全部不合格保留拒收结果但不计入合格到货，订单不错误进入 `received`。重复验收被拒绝且不重复累计。
+
+### 13.5 修复后质量结果（本地实测）
+
+- 后端 `ruff check app tests`：通过；`mypy app`：通过。
+- 后端 `pytest tests/test_procurement.py -p no:logging -q -o addopts=""`：**24 项全部通过**。
+- 后端 `pytest tests --ignore=tests/test_b1_database.py -p no:logging -q -o addopts=""`：**154 项全部通过**，采购模块完整回归，项目管理/WBS/进度/成本模块无回归。
+- 前端 `pnpm --filter web typecheck`、`pnpm --filter web lint`：通过。
+- 前端 `pnpm --filter web test -- --run`：**12 个测试文件、91 项全部通过**，采购工作区 12 项包含登记/验收分离、覆盖校验、失败保留表单与重试。
+- 前端 `pnpm --filter web build`：通过（Next.js 14.2.33，15/15 静态页生成）。首次构建遇到本地陈旧 `.next/standalone` 权限缓存，清理构建缓存后重跑成功；未改源码规避质量门。
+
+### 13.6 本次变更文件
+
+后端：
+- `apps/api/app/modules/procurement.py`
+- `apps/api/tests/test_procurement.py`
+
+前端：
+- `apps/web/src/lib/api-client.ts`
+- `apps/web/src/app/(app)/procurement/receipts-section.tsx`
+- `apps/web/tests/components/procurement-workspace.test.tsx`
+
+报告：
+- `docs/reports/P1_PROCUREMENT_001_REPORT.md`（本文件追加修复记录，未新建重复报告）
+
+治理状态仍为：GD-06 = DEFER、GD-07 = HOLD、G0/Design Gate = HOLD、B1/B2/B3 = NOT AUTHORIZED、ORM/Alembic = NOT AUTHORIZED、DDL/DML = NOT AUTHORIZED。
+
+### 13.7 交付回填
+
+- 最终 HEAD：待提交推送后回填。
+- GitHub Actions Run ID 与 Job 核验：待推送后回填真实 Run ID。

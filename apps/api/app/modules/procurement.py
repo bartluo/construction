@@ -69,6 +69,7 @@ LINE_RESULT_LABELS: dict[str, str] = {
 }
 
 ZERO = Decimal("0.00")
+ZERO_QUANTITY = Decimal("0.000")
 CENT = Decimal("0.01")
 
 REQUEST_TRANSITIONS: dict[str, set[str]] = {
@@ -146,6 +147,19 @@ def _quantity(value: Decimal | str | int | float) -> Decimal:
     if not amount.is_finite():
         raise ValueError("数量格式非法")
     return amount.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+
+
+def _tax_rate(tax_rate: Decimal | None) -> Decimal:
+    """税率按百分比存储；未提供时按 0% 处理。"""
+    return ZERO if tax_rate is None else tax_rate
+
+
+def _tax_inclusive_amount(
+    unit_price: Decimal, quantity: Decimal, tax_rate: Decimal | None
+) -> Decimal:
+    """按不含税单价计算单条明细含税金额，每条明细独立舍入到分。"""
+    factor = Decimal("1") + _tax_rate(tax_rate) / Decimal("100")
+    return _money(_money(unit_price) * _quantity(quantity) * factor)
 
 
 def _validate(model: type[BaseModel], payload: Any, message: str) -> Any:
@@ -439,8 +453,8 @@ class Comparison(BaseModel):
 class OrderLineInput(BaseModel):
     request_line_id: str = Field(min_length=1)
     quantity: Decimal
-    unit_price: Decimal
-    tax_rate: Decimal | None = None
+    unit_price: Decimal | None = None
+    tax_rate: Decimal | None = Field(default=None, ge=ZERO, le=Decimal("100"))
     delivery_days: int = Field(default=0, ge=0)
 
     @model_validator(mode="before")
@@ -449,7 +463,7 @@ class OrderLineInput(BaseModel):
         if not isinstance(data, dict):
             return data
         normalized = dict(data)
-        for key in ("quantity", "unit_price", "tax_rate"):
+        for key in ("quantity", "unit_price"):
             value = data.get(key)
             if value is None or isinstance(value, Decimal):
                 continue
@@ -470,10 +484,10 @@ class OrderLine(BaseModel):
     tax_rate: Decimal | None = None
     amount: Decimal
     delivery_days: int
-    received_quantity: Decimal = ZERO
-    accepted_quantity: Decimal = ZERO
-    rejected_quantity: Decimal = ZERO
-    pending_quantity: Decimal = ZERO
+    received_quantity: Decimal = ZERO_QUANTITY
+    accepted_quantity: Decimal = ZERO_QUANTITY
+    rejected_quantity: Decimal = ZERO_QUANTITY
+    pending_quantity: Decimal = ZERO_QUANTITY
 
 
 class OrderInput(BaseModel):
@@ -517,10 +531,10 @@ class PurchaseOrder(BaseModel):
     status: OrderStatus
     status_events: list[dict[str, str]] = []
     history: list[dict[str, str]] = []
-    received_quantity: Decimal = ZERO
-    accepted_quantity: Decimal = ZERO
-    rejected_quantity: Decimal = ZERO
-    pending_quantity: Decimal = ZERO
+    received_quantity: Decimal = ZERO_QUANTITY
+    accepted_quantity: Decimal = ZERO_QUANTITY
+    rejected_quantity: Decimal = ZERO_QUANTITY
+    pending_quantity: Decimal = ZERO_QUANTITY
     created_at: datetime
     updated_at: datetime
 
@@ -537,9 +551,15 @@ class OrderDetail(PurchaseOrder):
 class ReceiptLineInput(_NormalizedInput):
     order_line_id: str = Field(min_length=1)
     received_quantity: Decimal = Field(gt=ZERO)
-    accepted_quantity: Decimal = ZERO
-    rejected_quantity: Decimal = ZERO
+    accepted_quantity: Decimal = ZERO_QUANTITY
+    rejected_quantity: Decimal = ZERO_QUANTITY
     note: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def _acceptance_not_allowed(self) -> ReceiptLineInput:
+        if self.accepted_quantity != ZERO or self.rejected_quantity != ZERO:
+            raise ValueError("到货登记不能写入验收数量，请先登记到货再执行验收")
+        return self
 
 
 class ReceiptInput(BaseModel):
@@ -602,8 +622,8 @@ class ReceiptLine(BaseModel):
     name: str
     unit: str
     received_quantity: Decimal
-    accepted_quantity: Decimal = ZERO
-    rejected_quantity: Decimal = ZERO
+    accepted_quantity: Decimal = ZERO_QUANTITY
+    rejected_quantity: Decimal = ZERO_QUANTITY
     note: str = ""
 
 
@@ -648,10 +668,10 @@ class LedgerTotals(BaseModel):
     order_total: Decimal = ZERO
     issued_order_total: Decimal = ZERO
     received_order_total: Decimal = ZERO
-    ordered_quantity: Decimal = ZERO
-    accepted_quantity: Decimal = ZERO
-    pending_quantity: Decimal = ZERO
-    rejected_quantity: Decimal = ZERO
+    ordered_quantity: Decimal = ZERO_QUANTITY
+    accepted_quantity: Decimal = ZERO_QUANTITY
+    pending_quantity: Decimal = ZERO_QUANTITY
+    rejected_quantity: Decimal = ZERO_QUANTITY
     receipt_count: int = 0
     request_count: int = 0
     inquiry_count: int = 0
@@ -1234,7 +1254,8 @@ class InMemoryProcurementRepository:
                     f"报价数量必须与申请数量一致：{request_line.name} 应为 {request_line.quantity}"
                     f"{request_line.unit}"
                 )
-            amount = _money(_quantity(raw.unit_price * quantity))
+            unit_price = _money(raw.unit_price)
+            amount = _tax_inclusive_amount(unit_price, quantity, raw.tax_rate)
             built.append(
                 QuoteLine(
                     id=uuid4().hex,
@@ -1244,7 +1265,7 @@ class InMemoryProcurementRepository:
                     specification=request_line.specification,
                     unit=request_line.unit,
                     quantity=quantity,
-                    unit_price=_money(raw.unit_price),
+                    unit_price=unit_price,
                     tax_rate=raw.tax_rate,
                     amount=amount,
                     delivery_days=raw.delivery_days,
@@ -1295,7 +1316,7 @@ class InMemoryProcurementRepository:
                 supplier_id=supplier.id,
                 supplier_name=supplier.name,
                 revision=revision,
-                total_amount=_money(total),
+                total_amount=total,
                 delivery_days=delivery_days,
                 valid_until=valid_until,
                 remark=data.remark,
@@ -1508,8 +1529,6 @@ class InMemoryProcurementRepository:
                 OrderLineInput(
                     request_line_id=line.request_line_id,
                     quantity=line.quantity,
-                    unit_price=line.unit_price,
-                    tax_rate=line.tax_rate,
                     delivery_days=line.delivery_days,
                 )
                 for line in quote.lines
@@ -1536,11 +1555,19 @@ class InMemoryProcurementRepository:
                         f"订单数量 {quantity} 超过申请数量 {request_line.quantity}："
                         f"{request_line.name}"
                     )
-                unit_price = _money(raw.unit_price)
-                if unit_price != quote_line.unit_price:
+                if raw.unit_price is not None and _money(raw.unit_price) != quote_line.unit_price:
                     raise BusinessRuleError(
-                        f"订单单价必须与选定报价一致：{request_line.name}"
+                        f"订单单价必须继承选定报价：{request_line.name}"
                     )
+                if (
+                    raw.tax_rate is not None
+                    and _tax_rate(raw.tax_rate) != _tax_rate(quote_line.tax_rate)
+                ):
+                    raise BusinessRuleError(
+                        f"订单税率必须继承选定报价：{request_line.name}"
+                    )
+                unit_price = quote_line.unit_price
+                tax_rate = quote_line.tax_rate
                 lines.append(
                     OrderLine(
                         id=uuid4().hex,
@@ -1552,15 +1579,13 @@ class InMemoryProcurementRepository:
                         unit=request_line.unit,
                         quantity=quantity,
                         unit_price=unit_price,
-                        tax_rate=(
-                            raw.tax_rate if raw.tax_rate is not None else quote_line.tax_rate
-                        ),
-                        amount=_money(_quantity(unit_price * quantity)),
+                        tax_rate=tax_rate,
+                        amount=_tax_inclusive_amount(unit_price, quantity, tax_rate),
                         delivery_days=raw.delivery_days or quote_line.delivery_days,
-                        pending_quantity=quantity,
+                        pending_quantity=ZERO_QUANTITY,
                     ),
                 )
-            total = _money(sum((line.amount for line in lines), ZERO))
+            total = sum((line.amount for line in lines), ZERO)
             bucket = self._order_bucket(project_id)
             code = _next_code(
                 f"PO-{data.order_date:%Y%m%d}-", [item.code for item in bucket.values()]
@@ -1585,7 +1610,7 @@ class InMemoryProcurementRepository:
                 remark=data.remark,
                 status="draft",
                 status_events=[_event("create", "draft", "创建采购订单", "")],
-                pending_quantity=_quantity(sum((line.quantity for line in lines), ZERO)),
+                pending_quantity=ZERO_QUANTITY,
                 created_at=now,
                 updated_at=now,
             )
@@ -1752,16 +1777,10 @@ class InMemoryProcurementRepository:
             lines_by_id = {line.id: line for line in order.lines}
             receipt_lines: list[ReceiptLine] = []
             received: dict[str, Decimal] = {}
-            accepted: dict[str, Decimal] = {}
-            rejected: dict[str, Decimal] = {}
             for raw in data.lines:
                 line = lines_by_id.get(raw.order_line_id)
                 if line is None:
                     raise BusinessRuleError("到货明细必须属于该采购订单")
-                if raw.accepted_quantity + raw.rejected_quantity > raw.received_quantity:
-                    raise BusinessRuleError(
-                        f"验收数量合计不能超过本次到货数量：{line.name}"
-                    )
                 batch_remaining = line.quantity - line.received_quantity
                 if _quantity(raw.received_quantity) > batch_remaining:
                     raise BusinessRuleError(
@@ -1770,8 +1789,6 @@ class InMemoryProcurementRepository:
                         f"本次最多 {batch_remaining}{line.unit}"
                     )
                 received[line.id] = _quantity(raw.received_quantity)
-                accepted[line.id] = _quantity(raw.accepted_quantity)
-                rejected[line.id] = _quantity(raw.rejected_quantity)
                 receipt_lines.append(
                     ReceiptLine(
                         order_line_id=line.id,
@@ -1779,8 +1796,6 @@ class InMemoryProcurementRepository:
                         name=line.name,
                         unit=line.unit,
                         received_quantity=received[line.id],
-                        accepted_quantity=accepted[line.id],
-                        rejected_quantity=rejected[line.id],
                         note=raw.note,
                     ),
                 )
@@ -1790,10 +1805,7 @@ class InMemoryProcurementRepository:
                 default=0,
             )
             now = datetime.now(UTC)
-            status: ReceiptStatus = "accepted" if all(
-                line.accepted_quantity + line.rejected_quantity == line.received_quantity
-                for line in receipt_lines
-            ) else "pending"
+            status: ReceiptStatus = "pending"
             receipt = Receipt(
                 id=uuid4().hex,
                 project_id=project_id,
@@ -1819,8 +1831,6 @@ class InMemoryProcurementRepository:
                     order,
                     order_line.id,
                     received_delta=delta,
-                    accepted_delta=accepted[order_line.id],
-                    rejected_delta=rejected[order_line.id],
                 )
             bucket[receipt.id] = receipt
             self._refresh_order_receipt_state(project_id, order.id)
@@ -1832,8 +1842,6 @@ class InMemoryProcurementRepository:
         order_line_id: str,
         *,
         received_delta: Decimal,
-        accepted_delta: Decimal,
-        rejected_delta: Decimal,
     ) -> None:
         new_lines: list[OrderLine] = []
         for line in order.lines:
@@ -1841,29 +1849,19 @@ class InMemoryProcurementRepository:
                 new_lines.append(line)
                 continue
             received = _quantity(line.received_quantity + received_delta)
-            accepted = _quantity(line.accepted_quantity + accepted_delta)
-            rejected = _quantity(line.rejected_quantity + rejected_delta)
-            if accepted > received:
-                raise BusinessRuleError(f"合格数量不能超过累计到货数量：{line.name}")
+            if received > line.quantity:
+                raise BusinessRuleError(f"累计到货数量超过订单数量：{line.name}")
             new_lines.append(
                 line.model_copy(
                     update={
                         "received_quantity": received,
-                        "accepted_quantity": accepted,
-                        "rejected_quantity": rejected,
-                        "pending_quantity": _quantity(max(line.quantity - received, ZERO)),
+                        "pending_quantity": _quantity(line.pending_quantity + received_delta),
                     }
                 )
             )
         order.lines = new_lines
         order.received_quantity = _quantity(
             sum((line.received_quantity for line in new_lines), ZERO)
-        )
-        order.accepted_quantity = _quantity(
-            sum((line.accepted_quantity for line in new_lines), ZERO)
-        )
-        order.rejected_quantity = _quantity(
-            sum((line.rejected_quantity for line in new_lines), ZERO)
         )
         order.pending_quantity = _quantity(
             sum((line.pending_quantity for line in new_lines), ZERO)
@@ -1878,7 +1876,8 @@ class InMemoryProcurementRepository:
         target: OrderStatus
         if order.received_quantity > ZERO:
             if (
-                order.pending_quantity == ZERO
+                order.received_quantity == self._ordered_quantity(order)
+                and order.pending_quantity == ZERO
                 and not any(item.status == "pending" for item in receipts)
                 and order.accepted_quantity == self._ordered_quantity(order)
             ):
@@ -1911,50 +1910,35 @@ class InMemoryProcurementRepository:
                 raise BusinessRuleError("该到货批次已完成验收，不允许重复验收")
             order = self._require_order(project_id, receipt.order_id)
             order_lines = {line.id: line for line in order.lines}
+            receipt_lines = {item.order_line_id: item for item in receipt.lines}
+            submitted_ids = [item.order_line_id for item in data.lines]
+            if len(set(submitted_ids)) != len(submitted_ids):
+                raise BusinessRuleError("同一次验收中同一到货明细不能重复提交")
+            missing = set(receipt_lines) - set(submitted_ids)
+            if missing:
+                raise BusinessRuleError(
+                    f"验收必须覆盖该到货批次全部明细，缺少 {len(missing)} 条"
+                )
             accepted: dict[str, Decimal] = {}
             rejected: dict[str, Decimal] = {}
             for raw in data.lines:
                 line = order_lines.get(raw.order_line_id)
                 if line is None:
                     raise BusinessRuleError("验收明细必须属于该采购订单")
-                receipt_line = next(
-                    (item for item in receipt.lines if item.order_line_id == raw.order_line_id),
-                    None,
-                )
+                receipt_line = receipt_lines.get(raw.order_line_id)
                 if receipt_line is None:
-                    raise BusinessRuleError(f"该到货批次未包含明细：{line.name}")
-                if raw.accepted_quantity + raw.rejected_quantity > receipt_line.received_quantity:
+                    raise BusinessRuleError(f"验收明细不属于当前到货批次：{line.name}")
+                accepted_quantity = _quantity(raw.accepted_quantity)
+                rejected_quantity = _quantity(raw.rejected_quantity)
+                settled = _quantity(accepted_quantity + rejected_quantity)
+                if settled != receipt_line.received_quantity:
                     raise BusinessRuleError(
-                        f"合格与不合格数量合计不能超过本次到货数量：{line.name}"
+                        f"合格与不合格数量合计必须等于到货数量：{line.name} "
+                        f"到货 {receipt_line.received_quantity}{line.unit}，"
+                        f"本次验收 {settled}{line.unit}"
                     )
-                accepted[line.id] = _quantity(raw.accepted_quantity)
-                rejected[line.id] = _quantity(raw.rejected_quantity)
-            now = datetime.now(UTC)
-            # 先校验后写入：任何明细校验失败都不更新订单与到货记录
-            new_lines: list[OrderLine] = []
-            for line in order.lines:
-                if line.id not in accepted:
-                    new_lines.append(line)
-                    continue
-                new_accepted = _quantity(line.accepted_quantity + accepted[line.id])
-                new_rejected = _quantity(line.rejected_quantity + rejected[line.id])
-                new_lines.append(
-                    line.model_copy(
-                        update={
-                            "accepted_quantity": new_accepted,
-                            "rejected_quantity": new_rejected,
-                        }
-                    )
-                )
-            receipt_updated_lines = [
-                item.model_copy(
-                    update={
-                        "accepted_quantity": accepted.get(item.order_line_id, ZERO),
-                        "rejected_quantity": rejected.get(item.order_line_id, ZERO),
-                    }
-                )
-                for item in receipt.lines
-            ]
+                accepted[line.id] = accepted_quantity
+                rejected[line.id] = rejected_quantity
             batch_accepted = _quantity(sum(accepted.values(), ZERO))
             batch_rejected = _quantity(sum(rejected.values(), ZERO))
             result: LineResult
@@ -1968,6 +1952,40 @@ class InMemoryProcurementRepository:
                 raise BusinessRuleError(
                     f"验收结果与数量不一致：按数量计算为 {LINE_RESULT_LABELS[result]}"
                 )
+            now = datetime.now(UTC)
+            # 所有校验完成后再统一写入：任何明细失败都不留下部分更新
+            new_lines: list[OrderLine] = []
+            for line in order.lines:
+                if line.id not in accepted:
+                    new_lines.append(line)
+                    continue
+                settled = _quantity(accepted[line.id] + rejected[line.id])
+                pending = _quantity(line.pending_quantity - settled)
+                if pending < ZERO:
+                    raise BusinessRuleError(f"待验收数量不足：{line.name}")
+                new_lines.append(
+                    line.model_copy(
+                        update={
+                            "accepted_quantity": _quantity(
+                                line.accepted_quantity + accepted[line.id]
+                            ),
+                            "rejected_quantity": _quantity(
+                                line.rejected_quantity + rejected[line.id]
+                            ),
+                            "pending_quantity": pending,
+                        }
+                    )
+                )
+            receipt_updated_lines = [
+                item.model_copy(
+                    update={
+                        "accepted_quantity": accepted[item.order_line_id],
+                        "rejected_quantity": rejected[item.order_line_id],
+                    }
+                )
+                for item in receipt.lines
+            ]
+            issues = {item.order_line_id: item.issue for item in data.lines}
             record = AcceptanceRecord(
                 id=uuid4().hex,
                 accepted_on=data.accepted_on,
@@ -1975,21 +1993,13 @@ class InMemoryProcurementRepository:
                 remark=data.remark,
                 lines=[
                     {
-                        "order_line_id": line.id,
-                        "name": line.name,
-                        "accepted_quantity": str(accepted.get(line.id, ZERO)),
-                        "rejected_quantity": str(rejected.get(line.id, ZERO)),
-                        "issue": next(
-                            (
-                                item.issue
-                                for item in data.lines
-                                if item.order_line_id == line.id
-                            ),
-                            "",
-                        ),
+                        "order_line_id": item.order_line_id,
+                        "name": item.name,
+                        "accepted_quantity": str(accepted[item.order_line_id]),
+                        "rejected_quantity": str(rejected[item.order_line_id]),
+                        "issue": issues.get(item.order_line_id, ""),
                     }
-                    for line in order.lines
-                    if line.id in accepted
+                    for item in receipt.lines
                 ],
                 accepted_at=now,
             )
@@ -1999,6 +2009,9 @@ class InMemoryProcurementRepository:
             )
             order.rejected_quantity = _quantity(
                 sum((line.rejected_quantity for line in new_lines), ZERO)
+            )
+            order.pending_quantity = _quantity(
+                sum((line.pending_quantity for line in new_lines), ZERO)
             )
             order.updated_at = now
             self._order_bucket(project_id)[order.id] = order
@@ -2162,7 +2175,7 @@ class InMemoryProcurementRepository:
                     issued_order_total=ZERO,
                     accepted_quantity=ZERO,
                     rejected_quantity=ZERO,
-                    pending_quantity=ZERO,
+                    pending_quantity=ZERO_QUANTITY,
                 ),
             )
             row.order_count += 1

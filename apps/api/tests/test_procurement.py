@@ -112,19 +112,21 @@ def _quote(
     *,
     delivery_days: int = 10,
     valid_until: str = "2026-03-01",
+    tax_rate: str | None = None,
 ) -> dict[str, Any]:
+    line: dict[str, Any] = {
+        "request_line_id": request["lines"][0]["id"],
+        "unit_price": unit_price,
+        "delivery_days": delivery_days,
+        "valid_until": valid_until,
+    }
+    if tax_rate is not None:
+        line["tax_rate"] = tax_rate
     payload = {
         "delivery_days": delivery_days,
         "valid_until": valid_until,
         "remark": "报价",
-        "lines": [
-            {
-                "request_line_id": request["lines"][0]["id"],
-                "unit_price": unit_price,
-                "delivery_days": delivery_days,
-                "valid_until": valid_until,
-            }
-        ],
+        "lines": [line],
     }
     response = client.put(
         f"{BASE}/{project_id}/procurement/inquiries/{inquiry_id}/quotes/{supplier_id}",
@@ -135,7 +137,12 @@ def _quote(
 
 
 def _chain(
-    client: TestClient, project_id: str, *, quantity: str = "10", price: str = "100"
+    client: TestClient,
+    project_id: str,
+    *,
+    quantity: str = "10",
+    price: str = "100",
+    tax_rate: str | None = None,
 ) -> dict[str, Any]:
     """构造到订单已发出为止的完整链路。"""
     supplier = _supplier(client, project_id, "华东钢材有限公司", "91310000MA1K000001")
@@ -145,7 +152,9 @@ def _chain(
         f"{BASE}/{project_id}/procurement/inquiries/{inquiry['id']}/status",
         json={"action": "open"},
     )
-    quote = _quote(client, project_id, inquiry["id"], supplier["id"], request, price)
+    quote = _quote(
+        client, project_id, inquiry["id"], supplier["id"], request, price, tax_rate=tax_rate
+    )
     order_response = client.post(
         f"{BASE}/{project_id}/procurement/orders",
         json={
@@ -169,6 +178,113 @@ def _chain(
         "inquiry": inquiry,
         "quote": quote,
         "order": dict(issued.json()["data"]),
+    }
+
+
+def _receipt(
+    client: TestClient,
+    project_id: str,
+    order_id: str,
+    lines: list[dict[str, Any]],
+    *,
+    received_on: str = "2026-01-15",
+) -> dict[str, Any]:
+    response = client.post(
+        f"{BASE}/{project_id}/procurement/orders/{order_id}/receipts",
+        json={"received_on": received_on, "delivery_no": "DN-001", "lines": lines},
+    )
+    assert response.status_code == 201, response.text
+    return dict(response.json()["data"])
+
+
+def _accept(
+    client: TestClient,
+    project_id: str,
+    receipt_id: str,
+    lines: list[dict[str, Any]],
+    *,
+    accepted_on: str = "2026-01-16",
+) -> Any:
+    return client.post(
+        f"{BASE}/{project_id}/procurement/receipts/{receipt_id}/acceptance",
+        json={"accepted_on": accepted_on, "lines": lines},
+    )
+
+
+def _multi_chain(
+    client: TestClient,
+    project_id: str,
+    quantities: list[str],
+    *,
+    unit_prices: list[str] | None = None,
+    tax_rates: list[str] | None = None,
+) -> dict[str, Any]:
+    """构造多明细采购订单，用于完整批次验收测试。"""
+    supplier = _supplier(client, project_id, f"{project_id}供应商", "")
+    prices = unit_prices or ["10"] * len(quantities)
+    created = client.post(
+        f"{BASE}/{project_id}/procurement/requests",
+        json={
+            "title": "多明细采购申请",
+            "requested_on": "2026-01-05",
+            "lines": [
+                {
+                    "name": f"材料{index + 1}",
+                    "unit": "吨",
+                    "quantity": quantity,
+                    "required_on": "2026-02-01",
+                }
+                for index, quantity in enumerate(quantities)
+            ],
+        },
+    )
+    assert created.status_code == 201, created.text
+    request = created.json()["data"]
+    _status(client, project_id, request["id"], "submit")
+    _status(client, project_id, request["id"], "approve")
+    inquiry = _inquiry(client, project_id, request["id"], [supplier["id"]])
+    client.post(
+        f"{BASE}/{project_id}/procurement/inquiries/{inquiry['id']}/status",
+        json={"action": "open"},
+    )
+    quote_lines: list[dict[str, Any]] = []
+    for index, request_line in enumerate(request["lines"]):
+        line: dict[str, Any] = {
+            "request_line_id": request_line["id"],
+            "unit_price": prices[index],
+            "delivery_days": 5,
+            "valid_until": "2026-03-01",
+        }
+        if tax_rates is not None:
+            line["tax_rate"] = tax_rates[index]
+        quote_lines.append(line)
+    quoted = client.put(
+        f"{BASE}/{project_id}/procurement/inquiries/{inquiry['id']}/quotes/{supplier['id']}",
+        json={"delivery_days": 5, "valid_until": "2026-03-01", "lines": quote_lines},
+    )
+    assert quoted.status_code == 200, quoted.text
+    quote = quoted.json()["data"]
+    ordered = client.post(
+        f"{BASE}/{project_id}/procurement/orders",
+        json={
+            "request_id": request["id"],
+            "quote_id": quote["id"],
+            "order_date": "2026-01-10",
+            "expected_delivery_date": "2026-01-25",
+        },
+    )
+    assert ordered.status_code == 201, ordered.text
+    issued = client.post(
+        f"{BASE}/{project_id}/procurement/orders/{ordered.json()['data']['id']}/status",
+        json={"action": "issue"},
+    )
+    assert issued.status_code == 200, issued.text
+    return {
+        "supplier": supplier,
+        "request": request,
+        "inquiry": inquiry,
+        "quote": quote,
+        "order": issued.json()["data"],
     }
 
 
@@ -427,6 +543,184 @@ def test_quote_requires_invited_supplier(client: TestClient) -> None:
     assert response.status_code == 422
 
 
+def test_quote_tax_inclusive_amounts_rounding_and_history(client: TestClient) -> None:
+    project_id = _project(client, "P-TAX")
+    supplier = _supplier(client, project_id, "含税报价供应商", "")
+    created = client.post(
+        f"{BASE}/{project_id}/procurement/requests",
+        json={
+            "title": "含税金额申请",
+            "requested_on": "2026-01-05",
+            "lines": [
+                {
+                    "name": "小额材料A",
+                    "unit": "吨",
+                    "quantity": "0.005",
+                    "required_on": "2026-02-01",
+                },
+                {
+                    "name": "小额材料B",
+                    "unit": "吨",
+                    "quantity": "0.005",
+                    "required_on": "2026-02-01",
+                },
+            ],
+        },
+    )
+    assert created.status_code == 201, created.text
+    request = created.json()["data"]
+    _status(client, project_id, request["id"], "submit")
+    _status(client, project_id, request["id"], "approve")
+    inquiry = _inquiry(client, project_id, request["id"], [supplier["id"]])
+    client.post(
+        f"{BASE}/{project_id}/procurement/inquiries/{inquiry['id']}/status",
+        json={"action": "open"},
+    )
+    quote_lines = [
+        {
+            "request_line_id": request["lines"][index]["id"],
+            "unit_price": "1",
+            "tax_rate": "13",
+            "delivery_days": 5,
+            "valid_until": "2026-03-01",
+        }
+        for index in range(2)
+    ]
+    first = client.put(
+        f"{BASE}/{project_id}/procurement/inquiries/{inquiry['id']}/quotes/{supplier['id']}",
+        json={
+            "delivery_days": 5,
+            "valid_until": "2026-03-01",
+            "lines": quote_lines,
+        },
+    )
+    assert first.status_code == 200, first.text
+    quote = first.json()["data"]
+    # 0.005 × 1 × 1.13 = 0.00565，逐条舍入为 0.01；两条合计 0.02 而非先汇总后舍入
+    assert [item["amount"] for item in quote["lines"]] == ["0.01", "0.01"]
+    assert quote["total_amount"] == "0.02"
+
+    revised = client.put(
+        f"{BASE}/{project_id}/procurement/inquiries/{inquiry['id']}/quotes/{supplier['id']}",
+        json={
+            "delivery_days": 5,
+            "valid_until": "2026-03-01",
+            "lines": [
+                {**line, "unit_price": "10", "tax_rate": "0"} for line in quote_lines
+            ],
+        },
+    )
+    assert revised.status_code == 200, revised.text
+    updated = revised.json()["data"]
+    assert updated["total_amount"] == "0.10"
+    assert len(updated["revisions"]) == 1
+    snapshot = updated["revisions"][0]
+    assert snapshot["total_amount"] == "0.02"
+    assert [item["amount"] for item in snapshot["lines"]] == ["0.01", "0.01"]
+    assert [item["unit_price"] for item in snapshot["lines"]] == ["1.00", "1.00"]
+
+
+def test_zero_and_thirteen_percent_tax_across_multiple_lines(client: TestClient) -> None:
+    project_id = _project(client, "P-TAX2")
+    supplier = _supplier(client, project_id, "多税率供应商", "")
+    created = client.post(
+        f"{BASE}/{project_id}/procurement/requests",
+        json={
+            "title": "多税率申请",
+            "requested_on": "2026-01-05",
+            "lines": [
+                {"name": "免税材料", "unit": "吨", "quantity": "10", "required_on": "2026-02-01"},
+                {"name": "应税材料", "unit": "吨", "quantity": "10", "required_on": "2026-02-01"},
+            ],
+        },
+    )
+    request = created.json()["data"]
+    _status(client, project_id, request["id"], "submit")
+    _status(client, project_id, request["id"], "approve")
+    inquiry = _inquiry(client, project_id, request["id"], [supplier["id"]])
+    client.post(
+        f"{BASE}/{project_id}/procurement/inquiries/{inquiry['id']}/status",
+        json={"action": "open"},
+    )
+    quoted = client.put(
+        f"{BASE}/{project_id}/procurement/inquiries/{inquiry['id']}/quotes/{supplier['id']}",
+        json={
+            "delivery_days": 5,
+            "valid_until": "2026-03-01",
+            "lines": [
+                {
+                    "request_line_id": request["lines"][0]["id"],
+                    "unit_price": "100",
+                    "tax_rate": "0",
+                    "delivery_days": 5,
+                    "valid_until": "2026-03-01",
+                },
+                {
+                    "request_line_id": request["lines"][1]["id"],
+                    "unit_price": "100",
+                    "tax_rate": "13",
+                    "delivery_days": 5,
+                    "valid_until": "2026-03-01",
+                },
+            ],
+        },
+    )
+    quote = quoted.json()["data"]
+    assert [item["amount"] for item in quote["lines"]] == ["1000.00", "1130.00"]
+    assert quote["total_amount"] == "2130.00"
+
+    ordered = client.post(
+        f"{BASE}/{project_id}/procurement/orders",
+        json={
+            "request_id": request["id"],
+            "quote_id": quote["id"],
+            "order_date": "2026-01-10",
+            "expected_delivery_date": "2026-01-25",
+        },
+    )
+    assert ordered.status_code == 201, ordered.text
+    order = ordered.json()["data"]
+    assert order["total_amount"] == "2130.00"
+    assert [item["amount"] for item in order["lines"]] == ["1000.00", "1130.00"]
+    ledger = client.get(f"{BASE}/{project_id}/procurement/ledger").json()["data"]
+    assert Decimal(ledger["totals"]["order_total"]) == Decimal("2130.00")
+
+
+def test_order_inherits_quote_tax_rate_and_price(client: TestClient) -> None:
+    project_id = _project(client, "P-TAX3")
+    chain = _chain(client, project_id, price="100", tax_rate="13")
+    assert chain["quote"]["total_amount"] == "1130.00"
+    assert chain["order"]["total_amount"] == "1130.00"
+    assert Decimal(chain["order"]["lines"][0]["tax_rate"]) == Decimal("13")
+
+    payload = {
+        "request_id": chain["request"]["id"],
+        "quote_id": chain["quote"]["id"],
+        "order_date": "2026-01-10",
+        "expected_delivery_date": "2026-01-25",
+        "lines": [
+            {
+                "request_line_id": chain["request"]["lines"][0]["id"],
+                "quantity": "10",
+                "unit_price": "100",
+                "tax_rate": "0",
+            }
+        ],
+    }
+    tax_drift = client.post(f"{BASE}/{project_id}/procurement/orders", json=payload)
+    assert tax_drift.status_code == 422
+    assert "税率" in tax_drift.json()["error"]["message"]
+
+    payload["lines"][0]["tax_rate"] = "13"
+    payload["lines"][0]["unit_price"] = "90"
+    assert client.post(f"{BASE}/{project_id}/procurement/orders", json=payload).status_code == 422
+
+    payload["lines"][0]["unit_price"] = "100"
+    inherited = client.post(f"{BASE}/{project_id}/procurement/orders", json=payload)
+    assert inherited.status_code == 201, inherited.text
+    assert inherited.json()["data"]["total_amount"] == "1130.00"
+
+
 # ---------------- 5/6. 采购订单 ----------------
 def test_order_creation_traceability_and_status(client: TestClient) -> None:
     project_id = _project(client, "P-ORD")
@@ -558,53 +852,76 @@ def test_partial_receipts_and_quantity_guards(client: TestClient) -> None:
     )
     assert over.status_code == 422
 
-    first = client.post(
+    blocked = client.post(
         f"{BASE}/{project_id}/procurement/orders/{order['id']}/receipts",
         json={
             "received_on": "2026-01-15",
-            "delivery_no": "DN-001",
             "lines": [
-                {"order_line_id": line_id, "received_quantity": "4", "accepted_quantity": "4"}
+                {
+                    "order_line_id": line_id,
+                    "received_quantity": "4",
+                    "accepted_quantity": "4",
+                }
             ],
         },
     )
-    assert first.status_code == 201, first.text
-    receipt = first.json()["data"]
-    assert receipt["batch_no"] == 1
-    assert receipt["status"] == "accepted"
+    assert blocked.status_code == 422
+    assert any(
+        "验收数量" in item["message"] for item in blocked.json()["error"]["details"]
+    )
+
+    first = _receipt(
+        client,
+        project_id,
+        order["id"],
+        [{"order_line_id": line_id, "received_quantity": "4"}],
+    )
+    assert first["batch_no"] == 1
+    assert first["status"] == "pending"
+    assert first["lines"][0]["accepted_quantity"] == "0.000"
+    assert first["lines"][0]["rejected_quantity"] == "0.000"
 
     detail = client.get(f"{BASE}/{project_id}/procurement/orders/{order['id']}").json()["data"]
     assert detail["status"] == "partially_received"
     assert detail["received_quantity"] == "4.000"
-    assert detail["accepted_quantity"] == "4.000"
-    assert detail["pending_quantity"] == "6.000"
+    assert detail["accepted_quantity"] == "0.000"
+    assert detail["rejected_quantity"] == "0.000"
+    assert detail["pending_quantity"] == "4.000"
     assert detail["can_confirm_received"] is False
 
-    # 待验收批次存在时不能确认全部到货
-    second = client.post(
-        f"{BASE}/{project_id}/procurement/orders/{order['id']}/receipts",
-        json={
-            "received_on": "2026-01-18",
-            "lines": [{"order_line_id": line_id, "received_quantity": "6"}],
-        },
+    first_acceptance = _accept(
+        client,
+        project_id,
+        first["id"],
+        [{"order_line_id": line_id, "accepted_quantity": "4", "rejected_quantity": "0"}],
     )
-    assert second.status_code == 201
-    pending_receipt = second.json()["data"]
-    assert pending_receipt["status"] == "pending"
+    assert first_acceptance.status_code == 200, first_acceptance.text
+    assert first_acceptance.json()["data"]["status"] == "accepted"
+    detail = client.get(f"{BASE}/{project_id}/procurement/orders/{order['id']}").json()["data"]
+    assert detail["accepted_quantity"] == "4.000"
+    assert detail["pending_quantity"] == "0.000"
+
+    second = _receipt(
+        client,
+        project_id,
+        order["id"],
+        [{"order_line_id": line_id, "received_quantity": "6"}],
+        received_on="2026-01-18",
+    )
+    assert second["status"] == "pending"
+    assert second["lines"][0]["accepted_quantity"] == "0.000"
     confirm = client.post(
         f"{BASE}/{project_id}/procurement/orders/{order['id']}/status",
         json={"action": "confirm_received"},
     )
     assert confirm.status_code == 422
 
-    accepted = client.post(
-        f"{BASE}/{project_id}/procurement/receipts/{pending_receipt['id']}/acceptance",
-        json={
-            "accepted_on": "2026-01-19",
-            "lines": [
-                {"order_line_id": line_id, "accepted_quantity": "5", "rejected_quantity": "1"}
-            ],
-        },
+    accepted = _accept(
+        client,
+        project_id,
+        second["id"],
+        [{"order_line_id": line_id, "accepted_quantity": "5", "rejected_quantity": "1"}],
+        accepted_on="2026-01-19",
     )
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["data"]["status"] == "accepted"
@@ -613,40 +930,173 @@ def test_partial_receipts_and_quantity_guards(client: TestClient) -> None:
     # 不合格数量不计入合格到货，订单不能自动 received
     assert detail["accepted_quantity"] == "9.000"
     assert detail["rejected_quantity"] == "1.000"
+    assert detail["pending_quantity"] == "0.000"
     assert detail["status"] == "partially_received"
     assert detail["can_confirm_received"] is False
     assert "合格到货数量尚未达到订单数量" in detail["pending_reason"]
 
 
-def test_acceptance_failure_leaves_no_partial_update(client: TestClient) -> None:
+def test_acceptance_quantity_guards_and_repeat_rejection(client: TestClient) -> None:
     project_id = _project(client, "P-RCV2")
     chain = _chain(client, project_id)
+    other_chain = _chain(client, _project(client, "P-RCV2B"))
     order = chain["order"]
     line_id = order["lines"][0]["id"]
-    receipt = client.post(
-        f"{BASE}/{project_id}/procurement/orders/{order['id']}/receipts",
-        json={
-            "received_on": "2026-01-15",
-            "lines": [{"order_line_id": line_id, "received_quantity": "10"}],
-        },
-    ).json()["data"]
-
-    bad = client.post(
-        f"{BASE}/{project_id}/procurement/receipts/{receipt['id']}/acceptance",
-        json={
-            "accepted_on": "2026-01-16",
-            "lines": [{"order_line_id": line_id, "accepted_quantity": "12"}],
-        },
+    receipt = _receipt(
+        client,
+        project_id,
+        order["id"],
+        [{"order_line_id": line_id, "received_quantity": "10"}],
     )
-    assert bad.status_code == 422
+
+    under = _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [{"order_line_id": line_id, "accepted_quantity": "9", "rejected_quantity": "0"}],
+    )
+    assert under.status_code == 422
+    over = _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [{"order_line_id": line_id, "accepted_quantity": "11", "rejected_quantity": "0"}],
+    )
+    assert over.status_code == 422
+    duplicated = _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [
+            {"order_line_id": line_id, "accepted_quantity": "5", "rejected_quantity": "0"},
+            {"order_line_id": line_id, "accepted_quantity": "5", "rejected_quantity": "0"},
+        ],
+    )
+    assert duplicated.status_code == 422
+    cross_order = _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [
+            {
+                "order_line_id": other_chain["order"]["lines"][0]["id"],
+                "accepted_quantity": "10",
+                "rejected_quantity": "0",
+            }
+        ],
+    )
+    assert cross_order.status_code == 422
 
     detail = client.get(f"{BASE}/{project_id}/procurement/orders/{order['id']}").json()["data"]
     assert detail["accepted_quantity"] == "0.000"
+    assert detail["rejected_quantity"] == "0.000"
+    assert detail["pending_quantity"] == "10.000"
     receipts = client.get(
         f"{BASE}/{project_id}/procurement/receipts", params={"order_id": order["id"]}
     ).json()["data"]
     assert receipts[0]["status"] == "pending"
     assert receipts[0]["acceptances"] == []
+    assert receipts[0]["lines"][0]["accepted_quantity"] == "0.000"
+
+    accepted = _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [{"order_line_id": line_id, "accepted_quantity": "10", "rejected_quantity": "0"}],
+    )
+    assert accepted.status_code == 200, accepted.text
+    detail = client.get(f"{BASE}/{project_id}/procurement/orders/{order['id']}").json()["data"]
+    assert detail["accepted_quantity"] == "10.000"
+    assert detail["pending_quantity"] == "0.000"
+
+    repeated = _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [{"order_line_id": line_id, "accepted_quantity": "10", "rejected_quantity": "0"}],
+    )
+    assert repeated.status_code == 422
+    assert "重复验收" in repeated.json()["error"]["message"]
+    unchanged = client.get(f"{BASE}/{project_id}/procurement/orders/{order['id']}").json()["data"]
+    assert unchanged["accepted_quantity"] == "10.000"
+    assert unchanged["pending_quantity"] == "0.000"
+
+
+def test_acceptance_must_cover_all_receipt_lines(client: TestClient) -> None:
+    project_id = _project(client, "P-RCV4")
+    chain = _multi_chain(client, project_id, ["4", "6"])
+    order = chain["order"]
+    first_line, second_line = (item["id"] for item in order["lines"])
+    receipt = _receipt(
+        client,
+        project_id,
+        order["id"],
+        [
+            {"order_line_id": first_line, "received_quantity": "4"},
+            {"order_line_id": second_line, "received_quantity": "6"},
+        ],
+    )
+
+    missing = _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [{"order_line_id": first_line, "accepted_quantity": "4", "rejected_quantity": "0"}],
+    )
+    assert missing.status_code == 422
+    assert "全部明细" in missing.json()["error"]["message"]
+
+    duplicated = _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [
+            {"order_line_id": first_line, "accepted_quantity": "2", "rejected_quantity": "2"},
+            {"order_line_id": second_line, "accepted_quantity": "6", "rejected_quantity": "0"},
+            {"order_line_id": first_line, "accepted_quantity": "0", "rejected_quantity": "0"},
+        ],
+    )
+    assert duplicated.status_code == 422
+
+    failed = _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [
+            {"order_line_id": first_line, "accepted_quantity": "3", "rejected_quantity": "0"},
+            {"order_line_id": second_line, "accepted_quantity": "6", "rejected_quantity": "0"},
+        ],
+    )
+    assert failed.status_code == 422
+    detail = client.get(f"{BASE}/{project_id}/procurement/orders/{order['id']}").json()["data"]
+    assert detail["accepted_quantity"] == "0.000"
+    assert detail["rejected_quantity"] == "0.000"
+    assert detail["pending_quantity"] == "10.000"
+    stored = client.get(
+        f"{BASE}/{project_id}/procurement/receipts", params={"order_id": order["id"]}
+    ).json()["data"][0]
+    assert stored["status"] == "pending"
+    assert stored["acceptances"] == []
+    assert [item["accepted_quantity"] for item in stored["lines"]] == ["0.000", "0.000"]
+
+    accepted = _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [
+            {"order_line_id": first_line, "accepted_quantity": "4", "rejected_quantity": "0"},
+            {"order_line_id": second_line, "accepted_quantity": "5", "rejected_quantity": "1"},
+        ],
+    )
+    assert accepted.status_code == 200, accepted.text
+    body = accepted.json()["data"]
+    assert body["status"] == "accepted"
+    assert [item["accepted_quantity"] for item in body["lines"]] == ["4.000", "5.000"]
+    detail = client.get(f"{BASE}/{project_id}/procurement/orders/{order['id']}").json()["data"]
+    assert detail["accepted_quantity"] == "9.000"
+    assert detail["rejected_quantity"] == "1.000"
+    assert detail["pending_quantity"] == "0.000"
+    assert detail["status"] == "partially_received"
 
 
 def test_receipt_return_and_rejection_history(client: TestClient) -> None:
@@ -654,17 +1104,19 @@ def test_receipt_return_and_rejection_history(client: TestClient) -> None:
     chain = _chain(client, project_id)
     order = chain["order"]
     line_id = order["lines"][0]["id"]
-    receipt = client.post(
-        f"{BASE}/{project_id}/procurement/orders/{order['id']}/receipts",
-        json={
-            "received_on": "2026-01-15",
-            "lines": [
-                {"order_line_id": line_id, "received_quantity": "10", "accepted_quantity": "9",
-                 "rejected_quantity": "1"}
-            ],
-        },
-    ).json()["data"]
-    assert receipt["status"] == "accepted"
+    receipt = _receipt(
+        client,
+        project_id,
+        order["id"],
+        [{"order_line_id": line_id, "received_quantity": "10"}],
+    )
+    assert receipt["status"] == "pending"
+    assert _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [{"order_line_id": line_id, "accepted_quantity": "9", "rejected_quantity": "1"}],
+    ).status_code == 200
 
     returned = client.post(
         f"{BASE}/{project_id}/procurement/receipts/{receipt['id']}/returns",
@@ -703,15 +1155,23 @@ def test_order_received_requires_full_acceptance(client: TestClient) -> None:
     chain = _chain(client, project_id)
     order = chain["order"]
     line_id = order["lines"][0]["id"]
-    receipt = client.post(
-        f"{BASE}/{project_id}/procurement/orders/{order['id']}/receipts",
-        json={
-            "received_on": "2026-01-15",
-            "lines": [
-                {"order_line_id": line_id, "received_quantity": "10", "accepted_quantity": "10"}
-            ],
-        },
-    ).json()["data"]
+    receipt = _receipt(
+        client,
+        project_id,
+        order["id"],
+        [{"order_line_id": line_id, "received_quantity": "10"}],
+    )
+    detail = client.get(f"{BASE}/{project_id}/procurement/orders/{order['id']}").json()["data"]
+    assert detail["status"] == "partially_received"
+    assert detail["pending_quantity"] == "10.000"
+
+    accepted = _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [{"order_line_id": line_id, "accepted_quantity": "10", "rejected_quantity": "0"}],
+    )
+    assert accepted.status_code == 200, accepted.text
     detail = client.get(f"{BASE}/{project_id}/procurement/orders/{order['id']}").json()["data"]
     assert detail["status"] == "received"
     assert detail["pending_quantity"] == "0.000"
@@ -732,7 +1192,55 @@ def test_order_received_requires_full_acceptance(client: TestClient) -> None:
         json={"action": "cancel"},
     )
     assert cancel.status_code == 422
-    assert receipt["status"] == "accepted"
+    assert accepted.json()["data"]["status"] == "accepted"
+
+
+def test_multiple_batches_full_acceptance_and_all_rejected_status(client: TestClient) -> None:
+    project_id = _project(client, "P-RCV5")
+    chain = _multi_chain(client, project_id, ["5", "5"])
+    order = chain["order"]
+    first_line, second_line = (item["id"] for item in order["lines"])
+    first = _receipt(
+        client,
+        project_id,
+        order["id"],
+        [{"order_line_id": first_line, "received_quantity": "5"}],
+    )
+    second = _receipt(
+        client,
+        project_id,
+        order["id"],
+        [{"order_line_id": second_line, "received_quantity": "5"}],
+        received_on="2026-01-18",
+    )
+    assert _accept(
+        client,
+        project_id,
+        first["id"],
+        [{"order_line_id": first_line, "accepted_quantity": "5", "rejected_quantity": "0"}],
+    ).status_code == 200
+    rejected = _accept(
+        client,
+        project_id,
+        second["id"],
+        [{"order_line_id": second_line, "accepted_quantity": "0", "rejected_quantity": "5"}],
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["data"]["status"] == "rejected"
+    detail = client.get(f"{BASE}/{project_id}/procurement/orders/{order['id']}").json()["data"]
+    assert detail["received_quantity"] == "10.000"
+    assert detail["accepted_quantity"] == "5.000"
+    assert detail["rejected_quantity"] == "5.000"
+    assert detail["pending_quantity"] == "0.000"
+    assert detail["status"] == "partially_received"
+    assert detail["can_confirm_received"] is False
+    repeated = _accept(
+        client,
+        project_id,
+        second["id"],
+        [{"order_line_id": second_line, "accepted_quantity": "0", "rejected_quantity": "5"}],
+    )
+    assert repeated.status_code == 422
 
 
 def test_cancel_order_blocked_after_receipt(client: TestClient) -> None:
@@ -757,29 +1265,33 @@ def test_cancel_order_blocked_after_receipt(client: TestClient) -> None:
 # ---------------- 11. 台账统计 ----------------
 def test_ledger_totals_and_supplier_summary(client: TestClient) -> None:
     project_id = _project(client, "P-LED")
-    chain = _chain(client, project_id, quantity="10", price="100")
+    chain = _chain(client, project_id, quantity="10", price="100", tax_rate="13")
     order = chain["order"]
-    client.post(
-        f"{BASE}/{project_id}/procurement/orders/{order['id']}/receipts",
-        json={
-            "received_on": "2026-01-15",
-            "lines": [
-                {
-                    "order_line_id": order["lines"][0]["id"],
-                    "received_quantity": "6",
-                    "accepted_quantity": "5",
-                    "rejected_quantity": "1",
-                }
-            ],
-        },
+    receipt = _receipt(
+        client,
+        project_id,
+        order["id"],
+        [{"order_line_id": order["lines"][0]["id"], "received_quantity": "6"}],
     )
+    assert _accept(
+        client,
+        project_id,
+        receipt["id"],
+        [
+            {
+                "order_line_id": order["lines"][0]["id"],
+                "accepted_quantity": "5",
+                "rejected_quantity": "1",
+            }
+        ],
+    ).status_code == 200
     ledger = client.get(f"{BASE}/{project_id}/procurement/ledger").json()["data"]
     totals = ledger["totals"]
-    assert Decimal(totals["order_total"]) == Decimal("1000.00")
-    assert Decimal(totals["issued_order_total"]) == Decimal("1000.00")
+    assert Decimal(totals["order_total"]) == Decimal("1130.00")
+    assert Decimal(totals["issued_order_total"]) == Decimal("1130.00")
     assert Decimal(totals["ordered_quantity"]) == Decimal("10")
     assert Decimal(totals["accepted_quantity"]) == Decimal("5")
-    assert Decimal(totals["pending_quantity"]) == Decimal("4")
+    assert Decimal(totals["pending_quantity"]) == Decimal("0")
     assert Decimal(totals["rejected_quantity"]) == Decimal("1")
     assert totals["order_count"] == 1
     assert totals["receipt_count"] == 1

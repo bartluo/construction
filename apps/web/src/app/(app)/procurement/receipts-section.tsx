@@ -46,19 +46,30 @@ interface ReceiptsSectionProps {
 interface ReceiptDraftLine {
   order_line_id: string;
   received_quantity: string;
-  accepted_quantity: string;
-  rejected_quantity: string;
   note: string;
 }
 
 interface AcceptanceDraftLine {
   order_line_id: string;
+  received_quantity?: string;
   accepted_quantity: string;
   rejected_quantity: string;
   issue: string;
 }
 
 const RECEIVABLE: OrderStatus[] = ["issued", "partially_received"];
+
+/** 把三位小数数量转成整数千分位，避免浮点累加导致验收合计误判。 */
+function quantityUnits(value: string): number | null {
+  const normalized = value.trim() || "0";
+  if (!QUANTITY_PATTERN.test(normalized)) return null;
+  const [whole, fraction = ""] = normalized.split(".");
+  return Number(whole) * 1000 + Number(fraction.padEnd(3, "0"));
+}
+
+function formatUnits(units: number): string {
+  return String(units / 1000);
+}
 
 export function ReceiptsSection({
   projectId,
@@ -82,6 +93,8 @@ export function ReceiptsSection({
     lines: ReceiptDraftLine[];
   } | null>(null);
   const [receiptError, setReceiptError] = useState("");
+  const [registeredBatch, setRegisteredBatch] = useState<Receipt | null>(null);
+  const [acceptanceResult, setAcceptanceResult] = useState<Receipt | null>(null);
 
   const [acceptForm, setAcceptForm] = useState<{
     receipt_id: string;
@@ -137,12 +150,11 @@ export function ReceiptsSection({
       lines: current.lines.map((line) => ({
         order_line_id: line.id,
         received_quantity: "",
-        accepted_quantity: "",
-        rejected_quantity: "",
         note: "",
       })),
     });
     setReceiptError("");
+    setRegisteredBatch(null);
   }
 
   function submitReceipt(event: FormEvent) {
@@ -156,44 +168,33 @@ export function ReceiptsSection({
     for (const [index, line] of receiptForm.lines.entries()) {
       if (line.received_quantity.trim() === "") continue;
       const label = `第 ${index + 1} 行`;
-      if (!QUANTITY_PATTERN.test(line.received_quantity) || Number(line.received_quantity) <= 0) {
+      const units = quantityUnits(line.received_quantity);
+      if (units === null || units <= 0) {
         setReceiptError(`${label}：到货数量必须大于 0，最多三位小数`);
-        return;
-      }
-      const accepted = line.accepted_quantity.trim();
-      const rejected = line.rejected_quantity.trim();
-      if (accepted && (!QUANTITY_PATTERN.test(accepted) || Number(accepted) < 0)) {
-        setReceiptError(`${label}：合格数量格式不正确`);
-        return;
-      }
-      if (rejected && (!QUANTITY_PATTERN.test(rejected) || Number(rejected) < 0)) {
-        setReceiptError(`${label}：不合格数量格式不正确`);
-        return;
-      }
-      const acceptedValue = Number(accepted || 0);
-      const rejectedValue = Number(rejected || 0);
-      if (acceptedValue + rejectedValue > Number(line.received_quantity)) {
-        setReceiptError(`${label}：合格与不合格数量之和不得超过到货数量`);
         return;
       }
     }
     setReceiptError("");
+    let created: Receipt | null = null;
     void run(async () => {
-      await registerProcurementReceipt(projectId, detail.id, {
+      created = await registerProcurementReceipt(projectId, detail.id, {
         received_on: receiptForm.received_on,
         delivery_no: receiptForm.delivery_no.trim(),
         remark: receiptForm.remark.trim(),
         lines: filled.map((line) => ({
           order_line_id: line.order_line_id,
           received_quantity: line.received_quantity,
-          accepted_quantity: line.accepted_quantity.trim() || undefined,
-          rejected_quantity: line.rejected_quantity.trim() || undefined,
           note: line.note.trim(),
         })),
       });
-      setReceiptForm(null);
-      setRefresh((value) => value + 1);
-    }, "到货批次已登记，原记录不可删除");
+    }, "到货批次已登记，请继续执行验收").then((ok) => {
+      if (ok && created) {
+        setRegisteredBatch(created);
+        setReceiptForm(null);
+      } else if (!ok) {
+        setReceiptError("登记失败，请检查内容后重试");
+      }
+    });
   }
 
   function openAcceptForm(receipt: Receipt) {
@@ -203,12 +204,14 @@ export function ReceiptsSection({
       remark: "",
       lines: receipt.lines.map((line) => ({
         order_line_id: line.order_line_id,
-        accepted_quantity: line.accepted_quantity,
-        rejected_quantity: line.rejected_quantity,
+        received_quantity: line.received_quantity,
+        accepted_quantity: "",
+        rejected_quantity: "",
         issue: "",
       })),
     });
     setAcceptError("");
+    setAcceptanceResult(null);
   }
 
   function submitAcceptance(event: FormEvent) {
@@ -216,19 +219,25 @@ export function ReceiptsSection({
     if (!acceptForm) return;
     for (const [index, line] of acceptForm.lines.entries()) {
       const label = `第 ${index + 1} 行`;
-      if (!QUANTITY_PATTERN.test(line.accepted_quantity || "0")) {
-        setAcceptError(`${label}：合格数量格式不正确`);
+      const accepted = quantityUnits(line.accepted_quantity);
+      const rejected = quantityUnits(line.rejected_quantity);
+      const received = quantityUnits(line.received_quantity ?? "");
+      if (accepted === null || rejected === null || received === null) {
+        setAcceptError(`${label}：合格与不合格数量最多三位小数`);
         return;
       }
-      if (!QUANTITY_PATTERN.test(line.rejected_quantity || "0")) {
-        setAcceptError(`${label}：不合格数量格式不正确`);
+      if (accepted + rejected !== received) {
+        setAcceptError(
+          `${label}：合格 ${line.accepted_quantity || "0"} 与不合格 ${line.rejected_quantity || "0"} 的合计必须等于待验收 ${line.received_quantity}`,
+        );
         return;
       }
     }
     setAcceptError("");
     const receiptId = acceptForm.receipt_id;
+    let acceptedReceipt: Receipt | null = null;
     void run(async () => {
-      await acceptProcurementReceipt(projectId, receiptId, {
+      acceptedReceipt = await acceptProcurementReceipt(projectId, receiptId, {
         accepted_on: acceptForm.accepted_on,
         remark: acceptForm.remark.trim(),
         lines: acceptForm.lines.map((line) => ({
@@ -238,9 +247,14 @@ export function ReceiptsSection({
           issue: line.issue.trim(),
         })),
       });
-      setAcceptForm(null);
-      setRefresh((value) => value + 1);
-    }, "验收已登记，订单收货状态已按合格到货自动更新");
+    }, "验收已登记，订单收货状态已按合格到货自动更新").then((ok) => {
+      if (ok && acceptedReceipt) {
+        setAcceptanceResult(acceptedReceipt);
+        setAcceptForm(null);
+      } else if (!ok) {
+        setAcceptError("验收失败，请检查数量后重试");
+      }
+    });
   }
 
   function openReturnForm(receipt: Receipt) {
@@ -366,7 +380,7 @@ export function ReceiptsSection({
                   <th className="px-3 py-2 text-right font-medium">订单数量</th>
                   <th className="px-3 py-2 text-right font-medium">累计到货</th>
                   <th className="px-3 py-2 text-right font-medium">合格数量</th>
-                  <th className="px-3 py-2 text-right font-medium">待到货数量</th>
+                  <th className="px-3 py-2 text-right font-medium">待验收数量</th>
                   <th className="px-3 py-2 text-right font-medium">不合格数量</th>
                 </tr>
               </thead>
@@ -386,8 +400,20 @@ export function ReceiptsSection({
             </table>
           </div>
           <p className="text-xs text-muted-foreground">
-            订单金额 {formatMoney(detail.total_amount)} · 待到货说明：{detail.pending_reason || "无"}
+            订单金额 {formatMoney(detail.total_amount)} · 待验收说明：{detail.pending_reason || "无"}
           </p>
+          {registeredBatch ? (
+            <p role="status" className="text-sm text-emerald-700">
+              已登记待验收批次 {registeredBatch.batch_no}，共 {registeredBatch.lines.length} 条明细；请继续执行验收。
+            </p>
+          ) : null}
+          {acceptanceResult ? (
+            <p role="status" className="text-sm text-emerald-700">
+              批次 {acceptanceResult.batch_no} 验收结果：{RECEIPT_STATUS_LABELS[acceptanceResult.status]}
+              （合格 {formatQuantity(formatUnits(acceptanceResult.lines.reduce((sum, line) => sum + (quantityUnits(line.accepted_quantity) ?? 0), 0)))} · 不合格{" "}
+              {formatQuantity(formatUnits(acceptanceResult.lines.reduce((sum, line) => sum + (quantityUnits(line.rejected_quantity) ?? 0), 0)))}）
+            </p>
+          ) : null}
 
           {receiptForm ? (
             <form aria-label="到货登记表单" className="space-y-3 rounded border p-3" onSubmit={submitReceipt}>
@@ -423,11 +449,11 @@ export function ReceiptsSection({
               {receiptForm.lines.map((line, index) => {
                 const orderLine = detail.lines[index];
                 return (
-                  <div key={line.order_line_id} className="grid gap-2 rounded border p-2 sm:grid-cols-5">
+                  <div key={line.order_line_id} className="grid gap-2 rounded border p-2 sm:grid-cols-3">
                     <div className="text-sm">
                       <div className="font-medium">{orderLine.name}</div>
                       <div className="text-xs text-muted-foreground">
-                        订单 {orderLine.quantity} {orderLine.unit} · 待到货 {orderLine.pending_quantity}
+                        订单 {orderLine.quantity} {orderLine.unit} · 待验收 {orderLine.pending_quantity}
                       </div>
                     </div>
                     <label className="space-y-1 text-xs">
@@ -441,38 +467,6 @@ export function ReceiptsSection({
                             ...receiptForm,
                             lines: receiptForm.lines.map((item, i) =>
                               i === index ? { ...item, received_quantity: event.target.value } : item,
-                            ),
-                          })
-                        }
-                      />
-                    </label>
-                    <label className="space-y-1 text-xs">
-                      <span>合格数量</span>
-                      <input
-                        aria-label={`到货第${index + 1}行合格数量`}
-                        className={`${fieldClass} w-full`}
-                        value={line.accepted_quantity}
-                        onChange={(event) =>
-                          setReceiptForm({
-                            ...receiptForm,
-                            lines: receiptForm.lines.map((item, i) =>
-                              i === index ? { ...item, accepted_quantity: event.target.value } : item,
-                            ),
-                          })
-                        }
-                      />
-                    </label>
-                    <label className="space-y-1 text-xs">
-                      <span>不合格数量</span>
-                      <input
-                        aria-label={`到货第${index + 1}行不合格数量`}
-                        className={`${fieldClass} w-full`}
-                        value={line.rejected_quantity}
-                        onChange={(event) =>
-                          setReceiptForm({
-                            ...receiptForm,
-                            lines: receiptForm.lines.map((item, i) =>
-                              i === index ? { ...item, rejected_quantity: event.target.value } : item,
                             ),
                           })
                         }
@@ -586,6 +580,9 @@ export function ReceiptsSection({
           onSubmit={submitAcceptance}
         >
           <h3 className="text-sm font-medium">到货验收登记</h3>
+          <p className="text-xs text-muted-foreground">
+            必须覆盖该批次全部明细，每条合格与不合格数量合计等于待验收数量。
+          </p>
           <div className="grid gap-3 sm:grid-cols-3">
             <label className="space-y-1 text-sm">
               <span>验收日期 *</span>
@@ -608,7 +605,11 @@ export function ReceiptsSection({
             </label>
           </div>
           {acceptForm.lines.map((line, index) => (
-            <div key={line.order_line_id} className="grid gap-2 rounded border p-2 sm:grid-cols-4">
+            <div key={line.order_line_id} className="grid gap-2 rounded border p-2 sm:grid-cols-5">
+              <div className="text-xs">
+                <div className="text-muted-foreground">待验收数量</div>
+                <div className="font-medium">{formatQuantity(line.received_quantity)}</div>
+              </div>
               <label className="space-y-1 text-xs">
                 <span>合格数量</span>
                 <input
