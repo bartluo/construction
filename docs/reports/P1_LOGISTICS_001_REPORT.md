@@ -10,6 +10,7 @@
 | fetch 核对 | 开发前与提交前均执行 `git fetch origin`，远程 `main` 与本地基线一致，无他人新增提交 |
 | 功能代码 HEAD | `6b74cdcd94936a623cffb257ee4234462b8a59d6` |
 | 功能代码提交 | `6b74cdc feat(logistics): deliver site logistics module` |
+| 报告提交 | `1d3b521 docs(logistics): add P1 logistics delivery report` |
 | 存储方式 | 进程内内存存储（`InMemoryLogisticsRepository`）；服务重启后数据全部丢失 |
 | 数据库 | 未接入任何数据库，未新增 ORM 或 Migration，未执行任何 DDL/DML |
 
