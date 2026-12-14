@@ -9,8 +9,8 @@
 | 授权开发基线 SHA | `29b40e39e269fec1b215a5573bc4cc65e853a33c` |
 | 开发前远程 `origin/main`（`git fetch origin --prune` 后） | `29b40e39e269fec1b215a5573bc4cc65e853a33c`（与授权基线一致，无漂移） |
 | 功能提交 SHA | `218ce3294855131702cdedaa0b74fbd715af0811` |
-| 报告提交 SHA | 见本报告提交后的 `main` HEAD（报告提交本身无法自引用 SHA，以最终推送后 `git rev-parse origin/main` 为准，见第 8 节） |
-| 开发结束时远程 `origin/main` | 功能提交已推送，远程 HEAD = 功能提交（随后追加报告提交） |
+| 报告提交 SHA | `9c9e56c2aaedbc26ecee6ab61b974983e36d52cd` |
+| 开发结束时远程 `origin/main` | `9c9e56c2aaedbc26ecee6ab61b974983e36d52cd` |
 
 历史提交与已验收功能全部保留，未回滚、未删除。
 
@@ -143,6 +143,8 @@
 
 两个工作流均因本次提交的文件路径命中过滤器而实际触发并运行完成，非路径过滤跳过。
 
+报告提交 `9c9e56c` 仅修改 `docs/reports/P1_COST_001_REPORT.md`，未命中 backend-ci / frontend-ci 的路径过滤器，**两个工作流在该提交上均未触发**（`gh run list` 无对应 Run）。该提交不含代码或依赖变更，代码质量以功能提交 `218ce32` 上的 Run 结果为准。
+
 ## 7. 数据与治理声明
 
 - **内存数据**：成本预算、科目、合同、变更、支出、更正数据仅保存在应用进程内存（`InMemoryCostRepository`，`RLock` 保护的进程内字典），**服务重启后全部丢失**，未做任何持久化。该限制已在 API 文档、页面提示中明确说明。
@@ -155,7 +157,7 @@
 | 提交 | SHA | 内容 |
 | --- | --- | --- |
 | 功能提交 | `218ce3294855131702cdedaa0b74fbd715af0811` | 后端模块/路由/注册 + 后端测试 + 前端工作区/api-client + 前端测试 |
-| 报告提交 | 本报告提交后 `main` HEAD（`git log -1 --format=%H`） | 本报告 |
+| 报告提交 | `9c9e56c2aaedbc26ecee6ab61b974983e36d52cd` | 本报告 |
 
 文件变更范围：
 
