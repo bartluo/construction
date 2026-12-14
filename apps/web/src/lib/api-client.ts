@@ -4281,4 +4281,1383 @@ export function listQualityArchive(projectId: string, filters: QualityListFilter
   );
 }
 
+/**
+ * 施工安全管理。基础路径 /api/v1/projects/{projectId}/safety。
+ * 编号、状态流转、统计与档案全部由后端计算，前端只负责展示与提交表单；
+ * 数据由后端内存仓储提供，服务重启即丢失；内部台账不替代法定审批、专家论证或事故上报。
+ */
+const safetyPath = (projectId: string) => `${projectPath(projectId)}/safety`;
+
+async function writeSafety<T>(path: string, method: ApiMethod, body: unknown): Promise<T> {
+  const response = await apiRequest<ApiEnvelope<T>>(path, { method, body });
+  return response.data;
+}
+
+/** 安全各列表接口共用的筛选与分页参数。 */
+export interface SafetyListFilters {
+  status?: string;
+  level?: string;
+  category?: string;
+  type?: string;
+  result?: string;
+  severity?: string;
+  area?: string;
+  hazard_id?: string;
+  issue_id?: string;
+  responsible_unit?: string;
+  keyword?: string;
+  kind?: string;
+  month?: string;
+  page?: number;
+  limit?: number;
+}
+
+function safetyQuery(filters: SafetyListFilters): string {
+  return queryString({
+    status: filters.status,
+    level: filters.level,
+    category: filters.category,
+    type: filters.type,
+    result: filters.result,
+    severity: filters.severity,
+    area: filters.area,
+    hazard_id: filters.hazard_id,
+    issue_id: filters.issue_id,
+    responsible_unit: filters.responsible_unit,
+    keyword: filters.keyword,
+    kind: filters.kind,
+    month: filters.month,
+    page: filters.page ? String(filters.page) : undefined,
+    limit: filters.limit ? String(filters.limit) : undefined,
+  });
+}
+
+export interface SafetyAttachment {
+  name: string;
+  description: string;
+  url: string;
+}
+
+export interface SafetyStatusEvent {
+  action: string;
+  from_status: string | null;
+  to_status: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+/** 状态类写操作（停用、解除、提交、归档、启动、关闭等）的公共请求体。 */
+export interface SafetyActionInput {
+  operator?: string;
+  note?: string;
+  attachments?: SafetyAttachment[];
+}
+
+/* ------------------------------ 安全风险辨识 ------------------------------ */
+
+export interface SafetyRiskAssessmentInput {
+  likelihood: number;
+  impact: number;
+  consequence: string;
+  measures?: string;
+  assessor: string;
+  assessed_at?: string | null;
+  note?: string;
+}
+
+export interface SafetyRiskAssessment {
+  likelihood: number;
+  impact: number;
+  score: number;
+  level: string;
+  consequence: string;
+  measures: string;
+  assessor: string;
+  assessed_at: string;
+  note: string;
+}
+
+export interface SafetyRiskLevelHistoryEntry {
+  from_level: string | null;
+  to_level: string;
+  score: number;
+  assessor: string;
+  changed_at: string;
+}
+
+export interface SafetyRisk {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  category: string;
+  description: string;
+  area: string;
+  location: string;
+  consequence: string;
+  responsible_unit: string;
+  responsible_person: string;
+  measures: string;
+  wbs_task_id: string | null;
+  status: string;
+  level: string | null;
+  likelihood: number | null;
+  impact: number | null;
+  score: number | null;
+  assessments: SafetyRiskAssessment[];
+  level_history: SafetyRiskLevelHistoryEntry[];
+  status_events: SafetyStatusEvent[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SafetyRiskInput {
+  name: string;
+  category: string;
+  description?: string;
+  area?: string;
+  location?: string;
+  consequence?: string;
+  responsible_unit?: string;
+  responsible_person?: string;
+  measures?: string;
+  wbs_task_id?: string | null;
+  note?: string;
+  assessment?: SafetyRiskAssessmentInput | null;
+  idempotency_key?: string | null;
+}
+
+export type SafetyRiskPatch = Partial<Omit<SafetyRiskInput, "assessment" | "idempotency_key">>;
+
+export function listSafetyRisks(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyRisk[]>(`${safetyPath(projectId)}/risks${safetyQuery(filters)}`);
+}
+
+export function createSafetyRisk(projectId: string, body: SafetyRiskInput) {
+  return writeSafety<SafetyRisk>(`${safetyPath(projectId)}/risks`, "POST", body);
+}
+
+export function getSafetyRisk(projectId: string, riskId: string) {
+  return apiGetEnvelope<SafetyRisk>(`${safetyPath(projectId)}/risks/${encodeURIComponent(riskId)}`);
+}
+
+export function updateSafetyRisk(projectId: string, riskId: string, body: SafetyRiskPatch) {
+  return writeSafety<SafetyRisk>(
+    `${safetyPath(projectId)}/risks/${encodeURIComponent(riskId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function assessSafetyRisk(projectId: string, riskId: string, body: SafetyRiskAssessmentInput) {
+  return writeSafety<SafetyRisk>(
+    `${safetyPath(projectId)}/risks/${encodeURIComponent(riskId)}/assess`,
+    "POST",
+    body,
+  );
+}
+
+export function releaseSafetyRisk(projectId: string, riskId: string, body: SafetyActionInput) {
+  return writeSafety<SafetyRisk>(
+    `${safetyPath(projectId)}/risks/${encodeURIComponent(riskId)}/release`,
+    "POST",
+    body,
+  );
+}
+
+/** 风险评估与状态事件合并历史：assessment 条目带分值，status 条目带状态流转。 */
+export interface SafetyRiskHistoryEntry {
+  category: "assessment" | "status";
+  assessed_at?: string;
+  likelihood?: number;
+  impact?: number;
+  score?: number;
+  level?: string;
+  assessor?: string;
+  action?: string;
+  from_status?: string | null;
+  to_status?: string;
+  operator?: string;
+  note?: string;
+  created_at?: string;
+}
+
+export function getSafetyRiskHistory(projectId: string, riskId: string) {
+  return apiGetEnvelope<SafetyRiskHistoryEntry[]>(
+    `${safetyPath(projectId)}/risks/${encodeURIComponent(riskId)}/history`,
+  );
+}
+
+/* ------------------------------ 危险源台账 ------------------------------ */
+
+export interface SafetyControlRecord {
+  id: string;
+  record_type: string;
+  content: string;
+  confirmed_by: string;
+  note: string;
+  recorded_at: string;
+}
+
+export interface SafetyControlRecordInput {
+  record_type?: "confirmation" | "patrol";
+  content?: string;
+  confirmed_by: string;
+  recorded_at?: string | null;
+  operator?: string;
+  note?: string;
+}
+
+export interface SafetyHazard {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  category: string;
+  level: string;
+  area: string;
+  location: string;
+  wbs_task_id: string | null;
+  risk_id: string | null;
+  control_unit: string;
+  control_person: string;
+  measures: string;
+  patrol_frequency: string;
+  status: string;
+  status_events: SafetyStatusEvent[];
+  control_records: SafetyControlRecord[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SafetyHazardInput {
+  name: string;
+  category: string;
+  level?: string;
+  area?: string;
+  location?: string;
+  wbs_task_id?: string | null;
+  risk_id?: string | null;
+  control_unit?: string;
+  control_person?: string;
+  measures?: string;
+  patrol_frequency?: string;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export type SafetyHazardPatch = Partial<Omit<SafetyHazardInput, "idempotency_key">>;
+
+export function listSafetyHazards(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyHazard[]>(`${safetyPath(projectId)}/hazards${safetyQuery(filters)}`);
+}
+
+export function createSafetyHazard(projectId: string, body: SafetyHazardInput) {
+  return writeSafety<SafetyHazard>(`${safetyPath(projectId)}/hazards`, "POST", body);
+}
+
+export function getSafetyHazard(projectId: string, hazardId: string) {
+  return apiGetEnvelope<SafetyHazard>(
+    `${safetyPath(projectId)}/hazards/${encodeURIComponent(hazardId)}`,
+  );
+}
+
+export function updateSafetyHazard(
+  projectId: string,
+  hazardId: string,
+  body: SafetyHazardPatch,
+) {
+  return writeSafety<SafetyHazard>(
+    `${safetyPath(projectId)}/hazards/${encodeURIComponent(hazardId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+/** 危险源状态操作：action 取 suspend（暂停管控）、resume（恢复管控）、disable（停用）。 */
+export function changeSafetyHazardStatus(
+  projectId: string,
+  hazardId: string,
+  body: SafetyActionInput & { action: string },
+) {
+  return writeSafety<SafetyHazard>(
+    `${safetyPath(projectId)}/hazards/${encodeURIComponent(hazardId)}/status`,
+    "POST",
+    body,
+  );
+}
+
+export function addSafetyControlRecord(
+  projectId: string,
+  hazardId: string,
+  body: SafetyControlRecordInput,
+) {
+  return writeSafety<SafetyHazard>(
+    `${safetyPath(projectId)}/hazards/${encodeURIComponent(hazardId)}/control-records`,
+    "POST",
+    body,
+  );
+}
+
+/* ------------------------------ 安全检查 ------------------------------ */
+
+export interface SafetyInspectionItemInput {
+  name: string;
+  result: string;
+  standard?: string;
+  note?: string;
+}
+
+export interface SafetyInspectionItem extends SafetyInspectionItemInput {
+  id: string;
+}
+
+export interface SafetyInspection {
+  id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  type: string;
+  area: string;
+  location: string;
+  hazard_id: string | null;
+  wbs_task_id: string | null;
+  inspector: string;
+  inspected_at: string;
+  items: SafetyInspectionItem[];
+  result: string;
+  description: string;
+  attachments: SafetyAttachment[];
+  issue_count: number;
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+}
+
+export interface SafetyInspectionInput {
+  title: string;
+  type: string;
+  area?: string;
+  location?: string;
+  hazard_id?: string | null;
+  wbs_task_id?: string | null;
+  inspector: string;
+  inspected_at: string;
+  items: SafetyInspectionItemInput[];
+  description?: string;
+  attachments?: SafetyAttachment[];
+  idempotency_key?: string | null;
+}
+
+/** 提交后只允许修改说明类字段，检查结果与检查项不可覆盖。 */
+export interface SafetyInspectionPatch {
+  title?: string;
+  area?: string;
+  location?: string;
+  description?: string;
+  attachments?: SafetyAttachment[];
+}
+
+export interface SafetyInspectionPlan {
+  id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  type: string;
+  area: string;
+  planned_date: string;
+  inspector: string;
+  note: string;
+  executed_count: number;
+  created_at: string;
+}
+
+export interface SafetyInspectionPlanInput {
+  title: string;
+  type: string;
+  area?: string;
+  planned_date: string;
+  inspector?: string;
+  note?: string;
+}
+
+export interface SafetyInspectionConvertInput {
+  title: string;
+  item_ids: string[];
+  type?: string;
+  severity?: string;
+  location?: string;
+  responsible_unit: string;
+  responsible_person: string;
+  rectification_deadline: string;
+  description?: string;
+  hazard_id?: string | null;
+  wbs_task_id?: string | null;
+  idempotency_key?: string | null;
+}
+
+export function listSafetyInspections(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyInspection[]>(
+    `${safetyPath(projectId)}/inspections${safetyQuery(filters)}`,
+  );
+}
+
+export function createSafetyInspection(projectId: string, body: SafetyInspectionInput) {
+  return writeSafety<SafetyInspection>(`${safetyPath(projectId)}/inspections`, "POST", body);
+}
+
+export function getSafetyInspection(projectId: string, inspectionId: string) {
+  return apiGetEnvelope<SafetyInspection>(
+    `${safetyPath(projectId)}/inspections/${encodeURIComponent(inspectionId)}`,
+  );
+}
+
+export function updateSafetyInspection(
+  projectId: string,
+  inspectionId: string,
+  body: SafetyInspectionPatch,
+) {
+  return writeSafety<SafetyInspection>(
+    `${safetyPath(projectId)}/inspections/${encodeURIComponent(inspectionId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function convertSafetyInspection(
+  projectId: string,
+  inspectionId: string,
+  body: SafetyInspectionConvertInput,
+) {
+  return writeSafety<SafetyIssue[]>(
+    `${safetyPath(projectId)}/inspections/${encodeURIComponent(inspectionId)}/issues`,
+    "POST",
+    body,
+  );
+}
+
+export function listSafetyInspectionPlans(projectId: string) {
+  return apiGetEnvelope<SafetyInspectionPlan[]>(`${safetyPath(projectId)}/inspection-plans`);
+}
+
+export function createSafetyInspectionPlan(projectId: string, body: SafetyInspectionPlanInput) {
+  return writeSafety<SafetyInspectionPlan>(
+    `${safetyPath(projectId)}/inspection-plans`,
+    "POST",
+    body,
+  );
+}
+
+/* ------------------------------ 安全隐患 ------------------------------ */
+
+export interface SafetyIssue {
+  id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  type: string;
+  severity: string;
+  location: string;
+  description: string;
+  hazard_id: string | null;
+  inspection_id: string | null;
+  wbs_task_id: string | null;
+  responsible_unit: string;
+  responsible_person: string;
+  rectification_deadline: string;
+  discovered_at: string;
+  status: string;
+  escalated: boolean;
+  escalate_reason: string;
+  status_events: SafetyStatusEvent[];
+  attachments: SafetyAttachment[];
+  active_rectification_id: string | null;
+  closed_at: string | null;
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SafetyIssueInput {
+  title: string;
+  type: string;
+  severity: string;
+  location: string;
+  description?: string;
+  hazard_id?: string | null;
+  inspection_id?: string | null;
+  wbs_task_id?: string | null;
+  responsible_unit: string;
+  responsible_person: string;
+  rectification_deadline: string;
+  discovered_at?: string | null;
+  attachments?: SafetyAttachment[];
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export type SafetyIssuePatch = Partial<Omit<SafetyIssueInput, "idempotency_key">>;
+
+export interface SafetyTimelineEvent {
+  category: string;
+  action: string;
+  from_status: string | null;
+  to_status: string;
+  operator: string;
+  note: string;
+  rectification_id: string | null;
+  rectification_code: string | null;
+  review_code: string | null;
+  created_at: string;
+}
+
+export function listSafetyIssues(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyIssue[]>(`${safetyPath(projectId)}/issues${safetyQuery(filters)}`);
+}
+
+export function createSafetyIssue(projectId: string, body: SafetyIssueInput) {
+  return writeSafety<SafetyIssue>(`${safetyPath(projectId)}/issues`, "POST", body);
+}
+
+export function getSafetyIssue(projectId: string, issueId: string) {
+  return apiGetEnvelope<SafetyIssue>(
+    `${safetyPath(projectId)}/issues/${encodeURIComponent(issueId)}`,
+  );
+}
+
+export function updateSafetyIssue(projectId: string, issueId: string, body: SafetyIssuePatch) {
+  return writeSafety<SafetyIssue>(
+    `${safetyPath(projectId)}/issues/${encodeURIComponent(issueId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function deleteSafetyIssue(projectId: string, issueId: string) {
+  return apiRequest<ApiEnvelope<null>>(
+    `${safetyPath(projectId)}/issues/${encodeURIComponent(issueId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function escalateSafetyIssue(
+  projectId: string,
+  issueId: string,
+  body: SafetyActionInput & { reason: string },
+) {
+  return writeSafety<SafetyIssue>(
+    `${safetyPath(projectId)}/issues/${encodeURIComponent(issueId)}/escalate`,
+    "POST",
+    body,
+  );
+}
+
+export function getSafetyIssueTimeline(projectId: string, issueId: string) {
+  return apiGetEnvelope<SafetyTimelineEvent[]>(
+    `${safetyPath(projectId)}/issues/${encodeURIComponent(issueId)}/timeline`,
+  );
+}
+
+/* ------------------------------ 整改通知与整改处理 ------------------------------ */
+
+export interface SafetyRectificationEvent {
+  action: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+export interface SafetyRectification {
+  id: string;
+  project_id: string;
+  code: string;
+  issue_id: string;
+  issue_code: string;
+  responsible_unit: string;
+  responsible_person: string;
+  deadline: string;
+  requirement: string;
+  measures: string;
+  status: string;
+  completed_at: string | null;
+  completion_description: string;
+  completion_result: string;
+  returned_count: number;
+  return_reason: string;
+  attachments: SafetyAttachment[];
+  events: SafetyRectificationEvent[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SafetyRectificationInput {
+  responsible_unit: string;
+  responsible_person: string;
+  deadline: string;
+  requirement: string;
+  measures?: string;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface SafetyRectificationSubmitInput {
+  operator: string;
+  completion_description: string;
+  completion_result: string;
+  completed_at?: string | null;
+  attachments?: SafetyAttachment[];
+  note?: string;
+}
+
+export function listSafetyRectifications(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyRectification[]>(
+    `${safetyPath(projectId)}/rectifications${safetyQuery(filters)}`,
+  );
+}
+
+export function createSafetyRectification(
+  projectId: string,
+  issueId: string,
+  body: SafetyRectificationInput,
+) {
+  return writeSafety<SafetyRectification>(
+    `${safetyPath(projectId)}/issues/${encodeURIComponent(issueId)}/rectifications`,
+    "POST",
+    body,
+  );
+}
+
+export function getSafetyRectification(projectId: string, rectificationId: string) {
+  return apiGetEnvelope<SafetyRectification>(
+    `${safetyPath(projectId)}/rectifications/${encodeURIComponent(rectificationId)}`,
+  );
+}
+
+export function submitSafetyRectification(
+  projectId: string,
+  rectificationId: string,
+  body: SafetyRectificationSubmitInput,
+) {
+  return writeSafety<SafetyRectification>(
+    `${safetyPath(projectId)}/rectifications/${encodeURIComponent(rectificationId)}/submit`,
+    "POST",
+    body,
+  );
+}
+
+export function returnSafetyRectification(
+  projectId: string,
+  rectificationId: string,
+  body: { operator: string; reason: string },
+) {
+  return writeSafety<SafetyRectification>(
+    `${safetyPath(projectId)}/rectifications/${encodeURIComponent(rectificationId)}/return`,
+    "POST",
+    body,
+  );
+}
+
+export function markSafetyRectificationsOverdue(projectId: string, asOf?: string) {
+  const suffix = asOf ? `?as_of=${encodeURIComponent(asOf)}` : "";
+  return writeSafety<SafetyRectification[]>(
+    `${safetyPath(projectId)}/rectifications/mark-overdue${suffix}`,
+    "POST",
+    {},
+  );
+}
+
+/* ------------------------------ 复查验收 ------------------------------ */
+
+export interface SafetyReview {
+  id: string;
+  project_id: string;
+  code: string;
+  issue_id: string;
+  issue_code: string;
+  rectification_id: string;
+  reviewer: string;
+  reviewed_at: string;
+  result: string;
+  opinion: string;
+  attachments: SafetyAttachment[];
+  created_at: string;
+}
+
+export interface SafetyReviewInput {
+  reviewer: string;
+  reviewed_at: string;
+  result: string;
+  opinion: string;
+  attachments?: SafetyAttachment[];
+}
+
+export function listSafetyReviews(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyReview[]>(`${safetyPath(projectId)}/reviews${safetyQuery(filters)}`);
+}
+
+export function createSafetyReview(projectId: string, issueId: string, body: SafetyReviewInput) {
+  return writeSafety<SafetyReview>(
+    `${safetyPath(projectId)}/issues/${encodeURIComponent(issueId)}/reviews`,
+    "POST",
+    body,
+  );
+}
+
+/* ------------------------------ 专项施工方案台账 ------------------------------ */
+
+export interface SafetySchemeVersion {
+  version: string;
+  change_reason: string;
+  prepared_date: string | null;
+  attachments: SafetyAttachment[];
+  note: string;
+  created_at: string;
+}
+
+export interface SafetySchemeReview {
+  action: string;
+  from_status: string;
+  to_status: string;
+  reviewer: string;
+  opinion: string;
+  created_at: string;
+}
+
+export interface SafetyScheme {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  type: string;
+  area: string;
+  preparing_unit: string;
+  preparer: string;
+  version: string;
+  prepared_date: string;
+  planned_start: string | null;
+  attachments: SafetyAttachment[];
+  status: string;
+  status_events: SafetyStatusEvent[];
+  reviews: SafetySchemeReview[];
+  versions: SafetySchemeVersion[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SafetySchemeInput {
+  name: string;
+  type: string;
+  area?: string;
+  preparing_unit: string;
+  preparer: string;
+  version?: string;
+  prepared_date: string;
+  planned_start?: string | null;
+  attachments?: SafetyAttachment[];
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface SafetySchemeVersionInput {
+  version: string;
+  change_reason: string;
+  prepared_date?: string | null;
+  attachments?: SafetyAttachment[];
+  note?: string;
+}
+
+export function listSafetySchemes(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyScheme[]>(`${safetyPath(projectId)}/schemes${safetyQuery(filters)}`);
+}
+
+export function createSafetyScheme(projectId: string, body: SafetySchemeInput) {
+  return writeSafety<SafetyScheme>(`${safetyPath(projectId)}/schemes`, "POST", body);
+}
+
+export function getSafetyScheme(projectId: string, schemeId: string) {
+  return apiGetEnvelope<SafetyScheme>(
+    `${safetyPath(projectId)}/schemes/${encodeURIComponent(schemeId)}`,
+  );
+}
+
+export function addSafetySchemeVersion(
+  projectId: string,
+  schemeId: string,
+  body: SafetySchemeVersionInput,
+) {
+  return writeSafety<SafetyScheme>(
+    `${safetyPath(projectId)}/schemes/${encodeURIComponent(schemeId)}/versions`,
+    "POST",
+    body,
+  );
+}
+
+/** 方案内部状态操作：action 取 submit、pass、return、archive、revise。 */
+export function changeSafetySchemeStatus(
+  projectId: string,
+  schemeId: string,
+  body: SafetyActionInput & { action: string },
+) {
+  return writeSafety<SafetyScheme>(
+    `${safetyPath(projectId)}/schemes/${encodeURIComponent(schemeId)}/status`,
+    "POST",
+    body,
+  );
+}
+
+/* ------------------------------ 危大工程监测台账 ------------------------------ */
+
+export interface SafetyMonitoringReading {
+  id: string;
+  value: number;
+  measured_at: string;
+  status: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+export interface SafetyMonitoringDisposal {
+  id: string;
+  reading_id: string | null;
+  operator: string;
+  measures: string;
+  handled_at: string;
+  note: string;
+  created_at: string;
+}
+
+export interface SafetyMonitoring {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  category: string;
+  engineering_type: string;
+  area: string;
+  hazard_id: string | null;
+  item: string;
+  frequency: string;
+  unit: string;
+  responsible_unit: string;
+  responsible_person: string;
+  warning_threshold: number;
+  alarm_threshold: number | null;
+  status: string;
+  readings: SafetyMonitoringReading[];
+  disposals: SafetyMonitoringDisposal[];
+  anomaly_count: number;
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 阈值由项目参数确定，必须由项目自行填写，不内置任何法规阈值。 */
+export interface SafetyMonitoringInput {
+  name: string;
+  category: string;
+  engineering_type: string;
+  area?: string;
+  hazard_id?: string | null;
+  item: string;
+  frequency?: string;
+  unit?: string;
+  responsible_unit: string;
+  responsible_person: string;
+  warning_threshold: number;
+  alarm_threshold?: number | null;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface SafetyMonitoringPatch {
+  name?: string;
+  item?: string;
+  frequency?: string;
+  unit?: string;
+  responsible_unit?: string;
+  responsible_person?: string;
+  note?: string;
+}
+
+export interface SafetyMonitoringReadingInput {
+  value: number;
+  measured_at: string;
+  operator: string;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface SafetyMonitoringDisposalInput {
+  operator: string;
+  measures: string;
+  handled_at?: string | null;
+  note?: string;
+}
+
+export function listSafetyMonitorings(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyMonitoring[]>(
+    `${safetyPath(projectId)}/monitorings${safetyQuery(filters)}`,
+  );
+}
+
+export function createSafetyMonitoring(projectId: string, body: SafetyMonitoringInput) {
+  return writeSafety<SafetyMonitoring>(`${safetyPath(projectId)}/monitorings`, "POST", body);
+}
+
+export function getSafetyMonitoring(projectId: string, monitoringId: string) {
+  return apiGetEnvelope<SafetyMonitoring>(
+    `${safetyPath(projectId)}/monitorings/${encodeURIComponent(monitoringId)}`,
+  );
+}
+
+export function updateSafetyMonitoring(
+  projectId: string,
+  monitoringId: string,
+  body: SafetyMonitoringPatch,
+) {
+  return writeSafety<SafetyMonitoring>(
+    `${safetyPath(projectId)}/monitorings/${encodeURIComponent(monitoringId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function addSafetyMonitoringReading(
+  projectId: string,
+  monitoringId: string,
+  body: SafetyMonitoringReadingInput,
+) {
+  return writeSafety<SafetyMonitoring>(
+    `${safetyPath(projectId)}/monitorings/${encodeURIComponent(monitoringId)}/readings`,
+    "POST",
+    body,
+  );
+}
+
+export function addSafetyMonitoringDisposal(
+  projectId: string,
+  monitoringId: string,
+  body: SafetyMonitoringDisposalInput,
+) {
+  return writeSafety<SafetyMonitoring>(
+    `${safetyPath(projectId)}/monitorings/${encodeURIComponent(monitoringId)}/disposals`,
+    "POST",
+    body,
+  );
+}
+
+export function stopSafetyMonitoring(
+  projectId: string,
+  monitoringId: string,
+  body: SafetyActionInput,
+) {
+  return writeSafety<SafetyMonitoring>(
+    `${safetyPath(projectId)}/monitorings/${encodeURIComponent(monitoringId)}/stop`,
+    "POST",
+    body,
+  );
+}
+
+/* ------------------------------ 安全教育培训 ------------------------------ */
+
+export interface SafetyAttendeeInput {
+  name: string;
+  unit?: string;
+  result?: "passed" | "failed" | "absent";
+  score?: number | null;
+  note?: string;
+}
+
+export interface SafetyAttendee extends SafetyAttendeeInput {
+  id: string;
+  result: "passed" | "failed" | "absent";
+}
+
+export interface SafetyTraining {
+  id: string;
+  project_id: string;
+  code: string;
+  topic: string;
+  type: string;
+  trained_at: string;
+  location: string;
+  lecturer: string;
+  organizer: string;
+  content: string;
+  attendees: SafetyAttendee[];
+  attendee_count: number;
+  passed_count: number;
+  failed_count: number;
+  absent_count: number;
+  attachments: SafetyAttachment[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+}
+
+export interface SafetyTrainingInput {
+  topic: string;
+  type: string;
+  trained_at: string;
+  location?: string;
+  lecturer: string;
+  organizer?: string;
+  content?: string;
+  attendees: SafetyAttendeeInput[];
+  attachments?: SafetyAttachment[];
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export function listSafetyTrainings(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyTraining[]>(
+    `${safetyPath(projectId)}/trainings${safetyQuery(filters)}`,
+  );
+}
+
+export function createSafetyTraining(projectId: string, body: SafetyTrainingInput) {
+  return writeSafety<SafetyTraining>(`${safetyPath(projectId)}/trainings`, "POST", body);
+}
+
+export function getSafetyTraining(projectId: string, trainingId: string) {
+  return apiGetEnvelope<SafetyTraining>(
+    `${safetyPath(projectId)}/trainings/${encodeURIComponent(trainingId)}`,
+  );
+}
+
+/* ------------------------------ 应急演练 ------------------------------ */
+
+export interface SafetyDrillProcess {
+  process: string;
+  evaluation: string;
+  problems: string;
+  improvements: string;
+  operator: string;
+  completed_at: string | null;
+  follow_up_status: "pending" | "in_progress" | "done";
+  follow_up_deadline: string | null;
+  created_at: string;
+}
+
+export interface SafetyDrill {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  type: string;
+  planned_at: string;
+  location: string;
+  units: string[];
+  participants: string[];
+  plan: string;
+  status: string;
+  processes: SafetyDrillProcess[];
+  status_events: SafetyStatusEvent[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SafetyDrillInput {
+  name: string;
+  type: string;
+  planned_at: string;
+  location?: string;
+  units?: string[];
+  participants?: string[];
+  plan?: string;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface SafetyDrillProcessInput {
+  process: string;
+  evaluation?: string;
+  problems?: string;
+  improvements?: string;
+  operator: string;
+  completed_at?: string | null;
+  follow_up_deadline?: string | null;
+}
+
+export function listSafetyDrills(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyDrill[]>(`${safetyPath(projectId)}/drills${safetyQuery(filters)}`);
+}
+
+export function createSafetyDrill(projectId: string, body: SafetyDrillInput) {
+  return writeSafety<SafetyDrill>(`${safetyPath(projectId)}/drills`, "POST", body);
+}
+
+export function getSafetyDrill(projectId: string, drillId: string) {
+  return apiGetEnvelope<SafetyDrill>(
+    `${safetyPath(projectId)}/drills/${encodeURIComponent(drillId)}`,
+  );
+}
+
+/** 演练状态操作：action 取 start、complete、cancel。 */
+export function changeSafetyDrillStatus(
+  projectId: string,
+  drillId: string,
+  body: SafetyActionInput & { action: string },
+) {
+  return writeSafety<SafetyDrill>(
+    `${safetyPath(projectId)}/drills/${encodeURIComponent(drillId)}/status`,
+    "POST",
+    body,
+  );
+}
+
+export function addSafetyDrillProcess(
+  projectId: string,
+  drillId: string,
+  body: SafetyDrillProcessInput,
+) {
+  return writeSafety<SafetyDrill>(
+    `${safetyPath(projectId)}/drills/${encodeURIComponent(drillId)}/processes`,
+    "POST",
+    body,
+  );
+}
+
+export function updateSafetyDrillFollowUp(
+  projectId: string,
+  drillId: string,
+  body: { operator: string; status: "pending" | "in_progress" | "done"; note?: string },
+) {
+  return writeSafety<SafetyDrill>(
+    `${safetyPath(projectId)}/drills/${encodeURIComponent(drillId)}/follow-up`,
+    "POST",
+    body,
+  );
+}
+
+/* ------------------------------ 安全事件 ------------------------------ */
+
+export interface SafetyEventRecord {
+  action: string;
+  from_status: string;
+  to_status: string;
+  operator: string;
+  content: string;
+  created_at: string;
+}
+
+export interface SafetyEvent {
+  id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  type: string;
+  occurred_at: string;
+  location: string;
+  description: string;
+  units: string[];
+  hazard_id: string | null;
+  wbs_task_id: string | null;
+  status: string;
+  records: SafetyEventRecord[];
+  status_events: SafetyStatusEvent[];
+  attachments: SafetyAttachment[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SafetyEventInput {
+  title: string;
+  type: string;
+  occurred_at: string;
+  location: string;
+  description: string;
+  units?: string[];
+  hazard_id?: string | null;
+  wbs_task_id?: string | null;
+  attachments?: SafetyAttachment[];
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export function listSafetyEvents(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyEvent[]>(`${safetyPath(projectId)}/events${safetyQuery(filters)}`);
+}
+
+export function createSafetyEvent(projectId: string, body: SafetyEventInput) {
+  return writeSafety<SafetyEvent>(`${safetyPath(projectId)}/events`, "POST", body);
+}
+
+export function getSafetyEvent(projectId: string, eventId: string) {
+  return apiGetEnvelope<SafetyEvent>(
+    `${safetyPath(projectId)}/events/${encodeURIComponent(eventId)}`,
+  );
+}
+
+/** 事件状态操作：action 取 investigate、rectify、close。 */
+export function changeSafetyEventStatus(
+  projectId: string,
+  eventId: string,
+  body: SafetyActionInput & { action: string; content?: string },
+) {
+  return writeSafety<SafetyEvent>(
+    `${safetyPath(projectId)}/events/${encodeURIComponent(eventId)}/status`,
+    "POST",
+    body,
+  );
+}
+
+/* ------------------------------ 总览、统计与档案 ------------------------------ */
+
+export interface SafetyOverview {
+  risk_total: number;
+  risk_by_level: Record<string, number>;
+  risk_controlled: number;
+  risk_pending_assessment: number;
+  hazard_total: number;
+  hazard_active: number;
+  hazard_disabled: number;
+  inspection_total: number;
+  inspection_qualified: number;
+  inspection_unqualified: number;
+  inspection_rate: number;
+  issue_total: number;
+  pending_rectification: number;
+  rectifying: number;
+  pending_review: number;
+  closed_issues: number;
+  escalated_issues: number;
+  overdue_rectifications: number;
+  rectification_total: number;
+  rectification_passed: number;
+  rectification_rate: number;
+  review_total: number;
+  review_passed: number;
+  review_pass_rate: number;
+  scheme_total: number;
+  scheme_review_pending: number;
+  monitoring_total: number;
+  monitoring_warning: number;
+  monitoring_alarm: number;
+  monitoring_anomalies: number;
+  training_total: number;
+  training_participants: number;
+  drill_total: number;
+  drill_completed: number;
+  event_total: number;
+  event_open: number;
+  as_of: string;
+}
+
+export interface SafetyRiskLevelStat {
+  key: string;
+  label: string;
+  risks: number;
+  hazards: number;
+  issues: number;
+}
+
+export interface SafetyAreaStat {
+  key: string;
+  inspections: number;
+  issues: number;
+  open_issues: number;
+}
+
+export interface SafetyUnitStat {
+  key: string;
+  issues: number;
+  closed_issues: number;
+  rectifications: number;
+  overdue: number;
+}
+
+export interface SafetyHazardStat {
+  hazard_id: string;
+  hazard_code: string;
+  hazard_name: string;
+  inspections: number;
+  issues: number;
+  open_issues: number;
+}
+
+export interface SafetyMonthTrend {
+  month: string;
+  risks: number;
+  issues: number;
+  closed_issues: number;
+  inspections: number;
+}
+
+export interface SafetyTrainingTypeStat {
+  key: string;
+  label: string;
+  sessions: number;
+  participants: number;
+}
+
+export interface SafetyMonitoringWarningStat {
+  monitoring_id: string;
+  monitoring_code: string;
+  name: string;
+  status: string;
+  warnings: number;
+  alarms: number;
+}
+
+export interface SafetyStatistics {
+  overview: SafetyOverview;
+  by_risk_level: SafetyRiskLevelStat[];
+  by_area: SafetyAreaStat[];
+  by_responsible_unit: SafetyUnitStat[];
+  by_hazard: SafetyHazardStat[];
+  monthly_trend: SafetyMonthTrend[];
+  by_training_type: SafetyTrainingTypeStat[];
+  risk_trend: SafetyMonthTrend[];
+  inspection_by_type: Record<string, number>;
+  issue_by_severity: Record<string, number>;
+  event_by_type: Record<string, number>;
+  monitoring_warnings: SafetyMonitoringWarningStat[];
+}
+
+export interface SafetyArchiveEntry {
+  kind: string;
+  id: string;
+  code: string;
+  title: string;
+  status: string;
+  area: string;
+  responsible_unit: string;
+  hazard_id: string | null;
+  occurred_on: string;
+  detail: Record<string, unknown>;
+}
+
+export function getSafetyOverview(projectId: string) {
+  return apiGetEnvelope<SafetyOverview>(`${safetyPath(projectId)}/overview`);
+}
+
+export function getSafetyStatistics(projectId: string, month?: string) {
+  return apiGetEnvelope<SafetyStatistics>(
+    `${safetyPath(projectId)}/statistics${safetyQuery({ month })}`,
+  );
+}
+
+export function listSafetyArchive(projectId: string, filters: SafetyListFilters = {}) {
+  return apiGetEnvelope<SafetyArchiveEntry[]>(
+    `${safetyPath(projectId)}/archive${safetyQuery(filters)}`,
+  );
+}
+
 

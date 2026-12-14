@@ -101,6 +101,12 @@ export const NAV_SECTIONS: readonly NavSection[] = [
         permission: "quality:lot:read",
         description: "标准、检验批与整改闭环",
       },
+      {
+        href: "/safety",
+        label: "安全管理",
+        permission: "safety:risk:read",
+        description: "风险辨识、隐患整改与安全档案",
+      },
     ],
   },
 ];
