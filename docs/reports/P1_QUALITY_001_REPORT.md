@@ -10,6 +10,7 @@
 | 分支 | main |
 | 开发基线 | `70cdb2efcdaae8b8db02e008d47171776b03cc4b` |
 | 开工前远程 HEAD | `70cdb2efcdaae8b8db02e008d47171776b03cc4b`（`git fetch origin --prune` 确认，无新提交） |
+| 最终 HEAD（功能提交） | `ebebe34673ce0480331d243c5e1f1b8b2560f518`（已推送 origin/main） |
 | 交付方式 | 进程内存存储，无数据库、无 ORM、无迁移 |
 
 ## 2. 功能完成清单
@@ -127,9 +128,16 @@ pending_rectification ──生成整改──> rectifying ──整改提交─
 
 ## 8. GitHub Actions
 
-- Run ID：提交推送后填写
-- 相关 Job：lint / typecheck / test（api）、lint / typecheck / test / build（web）
-- 结果：以 `gh run list --commit <sha>` 与 `gh run watch` 的真实输出为准
+提交 `ebebe34673ce0480331d243c5e1f1b8b2560f518` 推送后触发，真实结果如下：
+
+| Workflow | Run ID | Job | 结果 |
+| --- | --- | --- | --- |
+| backend-ci | 49299554806 | api-test（Install / Ruff / Mypy / Pytest） | success（1m19s） |
+| backend-ci | 49299554806 | worker-test（Ruff / Pytest worker） | success（33s） |
+| backend-ci | 49299554806 | compose-validate | success（5s） |
+| frontend-ci | 49299554748 | web-check（ESLint / TypeScript / Vitest / Next.js build） | success（1m49s） |
+
+两个 workflow 的 `conclusion` 均为 `success`。未删除测试、未降低标准、未跳过 Job、未修改 CI 规则。唯一注解为 GitHub 自身的 Node.js 20 弃用提示，不影响结果。
 
 ## 9. 变更文件
 
