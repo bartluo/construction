@@ -264,5 +264,13 @@ UI 统一复用现有 `Button`/`ConfirmDialog`/`DataTable`/`StatusBadge`/`EmptyS
 
 ### 13.7 交付回填
 
-- 最终 HEAD：待提交推送后回填。
-- GitHub Actions Run ID 与 Job 核验：待推送后回填真实 Run ID。
+- 修复代码 HEAD：`3423d2fd69169518f476be01b1ecd2cf0f96ee02`（提交 `3423d2f`，已推送远程 `main`；推送后 `origin/main` 与该 SHA 一致）。
+- 报告回填提交：本文件回填自身的 SHA 无法写入其自身内容，以推送后远程 `main` 的 `git log` 为准。
+- GitHub Actions 由修复代码 HEAD `3423d2f` 触发，两个工作流均一次运行通过：
+
+| 工作流 | Run ID | 结论 | Job 结果 |
+| --- | --- | --- | --- |
+| backend-ci | `49254355972` | success | `api-test` ✓、`worker-test` ✓、`compose-validate` ✓ |
+| frontend-ci | `49254356282` | success | `web-check` ✓ |
+
+- 两个工作流的全部 Job 均为成功；未跳过测试、未降低质量门。仅有 GitHub runner 强制升级 Node.js 20 到 Node.js 24 的非阻断弃用注解，不影响 CI 结论。
