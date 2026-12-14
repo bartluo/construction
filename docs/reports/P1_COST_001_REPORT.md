@@ -182,7 +182,7 @@
 | 报告提交 | `9c9e56c2aaedbc26ecee6ab61b974983e36d52cd` | 本报告 |
 | FIX-01 功能修复提交 | `912f99449198b8b8e01b056e3dacd7b3d48f0c16` | 预算币种一致性、科目树层级重算、支出编号 + 前端币种规则与回归测试 |
 | FIX-01 测试断言修正提交 | `4e5f5e03b4fb130ea0ce84aafdc1a34e0aa0d26d` | 仅 `apps/api/tests/test_cost_fix01.py` 去除对列表顺序的依赖 |
-| FIX-01 报告提交 | 本轮报告更新提交（见远程 `main` HEAD） | 本报告第 2、6、8 节补充 FIX-01 |
+| FIX-01 报告提交 | `1f70e39ea4cc94266d9a581a9c08f73ea3be3772` | 本报告第 2、3、5、6、8 节补充 FIX-01（仅 `docs/`，未触发 CI） |
 
 FIX-01 文件变更范围：
 
