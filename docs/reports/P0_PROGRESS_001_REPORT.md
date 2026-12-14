@@ -155,7 +155,9 @@
 
 - 功能提交 SHA：`41e154ea2ddd99cd012fbb87be30943a89282c8c`（已推送 `main`）。
 - 报告回填提交：`d6d763a0ad414e8e09a42514e76e1ae7cf8f28d8`。
-- 修复提交 SHA：见下（P0-PROGRESS-001-FIX-01）。
+- 修复提交 SHA：`d1c6f9c5b034610dfc4b56cab82f85a95aff2ff1`（P0-PROGRESS-001-FIX-01，已推送 `main`）。
+  - backend-ci Run `49228310515`：success；Job `worker-test` success、`api-test` success（Ruff / Mypy / Pytest 无数据库步骤均通过）、`compose-validate` success。
+  - frontend-ci 未触发：工作流路径过滤仅匹配 `apps/web/**` 等路径，本次修复未改动前端文件；前端 ESLint / TypeScript / Vitest / Next.js build 已在本地全部通过（见 7A）。
 - CI Run 与 Job 结果（对应提交 `41e154e`）：
   - backend-ci Run `49226274879`：success；Job `worker-test` success、`api-test` success、`compose-validate` success。
   - frontend-ci Run `49226274867`：success；Job `web-check` success。
