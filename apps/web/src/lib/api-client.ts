@@ -1510,3 +1510,1032 @@ export function getProcurementLedger(projectId: string, filters: LedgerFilters =
   const suffix = queryString({ ...filters });
   return apiGetEnvelope<ProcurementLedger>(`${procurementPath(projectId)}/ledger${suffix}`);
 }
+
+/** 物料管理。数量与金额均由后端以 Decimal 字符串返回，前端不做余额推算。 */
+const materialsPath = (projectId: string) => `${projectPath(projectId)}/materials`;
+
+async function writeMaterial<T>(
+  path: string,
+  method: ApiMethod,
+  body: unknown,
+): Promise<T> {
+  const response = await apiRequest<ApiEnvelope<T>>(path, { method, body });
+  return response.data;
+}
+
+/** 物料管理 API 契约：字段命名与 apps/api/app/modules/materials.py 保持一致。 */
+
+export type MaterialEnabledStatus = "active" | "disabled";
+export type DocumentStatus = "draft" | "confirmed";
+export type TransferStatus = "draft" | "confirmed" | "completed";
+export type StocktakeStatus = "draft" | "submitted" | "confirmed";
+export type MovementDirection = "in" | "out";
+export type MaterialDocumentType =
+  | "receipt"
+  | "receipt_reverse"
+  | "issue"
+  | "transfer"
+  | "stocktake"
+  | "requisition"
+  | "return";
+export type StocktakeResult = "gain" | "loss" | "none";
+export type AlertThresholdSource = "stock" | "material";
+
+export interface MaterialsOverview {
+  project_id: string;
+  category_count: number;
+  unit_count: number;
+  material_count: number;
+  warehouse_count: number;
+  stock_record_count: number;
+  movement_count: number;
+  receipt_count: number;
+  issue_count: number;
+  transfer_count: number;
+  stocktake_count: number;
+  requisition_count: number;
+  return_count: number;
+  draft_document_count: number;
+  confirmed_document_count: number;
+  total_quantity: string;
+  available_quantity: string;
+  locked_quantity: string;
+  alert_count: number;
+}
+
+export interface RequisitionSummary {
+  project_id: string;
+  requisition_count: number;
+  confirmed_count: number;
+  draft_count: number;
+  total_quantity: string;
+  materials: RequisitionSummaryRow[];
+}
+
+export interface RequisitionSummaryRow {
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  specification: string;
+  unit_code: string;
+  unit_name: string;
+  requisition_count: number;
+  line_count: number;
+  quantity: string;
+  confirmed_quantity: string;
+  draft_quantity: string;
+}
+
+export interface CategoryInput {
+  code: string;
+  name: string;
+  parent_id?: string | null;
+  note?: string;
+  sort_order?: number;
+}
+
+export interface CategoryPatch {
+  code?: string | null;
+  name?: string | null;
+  parent_id?: string | null;
+  note?: string | null;
+  sort_order?: number | null;
+}
+
+export interface MaterialCategory {
+  project_id: string;
+  id: string;
+  code: string;
+  name: string;
+  parent_id: string | null;
+  note: string;
+  sort_order: number;
+  status: MaterialEnabledStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UnitInput {
+  code: string;
+  name: string;
+  note?: string;
+}
+
+export interface UnitPatch {
+  code?: string | null;
+  name?: string | null;
+  note?: string | null;
+}
+
+export interface UnitOfMeasure {
+  project_id: string;
+  id: string;
+  code: string;
+  name: string;
+  note: string;
+  status: MaterialEnabledStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MaterialInput {
+  name: string;
+  category_id: string;
+  unit_id: string;
+  specification?: string;
+  brand?: string;
+  technical_params?: string;
+  note?: string;
+  min_stock: string;
+}
+
+export interface MaterialPatch {
+  name?: string | null;
+  category_id?: string | null;
+  unit_id?: string | null;
+  specification?: string | null;
+  brand?: string | null;
+  technical_params?: string | null;
+  note?: string | null;
+  min_stock?: string | null;
+}
+
+export interface Material {
+  project_id: string;
+  id: string;
+  code: string;
+  name: string;
+  category_id: string;
+  unit_id: string;
+  specification: string;
+  brand: string;
+  technical_params: string;
+  note: string;
+  min_stock: string;
+  status: MaterialEnabledStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WarehouseInput {
+  code: string;
+  name: string;
+  address?: string;
+  manager?: string;
+  contact?: string;
+  note?: string;
+}
+
+export interface WarehousePatch {
+  code?: string | null;
+  name?: string | null;
+  address?: string | null;
+  manager?: string | null;
+  contact?: string | null;
+  note?: string | null;
+}
+
+export interface Warehouse {
+  project_id: string;
+  id: string;
+  code: string;
+  name: string;
+  address: string;
+  manager: string;
+  contact: string;
+  note: string;
+  status: MaterialEnabledStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Stock {
+  id: string;
+  project_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  warehouse_id: string;
+  warehouse_code: string;
+  warehouse_name: string;
+  quantity: string;
+  available_quantity: string;
+  locked_quantity: string;
+  cumulative_in: string;
+  cumulative_out: string;
+  min_stock: string | null;
+  last_movement_at: string | null;
+}
+
+export interface StockMinStockInput {
+  min_stock: string;
+}
+
+export interface MaterialDocumentLine {
+  id: string;
+  line_no: number;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  specification: string;
+  unit_code: string;
+  unit_name: string;
+  quantity: string;
+  note: string;
+}
+
+export interface MaterialStocktakeLine extends MaterialDocumentLine {
+  system_quantity: string;
+  actual_quantity: string;
+  variance: string;
+  result: StocktakeResult;
+}
+
+export interface MaterialDocumentLineInput {
+  material_id: string;
+  quantity: string;
+  note?: string;
+}
+
+export interface MaterialReceiptLineInput extends MaterialDocumentLineInput {}
+
+export interface MaterialStocktakeLineInput {
+  material_id: string;
+  actual_quantity: string;
+  note?: string;
+}
+
+export interface MaterialFilters {
+  search?: string;
+  category_id?: string;
+  unit_id?: string;
+  status?: MaterialEnabledStatus;
+}
+
+export interface CategoryFilters {
+  status?: MaterialEnabledStatus;
+  search?: string;
+}
+
+export interface UnitFilters {
+  status?: MaterialEnabledStatus;
+  search?: string;
+}
+
+export interface WarehouseFilters {
+  search?: string;
+  status?: MaterialEnabledStatus;
+}
+
+export interface StockFilters {
+  material_id?: string;
+  warehouse_id?: string;
+}
+
+export interface StockMovementFilters {
+  material_id?: string;
+  warehouse_id?: string;
+  direction?: MovementDirection;
+  document_type?: MaterialDocumentType;
+  document_id?: string;
+  date_from?: string;
+  date_to?: string;
+}
+
+export interface ReceiptFilters {
+  status?: DocumentStatus;
+  warehouse_id?: string;
+}
+
+export interface IssueFilters {
+  status?: DocumentStatus;
+  warehouse_id?: string;
+}
+
+export interface TransferFilters {
+  status?: TransferStatus;
+  warehouse_id?: string;
+}
+
+export interface StocktakeFilters {
+  status?: StocktakeStatus;
+  warehouse_id?: string;
+}
+
+export interface RequisitionFilters {
+  status?: DocumentStatus;
+  warehouse_id?: string;
+  search?: string;
+}
+
+export interface ReturnFilters {
+  status?: DocumentStatus;
+}
+
+export interface AlertFilters {
+  warehouse_id?: string;
+  category_id?: string;
+}
+
+export interface RequisitionSummaryFilters {
+  status?: DocumentStatus;
+  warehouse_id?: string;
+  date_from?: string;
+  date_to?: string;
+}
+
+export interface MaterialReceiptInput {
+  warehouse_id: string;
+  date: string;
+  supplier: string;
+  operator: string;
+  reason: string;
+  note?: string;
+  lines: MaterialDocumentLineInput[];
+}
+
+export interface MaterialReceiptPatch {
+  warehouse_id?: string | null;
+  date?: string | null;
+  supplier?: string | null;
+  operator?: string | null;
+  reason?: string | null;
+  note?: string | null;
+  lines?: MaterialDocumentLineInput[] | null;
+}
+
+export interface MaterialReceipt {
+  project_id: string;
+  id: string;
+  code: string;
+  warehouse_id: string;
+  warehouse_code: string;
+  warehouse_name: string;
+  date: string;
+  supplier: string;
+  operator: string;
+  reason: string;
+  note: string;
+  lines: MaterialDocumentLine[];
+  status: DocumentStatus;
+  created_at: string;
+  updated_at: string;
+  confirmed_at: string | null;
+  reversal_id: string | null;
+  reversal_code: string | null;
+  reversed_at: string | null;
+}
+
+export interface MaterialIssueInput {
+  warehouse_id: string;
+  date: string;
+  requester: string;
+  department: string;
+  use_location: string;
+  operator: string;
+  reason: string;
+  note?: string;
+  lines: MaterialDocumentLineInput[];
+}
+
+export interface MaterialIssuePatch {
+  warehouse_id?: string | null;
+  date?: string | null;
+  requester?: string | null;
+  department?: string | null;
+  use_location?: string | null;
+  operator?: string | null;
+  reason?: string | null;
+  note?: string | null;
+  lines?: MaterialDocumentLineInput[] | null;
+}
+
+export interface MaterialIssue {
+  project_id: string;
+  id: string;
+  code: string;
+  warehouse_id: string;
+  warehouse_code: string;
+  warehouse_name: string;
+  date: string;
+  requester: string;
+  department: string;
+  use_location: string;
+  operator: string;
+  reason: string;
+  note: string;
+  lines: MaterialDocumentLine[];
+  status: DocumentStatus;
+  created_at: string;
+  updated_at: string;
+  confirmed_at: string | null;
+}
+
+export interface MaterialTransferInput {
+  from_warehouse_id: string;
+  to_warehouse_id: string;
+  date: string;
+  operator: string;
+  reason: string;
+  note?: string;
+  lines: MaterialDocumentLineInput[];
+}
+
+export interface MaterialTransfer {
+  project_id: string;
+  id: string;
+  code: string;
+  from_warehouse_id: string;
+  from_warehouse_code: string;
+  from_warehouse_name: string;
+  to_warehouse_id: string;
+  to_warehouse_code: string;
+  to_warehouse_name: string;
+  date: string;
+  operator: string;
+  reason: string;
+  note: string;
+  lines: MaterialDocumentLine[];
+  status: TransferStatus;
+  created_at: string;
+  updated_at: string;
+  confirmed_at: string | null;
+  completed_at: string | null;
+}
+
+export interface MaterialStocktakeInput {
+  warehouse_id: string;
+  date: string;
+  reason: string;
+  note?: string;
+  operator: string;
+  lines: MaterialStocktakeLineInput[];
+}
+
+export interface MaterialStocktakePatch {
+  warehouse_id?: string | null;
+  date?: string | null;
+  reason?: string | null;
+  note?: string | null;
+  operator?: string | null;
+  lines?: MaterialStocktakeLineInput[] | null;
+}
+
+export interface MaterialStocktake {
+  project_id: string;
+  id: string;
+  code: string;
+  warehouse_id: string;
+  warehouse_code: string;
+  warehouse_name: string;
+  date: string;
+  reason: string;
+  note: string;
+  operator: string;
+  lines: MaterialStocktakeLine[];
+  status: StocktakeStatus;
+  gain_quantity: string;
+  loss_quantity: string;
+  created_at: string;
+  updated_at: string;
+  submitted_at: string | null;
+  confirmed_at: string | null;
+}
+
+export interface StockMovement {
+  project_id: string;
+  id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  warehouse_id: string;
+  warehouse_code: string;
+  warehouse_name: string;
+  direction: MovementDirection;
+  quantity: string;
+  document_type: MaterialDocumentType;
+  document_id: string;
+  document_code: string;
+  date: string;
+  operator: string;
+  reason: string;
+  note: string;
+  reference_document_type: string | null;
+  reference_document_id: string | null;
+  reference_document_code: string | null;
+  before_quantity: string;
+  after_quantity: string;
+  balance_before: string;
+  balance_after: string;
+  counterparty_warehouse_id: string | null;
+  counterparty_warehouse_name: string | null;
+  created_at: string;
+}
+
+export interface MaterialAlert {
+  project_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  category_id: string;
+  warehouse_id: string;
+  warehouse_code: string;
+  warehouse_name: string;
+  current_quantity: string;
+  threshold: string;
+  shortage: string;
+  threshold_source: AlertThresholdSource;
+}
+
+export interface MaterialRequisitionInput {
+  warehouse_id: string;
+  date: string;
+  requester: string;
+  department: string;
+  use_location: string;
+  purpose: string;
+  operator: string;
+  note?: string;
+  lines: MaterialDocumentLineInput[];
+}
+
+export interface MaterialRequisitionPatch {
+  warehouse_id?: string | null;
+  date?: string | null;
+  requester?: string | null;
+  department?: string | null;
+  use_location?: string | null;
+  purpose?: string | null;
+  operator?: string | null;
+  note?: string | null;
+  lines?: MaterialDocumentLineInput[] | null;
+}
+
+export interface MaterialRequisition {
+  project_id: string;
+  id: string;
+  code: string;
+  warehouse_id: string;
+  warehouse_code: string;
+  warehouse_name: string;
+  date: string;
+  requester: string;
+  department: string;
+  use_location: string;
+  purpose: string;
+  operator: string;
+  note: string;
+  lines: MaterialDocumentLine[];
+  status: DocumentStatus;
+  created_at: string;
+  updated_at: string;
+  confirmed_at: string | null;
+  returned_quantity: string;
+}
+
+export interface MaterialReturnInput {
+  requisition_id: string;
+  warehouse_id: string;
+  date: string;
+  reason: string;
+  operator: string;
+  note?: string;
+  lines: MaterialDocumentLineInput[];
+}
+
+export interface MaterialReturn {
+  project_id: string;
+  id: string;
+  code: string;
+  requisition_id: string;
+  requisition_code: string;
+  warehouse_id: string;
+  warehouse_code: string;
+  warehouse_name: string;
+  date: string;
+  reason: string;
+  operator: string;
+  note: string;
+  lines: MaterialDocumentLine[];
+  status: DocumentStatus;
+  created_at: string;
+  updated_at: string;
+  confirmed_at: string | null;
+}
+
+export function getMaterialsOverview(projectId: string) {
+  return apiGetEnvelope<MaterialsOverview>(`${materialsPath(projectId)}/overview`);
+}
+
+export function listMaterialCategories(projectId: string, filters: CategoryFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<MaterialCategory[]>(`${materialsPath(projectId)}/categories${suffix}`);
+}
+
+export function getMaterialCategory(projectId: string, categoryId: string) {
+  return apiGetEnvelope<MaterialCategory>(
+    `${materialsPath(projectId)}/categories/${encodeURIComponent(categoryId)}`,
+  );
+}
+
+export function createMaterialCategory(projectId: string, body: CategoryInput) {
+  return writeMaterial<MaterialCategory>(
+    `${materialsPath(projectId)}/categories`,
+    "POST",
+    body,
+  );
+}
+
+export function updateMaterialCategory(projectId: string, categoryId: string, body: CategoryPatch) {
+  return writeMaterial<MaterialCategory>(
+    `${materialsPath(projectId)}/categories/${encodeURIComponent(categoryId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function disableMaterialCategory(projectId: string, categoryId: string) {
+  return writeMaterial<MaterialCategory>(
+    `${materialsPath(projectId)}/categories/${encodeURIComponent(categoryId)}/disable`,
+    "POST",
+    {},
+  );
+}
+
+export function deleteMaterialCategory(projectId: string, categoryId: string) {
+  return writeMaterial<unknown>(
+    `${materialsPath(projectId)}/categories/${encodeURIComponent(categoryId)}`,
+    "DELETE",
+    undefined,
+  );
+}
+
+export function listMaterialUnits(projectId: string, filters: UnitFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<UnitOfMeasure[]>(`${materialsPath(projectId)}/units${suffix}`);
+}
+
+export function getMaterialUnit(projectId: string, unitId: string) {
+  return apiGetEnvelope<UnitOfMeasure>(
+    `${materialsPath(projectId)}/units/${encodeURIComponent(unitId)}`,
+  );
+}
+
+export function createMaterialUnit(projectId: string, body: UnitInput) {
+  return writeMaterial<UnitOfMeasure>(`${materialsPath(projectId)}/units`, "POST", body);
+}
+
+export function updateMaterialUnit(projectId: string, unitId: string, body: UnitPatch) {
+  return writeMaterial<UnitOfMeasure>(
+    `${materialsPath(projectId)}/units/${encodeURIComponent(unitId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function disableMaterialUnit(projectId: string, unitId: string) {
+  return writeMaterial<UnitOfMeasure>(
+    `${materialsPath(projectId)}/units/${encodeURIComponent(unitId)}/disable`,
+    "POST",
+    {},
+  );
+}
+
+export function deleteMaterialUnit(projectId: string, unitId: string) {
+  return writeMaterial<unknown>(
+    `${materialsPath(projectId)}/units/${encodeURIComponent(unitId)}`,
+    "DELETE",
+    undefined,
+  );
+}
+
+export function listMaterials(projectId: string, filters: MaterialFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<Material[]>(`${materialsPath(projectId)}/materials${suffix}`);
+}
+
+export function getMaterial(projectId: string, materialId: string) {
+  return apiGetEnvelope<Material>(
+    `${materialsPath(projectId)}/materials/${encodeURIComponent(materialId)}`,
+  );
+}
+
+export function createMaterial(projectId: string, body: MaterialInput) {
+  return writeMaterial<Material>(`${materialsPath(projectId)}/materials`, "POST", body);
+}
+
+export function updateMaterial(projectId: string, materialId: string, body: MaterialPatch) {
+  return writeMaterial<Material>(
+    `${materialsPath(projectId)}/materials/${encodeURIComponent(materialId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function disableMaterial(projectId: string, materialId: string) {
+  return writeMaterial<Material>(
+    `${materialsPath(projectId)}/materials/${encodeURIComponent(materialId)}/disable`,
+    "POST",
+    {},
+  );
+}
+
+export function deleteMaterial(projectId: string, materialId: string) {
+  return writeMaterial<unknown>(
+    `${materialsPath(projectId)}/materials/${encodeURIComponent(materialId)}`,
+    "DELETE",
+    undefined,
+  );
+}
+
+export function listMaterialWarehouses(projectId: string, filters: WarehouseFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<Warehouse[]>(`${materialsPath(projectId)}/warehouses${suffix}`);
+}
+
+export function getMaterialWarehouse(projectId: string, warehouseId: string) {
+  return apiGetEnvelope<Warehouse>(
+    `${materialsPath(projectId)}/warehouses/${encodeURIComponent(warehouseId)}`,
+  );
+}
+
+export function createMaterialWarehouse(projectId: string, body: WarehouseInput) {
+  return writeMaterial<Warehouse>(`${materialsPath(projectId)}/warehouses`, "POST", body);
+}
+
+export function updateMaterialWarehouse(
+  projectId: string,
+  warehouseId: string,
+  body: WarehousePatch,
+) {
+  return writeMaterial<Warehouse>(
+    `${materialsPath(projectId)}/warehouses/${encodeURIComponent(warehouseId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function disableMaterialWarehouse(projectId: string, warehouseId: string) {
+  return writeMaterial<Warehouse>(
+    `${materialsPath(projectId)}/warehouses/${encodeURIComponent(warehouseId)}/disable`,
+    "POST",
+    {},
+  );
+}
+
+export function deleteMaterialWarehouse(projectId: string, warehouseId: string) {
+  return writeMaterial<unknown>(
+    `${materialsPath(projectId)}/warehouses/${encodeURIComponent(warehouseId)}`,
+    "DELETE",
+    undefined,
+  );
+}
+
+export function listStocks(projectId: string, filters: StockFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<Stock[]>(`${materialsPath(projectId)}/stocks${suffix}`);
+}
+
+export function getStock(projectId: string, materialId: string, warehouseId: string) {
+  return apiGetEnvelope<Stock>(
+    `${materialsPath(projectId)}/stocks/${encodeURIComponent(materialId)}/${encodeURIComponent(warehouseId)}`,
+  );
+}
+
+export function updateStockMinStock(
+  projectId: string,
+  materialId: string,
+  warehouseId: string,
+  body: StockMinStockInput,
+) {
+  return writeMaterial<Stock>(
+    `${materialsPath(projectId)}/stocks/${encodeURIComponent(materialId)}/${encodeURIComponent(warehouseId)}/min-stock`,
+    "PATCH",
+    body,
+  );
+}
+
+export function listStockMovements(projectId: string, filters: StockMovementFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<StockMovement[]>(`${materialsPath(projectId)}/movements${suffix}`);
+}
+
+export function listMaterialReceipts(projectId: string, filters: ReceiptFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<MaterialReceipt[]>(`${materialsPath(projectId)}/receipts${suffix}`);
+}
+
+export function getMaterialReceipt(projectId: string, receiptId: string) {
+  return apiGetEnvelope<MaterialReceipt>(
+    `${materialsPath(projectId)}/receipts/${encodeURIComponent(receiptId)}`,
+  );
+}
+
+export function createMaterialReceipt(projectId: string, body: MaterialReceiptInput) {
+  return writeMaterial<MaterialReceipt>(`${materialsPath(projectId)}/receipts`, "POST", body);
+}
+
+export function updateMaterialReceipt(
+  projectId: string,
+  receiptId: string,
+  body: MaterialReceiptPatch,
+) {
+  return writeMaterial<MaterialReceipt>(
+    `${materialsPath(projectId)}/receipts/${encodeURIComponent(receiptId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function confirmMaterialReceipt(projectId: string, receiptId: string) {
+  return writeMaterial<MaterialReceipt>(
+    `${materialsPath(projectId)}/receipts/${encodeURIComponent(receiptId)}/confirm`,
+    "POST",
+    {},
+  );
+}
+
+export function reverseMaterialReceipt(projectId: string, receiptId: string) {
+  return writeMaterial<MaterialReceipt>(
+    `${materialsPath(projectId)}/receipts/${encodeURIComponent(receiptId)}/reverse`,
+    "POST",
+    {},
+  );
+}
+
+export function listMaterialIssues(projectId: string, filters: IssueFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<MaterialIssue[]>(`${materialsPath(projectId)}/issues${suffix}`);
+}
+
+export function getMaterialIssue(projectId: string, issueId: string) {
+  return apiGetEnvelope<MaterialIssue>(
+    `${materialsPath(projectId)}/issues/${encodeURIComponent(issueId)}`,
+  );
+}
+
+export function createMaterialIssue(projectId: string, body: MaterialIssueInput) {
+  return writeMaterial<MaterialIssue>(`${materialsPath(projectId)}/issues`, "POST", body);
+}
+
+export function updateMaterialIssue(projectId: string, issueId: string, body: MaterialIssuePatch) {
+  return writeMaterial<MaterialIssue>(
+    `${materialsPath(projectId)}/issues/${encodeURIComponent(issueId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function confirmMaterialIssue(projectId: string, issueId: string) {
+  return writeMaterial<MaterialIssue>(
+    `${materialsPath(projectId)}/issues/${encodeURIComponent(issueId)}/confirm`,
+    "POST",
+    {},
+  );
+}
+
+export function listMaterialTransfers(projectId: string, filters: TransferFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<MaterialTransfer[]>(`${materialsPath(projectId)}/transfers${suffix}`);
+}
+
+export function getMaterialTransfer(projectId: string, transferId: string) {
+  return apiGetEnvelope<MaterialTransfer>(
+    `${materialsPath(projectId)}/transfers/${encodeURIComponent(transferId)}`,
+  );
+}
+
+export function createMaterialTransfer(projectId: string, body: MaterialTransferInput) {
+  return writeMaterial<MaterialTransfer>(`${materialsPath(projectId)}/transfers`, "POST", body);
+}
+
+export function confirmMaterialTransfer(projectId: string, transferId: string) {
+  return writeMaterial<MaterialTransfer>(
+    `${materialsPath(projectId)}/transfers/${encodeURIComponent(transferId)}/confirm`,
+    "POST",
+    {},
+  );
+}
+
+export function completeMaterialTransfer(projectId: string, transferId: string) {
+  return writeMaterial<MaterialTransfer>(
+    `${materialsPath(projectId)}/transfers/${encodeURIComponent(transferId)}/complete`,
+    "POST",
+    {},
+  );
+}
+
+export function listStocktakes(projectId: string, filters: StocktakeFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<MaterialStocktake[]>(`${materialsPath(projectId)}/stocktakes${suffix}`);
+}
+
+export function getStocktake(projectId: string, stocktakeId: string) {
+  return apiGetEnvelope<MaterialStocktake>(
+    `${materialsPath(projectId)}/stocktakes/${encodeURIComponent(stocktakeId)}`,
+  );
+}
+
+export function createStocktake(projectId: string, body: MaterialStocktakeInput) {
+  return writeMaterial<MaterialStocktake>(`${materialsPath(projectId)}/stocktakes`, "POST", body);
+}
+
+export function updateStocktake(
+  projectId: string,
+  stocktakeId: string,
+  body: MaterialStocktakePatch,
+) {
+  return writeMaterial<MaterialStocktake>(
+    `${materialsPath(projectId)}/stocktakes/${encodeURIComponent(stocktakeId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function submitStocktake(projectId: string, stocktakeId: string) {
+  return writeMaterial<MaterialStocktake>(
+    `${materialsPath(projectId)}/stocktakes/${encodeURIComponent(stocktakeId)}/submit`,
+    "POST",
+    {},
+  );
+}
+
+export function confirmStocktake(projectId: string, stocktakeId: string) {
+  return writeMaterial<MaterialStocktake>(
+    `${materialsPath(projectId)}/stocktakes/${encodeURIComponent(stocktakeId)}/confirm`,
+    "POST",
+    {},
+  );
+}
+
+export function listMaterialAlerts(projectId: string, filters: AlertFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<MaterialAlert[]>(`${materialsPath(projectId)}/alerts${suffix}`);
+}
+
+export function listMaterialRequisitions(projectId: string, filters: RequisitionFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<MaterialRequisition[]>(`${materialsPath(projectId)}/requisitions${suffix}`);
+}
+
+export function getRequisitionSummary(projectId: string, filters: RequisitionSummaryFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<RequisitionSummary>(`${materialsPath(projectId)}/requisitions/summary${suffix}`);
+}
+
+export function getMaterialRequisition(projectId: string, requisitionId: string) {
+  return apiGetEnvelope<MaterialRequisition>(
+    `${materialsPath(projectId)}/requisitions/${encodeURIComponent(requisitionId)}`,
+  );
+}
+
+export function createMaterialRequisition(projectId: string, body: MaterialRequisitionInput) {
+  return writeMaterial<MaterialRequisition>(
+    `${materialsPath(projectId)}/requisitions`,
+    "POST",
+    body,
+  );
+}
+
+export function updateMaterialRequisition(
+  projectId: string,
+  requisitionId: string,
+  body: MaterialRequisitionPatch,
+) {
+  return writeMaterial<MaterialRequisition>(
+    `${materialsPath(projectId)}/requisitions/${encodeURIComponent(requisitionId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function confirmMaterialRequisition(projectId: string, requisitionId: string) {
+  return writeMaterial<MaterialRequisition>(
+    `${materialsPath(projectId)}/requisitions/${encodeURIComponent(requisitionId)}/confirm`,
+    "POST",
+    {},
+  );
+}
+
+export function listMaterialReturns(projectId: string, filters: ReturnFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<MaterialReturn[]>(`${materialsPath(projectId)}/returns${suffix}`);
+}
+
+export function getMaterialReturn(projectId: string, returnId: string) {
+  return apiGetEnvelope<MaterialReturn>(
+    `${materialsPath(projectId)}/returns/${encodeURIComponent(returnId)}`,
+  );
+}
+
+export function createMaterialReturn(projectId: string, body: MaterialReturnInput) {
+  return writeMaterial<MaterialReturn>(`${materialsPath(projectId)}/returns`, "POST", body);
+}
+
+export function confirmMaterialReturn(projectId: string, returnId: string) {
+  return writeMaterial<MaterialReturn>(
+    `${materialsPath(projectId)}/returns/${encodeURIComponent(returnId)}/confirm`,
+    "POST",
+    {},
+  );
+}
