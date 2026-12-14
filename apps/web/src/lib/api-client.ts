@@ -286,6 +286,171 @@ export function removeProjectMember(projectId: string, memberId: string) {
   return apiRequest<ApiEnvelope<unknown>>(`${memberPath(projectId)}/${encodeURIComponent(memberId)}`, { method: "DELETE" });
 }
 
+/** 施工进度与 WBS 任务。数据由后端内存仓储提供，服务重启即丢失。 */
+export type TaskStatus = "not_started" | "in_progress" | "paused" | "completed";
+
+export const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
+  not_started: "未开始",
+  in_progress: "进行中",
+  paused: "已暂停",
+  completed: "已完成",
+};
+
+export interface WbsTask {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  parent_id: string | null;
+  level: number;
+  order_index: number;
+  planned_start: string | null;
+  planned_end: string | null;
+  actual_start: string | null;
+  actual_end: string | null;
+  planned_percent: number;
+  actual_percent: number;
+  status: TaskStatus;
+  owner: string;
+  note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type WbsTaskInput = Pick<
+  WbsTask,
+  | "code"
+  | "name"
+  | "parent_id"
+  | "planned_start"
+  | "planned_end"
+  | "actual_start"
+  | "actual_end"
+  | "planned_percent"
+  | "actual_percent"
+  | "status"
+  | "owner"
+  | "note"
+>;
+
+export type WbsTaskPatch = Partial<WbsTaskInput>;
+
+export interface ProgressUpdateInput {
+  actual_percent?: number;
+  status?: TaskStatus;
+  actual_start?: string | null;
+  actual_end?: string | null;
+  note?: string;
+}
+
+export interface ProgressEntry {
+  task_id: string;
+  code: string;
+  name: string;
+  parent_id: string | null;
+  level: number;
+  status: TaskStatus;
+  owner: string;
+  planned_percent: number;
+  actual_percent: number;
+  planned_start: string | null;
+  planned_end: string | null;
+  actual_start: string | null;
+  actual_end: string | null;
+  effective_percent: number;
+  lagging: boolean;
+  variance: number;
+}
+
+export interface ProjectProgress {
+  project_id: string;
+  as_of: string;
+  total: number;
+  not_started: number;
+  in_progress: number;
+  paused: number;
+  completed: number;
+  actual_percent: number;
+  planned_percent: number;
+  variance: number;
+  lagging_count: number;
+  lagging_tasks: ProgressEntry[];
+  tasks: ProgressEntry[];
+  rule: string;
+}
+
+export interface ProgressRecord {
+  id: string;
+  project_id: string;
+  task_id: string;
+  task_code: string;
+  changed_at: string;
+  before_percent: number;
+  after_percent: number;
+  before_status: TaskStatus;
+  after_status: TaskStatus;
+  before_actual_start: string | null;
+  after_actual_start: string | null;
+  before_actual_end: string | null;
+  after_actual_end: string | null;
+  note: string;
+}
+
+const wbsPath = (projectId: string) => `${projectPath(projectId)}/wbs`;
+const taskPath = (projectId: string, taskId: string) =>
+  `${wbsPath(projectId)}/${encodeURIComponent(taskId)}`;
+
+export function listWbsTasks(projectId: string) {
+  return apiGetEnvelope<WbsTask[]>(wbsPath(projectId));
+}
+
+export function getWbsTask(projectId: string, taskId: string) {
+  return apiGetEnvelope<WbsTask>(taskPath(projectId, taskId));
+}
+
+export function createWbsTask(projectId: string, input: WbsTaskInput) {
+  return apiRequest<ApiEnvelope<WbsTask>>(wbsPath(projectId), { method: "POST", body: input });
+}
+
+export function updateWbsTask(projectId: string, taskId: string, input: WbsTaskPatch) {
+  return apiRequest<ApiEnvelope<WbsTask>>(taskPath(projectId, taskId), {
+    method: "PATCH",
+    body: input,
+  });
+}
+
+export function deleteWbsTask(projectId: string, taskId: string) {
+  return apiRequest<ApiEnvelope<{ deleted: boolean; removed_tasks: number }>>(
+    taskPath(projectId, taskId),
+    { method: "DELETE" },
+  );
+}
+
+export function moveWbsTask(projectId: string, taskId: string, orderIndex: number) {
+  return apiRequest<ApiEnvelope<WbsTask>>(
+    `${taskPath(projectId, taskId)}/move?order_index=${orderIndex}`,
+    { method: "POST" },
+  );
+}
+
+export function recordTaskProgress(projectId: string, taskId: string, input: ProgressUpdateInput) {
+  return apiRequest<ApiEnvelope<WbsTask>>(`${taskPath(projectId, taskId)}/progress`, {
+    method: "POST",
+    body: input,
+  });
+}
+
+export function getProjectProgress(projectId: string) {
+  return apiGetEnvelope<ProjectProgress>(`${projectPath(projectId)}/progress`);
+}
+
+export function listProgressHistory(projectId: string, taskId?: string) {
+  const params = new URLSearchParams();
+  if (taskId) params.set("task_id", taskId);
+  const suffix = params.size ? `?${params}` : "";
+  return apiGetEnvelope<ProgressRecord[]>(`${projectPath(projectId)}/progress/history${suffix}`);
+}
+
 export interface HealthResponse {
   status: string;
   app?: string;
