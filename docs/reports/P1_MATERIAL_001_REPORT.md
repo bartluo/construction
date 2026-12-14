@@ -222,7 +222,21 @@
 
 ## 八、GitHub Actions 运行结果
 
-代码已推送后由仓库既有 GitHub Actions 自动触发。本报告创建时工作流 Run ID 尚未产生，实际 Run ID、工作流名称和全部 Job 结果将在工作流完成后通过后续提交回填，不以本地测试结果冒充 CI 结果。
+以下结果来自 GitHub Actions 真实运行，验证提交为 `9066b6a231c7b69ee92296df92854b3954dfb4cf`。未删除测试、未降低测试标准、未跳过失败 Job，也未修改 CI 规则。
+
+| 工作流 | Run ID | 状态 | Job 结果 |
+| --- | --- | --- | --- |
+| backend-ci | [`49273158266`](https://github.com/bartluo/construction/actions/runs/49273158266) | success / completed | `api-test` ✓、`worker-test` ✓、`compose-validate` ✓ |
+| frontend-ci | [`49273158343`](https://github.com/bartluo/construction/actions/runs/49273158343) | success / completed | `web-check` ✓ |
+
+Job 明细：
+
+- `api-test`（Job ID `151596359964`）：Ruff、Mypy、无数据库实施授权口径的 Pytest 全部通过。
+- `worker-test`（Job ID `151596360442`）：Ruff 和真实 Redis Worker Pytest 全部通过。
+- `compose-validate`（Job ID `151596360352`）：Docker Compose 配置校验通过。
+- `web-check`（Job ID `151596360078`）：ESLint、TypeScript、Vitest、Next.js production build 全部通过。
+
+GitHub 仅提示既有 Action 使用 Node.js 20 并由 runner 强制运行在 Node.js 24 的弃用注解，不影响任何 Job 结论。
 
 ## 九、变更文件清单
 
