@@ -2539,3 +2539,878 @@ export function confirmMaterialReturn(projectId: string, returnId: string) {
     {},
   );
 }
+
+/**
+ * 后勤管理。基础路径 /api/v1/projects/{projectId}/logistics。
+ * Decimal、日期与时间字段均以后端字符串返回，前端不做金额/数量推算。
+ * 数据由后端内存仓储提供，服务重启即丢失。
+ */
+const logisticsPath = (projectId: string) => `${projectPath(projectId)}/logistics`;
+
+async function writeLogistics<T>(
+  path: string,
+  method: ApiMethod,
+  body: unknown,
+): Promise<T> {
+  const response = await apiRequest<ApiEnvelope<T>>(path, { method, body });
+  return response.data;
+}
+
+/* 后勤管理 API 客户端 —— 字段与 apps/api/app/modules/logistics.py 的响应模型逐一对应。 */
+
+/** 后勤各列表接口共用的筛选、分页参数；未提供的字段不会出现在查询串中。 */
+export interface LogisticsListFilters {
+  status?: string;
+  type?: string;
+  category?: string;
+  search?: string;
+  month?: string;
+  location?: string;
+  facility_id?: string;
+  department?: string;
+  assignee?: string;
+  urgency?: string;
+  area?: string;
+  overdue?: boolean;
+  page?: number;
+  limit?: number;
+}
+
+function logisticsQuery(filters: LogisticsListFilters): string {
+  return queryString({
+    status: filters.status,
+    type: filters.type,
+    category: filters.category,
+    search: filters.search,
+    month: filters.month,
+    location: filters.location,
+    facility_id: filters.facility_id,
+    department: filters.department,
+    assignee: filters.assignee,
+    urgency: filters.urgency,
+    area: filters.area,
+    overdue: filters.overdue === undefined ? undefined : filters.overdue ? "true" : "false",
+    page: filters.page ? String(filters.page) : undefined,
+    limit: filters.limit ? String(filters.limit) : undefined,
+  });
+}
+
+/** 设施状态事件。 */
+export interface LogisticsFacilityEvent {
+  from_status: string | null;
+  to_status: string;
+  action: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+/** 申请 / 任务 / 维修的动作记录。 */
+export interface LogisticsActionEvent {
+  action: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+/** 申请状态事件。 */
+export interface LogisticsRequestEvent extends LogisticsActionEvent {
+  from_status: string;
+  to_status: string;
+}
+
+/** 后勤总览：全部字段由后端计算，前端只做展示。 */
+export interface LogisticsOverview {
+  project_id: string;
+  resource_count: number;
+  resources_by_status: Record<string, number>;
+  facility_count: number;
+  facilities_by_status: Record<string, number>;
+  pending_request_count: number;
+  processing_task_count: number;
+  pending_acceptance_task_count: number;
+  overdue_task_count: number;
+  maintenance_total: number;
+  maintenance_completed: number;
+  maintenance_completion_rate: string;
+  inspection_total: number;
+  inspection_completed: number;
+  inspection_completion_rate: string;
+  inspection_abnormal_count: number;
+  expense_current_month_total: string;
+  evaluation_count: number;
+  evaluation_average_score: string;
+}
+
+export function getLogisticsOverview(projectId: string) {
+  return apiGetEnvelope<LogisticsOverview>(`${logisticsPath(projectId)}/overview`);
+}
+
+/* ----------------------------- 后勤资源档案 ----------------------------- */
+
+export interface LogisticsResource {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  category: string;
+  specification: string;
+  quantity: string;
+  unit: string;
+  location: string;
+  owner: string;
+  activation_date: string | null;
+  status: string;
+  note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LogisticsResourceInput {
+  name: string;
+  category: string;
+  specification?: string;
+  quantity?: string;
+  unit?: string;
+  location?: string;
+  owner?: string;
+  activation_date?: string | null;
+  note?: string;
+}
+
+export function listLogisticsResources(projectId: string, filters: LogisticsListFilters = {}) {
+  return apiGetEnvelope<LogisticsResource[]>(
+    `${logisticsPath(projectId)}/resources${logisticsQuery(filters)}`,
+  );
+}
+
+export function getLogisticsResource(projectId: string, resourceId: string) {
+  return apiGetEnvelope<LogisticsResource>(
+    `${logisticsPath(projectId)}/resources/${encodeURIComponent(resourceId)}`,
+  );
+}
+
+export function createLogisticsResource(projectId: string, body: LogisticsResourceInput) {
+  return writeLogistics<LogisticsResource>(`${logisticsPath(projectId)}/resources`, "POST", body);
+}
+
+export function updateLogisticsResource(
+  projectId: string,
+  resourceId: string,
+  body: Partial<LogisticsResourceInput>,
+) {
+  return writeLogistics<LogisticsResource>(
+    `${logisticsPath(projectId)}/resources/${encodeURIComponent(resourceId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+function logisticsResourceAction(projectId: string, resourceId: string, action: string) {
+  return writeLogistics<LogisticsResource>(
+    `${logisticsPath(projectId)}/resources/${encodeURIComponent(resourceId)}/${action}`,
+    "POST",
+    {},
+  );
+}
+
+export function disableLogisticsResource(projectId: string, resourceId: string) {
+  return logisticsResourceAction(projectId, resourceId, "disable");
+}
+
+export function repairLogisticsResource(projectId: string, resourceId: string) {
+  return logisticsResourceAction(projectId, resourceId, "repair");
+}
+
+export function normalizeLogisticsResource(projectId: string, resourceId: string) {
+  return logisticsResourceAction(projectId, resourceId, "normalize");
+}
+
+export function scrapLogisticsResource(projectId: string, resourceId: string) {
+  return logisticsResourceAction(projectId, resourceId, "scrap");
+}
+
+export function deleteLogisticsResource(projectId: string, resourceId: string) {
+  return writeLogistics<unknown>(
+    `${logisticsPath(projectId)}/resources/${encodeURIComponent(resourceId)}`,
+    "DELETE",
+    undefined,
+  );
+}
+
+/* ------------------------------ 临建设施 ------------------------------ */
+
+export interface LogisticsFacility {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  type: string;
+  location: string;
+  area: string;
+  capacity: number;
+  owner: string;
+  status: string;
+  note: string;
+  status_events: LogisticsFacilityEvent[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LogisticsFacilityInput {
+  name: string;
+  type: string;
+  location?: string;
+  area?: string;
+  capacity?: number;
+  owner?: string;
+  note?: string;
+}
+
+export interface LogisticsFacilityStatusInput {
+  action: "enable" | "disable" | "repair" | "scrap";
+  operator?: string;
+  note?: string;
+}
+
+export function listLogisticsFacilities(projectId: string, filters: LogisticsListFilters = {}) {
+  return apiGetEnvelope<LogisticsFacility[]>(
+    `${logisticsPath(projectId)}/facilities${logisticsQuery(filters)}`,
+  );
+}
+
+export function getLogisticsFacility(projectId: string, facilityId: string) {
+  return apiGetEnvelope<LogisticsFacility>(
+    `${logisticsPath(projectId)}/facilities/${encodeURIComponent(facilityId)}`,
+  );
+}
+
+export function createLogisticsFacility(projectId: string, body: LogisticsFacilityInput) {
+  return writeLogistics<LogisticsFacility>(`${logisticsPath(projectId)}/facilities`, "POST", body);
+}
+
+export function updateLogisticsFacility(
+  projectId: string,
+  facilityId: string,
+  body: Partial<LogisticsFacilityInput>,
+) {
+  return writeLogistics<LogisticsFacility>(
+    `${logisticsPath(projectId)}/facilities/${encodeURIComponent(facilityId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function changeLogisticsFacilityStatus(
+  projectId: string,
+  facilityId: string,
+  body: LogisticsFacilityStatusInput,
+) {
+  return writeLogistics<LogisticsFacility>(
+    `${logisticsPath(projectId)}/facilities/${encodeURIComponent(facilityId)}/status`,
+    "POST",
+    body,
+  );
+}
+
+export function getLogisticsFacilityHistory(projectId: string, facilityId: string) {
+  return apiGetEnvelope<LogisticsFacilityEvent[]>(
+    `${logisticsPath(projectId)}/facilities/${encodeURIComponent(facilityId)}/history`,
+  );
+}
+
+export function deleteLogisticsFacility(projectId: string, facilityId: string) {
+  return writeLogistics<unknown>(
+    `${logisticsPath(projectId)}/facilities/${encodeURIComponent(facilityId)}`,
+    "DELETE",
+    undefined,
+  );
+}
+
+/* ------------------------------ 服务申请 ------------------------------ */
+
+export interface LogisticsServiceRequest {
+  id: string;
+  project_id: string;
+  code: string;
+  type: string;
+  applicant: string;
+  department: string;
+  requested_at: string;
+  content: string;
+  location: string;
+  urgency: string;
+  status: string;
+  note: string;
+  status_events: LogisticsRequestEvent[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LogisticsServiceRequestInput {
+  type: string;
+  applicant?: string;
+  department?: string;
+  requested_at: string;
+  content: string;
+  location?: string;
+  urgency?: string;
+  note?: string;
+}
+
+export function listLogisticsServiceRequests(
+  projectId: string,
+  filters: LogisticsListFilters = {},
+) {
+  return apiGetEnvelope<LogisticsServiceRequest[]>(
+    `${logisticsPath(projectId)}/requests${logisticsQuery(filters)}`,
+  );
+}
+
+export function getLogisticsServiceRequest(projectId: string, requestId: string) {
+  return apiGetEnvelope<LogisticsServiceRequest>(
+    `${logisticsPath(projectId)}/requests/${encodeURIComponent(requestId)}`,
+  );
+}
+
+export function createLogisticsServiceRequest(
+  projectId: string,
+  body: LogisticsServiceRequestInput,
+) {
+  return writeLogistics<LogisticsServiceRequest>(
+    `${logisticsPath(projectId)}/requests`,
+    "POST",
+    body,
+  );
+}
+
+export function updateLogisticsServiceRequest(
+  projectId: string,
+  requestId: string,
+  body: Partial<LogisticsServiceRequestInput>,
+) {
+  return writeLogistics<LogisticsServiceRequest>(
+    `${logisticsPath(projectId)}/requests/${encodeURIComponent(requestId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function submitLogisticsServiceRequest(projectId: string, requestId: string) {
+  return writeLogistics<LogisticsServiceRequest>(
+    `${logisticsPath(projectId)}/requests/${encodeURIComponent(requestId)}/submit`,
+    "POST",
+    {},
+  );
+}
+
+export function withdrawLogisticsServiceRequest(
+  projectId: string,
+  requestId: string,
+  reason: string,
+) {
+  return writeLogistics<LogisticsServiceRequest>(
+    `${logisticsPath(projectId)}/requests/${encodeURIComponent(requestId)}/withdraw`,
+    "POST",
+    { reason },
+  );
+}
+
+/* ------------------------------ 任务派发 ------------------------------ */
+
+export interface LogisticsTask {
+  id: string;
+  project_id: string;
+  code: string;
+  request_id: string;
+  request_code: string;
+  title: string;
+  description: string;
+  assignee: string;
+  department: string;
+  planned_completion_at: string;
+  status: string;
+  events: LogisticsActionEvent[];
+  return_reason: string;
+  dispatched_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  accepted_at: string | null;
+  cancelled_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LogisticsTaskInput {
+  request_id: string;
+  assignee: string;
+  department?: string;
+  planned_completion_at: string;
+  note?: string;
+}
+
+export function listLogisticsTasks(projectId: string, filters: LogisticsListFilters = {}) {
+  return apiGetEnvelope<LogisticsTask[]>(
+    `${logisticsPath(projectId)}/tasks${logisticsQuery(filters)}`,
+  );
+}
+
+export function getLogisticsTask(projectId: string, taskId: string) {
+  return apiGetEnvelope<LogisticsTask>(
+    `${logisticsPath(projectId)}/tasks/${encodeURIComponent(taskId)}`,
+  );
+}
+
+export function createLogisticsTask(projectId: string, body: LogisticsTaskInput) {
+  return writeLogistics<LogisticsTask>(`${logisticsPath(projectId)}/tasks`, "POST", body);
+}
+
+function logisticsTaskAction(
+  projectId: string,
+  taskId: string,
+  action: string,
+  body: unknown,
+) {
+  return writeLogistics<LogisticsTask>(
+    `${logisticsPath(projectId)}/tasks/${encodeURIComponent(taskId)}/${action}`,
+    "POST",
+    body,
+  );
+}
+
+export function startLogisticsTask(
+  projectId: string,
+  taskId: string,
+  body: { operator?: string; note?: string } = {},
+) {
+  return logisticsTaskAction(projectId, taskId, "start", body);
+}
+
+export function completeLogisticsTask(
+  projectId: string,
+  taskId: string,
+  body: { operator?: string; note?: string } = {},
+) {
+  return logisticsTaskAction(projectId, taskId, "complete", body);
+}
+
+export function acceptLogisticsTask(
+  projectId: string,
+  taskId: string,
+  body: { operator?: string; note?: string } = {},
+) {
+  return logisticsTaskAction(projectId, taskId, "accept", body);
+}
+
+export function returnLogisticsTask(
+  projectId: string,
+  taskId: string,
+  body: { reason: string; operator?: string },
+) {
+  return logisticsTaskAction(projectId, taskId, "return", body);
+}
+
+export function cancelLogisticsTask(
+  projectId: string,
+  taskId: string,
+  body: { reason: string; operator?: string },
+) {
+  return logisticsTaskAction(projectId, taskId, "cancel", body);
+}
+
+/* ------------------------------ 维修维护 ------------------------------ */
+
+export interface LogisticsMaintenance {
+  id: string;
+  project_id: string;
+  code: string;
+  facility_id: string;
+  facility_name: string;
+  resource_id: string | null;
+  applicant: string;
+  issue_description: string;
+  assignee: string;
+  repair_materials: string;
+  cost: string;
+  start_at: string | null;
+  complete_at: string | null;
+  before_status: string | null;
+  after_status: string | null;
+  result: string;
+  acceptance_note: string;
+  linked_task_id: string | null;
+  linked_inspection_id: string | null;
+  status: string;
+  events: LogisticsActionEvent[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LogisticsMaintenanceInput {
+  facility_id: string;
+  resource_id?: string | null;
+  applicant?: string;
+  issue_description: string;
+  assignee?: string;
+  repair_materials?: string;
+  cost?: string;
+  linked_task_id?: string | null;
+  linked_inspection_id?: string | null;
+}
+
+export interface LogisticsMaintenanceCompleteInput {
+  repair_materials?: string;
+  cost?: string;
+  result: string;
+  after_status: string;
+  operator?: string;
+}
+
+export interface LogisticsMaintenanceAcceptInput {
+  acceptance_note?: string;
+  operator?: string;
+}
+
+export function listLogisticsMaintenances(
+  projectId: string,
+  filters: LogisticsListFilters = {},
+) {
+  return apiGetEnvelope<LogisticsMaintenance[]>(
+    `${logisticsPath(projectId)}/maintenances${logisticsQuery(filters)}`,
+  );
+}
+
+export function getLogisticsMaintenance(projectId: string, maintenanceId: string) {
+  return apiGetEnvelope<LogisticsMaintenance>(
+    `${logisticsPath(projectId)}/maintenances/${encodeURIComponent(maintenanceId)}`,
+  );
+}
+
+export function createLogisticsMaintenance(projectId: string, body: LogisticsMaintenanceInput) {
+  return writeLogistics<LogisticsMaintenance>(
+    `${logisticsPath(projectId)}/maintenances`,
+    "POST",
+    body,
+  );
+}
+
+function logisticsMaintenanceAction(
+  projectId: string,
+  maintenanceId: string,
+  action: string,
+  body: unknown,
+) {
+  return writeLogistics<LogisticsMaintenance>(
+    `${logisticsPath(projectId)}/maintenances/${encodeURIComponent(maintenanceId)}/${action}`,
+    "POST",
+    body,
+  );
+}
+
+export function dispatchLogisticsMaintenance(
+  projectId: string,
+  maintenanceId: string,
+  body: { assignee: string; operator?: string; note?: string },
+) {
+  return logisticsMaintenanceAction(projectId, maintenanceId, "dispatch", body);
+}
+
+export function startLogisticsMaintenance(
+  projectId: string,
+  maintenanceId: string,
+  body: { operator?: string; note?: string } = {},
+) {
+  return logisticsMaintenanceAction(projectId, maintenanceId, "start", body);
+}
+
+export function completeLogisticsMaintenance(
+  projectId: string,
+  maintenanceId: string,
+  body: LogisticsMaintenanceCompleteInput,
+) {
+  return logisticsMaintenanceAction(projectId, maintenanceId, "complete", body);
+}
+
+export function acceptLogisticsMaintenance(
+  projectId: string,
+  maintenanceId: string,
+  body: LogisticsMaintenanceAcceptInput = {},
+) {
+  return logisticsMaintenanceAction(projectId, maintenanceId, "accept", body);
+}
+
+/* ------------------------------- 巡检 ------------------------------- */
+
+export interface LogisticsInspectionItem {
+  id: string;
+  line_no: number;
+  name: string;
+  result: string | null;
+  problem_description: string;
+}
+
+export interface LogisticsInspection {
+  id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  facility_id: string | null;
+  area: string;
+  planned_date: string;
+  inspection_date: string | null;
+  inspector: string;
+  items: LogisticsInspectionItem[];
+  status: string;
+  note: string;
+  converted_maintenance_ids: string[];
+  scheduled_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LogisticsInspectionInput {
+  title: string;
+  facility_id?: string | null;
+  area?: string;
+  planned_date: string;
+  inspector?: string;
+  items?: LogisticsInspectionItem[];
+  note?: string;
+}
+
+export interface LogisticsInspectionCompleteInput {
+  items: LogisticsInspectionItem[];
+  inspection_date: string;
+  operator?: string;
+  note?: string;
+}
+
+export function listLogisticsInspections(
+  projectId: string,
+  filters: LogisticsListFilters = {},
+) {
+  return apiGetEnvelope<LogisticsInspection[]>(
+    `${logisticsPath(projectId)}/inspections${logisticsQuery(filters)}`,
+  );
+}
+
+export function getLogisticsInspection(projectId: string, inspectionId: string) {
+  return apiGetEnvelope<LogisticsInspection>(
+    `${logisticsPath(projectId)}/inspections/${encodeURIComponent(inspectionId)}`,
+  );
+}
+
+export function createLogisticsInspection(projectId: string, body: LogisticsInspectionInput) {
+  return writeLogistics<LogisticsInspection>(
+    `${logisticsPath(projectId)}/inspections`,
+    "POST",
+    body,
+  );
+}
+
+export function updateLogisticsInspection(
+  projectId: string,
+  inspectionId: string,
+  body: Partial<LogisticsInspectionInput>,
+) {
+  return writeLogistics<LogisticsInspection>(
+    `${logisticsPath(projectId)}/inspections/${encodeURIComponent(inspectionId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function scheduleLogisticsInspection(projectId: string, inspectionId: string) {
+  return writeLogistics<LogisticsInspection>(
+    `${logisticsPath(projectId)}/inspections/${encodeURIComponent(inspectionId)}/schedule`,
+    "POST",
+    {},
+  );
+}
+
+export function completeLogisticsInspection(
+  projectId: string,
+  inspectionId: string,
+  body: LogisticsInspectionCompleteInput,
+) {
+  return writeLogistics<LogisticsInspection>(
+    `${logisticsPath(projectId)}/inspections/${encodeURIComponent(inspectionId)}/complete`,
+    "POST",
+    body,
+  );
+}
+
+export function convertInspectionToMaintenance(
+  projectId: string,
+  inspectionId: string,
+  body: { facility_id: string; issue_description: string; applicant?: string; assignee?: string },
+) {
+  return writeLogistics<LogisticsMaintenance>(
+    `${logisticsPath(projectId)}/inspections/${encodeURIComponent(inspectionId)}/convert-maintenance`,
+    "POST",
+    body,
+  );
+}
+
+/* ------------------------------ 后勤费用 ------------------------------ */
+
+export interface LogisticsExpense {
+  id: string;
+  project_id: string;
+  code: string;
+  category: string;
+  amount: string;
+  occurred_on: string;
+  supplier: string;
+  description: string;
+  facility_id: string | null;
+  department: string;
+  operator: string;
+  status: string;
+  adjustment_of_id: string | null;
+  adjustment_reason: string | null;
+  confirmed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LogisticsExpenseInput {
+  category: string;
+  amount: string;
+  occurred_on: string;
+  supplier?: string;
+  description?: string;
+  facility_id?: string | null;
+  department?: string;
+  operator?: string;
+}
+
+export interface LogisticsExpenseCategorySummary {
+  category: string;
+  amount: string;
+  count: number;
+}
+
+export interface LogisticsExpenseMonthSummary {
+  month: string;
+  amount: string;
+  count: number;
+}
+
+export interface LogisticsExpenseSummary {
+  project_id: string;
+  by_category: LogisticsExpenseCategorySummary[];
+  by_month: LogisticsExpenseMonthSummary[];
+  total_amount: string;
+  total_count: number;
+}
+
+export function listLogisticsExpenses(projectId: string, filters: LogisticsListFilters = {}) {
+  return apiGetEnvelope<LogisticsExpense[]>(
+    `${logisticsPath(projectId)}/expenses${logisticsQuery(filters)}`,
+  );
+}
+
+export function getLogisticsExpense(projectId: string, expenseId: string) {
+  return apiGetEnvelope<LogisticsExpense>(
+    `${logisticsPath(projectId)}/expenses/${encodeURIComponent(expenseId)}`,
+  );
+}
+
+export function createLogisticsExpense(projectId: string, body: LogisticsExpenseInput) {
+  return writeLogistics<LogisticsExpense>(`${logisticsPath(projectId)}/expenses`, "POST", body);
+}
+
+export function updateLogisticsExpense(
+  projectId: string,
+  expenseId: string,
+  body: Partial<LogisticsExpenseInput>,
+) {
+  return writeLogistics<LogisticsExpense>(
+    `${logisticsPath(projectId)}/expenses/${encodeURIComponent(expenseId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function confirmLogisticsExpense(projectId: string, expenseId: string) {
+  return writeLogistics<LogisticsExpense>(
+    `${logisticsPath(projectId)}/expenses/${encodeURIComponent(expenseId)}/confirm`,
+    "POST",
+    {},
+  );
+}
+
+export function adjustLogisticsExpense(
+  projectId: string,
+  expenseId: string,
+  body: { amount: string; reason: string; occurred_on: string; operator?: string },
+) {
+  return writeLogistics<LogisticsExpense>(
+    `${logisticsPath(projectId)}/expenses/${encodeURIComponent(expenseId)}/adjust`,
+    "POST",
+    body,
+  );
+}
+
+export function getLogisticsExpenseSummary(projectId: string, month?: string) {
+  return apiGetEnvelope<LogisticsExpenseSummary>(
+    `${logisticsPath(projectId)}/expenses/summary${logisticsQuery({ month })}`,
+  );
+}
+
+/* ------------------------------ 服务评价 ------------------------------ */
+
+export interface LogisticsEvaluation {
+  id: string;
+  project_id: string;
+  code: string;
+  task_id: string;
+  evaluator: string;
+  score: number;
+  content: string;
+  evaluated_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LogisticsEvaluationInput {
+  task_id: string;
+  evaluator?: string;
+  score: number;
+  content?: string;
+  evaluated_at: string;
+}
+
+export interface LogisticsEvaluationSummary {
+  project_id: string;
+  count: number;
+  average_score: string;
+  distribution: Record<string, number>;
+}
+
+export function listLogisticsEvaluations(
+  projectId: string,
+  filters: LogisticsListFilters = {},
+) {
+  return apiGetEnvelope<LogisticsEvaluation[]>(
+    `${logisticsPath(projectId)}/evaluations${logisticsQuery(filters)}`,
+  );
+}
+
+export function getLogisticsEvaluationSummary(projectId: string) {
+  return apiGetEnvelope<LogisticsEvaluationSummary>(
+    `${logisticsPath(projectId)}/evaluations/summary`,
+  );
+}
+
+export function createLogisticsEvaluation(projectId: string, body: LogisticsEvaluationInput) {
+  return writeLogistics<LogisticsEvaluation>(
+    `${logisticsPath(projectId)}/evaluations`,
+    "POST",
+    body,
+  );
+}
+
+

@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app import __version__
 from app.api.cost import router as cost_router
 from app.api.health import router as health_router
+from app.api.logistics import router as logistics_router
 from app.api.materials import router as materials_router
 from app.api.procurement import router as procurement_router
 from app.api.projects import router as projects_router
@@ -26,6 +27,7 @@ from app.infrastructure.db import create_engine, create_session_factory
 from app.infrastructure.redis_client import create_redis_client
 from app.infrastructure.storage import build_storage
 from app.modules.cost import InMemoryCostRepository
+from app.modules.logistics import InMemoryLogisticsRepository
 from app.modules.materials import InMemoryMaterialsRepository
 from app.modules.procurement import InMemoryProcurementRepository
 from app.modules.projects import InMemoryProjectRepository
@@ -83,6 +85,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.cost_repository = InMemoryCostRepository()
     app.state.procurement_repository = InMemoryProcurementRepository()
     app.state.materials_repository = InMemoryMaterialsRepository()
+    app.state.logistics_repository = InMemoryLogisticsRepository()
 
     app.add_middleware(
         CORSMiddleware,
@@ -117,6 +120,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(cost_router, prefix="/api/v1")
     app.include_router(procurement_router, prefix="/api/v1")
     app.include_router(materials_router, prefix="/api/v1")
+    app.include_router(logistics_router, prefix="/api/v1")
     return app
 
 

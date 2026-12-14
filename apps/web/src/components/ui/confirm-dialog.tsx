@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 
@@ -14,6 +14,8 @@ export interface ConfirmDialogProps {
   tone?: "default" | "danger";
   onConfirm: () => void;
   onCancel: () => void;
+  /** 可选的补充内容（例如撤回原因、评分等），渲染在说明与按钮之间。 */
+  children?: ReactNode;
 }
 
 /**
@@ -29,6 +31,7 @@ export function ConfirmDialog({
   tone = "default",
   onConfirm,
   onCancel,
+  children,
 }: ConfirmDialogProps) {
   useEffect(() => {
     if (!open) {
@@ -60,6 +63,7 @@ export function ConfirmDialog({
           {title}
         </h2>
         {description ? <p className="text-sm text-muted-foreground">{description}</p> : null}
+        {children}
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" size="sm" onClick={onCancel} disabled={isConfirming}>
             {cancelText}
