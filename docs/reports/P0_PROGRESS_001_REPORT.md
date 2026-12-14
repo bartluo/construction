@@ -132,8 +132,11 @@
 
 ## 8. 提交与 CI
 
-- 提交 SHA：`<待回填>`
-- CI Run ID 与 Job 结果：`<待回填>`
+- 提交 SHA：`41e154ea2ddd99cd012fbb87be30943a89282c8c`（已推送 `main`）。
+- CI Run 与 Job 结果（对应提交 `41e154e`）：
+  - backend-ci Run `49226274879`：success；Job `worker-test` success、`api-test` success、`compose-validate` success。
+  - frontend-ci Run `49226274867`：success；Job `web-check` success。
+  - 仅出现 `actions/checkout` 等 Action 的 Node 20 弃用提示，不影响结果。
 
 ## 9. 数据库声明
 
