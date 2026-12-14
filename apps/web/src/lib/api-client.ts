@@ -5660,4 +5660,1139 @@ export function listSafetyArchive(projectId: string, filters: SafetyListFilters 
   );
 }
 
+/* ------------------------------ 施工设备管理 ------------------------------ */
+
+/**
+ * 施工设备管理。数据由后端内存仓储提供，服务重启即丢失；金额由后端以 Decimal 计算，
+ * 接口统一返回两位小数文本，前端只做展示，不做金额运算。
+ */
+export type EquipmentStatus =
+  | "pending_acceptance"
+  | "idle"
+  | "in_use"
+  | "fault"
+  | "maintenance"
+  | "returned"
+  | "disabled";
+
+export const EQUIPMENT_STATUS_LABELS: Record<EquipmentStatus, string> = {
+  pending_acceptance: "待验收",
+  idle: "闲置",
+  in_use: "使用中",
+  fault: "故障",
+  maintenance: "保养中",
+  returned: "已退场",
+  disabled: "停用",
+};
+
+export type EquipmentSource = "owned" | "leased" | "subcontractor";
+export type EquipmentCheckType = "daily" | "periodic" | "special" | "entry" | "exit";
+export type EquipmentCheckResult = "qualified" | "unqualified" | "not_applicable";
+export type EquipmentMaintenanceType =
+  | "routine"
+  | "level_one"
+  | "level_two"
+  | "overhaul"
+  | "special";
+export type EquipmentMaintenanceStatus = "planned" | "in_progress" | "completed" | "failed" | "cancelled";
+export type EquipmentFaultType =
+  | "mechanical"
+  | "electrical"
+  | "hydraulic"
+  | "structural"
+  | "control"
+  | "other";
+export type EquipmentFaultSeverity = "minor" | "major" | "critical";
+export type EquipmentRepairStatus =
+  | "reported"
+  | "assigned"
+  | "repairing"
+  | "pending_acceptance"
+  | "completed"
+  | "cancelled"
+  | "returned";
+export type EquipmentTransferStatus = "pending" | "accepted" | "rejected" | "cancelled";
+export type EquipmentExitStatus = "pending" | "approved" | "rejected";
+export type EquipmentCostCategory = "lease" | "repair" | "maintenance" | "usage" | "other";
+export type EquipmentAcceptanceResult = "passed" | "rejected";
+export type EquipmentUsageStatus = "active" | "ended";
+export type EquipmentWarningType =
+  | "maintenance_overdue"
+  | "inspection_overdue"
+  | "fault"
+  | "repair_overdue"
+  | "idle";
+
+export interface EquipmentAttachment {
+  name: string;
+  description: string;
+  url: string;
+}
+
+export interface EquipmentCheckItem {
+  name: string;
+  result: EquipmentCheckResult;
+  note: string;
+}
+
+export interface EquipmentMaintenanceItem {
+  name: string;
+  result: string;
+  note: string;
+}
+
+export interface EquipmentPartUsage {
+  material_id: string | null;
+  material_code: string;
+  name: string;
+  quantity: string;
+  unit: string;
+}
+
+export interface EquipmentStatusEvent {
+  action: string;
+  from_status: string | null;
+  to_status: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+export interface EquipmentCategory {
+  id: string;
+  project_id: string;
+  kind: string;
+  code: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  system: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export type EquipmentCategoryInput = Pick<EquipmentCategory, "kind" | "code" | "name" | "description"> & {
+  idempotency_key?: string | null;
+};
+
+export type EquipmentCategoryPatch = Partial<Pick<EquipmentCategory, "name" | "description" | "enabled">>;
+
+export interface Equipment {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  category: string;
+  model: string;
+  specification: string;
+  brand: string;
+  manufacturer: string;
+  serial_number: string;
+  purchase_date: string | null;
+  original_value: string | null;
+  source: EquipmentSource;
+  owner_unit: string;
+  responsible_person: string;
+  technical_params: string;
+  unit: string;
+  equipment_type: string;
+  usage: string;
+  status: EquipmentStatus;
+  current_location: string;
+  current_area: string;
+  wbs_task_id: string | null;
+  note: string;
+  attachments: EquipmentAttachment[];
+  status_events: EquipmentStatusEvent[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type EquipmentInput = Pick<
+  Equipment,
+  | "name"
+  | "category"
+  | "model"
+  | "specification"
+  | "brand"
+  | "manufacturer"
+  | "serial_number"
+  | "purchase_date"
+  | "original_value"
+  | "source"
+  | "owner_unit"
+  | "responsible_person"
+  | "technical_params"
+  | "unit"
+  | "equipment_type"
+  | "usage"
+  | "note"
+> & { attachments?: EquipmentAttachment[]; idempotency_key?: string | null };
+
+export type EquipmentPatch = Partial<EquipmentInput>;
+
+export interface EquipmentStatusActionInput {
+  operator?: string;
+  note?: string;
+  attachments?: EquipmentAttachment[];
+}
+
+export interface EquipmentEntry {
+  id: string;
+  project_id: string;
+  code: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  entry_date: string;
+  source: EquipmentSource;
+  entry_unit: string;
+  location: string;
+  quantity: number;
+  responsible_person: string;
+  items: EquipmentCheckItem[];
+  result: EquipmentAcceptanceResult | null;
+  acceptor: string;
+  opinion: string;
+  reason: string;
+  accepted_at: string | null;
+  attachments: EquipmentAttachment[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EquipmentEntryInput {
+  equipment_id: string;
+  entry_date: string;
+  source?: EquipmentSource;
+  entry_unit?: string;
+  location?: string;
+  quantity?: number;
+  responsible_person?: string;
+  items?: EquipmentCheckItem[];
+  attachments?: EquipmentAttachment[];
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface EquipmentEntryAcceptanceInput {
+  result: EquipmentAcceptanceResult;
+  acceptor: string;
+  opinion?: string;
+  reason?: string;
+  items?: EquipmentCheckItem[] | null;
+  attachments?: EquipmentAttachment[];
+  accepted_at?: string | null;
+}
+
+export interface EquipmentUsageWorkload {
+  hours: string;
+  shifts: string;
+  workload: string;
+  recorded_at: string;
+  operator: string;
+  note: string;
+}
+
+export interface EquipmentUsage {
+  id: string;
+  project_id: string;
+  code: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  area: string;
+  wbs_task_id: string | null;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  use_unit: string;
+  operator: string;
+  start_date: string;
+  planned_end_date: string | null;
+  actual_end_date: string | null;
+  status: EquipmentUsageStatus;
+  total_hours: string;
+  total_shifts: string;
+  workloads: EquipmentUsageWorkload[];
+  status_events: EquipmentStatusEvent[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EquipmentUsageInput {
+  equipment_id: string;
+  area?: string;
+  wbs_task_id?: string | null;
+  use_unit?: string;
+  operator?: string;
+  start_date: string;
+  planned_end_date?: string | null;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface EquipmentUsageWorkloadInput {
+  hours?: string;
+  shifts?: string;
+  workload?: string;
+  recorded_at?: string | null;
+  operator?: string;
+  note?: string;
+}
+
+export interface EquipmentUsageEndInput {
+  end_date: string;
+  operator?: string;
+  note?: string;
+  suspended?: boolean;
+}
+
+export interface EquipmentCheck {
+  id: string;
+  project_id: string;
+  code: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  type: EquipmentCheckType;
+  items: EquipmentCheckItem[];
+  result: EquipmentCheckResult;
+  inspector: string;
+  checked_at: string;
+  opinion: string;
+  issue_description: string;
+  safety_inspection_id: string | null;
+  safety_hazard_id: string | null;
+  fault_id: string | null;
+  repair_id: string | null;
+  attachments: EquipmentAttachment[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EquipmentCheckInput {
+  equipment_id: string;
+  type?: EquipmentCheckType;
+  items: EquipmentCheckItem[];
+  inspector: string;
+  checked_at?: string | null;
+  opinion?: string;
+  issue_description?: string;
+  safety_inspection_id?: string | null;
+  safety_hazard_id?: string | null;
+  attachments?: EquipmentAttachment[];
+  idempotency_key?: string | null;
+}
+
+export interface EquipmentCheckPlan {
+  id: string;
+  project_id: string;
+  code: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  type: EquipmentCheckType;
+  interval_days: number;
+  next_due: string;
+  responsible_person: string;
+  active: boolean;
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EquipmentCheckPlanInput {
+  equipment_id: string;
+  type?: EquipmentCheckType;
+  interval_days?: number;
+  next_due: string;
+  responsible_person?: string;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface EquipmentCheckConvertInput {
+  target: "fault" | "repair";
+  severity?: EquipmentFaultSeverity;
+  fault_type?: EquipmentFaultType;
+  description?: string;
+  reporter?: string;
+  reporter_note?: string;
+}
+
+export interface EquipmentMaintenance {
+  id: string;
+  project_id: string;
+  code: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  type: EquipmentMaintenanceType;
+  interval_days: number;
+  items: EquipmentMaintenanceItem[];
+  planned_date: string;
+  actual_date: string | null;
+  responsible_person: string;
+  maintenance_unit: string;
+  content: string;
+  result: string;
+  cost: string;
+  next_planned_date: string | null;
+  status: EquipmentMaintenanceStatus;
+  overdue: boolean;
+  fault_id: string | null;
+  attachments: EquipmentAttachment[];
+  status_events: EquipmentStatusEvent[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EquipmentMaintenancePlanInput {
+  equipment_id: string;
+  type?: EquipmentMaintenanceType;
+  interval_days?: number;
+  items?: EquipmentMaintenanceItem[];
+  planned_date: string;
+  responsible_person?: string;
+  maintenance_unit?: string;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface EquipmentMaintenanceCompleteInput {
+  actual_date: string;
+  performer: string;
+  maintenance_unit?: string;
+  content?: string;
+  result?: "qualified" | "failed";
+  cost?: string;
+  items?: EquipmentMaintenanceItem[] | null;
+  next_planned_date?: string | null;
+  fault_found?: boolean;
+  attachments?: EquipmentAttachment[];
+  note?: string;
+}
+
+export interface EquipmentFault {
+  id: string;
+  project_id: string;
+  code: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  type: EquipmentFaultType;
+  description: string;
+  discovered_at: string;
+  discoverer: string;
+  severity: EquipmentFaultSeverity;
+  impact: string;
+  safety_risk: string;
+  suspended: boolean;
+  source_check_id: string | null;
+  safety_hazard_id: string | null;
+  repair_ids: string[];
+  attachments: EquipmentAttachment[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EquipmentFaultInput {
+  equipment_id: string;
+  type?: EquipmentFaultType;
+  description: string;
+  discovered_at?: string | null;
+  discoverer?: string;
+  severity?: EquipmentFaultSeverity;
+  impact?: string;
+  safety_risk?: string;
+  suspend_equipment?: boolean;
+  source_check_id?: string | null;
+  safety_hazard_id?: string | null;
+  attachments?: EquipmentAttachment[];
+  idempotency_key?: string | null;
+}
+
+export interface EquipmentRepair {
+  id: string;
+  project_id: string;
+  code: string;
+  fault_id: string;
+  fault_code: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  status: EquipmentRepairStatus;
+  repair_unit: string;
+  repairer: string;
+  started_at: string | null;
+  ended_at: string | null;
+  content: string;
+  parts: EquipmentPartUsage[];
+  cost: string;
+  labor_cost: string;
+  parts_cost: string;
+  result: string;
+  acceptance_result: EquipmentAcceptanceResult | null;
+  acceptor: string;
+  acceptance_opinion: string;
+  acceptance_reason: string;
+  accepted_at: string | null;
+  restore_requested: boolean;
+  attachments: EquipmentAttachment[];
+  status_events: EquipmentStatusEvent[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EquipmentRepairInput {
+  fault_id: string;
+  repair_unit?: string;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface EquipmentRepairAssignInput {
+  repair_unit: string;
+  repairer?: string;
+  operator?: string;
+  note?: string;
+}
+
+export interface EquipmentRepairStartInput {
+  repairer?: string;
+  started_at?: string | null;
+  operator?: string;
+  note?: string;
+}
+
+export interface EquipmentRepairFinishInput {
+  ended_at?: string | null;
+  content: string;
+  parts?: EquipmentPartUsage[];
+  cost?: string;
+  labor_cost?: string;
+  parts_cost?: string;
+  result?: string;
+  operator?: string;
+  attachments?: EquipmentAttachment[];
+  note?: string;
+}
+
+export interface EquipmentRepairAcceptInput {
+  result: EquipmentAcceptanceResult;
+  acceptor: string;
+  opinion?: string;
+  reason?: string;
+  accepted_at?: string | null;
+  restore_equipment?: boolean;
+}
+
+export interface EquipmentTransfer {
+  id: string;
+  project_id: string;
+  code: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  from_project_id: string;
+  to_project_id: string;
+  reason: string;
+  transfer_date: string;
+  from_responsible: string;
+  to_responsible: string;
+  status: EquipmentTransferStatus;
+  acceptance_result: EquipmentAcceptanceResult | null;
+  acceptor: string;
+  acceptance_opinion: string;
+  accepted_at: string | null;
+  status_events: EquipmentStatusEvent[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EquipmentTransferInput {
+  equipment_id: string;
+  to_project_id: string;
+  reason: string;
+  transfer_date: string;
+  from_responsible?: string;
+  to_responsible?: string;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface EquipmentTransferAcceptInput {
+  result: EquipmentAcceptanceResult;
+  acceptor: string;
+  opinion?: string;
+  accepted_at?: string | null;
+}
+
+export interface EquipmentExit {
+  id: string;
+  project_id: string;
+  code: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  reason: string;
+  exit_date: string;
+  responsible_person: string;
+  status: EquipmentExitStatus;
+  result: EquipmentAcceptanceResult | null;
+  acceptor: string;
+  opinion: string;
+  reject_reason: string;
+  accepted_at: string | null;
+  items: EquipmentCheckItem[];
+  force_closed: boolean;
+  pending_note: string;
+  attachments: EquipmentAttachment[];
+  status_events: EquipmentStatusEvent[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EquipmentExitInput {
+  equipment_id: string;
+  reason: string;
+  exit_date: string;
+  responsible_person?: string;
+  items?: EquipmentCheckItem[];
+  force_close_pending?: boolean;
+  pending_note?: string;
+  attachments?: EquipmentAttachment[];
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface EquipmentExitAcceptInput {
+  result: EquipmentAcceptanceResult;
+  acceptor: string;
+  opinion?: string;
+  reason?: string;
+  accepted_at?: string | null;
+  items?: EquipmentCheckItem[] | null;
+}
+
+export interface EquipmentCost {
+  id: string;
+  project_id: string;
+  code: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  category: EquipmentCostCategory;
+  amount: string;
+  occurred_on: string;
+  source_id: string | null;
+  source_kind: string;
+  description: string;
+  unit_name: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EquipmentCostInput {
+  equipment_id: string;
+  category: EquipmentCostCategory;
+  amount: string;
+  occurred_on: string;
+  source_id?: string | null;
+  source_kind?: string;
+  description?: string;
+  unit_name?: string;
+  idempotency_key?: string | null;
+}
+
+export interface EquipmentCategoryCount {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface EquipmentMonthTrend {
+  month: string;
+  entries: number;
+  exits: number;
+  in_use: number;
+}
+
+export interface EquipmentOverview {
+  total: number;
+  on_site: number;
+  returned: number;
+  pending_acceptance: number;
+  in_use: number;
+  idle: number;
+  fault: number;
+  maintenance: number;
+  disabled: number;
+  maintenance_due: number;
+  maintenance_overdue: number;
+  pending_repair: number;
+  utilization_rate: string;
+  fault_rate: string;
+  repair_count: number;
+  repair_cost: string;
+  maintenance_cost: string;
+  lease_cost: string;
+  total_cost: string;
+  by_status: Record<string, number>;
+  by_category: EquipmentCategoryCount[];
+  as_of: string;
+}
+
+export interface EquipmentCostStat {
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  category: string;
+  repair_cost: string;
+  maintenance_cost: string;
+  lease_cost: string;
+  usage_cost: string;
+  total_cost: string;
+  repair_count: number;
+}
+
+export interface EquipmentCostCategoryStat {
+  key: string;
+  label: string;
+  amount: string;
+}
+
+export interface EquipmentMonthCostStat {
+  month: string;
+  amount: string;
+}
+
+export interface EquipmentSourceCostStat {
+  key: string;
+  label: string;
+  equipment_count: number;
+  amount: string;
+}
+
+export interface EquipmentRepairStat {
+  repair_id: string;
+  repair_code: string;
+  equipment_code: string;
+  equipment_name: string;
+  status: string;
+  cost: string;
+  overdue: boolean;
+}
+
+export interface EquipmentMaintenanceDue {
+  maintenance_id: string;
+  maintenance_code: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  planned_date: string;
+  overdue_days: number;
+  overdue: boolean;
+}
+
+export interface EquipmentStatistics {
+  overview: EquipmentOverview;
+  by_category: EquipmentCategoryCount[];
+  by_status: EquipmentCategoryCount[];
+  by_source: EquipmentCategoryCount[];
+  monthly_trend: EquipmentMonthTrend[];
+  by_equipment: EquipmentCostStat[];
+  by_category_cost: EquipmentCostCategoryStat[];
+  by_month_cost: EquipmentMonthCostStat[];
+  by_source_cost: EquipmentSourceCostStat[];
+  repair_stats: EquipmentRepairStat[];
+  maintenance_due: EquipmentMaintenanceDue[];
+}
+
+export interface EquipmentArchiveEntry {
+  kind: string;
+  id: string;
+  code: string;
+  title: string;
+  status: string;
+  equipment_id: string;
+  equipment_code: string;
+  occurred_on: string;
+  detail: Record<string, unknown>;
+}
+
+export interface EquipmentWarning {
+  type: EquipmentWarningType;
+  label: string;
+  equipment_id: string;
+  equipment_code: string;
+  equipment_name: string;
+  source_kind: string;
+  source_id: string;
+  source_code: string;
+  rule: string;
+  trigger: string;
+  due_date: string | null;
+  overdue_days: number;
+  severity: "info" | "warning" | "critical";
+}
+
+export interface EquipmentArchive {
+  equipment: Equipment;
+  entries: EquipmentEntry[];
+  usages: EquipmentUsage[];
+  checks: EquipmentCheck[];
+  maintenances: EquipmentMaintenance[];
+  faults: EquipmentFault[];
+  repairs: EquipmentRepair[];
+  transfers: EquipmentTransfer[];
+  exits: EquipmentExit[];
+  costs: EquipmentCost[];
+  warnings: EquipmentWarning[];
+  total_cost: string;
+}
+
+export interface EquipmentListFilters {
+  status?: string;
+  category?: string;
+  source?: string;
+  result?: string;
+  type?: string;
+  severity?: string;
+  kind?: string;
+  equipment_id?: string;
+  month?: string;
+  overdue_only?: boolean;
+  keyword?: string;
+  page?: number;
+  limit?: number;
+}
+
+const equipmentPath = (projectId: string) => `${projectPath(projectId)}/equipment`;
+
+function equipmentQuery(filters: EquipmentListFilters): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value === undefined || value === null || value === "" || value === false) continue;
+    search.set(key, String(value));
+  }
+  return search.size ? `?${search}` : "";
+}
+
+async function writeEquipment<T>(path: string, method: ApiMethod, body: unknown): Promise<T> {
+  const response = await apiRequest<ApiEnvelope<T>>(path, { method, body });
+  return response.data;
+}
+
+export function getEquipmentOverview(projectId: string) {
+  return apiGetEnvelope<EquipmentOverview>(`${equipmentPath(projectId)}/overview`);
+}
+
+export function getEquipmentStatistics(projectId: string, month?: string) {
+  return apiGetEnvelope<EquipmentStatistics>(
+    `${equipmentPath(projectId)}/statistics${equipmentQuery({ month })}`,
+  );
+}
+
+export function listEquipmentWarnings(projectId: string) {
+  return apiGetEnvelope<EquipmentWarning[]>(`${equipmentPath(projectId)}/warnings`);
+}
+
+export function listEquipmentArchive(projectId: string, filters: EquipmentListFilters = {}) {
+  return apiGetEnvelope<EquipmentArchiveEntry[]>(
+    `${equipmentPath(projectId)}/archive${equipmentQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function getEquipmentArchive(projectId: string, equipmentId: string) {
+  return apiGetEnvelope<EquipmentArchive>(
+    `${equipmentPath(projectId)}/equipment/${encodeURIComponent(equipmentId)}/archive`,
+  );
+}
+
+export function listEquipmentCategories(projectId: string, kind?: string) {
+  return apiGetEnvelope<EquipmentCategory[]>(
+    `${equipmentPath(projectId)}/categories${equipmentQuery({ kind })}`,
+  );
+}
+
+export function createEquipmentCategory(projectId: string, input: EquipmentCategoryInput) {
+  return writeEquipment<EquipmentCategory>(`${equipmentPath(projectId)}/categories`, "POST", input);
+}
+
+export function updateEquipmentCategory(
+  projectId: string,
+  categoryId: string,
+  input: EquipmentCategoryPatch,
+) {
+  return writeEquipment<EquipmentCategory>(
+    `${equipmentPath(projectId)}/categories/${encodeURIComponent(categoryId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function listEquipment(projectId: string, filters: EquipmentListFilters = {}) {
+  return apiGetEnvelope<Equipment[]>(
+    `${equipmentPath(projectId)}/equipment${equipmentQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function getEquipment(projectId: string, equipmentId: string) {
+  return apiGetEnvelope<Equipment>(
+    `${equipmentPath(projectId)}/equipment/${encodeURIComponent(equipmentId)}`,
+  );
+}
+
+export function createEquipment(projectId: string, input: EquipmentInput) {
+  return writeEquipment<Equipment>(`${equipmentPath(projectId)}/equipment`, "POST", input);
+}
+
+export function updateEquipment(projectId: string, equipmentId: string, input: EquipmentPatch) {
+  return writeEquipment<Equipment>(
+    `${equipmentPath(projectId)}/equipment/${encodeURIComponent(equipmentId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function disableEquipment(projectId: string, equipmentId: string, input: EquipmentStatusActionInput = {}) {
+  return writeEquipment<Equipment>(
+    `${equipmentPath(projectId)}/equipment/${encodeURIComponent(equipmentId)}/disable`,
+    "POST",
+    input,
+  );
+}
+
+export function listEquipmentEntries(projectId: string, filters: EquipmentListFilters = {}) {
+  return apiGetEnvelope<EquipmentEntry[]>(
+    `${equipmentPath(projectId)}/entries${equipmentQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function createEquipmentEntry(projectId: string, input: EquipmentEntryInput) {
+  return writeEquipment<EquipmentEntry>(`${equipmentPath(projectId)}/entries`, "POST", input);
+}
+
+export function acceptEquipmentEntry(projectId: string, entryId: string, input: EquipmentEntryAcceptanceInput) {
+  return writeEquipment<EquipmentEntry>(
+    `${equipmentPath(projectId)}/entries/${encodeURIComponent(entryId)}/accept`,
+    "POST",
+    input,
+  );
+}
+
+export function listEquipmentUsages(projectId: string, filters: EquipmentListFilters = {}) {
+  return apiGetEnvelope<EquipmentUsage[]>(
+    `${equipmentPath(projectId)}/usages${equipmentQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function createEquipmentUsage(projectId: string, input: EquipmentUsageInput) {
+  return writeEquipment<EquipmentUsage>(`${equipmentPath(projectId)}/usages`, "POST", input);
+}
+
+export function addEquipmentWorkload(projectId: string, usageId: string, input: EquipmentUsageWorkloadInput) {
+  return writeEquipment<EquipmentUsage>(
+    `${equipmentPath(projectId)}/usages/${encodeURIComponent(usageId)}/workloads`,
+    "POST",
+    input,
+  );
+}
+
+export function endEquipmentUsage(projectId: string, usageId: string, input: EquipmentUsageEndInput) {
+  return writeEquipment<EquipmentUsage>(
+    `${equipmentPath(projectId)}/usages/${encodeURIComponent(usageId)}/end`,
+    "POST",
+    input,
+  );
+}
+
+export function listEquipmentChecks(projectId: string, filters: EquipmentListFilters = {}) {
+  return apiGetEnvelope<EquipmentCheck[]>(
+    `${equipmentPath(projectId)}/checks${equipmentQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function createEquipmentCheck(projectId: string, input: EquipmentCheckInput) {
+  return writeEquipment<EquipmentCheck>(`${equipmentPath(projectId)}/checks`, "POST", input);
+}
+
+export function convertEquipmentCheck(projectId: string, checkId: string, input: EquipmentCheckConvertInput) {
+  return writeEquipment<EquipmentCheck>(
+    `${equipmentPath(projectId)}/checks/${encodeURIComponent(checkId)}/convert`,
+    "POST",
+    input,
+  );
+}
+
+export function listEquipmentCheckPlans(projectId: string) {
+  return apiGetEnvelope<EquipmentCheckPlan[]>(`${equipmentPath(projectId)}/check-plans`);
+}
+
+export function createEquipmentCheckPlan(projectId: string, input: EquipmentCheckPlanInput) {
+  return writeEquipment<EquipmentCheckPlan>(`${equipmentPath(projectId)}/check-plans`, "POST", input);
+}
+
+export function listEquipmentMaintenances(projectId: string, filters: EquipmentListFilters = {}) {
+  return apiGetEnvelope<EquipmentMaintenance[]>(
+    `${equipmentPath(projectId)}/maintenances${equipmentQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function createEquipmentMaintenancePlan(projectId: string, input: EquipmentMaintenancePlanInput) {
+  return writeEquipment<EquipmentMaintenance>(`${equipmentPath(projectId)}/maintenances`, "POST", input);
+}
+
+export function completeEquipmentMaintenance(
+  projectId: string,
+  maintenanceId: string,
+  input: EquipmentMaintenanceCompleteInput,
+) {
+  return writeEquipment<EquipmentMaintenance>(
+    `${equipmentPath(projectId)}/maintenances/${encodeURIComponent(maintenanceId)}/complete`,
+    "POST",
+    input,
+  );
+}
+
+export function cancelEquipmentMaintenance(
+  projectId: string,
+  maintenanceId: string,
+  input: EquipmentStatusActionInput = {},
+) {
+  return writeEquipment<EquipmentMaintenance>(
+    `${equipmentPath(projectId)}/maintenances/${encodeURIComponent(maintenanceId)}/cancel`,
+    "POST",
+    input,
+  );
+}
+
+export function listEquipmentFaults(projectId: string, filters: EquipmentListFilters = {}) {
+  return apiGetEnvelope<EquipmentFault[]>(
+    `${equipmentPath(projectId)}/faults${equipmentQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function createEquipmentFault(projectId: string, input: EquipmentFaultInput) {
+  return writeEquipment<EquipmentFault>(`${equipmentPath(projectId)}/faults`, "POST", input);
+}
+
+export function listEquipmentRepairs(projectId: string, filters: EquipmentListFilters = {}) {
+  return apiGetEnvelope<EquipmentRepair[]>(
+    `${equipmentPath(projectId)}/repairs${equipmentQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function createEquipmentRepair(projectId: string, input: EquipmentRepairInput) {
+  return writeEquipment<EquipmentRepair>(`${equipmentPath(projectId)}/repairs`, "POST", input);
+}
+
+export function assignEquipmentRepair(projectId: string, repairId: string, input: EquipmentRepairAssignInput) {
+  return writeEquipment<EquipmentRepair>(
+    `${equipmentPath(projectId)}/repairs/${encodeURIComponent(repairId)}/assign`,
+    "POST",
+    input,
+  );
+}
+
+export function startEquipmentRepair(projectId: string, repairId: string, input: EquipmentRepairStartInput = {}) {
+  return writeEquipment<EquipmentRepair>(
+    `${equipmentPath(projectId)}/repairs/${encodeURIComponent(repairId)}/start`,
+    "POST",
+    input,
+  );
+}
+
+export function finishEquipmentRepair(projectId: string, repairId: string, input: EquipmentRepairFinishInput) {
+  return writeEquipment<EquipmentRepair>(
+    `${equipmentPath(projectId)}/repairs/${encodeURIComponent(repairId)}/finish`,
+    "POST",
+    input,
+  );
+}
+
+export function acceptEquipmentRepair(projectId: string, repairId: string, input: EquipmentRepairAcceptInput) {
+  return writeEquipment<EquipmentRepair>(
+    `${equipmentPath(projectId)}/repairs/${encodeURIComponent(repairId)}/accept`,
+    "POST",
+    input,
+  );
+}
+
+export function cancelEquipmentRepair(
+  projectId: string,
+  repairId: string,
+  input: EquipmentStatusActionInput = {},
+) {
+  return writeEquipment<EquipmentRepair>(
+    `${equipmentPath(projectId)}/repairs/${encodeURIComponent(repairId)}/cancel`,
+    "POST",
+    input,
+  );
+}
+
+export function listEquipmentTransfers(projectId: string, filters: EquipmentListFilters = {}) {
+  return apiGetEnvelope<EquipmentTransfer[]>(
+    `${equipmentPath(projectId)}/transfers${equipmentQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function createEquipmentTransfer(projectId: string, input: EquipmentTransferInput) {
+  return writeEquipment<EquipmentTransfer>(`${equipmentPath(projectId)}/transfers`, "POST", input);
+}
+
+export function acceptEquipmentTransfer(projectId: string, transferId: string, input: EquipmentTransferAcceptInput) {
+  return writeEquipment<EquipmentTransfer>(
+    `${equipmentPath(projectId)}/transfers/${encodeURIComponent(transferId)}/accept`,
+    "POST",
+    input,
+  );
+}
+
+export function listEquipmentExits(projectId: string, filters: EquipmentListFilters = {}) {
+  return apiGetEnvelope<EquipmentExit[]>(
+    `${equipmentPath(projectId)}/exits${equipmentQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function createEquipmentExit(projectId: string, input: EquipmentExitInput) {
+  return writeEquipment<EquipmentExit>(`${equipmentPath(projectId)}/exits`, "POST", input);
+}
+
+export function acceptEquipmentExit(projectId: string, exitId: string, input: EquipmentExitAcceptInput) {
+  return writeEquipment<EquipmentExit>(
+    `${equipmentPath(projectId)}/exits/${encodeURIComponent(exitId)}/accept`,
+    "POST",
+    input,
+  );
+}
+
+export function listEquipmentCosts(projectId: string, filters: EquipmentListFilters = {}) {
+  return apiGetEnvelope<EquipmentCost[]>(
+    `${equipmentPath(projectId)}/costs${equipmentQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function createEquipmentCost(projectId: string, input: EquipmentCostInput) {
+  return writeEquipment<EquipmentCost>(`${equipmentPath(projectId)}/costs`, "POST", input);
+}
+
 

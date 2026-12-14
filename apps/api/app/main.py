@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api.cost import router as cost_router
+from app.api.equipment import router as equipment_router
 from app.api.health import router as health_router
 from app.api.logistics import router as logistics_router
 from app.api.materials import router as materials_router
@@ -29,6 +30,7 @@ from app.infrastructure.db import create_engine, create_session_factory
 from app.infrastructure.redis_client import create_redis_client
 from app.infrastructure.storage import build_storage
 from app.modules.cost import InMemoryCostRepository
+from app.modules.equipment import InMemoryEquipmentRepository
 from app.modules.logistics import InMemoryLogisticsRepository
 from app.modules.materials import InMemoryMaterialsRepository
 from app.modules.procurement import InMemoryProcurementRepository
@@ -101,6 +103,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.safety_repository = InMemorySafetyRepository(
         wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
     )
+    # 设备模块只通过只读查询关联 WBS、物料、后勤、安全数据，不写入其它模块存储
+    app.state.equipment_repository = InMemoryEquipmentRepository(
+        wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
+        material_lookup=lambda project_id, material_id: app.state.materials_repository.get_material(
+            project_id, material_id
+        ),
+        facility_lookup=lambda project_id, facility_id: app.state.logistics_repository.get_facility(
+            project_id, facility_id
+        ),
+        resource_lookup=lambda project_id, resource_id: app.state.logistics_repository.get_resource(
+            project_id, resource_id
+        ),
+        safety_inspection_lookup=lambda project_id, inspection_id: (
+            app.state.safety_repository.get_inspection(project_id, inspection_id)
+        ),
+        safety_hazard_lookup=lambda project_id, hazard_id: app.state.safety_repository.get_hazard(
+            project_id, hazard_id
+        ),
+    )
 
     app.add_middleware(
         CORSMiddleware,
@@ -138,6 +159,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(logistics_router, prefix="/api/v1")
     app.include_router(quality_router, prefix="/api/v1")
     app.include_router(safety_router, prefix="/api/v1")
+    app.include_router(equipment_router, prefix="/api/v1")
     return app
 
 

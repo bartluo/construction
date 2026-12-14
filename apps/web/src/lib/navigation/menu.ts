@@ -107,6 +107,12 @@ export const NAV_SECTIONS: readonly NavSection[] = [
         permission: "safety:risk:read",
         description: "风险辨识、隐患整改与安全档案",
       },
+      {
+        href: "/equipment",
+        label: "设备管理",
+        permission: "equipment:asset:read",
+        description: "设备档案、进退场、检查保养与维修",
+      },
     ],
   },
 ];
