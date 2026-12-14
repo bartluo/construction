@@ -213,6 +213,8 @@ export function CostWorkspace() {
 
   const [budgetForm, setBudgetForm] = useState<CostBudgetInput | null>(null);
   const [editingBudget, setEditingBudget] = useState<string | null>(null);
+  /** 项目预算币种：已有预算取第一条，未编预算时由后端默认 CNY，这里取不到则为空。 */
+  const projectCurrency = budgets[0]?.currency ?? summary?.currency ?? null;
   const [subjectForm, setSubjectForm] = useState<CostSubjectInput | null>(null);
   const [contractForm, setContractForm] = useState<CostContractInput | null>(null);
   const [changeForm, setChangeForm] = useState({ amount: "", changed_on: "", description: "" });
@@ -652,7 +654,7 @@ export function CostWorkspace() {
               <Button
                 type="button"
                 onClick={() => {
-                  setBudgetForm({ ...blankBudget });
+                  setBudgetForm({ ...blankBudget, currency: projectCurrency ?? blankBudget.currency });
                   setEditingBudget(null);
                 }}
               >
@@ -769,6 +771,23 @@ export function CostWorkspace() {
                     }
                   />
                 </label>
+                <label>
+                  币种
+                  <input
+                    required
+                    maxLength={8}
+                    aria-label="预算币种"
+                    className={`${fieldClass} ml-2`}
+                    value={budgetForm.currency}
+                    onChange={(event) =>
+                      setBudgetForm({ ...budgetForm, currency: event.target.value.toUpperCase() })
+                    }
+                  />
+                </label>
+                <p role="note" className="text-xs text-muted-foreground">
+                  同一项目只允许一种预算币种：新建预算必须与现有预算币种一致；项目只有一条预算时可修改币种；系统不做汇率换算。
+                  {projectCurrency ? ` 当前项目预算币种：${projectCurrency}。` : ""}
+                </p>
                 <label>
                   预算状态
                   <select

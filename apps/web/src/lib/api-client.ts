@@ -662,6 +662,7 @@ export interface CostSummary {
   contract_count: number;
   expense_count: number;
   rule: string;
+  currency_rule?: string;
 }
 
 export interface SubjectBreakdown {

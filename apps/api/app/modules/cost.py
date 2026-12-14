@@ -52,6 +52,9 @@ ZERO = Decimal("0.00")
 CENT = Decimal("0.01")
 NEAR_LIMIT_PERCENT = Decimal("80")
 OVER_PERCENT = Decimal("100")
+# 项目无预算时汇总展示的默认币种；不涉及汇率换算
+DEFAULT_CURRENCY = "CNY"
+CURRENCY_RULE = "同一项目只允许一种预算币种，统计与总览统一采用该币种，不做汇率换算。"
 
 ALERT_RULE = (
     "预算执行率 = 已确认实际支出总额 / 预算总额 × 100%；"
@@ -371,6 +374,7 @@ class CostSummary(BaseModel):
     contract_count: int
     expense_count: int
     rule: str = ALERT_RULE
+    currency_rule: str = CURRENCY_RULE
 
 
 class CostAnalysis(CostSummary):
@@ -555,11 +559,33 @@ class InMemoryCostRepository:
                 raise NotFoundError("预算不存在")
             return budget.model_copy(deep=True)
 
+    def _ensure_budget_currency(
+        self,
+        project_id: str,
+        currency: str,
+        exclude: str | None = None,
+    ) -> None:
+        """同一项目只允许一种预算币种，不做汇率换算，冲突直接拒绝。"""
+        bucket = self._budget_bucket(project_id)
+        for item in bucket.values():
+            if item.id != exclude and item.currency != currency:
+                raise BusinessRuleError(
+                    f"同一项目预算币种必须一致：项目已有预算币种为 {item.currency}，"
+                    f"不接受 {currency}",
+                    details=[
+                        {
+                            "field": "currency",
+                            "message": f"项目已有预算币种为 {item.currency}",
+                        }
+                    ],
+                )
+
     def create_budget(self, project_id: str, data: BudgetInput) -> Budget:
         with self._lock:
             bucket = self._budget_bucket(project_id)
             if any(item.code == data.code for item in bucket.values()):
                 raise ConflictError("同一项目内预算编号已存在")
+            self._ensure_budget_currency(project_id, data.currency)
             now = datetime.now(UTC)
             budget = Budget(
                 **data.model_dump(),
@@ -584,6 +610,12 @@ class InMemoryCostRepository:
                     for item in bucket.values()
                 ):
                     raise ConflictError("同一项目内预算编号已存在")
+            if changes.get("currency") is not None:
+                self._ensure_budget_currency(
+                    project_id,
+                    changes["currency"],
+                    exclude=budget_id,
+                )
             if "total_amount" in changes and changes["total_amount"] is not None:
                 if changes["total_amount"] < ZERO:
                     raise BusinessRuleError("预算总金额不能为负数")
@@ -682,23 +714,60 @@ class InMemoryCostRepository:
                     raise NotFoundError("父级科目不存在")
                 if parent_id in self._descendants(project_id, subject_id):
                     raise BusinessRuleError("科目父子关系不能形成循环")
-                changes["level"] = bucket[parent_id].level + 1
-            elif "parent_id" in changes:
-                changes["level"] = 1
             if "budget_amount" in changes and changes["budget_amount"] is not None:
                 if changes["budget_amount"] < ZERO:
                     raise BusinessRuleError("科目预算金额不能为负数")
                 changes["budget_amount"] = _money(changes["budget_amount"])
-            updated = subject.model_copy(update={**changes, "updated_at": datetime.now(UTC)})
-            bucket[subject_id] = updated
-            # 父级变化后同步整棵子树的层级
-            if "level" in changes:
-                for child_id in self._descendants(project_id, subject_id):
-                    child = bucket[child_id]
-                    parent = bucket.get(child.parent_id or "")
-                    if parent is not None:
-                        bucket[child_id] = child.model_copy(update={"level": parent.level + 1})
+            now = datetime.now(UTC)
+            updated = subject.model_copy(update={**changes, "updated_at": now})
+            updated = _validate(CostSubject, updated.model_dump(), "成本科目数据校验失败")
+            # 父级变化后按 BFS 顺序（父先子后）确定性重算整棵受影响子树，
+            # 全部算完再一次性写回，校验或计算失败不会留下部分更新的树。
+            if "parent_id" in changes:
+                parent_id = changes["parent_id"]
+                updated = updated.model_copy(
+                    update={"level": 1 if parent_id is None else bucket[parent_id].level + 1}
+                )
+                recalculated = self._recalculate_subtree_levels(bucket, updated, now)
+                bucket.update(recalculated)
+            else:
+                bucket[subject_id] = updated
             return bucket[subject_id].model_copy(deep=True)
+
+    def _recalculate_subtree_levels(
+        self,
+        bucket: dict[str, CostSubject],
+        root: CostSubject,
+        touched_at: datetime | None,
+    ) -> dict[str, CostSubject]:
+        """以 root 为起点自顶向下重算子树层级。
+
+        子节点顺序按 (code, id) 排序，保证同一数据多次计算结果一致；
+        父节点在入队时已确定层级，因此任意深度的科目都能一次算对。
+        """
+        children: dict[str, list[CostSubject]] = {}
+        for item in bucket.values():
+            if item.parent_id is not None and item.id != root.id:
+                children.setdefault(item.parent_id, []).append(item)
+        result: dict[str, CostSubject] = {root.id: root}
+        queue: list[CostSubject] = [root]
+        while queue:
+            current = queue.pop(0)
+            ordered = sorted(
+                children.get(current.id, []),
+                key=lambda item: (item.code, item.id),
+            )
+            for child in ordered:
+                if child.id in result:
+                    continue
+                level = current.level + 1
+                update: dict[str, object] = {"level": level}
+                if touched_at is not None:
+                    update["updated_at"] = touched_at
+                moved = child.model_copy(update=update)
+                result[moved.id] = moved
+                queue.append(moved)
+        return result
 
     def seed_default_subjects(self, project_id: str) -> list[CostSubject]:
         """为项目补齐 8 类初始科目；已存在的科目编码跳过，可重复调用。"""
@@ -857,11 +926,19 @@ class InMemoryCostRepository:
             return expense.model_copy(deep=True)
 
     def _next_expense_code(self, project_id: str, spent_on: date) -> str:
-        prefix = f"EXP-{spent_on:%Y%m%d}"
-        count = sum(
-            1 for item in self._expense_bucket(project_id).values() if item.code.startswith(prefix)
-        )
-        return f"{prefix}-{count + 1:03d}"
+        """按当日前缀现存编号的最大序号 +1 生成，避免删除记录后编号复用。
+
+        调用方必须已持有 self._lock，生成与写入在同一临界区内完成。
+        """
+        prefix = f"EXP-{spent_on:%Y%m%d}-"
+        largest = 0
+        for item in self._expense_bucket(project_id).values():
+            if not item.code.startswith(prefix):
+                continue
+            suffix = item.code[len(prefix):]
+            if suffix.isdigit():
+                largest = max(largest, int(suffix))
+        return f"{prefix}{largest + 1:03d}"
 
     def _resolve_links(
         self,
@@ -1021,7 +1098,7 @@ class InMemoryCostRepository:
         contract_total = sum((item.current_amount for item in contracts), ZERO)
         confirmed = sum((item.amount for item in expenses if item.status == "confirmed"), ZERO)
         unconfirmed = sum((item.amount for item in expenses if item.status == "draft"), ZERO)
-        currency = budgets[0].currency if budgets else "CNY"
+        currency = budgets[0].currency if budgets else DEFAULT_CURRENCY
         return CostSummary(
             project_id=project_id,
             currency=currency,

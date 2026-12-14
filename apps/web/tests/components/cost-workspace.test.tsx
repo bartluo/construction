@@ -322,6 +322,52 @@ describe("成本工作区", () => {
     );
   });
 
+  it("预算表单展示币种规则并沿用项目币种", async () => {
+    vi.mocked(api.listCostBudgets).mockResolvedValue({
+      data: [{ ...budget, currency: "USD" }],
+    });
+    render(<CostWorkspace />);
+    const section = await screen.findByRole("region", { name: "预算管理" });
+    fireEvent.click(within(section).getByRole("button", { name: "新建预算" }));
+    const form = within(section).getByRole("form", { name: "预算表单" });
+    expect(within(form).getByText(/同一项目只允许一种预算币种/)).toBeInTheDocument();
+    expect(within(form).getByText(/当前项目预算币种：USD/)).toBeInTheDocument();
+    expect(within(form).getByLabelText("预算币种")).toHaveValue("USD");
+
+    fireEvent.change(within(form).getByLabelText("预算编号"), { target: { value: "B-003" } });
+    fireEvent.change(within(form).getByLabelText("预算名称"), { target: { value: "美元预算" } });
+    fireEvent.change(within(form).getByLabelText("预算总金额"), { target: { value: "100.00" } });
+    fireEvent.change(within(form).getByLabelText("编制日期"), { target: { value: "2026-04-01" } });
+    fireEvent.change(within(form).getByLabelText("预算币种"), { target: { value: "usd" } });
+    fireEvent.submit(form);
+    await waitFor(() => expect(api.createCostBudget).toHaveBeenCalledTimes(1));
+    expect(api.createCostBudget).toHaveBeenCalledWith(
+      "p1",
+      expect.objectContaining({ code: "B-003", currency: "USD" }),
+    );
+  });
+
+  it("币种冲突时展示后端业务错误", async () => {
+    vi.mocked(api.createCostBudget).mockRejectedValueOnce(
+      new api.ApiClientError(
+        422,
+        "BUSINESS_RULE_VIOLATED",
+        "同一项目预算币种必须一致：项目已有预算币种为 CNY，不接受 USD",
+      ),
+    );
+    render(<CostWorkspace />);
+    const section = await screen.findByRole("region", { name: "预算管理" });
+    fireEvent.click(within(section).getByRole("button", { name: "新建预算" }));
+    const form = within(section).getByRole("form", { name: "预算表单" });
+    fireEvent.change(within(form).getByLabelText("预算编号"), { target: { value: "B-004" } });
+    fireEvent.change(within(form).getByLabelText("预算名称"), { target: { value: "美元预算" } });
+    fireEvent.change(within(form).getByLabelText("预算总金额"), { target: { value: "100.00" } });
+    fireEvent.change(within(form).getByLabelText("编制日期"), { target: { value: "2026-04-01" } });
+    fireEvent.change(within(form).getByLabelText("预算币种"), { target: { value: "USD" } });
+    fireEvent.submit(form);
+    expect(await screen.findByText(/项目已有预算币种为 CNY/)).toBeInTheDocument();
+  });
+
   it("编辑已有预算", async () => {
     render(<CostWorkspace />);
     const section = await screen.findByRole("region", { name: "预算管理" });
