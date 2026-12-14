@@ -294,8 +294,9 @@ def test_expense_code_after_deleting_middle(client: TestClient) -> None:
         json={"subject_id": subject["id"], "name": "n", "amount": "1.00", "spent_on": "2026-03-03"},
     ).json()["data"]
     assert next_one["code"] == "EXP-20260303-004"
-    existing = {item["code"] for item in client.get(f"{_cost(project_id)}/expenses").json()["data"]}
-    assert len(existing) == len(client.get(f"{_cost(project_id)}/expenses").json()["data"])
+    listed = client.get(f"{_cost(project_id)}/expenses").json()["data"]
+    codes = [item["code"] for item in listed]
+    assert sorted(codes) == ["EXP-20260303-001", "EXP-20260303-003", "EXP-20260303-004"]
 
 
 def test_expense_code_isolated_by_date(client: TestClient) -> None:
@@ -341,8 +342,8 @@ def test_expense_code_increments_from_largest(client: TestClient) -> None:
 
 def test_expense_code_no_duplicates_in_repository() -> None:
     repo, subject_id = _repo_with_subject()
-    codes = [_make(repo, subject_id).code for _ in range(20)]
-    assert len(set(codes)) == 20
-    assert codes[-1] == "EXP-20260301-020"
-    repo.delete_expense("p1", repo.list_expenses("p1")[0].id)
+    created = [_make(repo, subject_id) for _ in range(20)]
+    assert len({item.code for item in created}) == 20
+    assert created[-1].code == "EXP-20260301-020"
+    repo.delete_expense("p1", created[0].id)
     assert _make(repo, subject_id).code == "EXP-20260301-021"
