@@ -3413,4 +3413,872 @@ export function createLogisticsEvaluation(projectId: string, body: LogisticsEval
   );
 }
 
+/**
+ * 工程质量管理。基础路径 /api/v1/projects/{projectId}/quality。
+ * 统计与比率全部由后端计算，前端只负责展示；数据由后端内存仓储提供，服务重启即丢失。
+ */
+const qualityPath = (projectId: string) => `${projectPath(projectId)}/quality`;
+
+async function writeQuality<T>(path: string, method: ApiMethod, body: unknown): Promise<T> {
+  const response = await apiRequest<ApiEnvelope<T>>(path, { method, body });
+  return response.data;
+}
+
+/** 质量各列表接口共用的筛选与分页参数。 */
+export interface QualityListFilters {
+  status?: string;
+  specialty?: string;
+  subdivision?: string;
+  subitem?: string;
+  type?: string;
+  result?: string;
+  severity?: string;
+  lot_id?: string;
+  wbs_task_id?: string;
+  responsible_unit?: string;
+  location?: string;
+  search?: string;
+  month?: string;
+  entity?: string;
+  start?: string;
+  end?: string;
+  page?: number;
+  limit?: number;
+}
+
+function qualityQuery(filters: QualityListFilters): string {
+  return queryString({
+    status: filters.status,
+    specialty: filters.specialty,
+    subdivision: filters.subdivision,
+    subitem: filters.subitem,
+    type: filters.type,
+    result: filters.result,
+    severity: filters.severity,
+    lot_id: filters.lot_id,
+    wbs_task_id: filters.wbs_task_id,
+    responsible_unit: filters.responsible_unit,
+    location: filters.location,
+    search: filters.search,
+    month: filters.month,
+    entity: filters.entity,
+    start: filters.start,
+    end: filters.end,
+    page: filters.page ? String(filters.page) : undefined,
+    limit: filters.limit ? String(filters.limit) : undefined,
+  });
+}
+
+export interface QualityAttachment {
+  id: string;
+  name: string;
+  url: string;
+  note: string;
+  created_at: string;
+}
+
+export interface QualityAttachmentInput {
+  name: string;
+  url: string;
+  note?: string;
+}
+
+/* ------------------------------ 质量标准 ------------------------------ */
+
+export interface QualityStandardItem {
+  id: string;
+  name: string;
+  category: string;
+  method: string;
+  standard: string;
+  acceptance_requirement: string;
+  sort_order: number;
+}
+
+export type QualityStandardItemInput = Omit<QualityStandardItem, "id">;
+
+export interface QualityStandard {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  specialty: string;
+  subdivision: string;
+  subitem: string;
+  basis: string;
+  version: string;
+  effective_date: string | null;
+  note: string;
+  items: QualityStandardItem[];
+  status: string;
+  version_history: Record<string, unknown>[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface QualityStandardInput {
+  name: string;
+  specialty: string;
+  subdivision?: string;
+  subitem?: string;
+  basis?: string;
+  version?: string;
+  effective_date?: string | null;
+  note?: string;
+  items?: QualityStandardItemInput[];
+}
+
+export type QualityStandardPatch = Partial<Omit<QualityStandardInput, "version">>;
+
+export interface QualityStandardVersionInput {
+  version: string;
+  basis?: string;
+  note?: string;
+  effective_date?: string | null;
+  items?: QualityStandardItemInput[];
+}
+
+export function listQualityStandards(projectId: string, filters: QualityListFilters = {}) {
+  return apiGetEnvelope<QualityStandard[]>(
+    `${qualityPath(projectId)}/standards${qualityQuery(filters)}`,
+  );
+}
+
+export function createQualityStandard(projectId: string, body: QualityStandardInput) {
+  return writeQuality<QualityStandard>(`${qualityPath(projectId)}/standards`, "POST", body);
+}
+
+export function updateQualityStandard(
+  projectId: string,
+  standardId: string,
+  body: QualityStandardPatch,
+) {
+  return writeQuality<QualityStandard>(
+    `${qualityPath(projectId)}/standards/${encodeURIComponent(standardId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function disableQualityStandard(projectId: string, standardId: string, note = "") {
+  return writeQuality<QualityStandard>(
+    `${qualityPath(projectId)}/standards/${encodeURIComponent(standardId)}/disable`,
+    "POST",
+    { note },
+  );
+}
+
+export function publishQualityStandardVersion(
+  projectId: string,
+  standardId: string,
+  body: QualityStandardVersionInput,
+) {
+  return writeQuality<QualityStandard>(
+    `${qualityPath(projectId)}/standards/${encodeURIComponent(standardId)}/versions`,
+    "POST",
+    body,
+  );
+}
+
+/* ------------------------------ 检验批 ------------------------------ */
+
+export interface QualityLotStandardRef {
+  standard_id: string;
+  standard_code: string;
+  standard_version: string;
+  standard_name: string;
+}
+
+export interface QualityLotCheckItem {
+  id: string;
+  name: string;
+  category: string;
+  method: string;
+  standard: string;
+  acceptance_requirement: string;
+  sort_order: number;
+}
+
+export interface QualityLotStatusEvent {
+  action: string;
+  from_status: string | null;
+  to_status: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+export interface QualityLot {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  wbs_task_id: string | null;
+  subdivision: string;
+  subitem: string;
+  specialty: string;
+  location: string;
+  team: string;
+  construction_unit: string;
+  supervisor_unit: string;
+  construction_date: string;
+  standards: QualityLotStandardRef[];
+  check_items: QualityLotCheckItem[];
+  status: string;
+  status_events: QualityLotStatusEvent[];
+  latest_check_id: string | null;
+  note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface QualityLotInput {
+  name: string;
+  wbs_task_id?: string | null;
+  subdivision?: string;
+  subitem?: string;
+  specialty?: string;
+  location?: string;
+  team?: string;
+  construction_unit?: string;
+  supervisor_unit?: string;
+  construction_date: string;
+  standard_ids?: string[];
+  note?: string;
+}
+
+export type QualityLotPatch = Partial<QualityLotInput>;
+
+export type QualityLotAction =
+  | "submit"
+  | "start_inspection"
+  | "submit_for_acceptance"
+  | "accept"
+  | "reject";
+
+export function listQualityLots(projectId: string, filters: QualityListFilters = {}) {
+  return apiGetEnvelope<QualityLot[]>(`${qualityPath(projectId)}/lots${qualityQuery(filters)}`);
+}
+
+export function createQualityLot(projectId: string, body: QualityLotInput) {
+  return writeQuality<QualityLot>(`${qualityPath(projectId)}/lots`, "POST", body);
+}
+
+export function updateQualityLot(projectId: string, lotId: string, body: QualityLotPatch) {
+  return writeQuality<QualityLot>(
+    `${qualityPath(projectId)}/lots/${encodeURIComponent(lotId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function changeQualityLotStatus(
+  projectId: string,
+  lotId: string,
+  body: { action: QualityLotAction; operator?: string; note?: string },
+) {
+  return writeQuality<QualityLot>(
+    `${qualityPath(projectId)}/lots/${encodeURIComponent(lotId)}/status`,
+    "POST",
+    body,
+  );
+}
+
+export function deleteQualityLot(projectId: string, lotId: string) {
+  return apiRequest<ApiEnvelope<null>>(`${qualityPath(projectId)}/lots/${encodeURIComponent(lotId)}`, {
+    method: "DELETE",
+  });
+}
+
+/* ------------------------------ 质量检查 ------------------------------ */
+
+export interface QualityCheckItemRecord {
+  check_item_id: string;
+  name: string;
+  category: string;
+  method: string;
+  standard: string;
+  acceptance_requirement: string;
+  result: string;
+  remark: string;
+}
+
+export interface QualityCheckRecord {
+  id: string;
+  project_id: string;
+  code: string;
+  lot_id: string;
+  lot_code: string;
+  type: string;
+  inspector: string;
+  checked_at: string;
+  location: string;
+  description: string;
+  items: QualityCheckItemRecord[];
+  attachments: QualityAttachment[];
+  result: string;
+  unqualified_count: number;
+  idempotency_key: string | null;
+  created_at: string;
+}
+
+export interface QualityCheckInput {
+  lot_id: string;
+  type?: string;
+  inspector: string;
+  checked_at: string;
+  location?: string;
+  description?: string;
+  items: { check_item_id: string; result: string; remark?: string }[];
+  attachments?: QualityAttachmentInput[];
+  idempotency_key?: string | null;
+}
+
+export function listQualityChecks(projectId: string, filters: QualityListFilters = {}) {
+  return apiGetEnvelope<QualityCheckRecord[]>(
+    `${qualityPath(projectId)}/checks${qualityQuery(filters)}`,
+  );
+}
+
+export function createQualityCheck(projectId: string, body: QualityCheckInput) {
+  return writeQuality<QualityCheckRecord>(`${qualityPath(projectId)}/checks`, "POST", body);
+}
+
+export function getQualityCheck(projectId: string, checkId: string) {
+  return apiGetEnvelope<QualityCheckRecord>(
+    `${qualityPath(projectId)}/checks/${encodeURIComponent(checkId)}`,
+  );
+}
+
+/* ------------------------------ 质量问题 ------------------------------ */
+
+export interface QualityIssueStatusEvent {
+  action: string;
+  from_status: string;
+  to_status: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+export interface QualityIssue {
+  id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  type: string;
+  severity: string;
+  discovered_at: string;
+  location: string;
+  description: string;
+  lot_id: string | null;
+  check_id: string | null;
+  wbs_task_id: string | null;
+  material_check_id: string | null;
+  responsible_unit: string;
+  responsible_person: string;
+  rectification_deadline: string;
+  status: string;
+  status_events: QualityIssueStatusEvent[];
+  attachments: QualityAttachment[];
+  active_rectification_id: string | null;
+  closed_at: string | null;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface QualityIssueInput {
+  title: string;
+  type?: string;
+  severity?: string;
+  discovered_at: string;
+  location: string;
+  description?: string;
+  lot_id?: string | null;
+  check_id?: string | null;
+  wbs_task_id?: string | null;
+  responsible_unit: string;
+  responsible_person: string;
+  rectification_deadline: string;
+  attachments?: QualityAttachmentInput[];
+  idempotency_key?: string | null;
+}
+
+export type QualityIssuePatch = Partial<Omit<QualityIssueInput, "idempotency_key">>;
+
+export interface QualityTimelineEvent {
+  category: string;
+  action: string;
+  from_status: string | null;
+  to_status: string | null;
+  operator: string;
+  note: string;
+  created_at: string;
+  rectification_id?: string;
+  rectification_code?: string;
+  review_id?: string;
+  review_code?: string;
+}
+
+export function listQualityIssues(projectId: string, filters: QualityListFilters = {}) {
+  return apiGetEnvelope<QualityIssue[]>(`${qualityPath(projectId)}/issues${qualityQuery(filters)}`);
+}
+
+export function createQualityIssue(projectId: string, body: QualityIssueInput) {
+  return writeQuality<QualityIssue>(`${qualityPath(projectId)}/issues`, "POST", body);
+}
+
+export function getQualityIssue(projectId: string, issueId: string) {
+  return apiGetEnvelope<QualityIssue>(
+    `${qualityPath(projectId)}/issues/${encodeURIComponent(issueId)}`,
+  );
+}
+
+export function updateQualityIssue(projectId: string, issueId: string, body: QualityIssuePatch) {
+  return writeQuality<QualityIssue>(
+    `${qualityPath(projectId)}/issues/${encodeURIComponent(issueId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function deleteQualityIssue(projectId: string, issueId: string) {
+  return apiRequest<ApiEnvelope<null>>(
+    `${qualityPath(projectId)}/issues/${encodeURIComponent(issueId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function escalateQualityIssue(projectId: string, issueId: string, note = "") {
+  return writeQuality<QualityIssue>(
+    `${qualityPath(projectId)}/issues/${encodeURIComponent(issueId)}/escalate`,
+    "POST",
+    { note },
+  );
+}
+
+export function getQualityIssueTimeline(projectId: string, issueId: string) {
+  return apiGetEnvelope<QualityTimelineEvent[]>(
+    `${qualityPath(projectId)}/issues/${encodeURIComponent(issueId)}/timeline`,
+  );
+}
+
+/* ------------------------------ 整改通知与处理 ------------------------------ */
+
+export interface QualityRectificationEvent {
+  action: string;
+  from_status: string | null;
+  to_status: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+export interface QualityRectification {
+  id: string;
+  project_id: string;
+  code: string;
+  issue_id: string;
+  issue_code: string;
+  responsible_unit: string;
+  responsible_person: string;
+  deadline: string;
+  requirement: string;
+  measures: string;
+  status: string;
+  completed_at: string | null;
+  completion_description: string;
+  completion_result: string;
+  returned_count: number;
+  return_reason: string;
+  attachments: QualityAttachment[];
+  events: QualityRectificationEvent[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface QualityRectificationInput {
+  responsible_unit: string;
+  responsible_person: string;
+  deadline: string;
+  requirement: string;
+  measures?: string;
+  operator?: string;
+  idempotency_key?: string | null;
+}
+
+export function listQualityRectifications(projectId: string, filters: QualityListFilters = {}) {
+  return apiGetEnvelope<QualityRectification[]>(
+    `${qualityPath(projectId)}/rectifications${qualityQuery(filters)}`,
+  );
+}
+
+export function createQualityRectification(
+  projectId: string,
+  issueId: string,
+  body: QualityRectificationInput,
+) {
+  return writeQuality<QualityRectification>(
+    `${qualityPath(projectId)}/issues/${encodeURIComponent(issueId)}/rectifications`,
+    "POST",
+    body,
+  );
+}
+
+export function submitQualityRectification(
+  projectId: string,
+  rectificationId: string,
+  body: {
+    completed_at: string;
+    description: string;
+    result: string;
+    operator?: string;
+    attachments?: QualityAttachmentInput[];
+  },
+) {
+  return writeQuality<QualityRectification>(
+    `${qualityPath(projectId)}/rectifications/${encodeURIComponent(rectificationId)}/submit`,
+    "POST",
+    body,
+  );
+}
+
+export function returnQualityRectification(
+  projectId: string,
+  rectificationId: string,
+  body: { reason: string; operator?: string },
+) {
+  return writeQuality<QualityRectification>(
+    `${qualityPath(projectId)}/rectifications/${encodeURIComponent(rectificationId)}/return`,
+    "POST",
+    body,
+  );
+}
+
+export function markQualityRectificationsOverdue(projectId: string, asOf?: string) {
+  const suffix = asOf ? `?as_of=${encodeURIComponent(asOf)}` : "";
+  return writeQuality<QualityRectification[]>(
+    `${qualityPath(projectId)}/rectifications/mark-overdue${suffix}`,
+    "POST",
+    {},
+  );
+}
+
+export function getQualityRectification(projectId: string, rectificationId: string) {
+  return apiGetEnvelope<QualityRectification>(
+    `${qualityPath(projectId)}/rectifications/${encodeURIComponent(rectificationId)}`,
+  );
+}
+
+/* ------------------------------ 复查验收 ------------------------------ */
+
+export interface QualityReview {
+  id: string;
+  project_id: string;
+  code: string;
+  issue_id: string;
+  issue_code: string;
+  rectification_id: string;
+  reviewer: string;
+  reviewed_at: string;
+  result: string;
+  opinion: string;
+  attachments: QualityAttachment[];
+  created_at: string;
+}
+
+export interface QualityReviewInput {
+  reviewer: string;
+  reviewed_at: string;
+  result: string;
+  opinion: string;
+  attachments?: QualityAttachmentInput[];
+}
+
+export function listQualityReviews(projectId: string, filters: QualityListFilters = {}) {
+  return apiGetEnvelope<QualityReview[]>(
+    `${qualityPath(projectId)}/reviews${qualityQuery(filters)}`,
+  );
+}
+
+export function createQualityReview(projectId: string, issueId: string, body: QualityReviewInput) {
+  return writeQuality<QualityReview>(
+    `${qualityPath(projectId)}/issues/${encodeURIComponent(issueId)}/reviews`,
+    "POST",
+    body,
+  );
+}
+
+/* ------------------------------ 材料质量检查 ------------------------------ */
+
+export interface QualityMaterialCheckEvent {
+  action: string;
+  from_status: string;
+  to_status: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+export interface QualityMaterialCheck {
+  id: string;
+  project_id: string;
+  code: string;
+  material_id: string | null;
+  material_name: string;
+  specification: string;
+  batch_no: string;
+  supplier: string;
+  supplier_source: string;
+  quantity: string;
+  unit: string;
+  arrived_at: string;
+  certificate_no: string;
+  test_report_no: string;
+  note: string;
+  status: string;
+  inspector: string;
+  inspected_at: string | null;
+  opinion: string;
+  attachments: QualityAttachment[];
+  events: QualityMaterialCheckEvent[];
+  issue_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface QualityMaterialCheckInput {
+  material_id?: string | null;
+  material_name?: string;
+  specification?: string;
+  batch_no: string;
+  supplier?: string;
+  supplier_source?: string;
+  quantity?: string;
+  unit?: string;
+  arrived_at: string;
+  certificate_no?: string;
+  test_report_no?: string;
+  note?: string;
+}
+
+export type QualityMaterialCheckPatch = Partial<Omit<QualityMaterialCheckInput, "material_id">>;
+
+export function listQualityMaterialChecks(projectId: string, filters: QualityListFilters = {}) {
+  return apiGetEnvelope<QualityMaterialCheck[]>(
+    `${qualityPath(projectId)}/material-checks${qualityQuery(filters)}`,
+  );
+}
+
+export function createQualityMaterialCheck(projectId: string, body: QualityMaterialCheckInput) {
+  return writeQuality<QualityMaterialCheck>(
+    `${qualityPath(projectId)}/material-checks`,
+    "POST",
+    body,
+  );
+}
+
+export function getQualityMaterialCheck(projectId: string, checkId: string) {
+  return apiGetEnvelope<QualityMaterialCheck>(
+    `${qualityPath(projectId)}/material-checks/${encodeURIComponent(checkId)}`,
+  );
+}
+
+export function updateQualityMaterialCheck(
+  projectId: string,
+  checkId: string,
+  body: QualityMaterialCheckPatch,
+) {
+  return writeQuality<QualityMaterialCheck>(
+    `${qualityPath(projectId)}/material-checks/${encodeURIComponent(checkId)}`,
+    "PATCH",
+    body,
+  );
+}
+
+export function recordQualityMaterialCheckResult(
+  projectId: string,
+  checkId: string,
+  body: {
+    result: "qualified" | "unqualified";
+    inspector: string;
+    inspected_at: string;
+    opinion?: string;
+    attachments?: QualityAttachmentInput[];
+  },
+) {
+  return writeQuality<QualityMaterialCheck>(
+    `${qualityPath(projectId)}/material-checks/${encodeURIComponent(checkId)}/result`,
+    "POST",
+    body,
+  );
+}
+
+export function convertQualityMaterialCheck(
+  projectId: string,
+  checkId: string,
+  body: {
+    severity?: string;
+    responsible_unit: string;
+    responsible_person: string;
+    rectification_deadline: string;
+    title?: string;
+  },
+) {
+  return writeQuality<QualityIssue>(
+    `${qualityPath(projectId)}/material-checks/${encodeURIComponent(checkId)}/convert`,
+    "POST",
+    body,
+  );
+}
+
+/* ------------------------------ 工程质量验收 ------------------------------ */
+
+export interface QualityAcceptance {
+  id: string;
+  project_id: string;
+  code: string;
+  level: string;
+  name: string;
+  specialty: string;
+  subdivision: string;
+  subitem: string;
+  lot_ids: string[];
+  lot_codes: string[];
+  inspector: string;
+  accepted_at: string;
+  result: string;
+  opinion: string;
+  remaining_issues: string;
+  related_issue_ids: string[];
+  attachments: QualityAttachment[];
+  idempotency_key: string | null;
+  created_at: string;
+}
+
+export interface QualityAcceptanceInput {
+  level: string;
+  name: string;
+  specialty?: string;
+  subdivision?: string;
+  subitem?: string;
+  lot_ids: string[];
+  inspector: string;
+  accepted_at: string;
+  result: string;
+  opinion: string;
+  remaining_issues?: string;
+  attachments?: QualityAttachmentInput[];
+  idempotency_key?: string | null;
+}
+
+export function listQualityAcceptances(projectId: string, filters: QualityListFilters = {}) {
+  return apiGetEnvelope<QualityAcceptance[]>(
+    `${qualityPath(projectId)}/acceptances${qualityQuery(filters)}`,
+  );
+}
+
+export function createQualityAcceptance(projectId: string, body: QualityAcceptanceInput) {
+  return writeQuality<QualityAcceptance>(`${qualityPath(projectId)}/acceptances`, "POST", body);
+}
+
+/* ------------------------------ 总览、统计与档案 ------------------------------ */
+
+export interface QualityOverview {
+  lot_total: number;
+  lot_qualified: number;
+  lot_unqualified: number;
+  lot_pending: number;
+  check_count: number;
+  issue_total: number;
+  pending_rectification: number;
+  rectifying: number;
+  pending_review: number;
+  closed_issues: number;
+  escalated_issues: number;
+  overdue_rectifications: number;
+  rectification_total: number;
+  rectification_passed: number;
+  rectification_rate: number;
+  review_total: number;
+  review_passed: number;
+  review_pass_rate: number;
+  material_check_total: number;
+  material_unqualified: number;
+  acceptance_total: number;
+  acceptance_qualified: number;
+  open_issues: number;
+  quality_rate: number;
+  as_of: string;
+}
+
+export interface QualitySpecialtyStat {
+  key: string;
+  label: string;
+  lots: number;
+  qualified_lots: number;
+  unqualified_lots: number;
+  issues: number;
+  closed_issues: number;
+}
+
+export interface QualityLocationStat {
+  key: string;
+  lots: number;
+  issues: number;
+  open_issues: number;
+}
+
+export interface QualityUnitStat {
+  key: string;
+  issues: number;
+  closed_issues: number;
+  overdue: number;
+  rectifications: number;
+}
+
+export interface QualityMonthTrend {
+  month: string;
+  issues: number;
+  closed_issues: number;
+  severe_issues: number;
+}
+
+export interface QualityStatistics {
+  overview: QualityOverview;
+  by_specialty: QualitySpecialtyStat[];
+  by_location: QualityLocationStat[];
+  by_responsible_unit: QualityUnitStat[];
+  monthly_trend: QualityMonthTrend[];
+  specialties: QualitySpecialtyStat[];
+}
+
+export interface QualityArchiveEntry {
+  entity: string;
+  entity_id: string;
+  code: string;
+  title: string;
+  status: string;
+  happened_at: string;
+  detail: string;
+}
+
+export function getQualityOverview(projectId: string) {
+  return apiGetEnvelope<QualityOverview>(`${qualityPath(projectId)}/overview`);
+}
+
+export function getQualityStatistics(projectId: string, month?: string) {
+  return apiGetEnvelope<QualityStatistics>(
+    `${qualityPath(projectId)}/statistics${qualityQuery({ month })}`,
+  );
+}
+
+export function listQualityArchive(projectId: string, filters: QualityListFilters = {}) {
+  return apiGetEnvelope<QualityArchiveEntry[]>(
+    `${qualityPath(projectId)}/archive${qualityQuery(filters)}`,
+  );
+}
+
 

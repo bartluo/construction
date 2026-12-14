@@ -95,6 +95,12 @@ export const NAV_SECTIONS: readonly NavSection[] = [
         permission: "logistics:site_diary:read",
         description: "机械、交付与现场",
       },
+      {
+        href: "/quality",
+        label: "质量管理",
+        permission: "quality:lot:read",
+        description: "标准、检验批与整改闭环",
+      },
     ],
   },
 ];

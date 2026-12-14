@@ -176,6 +176,27 @@ export const PERMISSION_CODES = [
   "logistics:camp:create",
   "logistics:camp:read",
   "logistics:camp:update",
+  // quality
+  "quality:standard:create",
+  "quality:standard:read",
+  "quality:standard:update",
+  "quality:lot:create",
+  "quality:lot:read",
+  "quality:lot:update",
+  "quality:check:create",
+  "quality:check:read",
+  "quality:issue:create",
+  "quality:issue:read",
+  "quality:issue:update",
+  "quality:rectification:create",
+  "quality:rectification:read",
+  "quality:rectification:submit",
+  "quality:review:create",
+  "quality:review:read",
+  "quality:material_check:create",
+  "quality:material_check:read",
+  "quality:acceptance:create",
+  "quality:acceptance:read",
 ] as const;
 
 export type PermissionCode = (typeof PERMISSION_CODES)[number];
