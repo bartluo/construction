@@ -205,4 +205,5 @@ UI 统一复用现有 `Button`/`ConfirmDialog`/`DataTable`/`StatusBadge`/`EmptyS
 ## 十二、SHA 回填
 
 - 最终代码 HEAD（最后一个代码提交）：`c9184a24ce659594b53ecb9042b5728575f0a962`
-- 实施报告提交 SHA：待回填（本报告提交后回填）
+- 实施报告主体提交 SHA：`dd59810f0ef140472afd7d7a3602525ed5c86f3f`
+- SHA 回填提交：本次回填提交自身的 SHA 无法写入其自身内容，以推送后远程 `main` 的 `git log` 核验为准。
