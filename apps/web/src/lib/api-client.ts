@@ -845,3 +845,670 @@ export function getCostAnalysis(projectId: string) {
 export function getCostAlerts(projectId: string) {
   return apiGetEnvelope<CostAlertReport>(`${costPath(projectId)}/alerts`);
 }
+
+// ---------------- 采购管理（运行时内存，重启即丢失） ----------------
+export type SupplierStatus = "active" | "disabled";
+export type RequestStatus = "draft" | "submitted" | "approved" | "rejected" | "cancelled";
+export type InquiryStatus = "draft" | "open" | "closed" | "cancelled";
+export type QuoteStatus = "draft" | "submitted" | "revised" | "withdrawn";
+export type OrderStatus =
+  | "draft"
+  | "issued"
+  | "partially_received"
+  | "received"
+  | "closed"
+  | "cancelled";
+export type ReceiptStatus = "pending" | "accepted" | "rejected";
+export type LineResult = "accepted" | "rejected" | "partial";
+export type ProcurementAction =
+  | "submit"
+  | "approve"
+  | "reject"
+  | "cancel"
+  | "reopen"
+  | "open"
+  | "close"
+  | "issue"
+  | "confirm_received";
+
+export interface Supplier {
+  id: string;
+  project_id: string;
+  name: string;
+  credit_code: string;
+  contact: string;
+  phone: string;
+  address: string;
+  category: string;
+  note: string;
+  status: SupplierStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SupplierInput {
+  name: string;
+  credit_code?: string;
+  contact?: string;
+  phone?: string;
+  address?: string;
+  category?: string;
+  note?: string;
+}
+
+export interface RequestLineInput {
+  name: string;
+  specification?: string;
+  unit: string;
+  quantity: string;
+  required_on: string;
+  technical_requirement?: string;
+  note?: string;
+}
+
+export interface RequestLine extends RequestLineInput {
+  id: string;
+  line_no: number;
+}
+
+export interface StatusEvent {
+  action?: string;
+  status?: string;
+  comment?: string;
+  operator?: string;
+  at?: string;
+}
+
+export interface PurchaseRequest {
+  id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  applicant: string;
+  requested_on: string;
+  remark: string;
+  lines: RequestLine[];
+  status: RequestStatus;
+  status_events: StatusEvent[];
+  reference_amount: string | null;
+  reference_rule?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RequestInput {
+  title: string;
+  applicant?: string;
+  requested_on: string;
+  remark?: string;
+  lines: RequestLineInput[];
+}
+
+export interface StatusInput {
+  action: ProcurementAction;
+  comment?: string;
+  operator?: string;
+}
+
+export interface QuoteLine {
+  id: string;
+  line_no: number;
+  request_line_id: string;
+  name: string;
+  specification: string;
+  unit: string;
+  quantity: string;
+  unit_price: string;
+  tax_rate: string | null;
+  amount: string;
+  delivery_days: number;
+  valid_until: string;
+  note: string;
+}
+
+export interface QuoteRevision {
+  revision: number;
+  total_amount: string;
+  lines: QuoteLine[];
+  remark: string;
+  revised_at: string;
+}
+
+export interface Quote {
+  id: string;
+  project_id: string;
+  inquiry_id: string;
+  supplier_id: string;
+  supplier_name: string;
+  revision: number;
+  total_amount: string;
+  delivery_days: number;
+  valid_until: string;
+  remark: string;
+  lines: QuoteLine[];
+  status: QuoteStatus;
+  revisions: QuoteRevision[];
+  submitted_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface QuoteLineInput {
+  request_line_id: string;
+  unit_price: string;
+  quantity?: string | null;
+  tax_rate?: string | null;
+  delivery_days?: number;
+  valid_until: string;
+  note?: string;
+}
+
+export interface QuoteInput {
+  delivery_days?: number;
+  valid_until?: string;
+  remark?: string;
+  lines: QuoteLineInput[];
+}
+
+export interface Inquiry {
+  id: string;
+  project_id: string;
+  code: string;
+  request_id: string;
+  request_code: string;
+  request_title: string;
+  title: string;
+  deadline: string;
+  remark: string;
+  supplier_ids: string[];
+  supplier_names: string[];
+  status: InquiryStatus;
+  status_events: StatusEvent[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InquiryDetail extends Inquiry {
+  request: PurchaseRequest;
+  quotes: Quote[];
+}
+
+export interface InquiryInput {
+  request_id: string;
+  title?: string;
+  deadline: string;
+  remark?: string;
+  supplier_ids: string[];
+}
+
+/** 比价单元格：后端以字符串下发，未报价时 quoted 为 "false"。 */
+export interface ComparisonCell {
+  quote_id: string;
+  supplier_id: string;
+  supplier_name: string;
+  quoted: string;
+  unit: string;
+  unit_price: string;
+  quantity: string;
+  amount: string;
+  delivery_days: string;
+  valid_until: string;
+}
+
+export interface ComparisonRow {
+  request_line_id: string;
+  line_no: number;
+  name: string;
+  specification: string;
+  unit: string;
+  quantity: string;
+  suppliers: ComparisonCell[];
+}
+
+export interface ComparisonQuote {
+  quote_id: string;
+  supplier_id: string;
+  supplier_name: string;
+  status: QuoteStatus;
+  revision: number;
+  total_amount: string;
+  delivery_days: number;
+  valid_until: string;
+  priced_lines: number;
+}
+
+export interface Comparison {
+  inquiry_id: string;
+  inquiry_code: string;
+  request_id: string;
+  rows: ComparisonRow[];
+  quotes: ComparisonQuote[];
+  lowest_total_quote_id: string | null;
+  rule: string;
+}
+
+export interface OrderLine {
+  id: string;
+  line_no: number;
+  request_line_id: string;
+  request_line_no: number;
+  name: string;
+  specification: string;
+  unit: string;
+  quantity: string;
+  unit_price: string;
+  tax_rate: string | null;
+  amount: string;
+  delivery_days: number;
+  received_quantity: string;
+  accepted_quantity: string;
+  rejected_quantity: string;
+  pending_quantity: string;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  project_id: string;
+  code: string;
+  request_id: string;
+  request_code: string;
+  quote_id: string;
+  quote_revision: number;
+  inquiry_id: string;
+  inquiry_code: string;
+  supplier_id: string;
+  supplier_name: string;
+  order_date: string;
+  expected_delivery_date: string;
+  total_amount: string;
+  lines: OrderLine[];
+  remark: string;
+  status: OrderStatus;
+  status_events: StatusEvent[];
+  history: StatusEvent[];
+  received_quantity: string;
+  accepted_quantity: string;
+  rejected_quantity: string;
+  pending_quantity: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrderInput {
+  request_id: string;
+  quote_id: string;
+  order_date: string;
+  expected_delivery_date: string;
+  remark?: string;
+  lines?: Array<{
+    request_line_id: string;
+    quantity: string;
+    unit_price: string;
+    tax_rate?: string | null;
+    delivery_days?: number;
+  }>;
+}
+
+export interface ReceiptLine {
+  order_line_id: string;
+  line_no: number;
+  name: string;
+  unit: string;
+  received_quantity: string;
+  accepted_quantity: string;
+  rejected_quantity: string;
+  note: string;
+}
+
+export interface AcceptanceRecord {
+  id: string;
+  accepted_on: string;
+  result: LineResult;
+  remark: string;
+  lines: Array<Record<string, string>>;
+  accepted_at: string;
+}
+
+export interface ReturnRecord {
+  id: string;
+  returned_on: string;
+  reason: string;
+  lines: Array<Record<string, string>>;
+  created_at: string;
+}
+
+export interface Receipt {
+  id: string;
+  project_id: string;
+  order_id: string;
+  order_code: string;
+  batch_no: number;
+  received_on: string;
+  delivery_no: string;
+  supplier_id: string;
+  supplier_name: string;
+  remark: string;
+  lines: ReceiptLine[];
+  status: ReceiptStatus;
+  acceptances: AcceptanceRecord[];
+  returns: ReturnRecord[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrderDetail extends PurchaseOrder {
+  request: PurchaseRequest;
+  quote: Quote;
+  receipts: Receipt[];
+  can_confirm_received: boolean;
+  pending_reason: string;
+}
+
+export interface ReceiptInput {
+  received_on: string;
+  delivery_no?: string;
+  remark?: string;
+  lines: Array<{
+    order_line_id: string;
+    received_quantity: string;
+    accepted_quantity?: string;
+    rejected_quantity?: string;
+    note?: string;
+  }>;
+}
+
+export interface AcceptanceInput {
+  accepted_on: string;
+  result?: LineResult;
+  remark?: string;
+  lines: Array<{
+    order_line_id: string;
+    accepted_quantity: string;
+    rejected_quantity: string;
+    issue?: string;
+  }>;
+}
+
+export interface ReturnInput {
+  returned_on: string;
+  reason?: string;
+  lines: Array<{ order_line_id: string; quantity: string; reason?: string }>;
+}
+
+export interface LedgerTotals {
+  order_total: string;
+  issued_order_total: string;
+  received_order_total: string;
+  ordered_quantity: string;
+  accepted_quantity: string;
+  pending_quantity: string;
+  rejected_quantity: string;
+  receipt_count: number;
+  request_count: number;
+  inquiry_count: number;
+  order_count: number;
+}
+
+export interface SupplierLedger {
+  supplier_id: string;
+  supplier_name: string;
+  order_count: number;
+  order_total: string;
+  issued_order_total: string;
+  accepted_quantity: string;
+  rejected_quantity: string;
+  pending_quantity: string;
+}
+
+export interface OrderLedgerRow {
+  order_id: string;
+  code: string;
+  supplier_id: string;
+  supplier_name: string;
+  request_code: string;
+  order_date: string;
+  expected_delivery_date: string;
+  status: OrderStatus;
+  total_amount: string;
+  ordered_quantity: string;
+  accepted_quantity: string;
+  pending_quantity: string;
+  rejected_quantity: string;
+}
+
+export interface ProcurementLedger {
+  project_id: string;
+  date_from: string | null;
+  date_to: string | null;
+  order_status: string | null;
+  supplier_id: string | null;
+  totals: LedgerTotals;
+  orders: OrderLedgerRow[];
+  suppliers: SupplierLedger[];
+  requests: PurchaseRequest[];
+  inquiries: Inquiry[];
+  receipts: Receipt[];
+  rule: string;
+  cost_boundary: string;
+}
+
+export interface LedgerFilters {
+  supplier_id?: string;
+  status?: OrderStatus | "";
+  date_from?: string;
+  date_to?: string;
+}
+
+function procurementPath(projectId: string): string {
+  return `${projectPath(projectId)}/procurement`;
+}
+
+export function listProcurementSuppliers(
+  projectId: string,
+  filters: { status?: SupplierStatus | ""; search?: string } = {},
+) {
+  const suffix = queryString({ ...filters, limit: "100" });
+  return apiGetEnvelope<Supplier[]>(`${procurementPath(projectId)}/suppliers${suffix}`);
+}
+
+export function createProcurementSupplier(projectId: string, body: SupplierInput) {
+  return apiRequest<Supplier>(`${procurementPath(projectId)}/suppliers`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function updateProcurementSupplier(
+  projectId: string,
+  supplierId: string,
+  body: Partial<SupplierInput>,
+) {
+  return apiRequest<Supplier>(`${procurementPath(projectId)}/suppliers/${supplierId}`, {
+    method: "PATCH",
+    body,
+  });
+}
+
+export function setProcurementSupplierStatus(
+  projectId: string,
+  supplierId: string,
+  action: "enable" | "disable",
+) {
+  return apiRequest<Supplier>(`${procurementPath(projectId)}/suppliers/${supplierId}/${action}`, {
+    method: "POST",
+  });
+}
+
+export function listProcurementRequests(
+  projectId: string,
+  filters: { status?: RequestStatus | ""; search?: string } = {},
+) {
+  const suffix = queryString({ ...filters, limit: "100" });
+  return apiGetEnvelope<PurchaseRequest[]>(`${procurementPath(projectId)}/requests${suffix}`);
+}
+
+export function createProcurementRequest(projectId: string, body: RequestInput) {
+  return apiRequest<PurchaseRequest>(`${procurementPath(projectId)}/requests`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function updateProcurementRequest(
+  projectId: string,
+  requestId: string,
+  body: Partial<RequestInput>,
+) {
+  return apiRequest<PurchaseRequest>(`${procurementPath(projectId)}/requests/${requestId}`, {
+    method: "PATCH",
+    body,
+  });
+}
+
+export function changeProcurementRequestStatus(
+  projectId: string,
+  requestId: string,
+  body: StatusInput,
+) {
+  return apiRequest<PurchaseRequest>(
+    `${procurementPath(projectId)}/requests/${requestId}/status`,
+    { method: "POST", body },
+  );
+}
+
+export function listProcurementInquiries(
+  projectId: string,
+  filters: { status?: InquiryStatus | ""; request_id?: string } = {},
+) {
+  const suffix = queryString({ ...filters, limit: "100" });
+  return apiGetEnvelope<Inquiry[]>(`${procurementPath(projectId)}/inquiries${suffix}`);
+}
+
+export function createProcurementInquiry(projectId: string, body: InquiryInput) {
+  return apiRequest<Inquiry>(`${procurementPath(projectId)}/inquiries`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function getProcurementInquiry(projectId: string, inquiryId: string) {
+  return apiGetEnvelope<InquiryDetail>(`${procurementPath(projectId)}/inquiries/${inquiryId}`);
+}
+
+export function changeProcurementInquiryStatus(
+  projectId: string,
+  inquiryId: string,
+  body: StatusInput,
+) {
+  return apiRequest<Inquiry>(
+    `${procurementPath(projectId)}/inquiries/${inquiryId}/status`,
+    { method: "POST", body },
+  );
+}
+
+export function submitProcurementQuote(
+  projectId: string,
+  inquiryId: string,
+  supplierId: string,
+  body: QuoteInput,
+) {
+  return apiRequest<Quote>(
+    `${procurementPath(projectId)}/inquiries/${inquiryId}/quotes/${supplierId}`,
+    { method: "PUT", body },
+  );
+}
+
+export function getProcurementComparison(projectId: string, inquiryId: string) {
+  return apiGetEnvelope<Comparison>(
+    `${procurementPath(projectId)}/inquiries/${inquiryId}/comparison`,
+  );
+}
+
+export function listProcurementOrders(
+  projectId: string,
+  filters: {
+    status?: OrderStatus | "";
+    supplier_id?: string;
+    date_from?: string;
+    date_to?: string;
+  } = {},
+) {
+  const suffix = queryString({ ...filters, limit: "100" });
+  return apiGetEnvelope<PurchaseOrder[]>(`${procurementPath(projectId)}/orders${suffix}`);
+}
+
+export function createProcurementOrder(projectId: string, body: OrderInput) {
+  return apiRequest<PurchaseOrder>(`${procurementPath(projectId)}/orders`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function getProcurementOrder(projectId: string, orderId: string) {
+  return apiGetEnvelope<OrderDetail>(`${procurementPath(projectId)}/orders/${orderId}`);
+}
+
+export function updateProcurementOrder(
+  projectId: string,
+  orderId: string,
+  body: { expected_delivery_date?: string; remark?: string; supplier_id?: string },
+) {
+  return apiRequest<PurchaseOrder>(`${procurementPath(projectId)}/orders/${orderId}`, {
+    method: "PATCH",
+    body,
+  });
+}
+
+export function changeProcurementOrderStatus(
+  projectId: string,
+  orderId: string,
+  body: StatusInput,
+) {
+  return apiRequest<PurchaseOrder>(`${procurementPath(projectId)}/orders/${orderId}/status`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function listProcurementReceipts(projectId: string, orderId = "") {
+  const suffix = queryString({ order_id: orderId || undefined, limit: "100" });
+  return apiGetEnvelope<Receipt[]>(`${procurementPath(projectId)}/receipts${suffix}`);
+}
+
+export function registerProcurementReceipt(
+  projectId: string,
+  orderId: string,
+  body: ReceiptInput,
+) {
+  return apiRequest<Receipt>(`${procurementPath(projectId)}/orders/${orderId}/receipts`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function acceptProcurementReceipt(
+  projectId: string,
+  receiptId: string,
+  body: AcceptanceInput,
+) {
+  return apiRequest<Receipt>(`${procurementPath(projectId)}/receipts/${receiptId}/acceptance`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function registerProcurementReturn(
+  projectId: string,
+  receiptId: string,
+  body: ReturnInput,
+) {
+  return apiRequest<Receipt>(`${procurementPath(projectId)}/receipts/${receiptId}/returns`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function getProcurementLedger(projectId: string, filters: LedgerFilters = {}) {
+  const suffix = queryString({ ...filters });
+  return apiGetEnvelope<ProcurementLedger>(`${procurementPath(projectId)}/ledger${suffix}`);
+}
