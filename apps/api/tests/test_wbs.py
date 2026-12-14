@@ -7,6 +7,7 @@ from datetime import date
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from app.modules.wbs import InMemoryTaskRepository, ProgressInput, TaskInput, TaskPatch
 
 BASE = "/api/v1/projects"
 
@@ -296,3 +297,152 @@ def test_task_repository_is_isolated_per_app() -> None:
         task = _task(first, project_id, code="A")
         assert first.get(f"{BASE}/{project_id}/wbs").json()["data"] == [task]
         assert second.get(f"{BASE}/{project_id}/wbs").status_code == 404
+
+
+HISTORY_FIELDS = {
+    "project_id", "task_id", "changed_at", "before_percent", "after_percent",
+    "before_status", "after_status", "before_actual_start", "after_actual_start",
+    "before_actual_end", "after_actual_end", "note",
+}
+
+
+def _history(client: TestClient, project_id: str) -> list[dict]:
+    return client.get(f"{BASE}/{project_id}/progress/history").json()["data"]
+
+
+def test_patch_percent_and_status_generate_history() -> None:
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A", actual_percent=10)
+        url = f"{BASE}/{project_id}/wbs/{task['id']}"
+        assert client.patch(url, json={"actual_percent": 60}).status_code == 200
+        records = _history(client, project_id)
+        assert len(records) == 1
+        assert HISTORY_FIELDS <= set(records[0])
+        assert (records[0]["before_percent"], records[0]["after_percent"]) == (10, 60)
+        assert (records[0]["before_status"], records[0]["after_status"]) == (
+            "not_started", "not_started",
+        )
+        assert records[0]["task_id"] == task["id"]
+        assert records[0]["project_id"] == project_id
+
+        assert client.patch(url, json={"status": "in_progress"}).status_code == 200
+        records = _history(client, project_id)
+        assert len(records) == 2
+        assert (records[1]["before_status"], records[1]["after_status"]) == (
+            "not_started", "in_progress",
+        )
+        assert (records[1]["before_percent"], records[1]["after_percent"]) == (60, 60)
+
+
+def test_patch_actual_dates_and_multi_field_single_record() -> None:
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        url = f"{BASE}/{project_id}/wbs/{task['id']}"
+        assert client.patch(url, json={"actual_start": "2026-02-01"}).status_code == 200
+        records = _history(client, project_id)
+        assert len(records) == 1
+        assert records[0]["after_actual_start"] == "2026-02-01"
+        assert records[0]["before_actual_start"] is None
+
+        assert client.patch(url, json={"actual_end": "2026-02-20"}).status_code == 200
+        records = _history(client, project_id)
+        assert len(records) == 2
+        assert records[1]["after_actual_end"] == "2026-02-20"
+
+        multi = client.patch(url, json={
+            "actual_percent": 100, "status": "completed",
+            "actual_start": "2026-01-05", "actual_end": "2026-01-25", "note": "完工",
+        })
+        assert multi.status_code == 200
+        records = _history(client, project_id)
+        assert len(records) == 3
+        latest = records[-1]
+        assert (latest["before_percent"], latest["after_percent"]) == (0, 100)
+        assert (latest["before_status"], latest["after_status"]) == (
+            "not_started", "completed",
+        )
+        assert latest["before_actual_start"] == "2026-02-01"
+        assert latest["after_actual_start"] == "2026-01-05"
+        assert latest["before_actual_end"] == "2026-02-20"
+        assert latest["after_actual_end"] == "2026-01-25"
+        assert latest["note"] == "完工"
+
+
+def test_patch_non_progress_and_identical_values_skip_history() -> None:
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A", actual_percent=30, owner="张三")
+        url = f"{BASE}/{project_id}/wbs/{task['id']}"
+        assert client.patch(url, json={
+            "name": "改名", "code": "A2", "note": "仅备注", "owner": "李四",
+        }).status_code == 200
+        assert _history(client, project_id) == []
+
+        parent = _task(client, project_id, code="P")
+        assert client.patch(url, json={"parent_id": parent["id"]}).status_code == 200
+        assert _history(client, project_id) == []
+
+        same = client.patch(url, json={
+            "actual_percent": 30, "status": "not_started",
+            "actual_start": None, "actual_end": None,
+        })
+        assert same.status_code == 200
+        assert _history(client, project_id) == []
+        assert client.post(
+            f"{BASE}/{project_id}/wbs/{task['id']}/move", params={"order_index": 0},
+        ).status_code == 200
+        assert _history(client, project_id) == []
+
+
+def test_patch_validation_failure_leaves_no_change_or_history() -> None:
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A", actual_percent=20,
+                     actual_start="2026-01-01", status="in_progress")
+        url = f"{BASE}/{project_id}/wbs/{task['id']}"
+        assert client.patch(url, json={"status": "completed"}).status_code == 422
+        assert client.patch(url, json={"actual_percent": 101}).status_code == 422
+        assert client.patch(url, json={"actual_end": "2025-12-01"}).status_code == 422
+        assert client.patch(
+            url, json={"actual_percent": 50, "actual_end": "2025-12-01"},
+        ).status_code == 422
+        current = client.get(url).json()["data"]
+        assert (current["actual_percent"], current["status"], current["actual_end"]) == (
+            20, "in_progress", None,
+        )
+        assert _history(client, project_id) == []
+
+
+def test_patch_and_post_history_have_identical_shape_and_order() -> None:
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A", actual_percent=5)
+        base_url = f"{BASE}/{project_id}/wbs/{task['id']}"
+        assert client.patch(base_url, json={"actual_percent": 40}).status_code == 200
+        assert client.post(f"{base_url}/progress", json={"actual_percent": 70}).status_code == 200
+        assert client.patch(base_url, json={"actual_percent": 90}).status_code == 200
+        records = _history(client, project_id)
+        assert len(records) == 3
+        for record in records:
+            assert set(record) == set(records[0])
+            assert HISTORY_FIELDS <= set(record)
+        assert [(r["before_percent"], r["after_percent"]) for r in records] == [
+            (5, 40), (40, 70), (70, 90),
+        ]
+        assert [r["changed_at"] for r in records] == sorted(r["changed_at"] for r in records)
+
+    repo = InMemoryTaskRepository()
+    created = repo.create("p", TaskInput(code="A", name="任务"))
+    patched = repo.update(
+        "p", created.id, TaskPatch.model_validate({"actual_percent": 25}),
+    )
+    direct = repo.history("p")
+    posted = repo.record_progress("p", created.id, ProgressInput(actual_percent=55))
+    assert len(direct) == 1
+    assert direct[0].before_percent == 0
+    assert direct[0].after_percent == 25
+    assert direct[0].changed_at == patched.updated_at
+    assert len(repo.history("p")) == 2
+    assert repo.history("p")[1].after_percent == posted.actual_percent

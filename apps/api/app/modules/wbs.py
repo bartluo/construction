@@ -314,6 +314,40 @@ class InMemoryTaskRepository:
             ]
 
     # ---------- 变更 ----------
+    @staticmethod
+    def _progress_changed(before: WbsTask, after: WbsTask) -> bool:
+        return (
+            before.actual_percent != after.actual_percent
+            or before.status != after.status
+            or before.actual_start != after.actual_start
+            or before.actual_end != after.actual_end
+        )
+
+    def _append_history(
+        self, before: WbsTask, after: WbsTask, note: str = "",
+    ) -> None:
+        """PATCH 与 POST progress 共用的唯一历史写入点；仅在实际进度数据变化时记录。"""
+        if not self._progress_changed(before, after):
+            return
+        self._history.setdefault(after.project_id, []).append(
+            ProgressRecord(
+                id=uuid4().hex,
+                project_id=after.project_id,
+                task_id=after.id,
+                task_code=after.code,
+                changed_at=after.updated_at,
+                before_percent=_percent(before.actual_percent),
+                after_percent=_percent(after.actual_percent),
+                before_status=before.status,
+                after_status=after.status,
+                before_actual_start=before.actual_start,
+                after_actual_start=after.actual_start,
+                before_actual_end=before.actual_end,
+                after_actual_end=after.actual_end,
+                note=note,
+            ),
+        )
+
     def update(self, project_id: str, task_id: str, patch: TaskPatch) -> WbsTask:
         with self._lock:
             bucket = self._bucket(project_id)
@@ -346,6 +380,7 @@ class InMemoryTaskRepository:
                 updated_at=datetime.now(UTC),
             )
             bucket[task_id] = updated
+            self._append_history(old, updated, patch.note or "")
             if parent_changed:
                 self._renumber(project_id, old.parent_id)
                 self._relevel(project_id, updated)
@@ -407,24 +442,7 @@ class InMemoryTaskRepository:
                 updated_at=now,
             )
             self._bucket(project_id)[task_id] = updated
-            self._history.setdefault(project_id, []).append(
-                ProgressRecord(
-                    id=uuid4().hex,
-                    project_id=project_id,
-                    task_id=task_id,
-                    task_code=updated.code,
-                    changed_at=now,
-                    before_percent=_percent(old.actual_percent),
-                    after_percent=_percent(updated.actual_percent),
-                    before_status=old.status,
-                    after_status=updated.status,
-                    before_actual_start=old.actual_start,
-                    after_actual_start=updated.actual_start,
-                    before_actual_end=old.actual_end,
-                    after_actual_end=updated.actual_end,
-                    note=data.note,
-                ),
-            )
+            self._append_history(old, updated, data.note)
             return updated.model_copy(deep=True)
 
     def history(self, project_id: str, task_id: str | None = None) -> list[ProgressRecord]:

@@ -114,7 +114,7 @@
 | --- | --- | --- |
 | Ruff | `apps/api/.venv/Scripts/ruff check app tests` | All checks passed |
 | Mypy | `apps/api/.venv/Scripts/mypy app` | Success: no issues found in 26 source files |
-| Pytest | `pytest --ignore=tests/test_b1_database.py` | 71 passed, 2 warnings |
+| Pytest | `pytest --ignore=tests/test_b1_database.py` | 71 passed, 2 warnings（FIX-01 后为 76 passed） |
 | ESLint | `pnpm --filter web lint` | No ESLint warnings or errors |
 | TypeScript | `pnpm --filter web typecheck` | 通过（tsc --noEmit 无输出） |
 | Vitest | `pnpm --filter web test` | 10 files / 60 tests passed |
@@ -127,12 +127,35 @@
 - 数据仅在进程内存中，重启丢失；无持久化、无并发多实例共享。
 - 无真实身份认证与权限控制，页面与 API 均为演示级。
 - 无任务权重；汇总采用等权平均。
-- 进度历史不记录通过 `PATCH` 编辑任务时的百分比变化（仅 `POST .../progress` 产生历史记录）；如需覆盖所有变更路径，需要单独授权后扩展。
+- 进度历史在 P0-PROGRESS-001-FIX-01 后覆盖 `PATCH` 与 `POST .../progress` 两条路径（见 7A）。
 - 前端仅提供同级排序，不支持跨父级拖拽移动。
+
+## 7A. 修复 P0-PROGRESS-001-FIX-01：统一 WBS 进度变更历史记录
+
+原实现中，`PATCH /api/v1/projects/{project_id}/wbs/{task_id}` 修改 `actual_percent` / `actual_start` / `actual_end` / `status` 时不写历史，只有 `POST .../progress` 会写，属于两套逻辑不一致。
+
+修复内容：
+
+1. 在 `InMemoryTaskRepository` 中抽取唯一历史写入点 `_append_history(before, after, note)` 与判定方法 `_progress_changed`，`PATCH` 与 `POST .../progress` 均调用同一方法，格式完全一致。
+2. `PATCH` 若改变了 `actual_percent`、`status`、`actual_start`、`actual_end` 任一字段，在同一把锁的同一操作内写入一条完整快照历史（变更前后百分比、状态、实际开始/结束日期、时间、`project_id`、`task_id`、`note`）。
+3. 一次 `PATCH` 修改多个进度字段只生成一条记录。
+4. 只改名称、编号、备注、负责人、父子关系、排序等非进度字段，或提交与当前完全相同的进度值时，不生成历史。
+5. 历史写入位于校验与任务写入之后：校验失败（含已完成必须 100%、日期倒挂、百分比越界）时任务与历史均不变，不会留下部分修改。
+6. 历史查询按 `changed_at` 升序返回（原有逻辑，本轮补充测试断言）。
+
+新增后端测试 5 项（`apps/api/tests/test_wbs.py`）：PATCH 改百分比/状态产生历史；PATCH 改实际开始/结束与多字段合并为一条；PATCH 改非进度字段或相同值不产生历史；PATCH 校验失败任务与历史均不变；PATCH 与 POST 历史字段集合一致、时间有序，并在仓储层直接断言记录内容。
+
+前端历史展示已按通用字段渲染（百分比、状态、实际日期、备注、时间），无需修改页面，Vitest 保持 60 项通过。
+
+修复后质量结果：Ruff All checks passed；Mypy 26 个源文件无问题；Pytest **76 passed**；ESLint 无告警；TypeScript 通过；Vitest 10 files / 60 tests passed；Next.js build 成功（含 `/progress`）。
+
+修复提交 SHA 与 CI 结果见第 8 节。
 
 ## 8. 提交与 CI
 
-- 提交 SHA：`41e154ea2ddd99cd012fbb87be30943a89282c8c`（已推送 `main`）。
+- 功能提交 SHA：`41e154ea2ddd99cd012fbb87be30943a89282c8c`（已推送 `main`）。
+- 报告回填提交：`d6d763a0ad414e8e09a42514e76e1ae7cf8f28d8`。
+- 修复提交 SHA：见下（P0-PROGRESS-001-FIX-01）。
 - CI Run 与 Job 结果（对应提交 `41e154e`）：
   - backend-ci Run `49226274879`：success；Job `worker-test` success、`api-test` success、`compose-validate` success。
   - frontend-ci Run `49226274867`：success；Job `web-check` success。
