@@ -23,6 +23,9 @@ class PageInfo(BaseModel):
     next_cursor: str | None = None
     limit: int = Field(default=50, ge=1, le=100)
     has_more: bool = False
+    page: int | None = Field(default=None, ge=1)
+    total: int | None = Field(default=None, ge=0)
+    total_pages: int | None = Field(default=None, ge=0)
 
 
 class Envelope[T](BaseModel):
@@ -37,5 +40,6 @@ def build_envelope(data: Any, *, page: PageInfo | None = None) -> dict[str, Any]
     """构造成功响应体，request_id 取自当前请求上下文。"""
     body: dict[str, Any] = {"data": data, "request_id": get_request_id()}
     if page is not None:
-        body["page"] = page.model_dump()
+        body["page"] = page.model_dump(exclude_none=True, exclude={"next_cursor"})
+        body["page"]["next_cursor"] = page.next_cursor
     return body

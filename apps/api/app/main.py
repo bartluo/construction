@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api.health import router as health_router
+from app.api.projects import router as projects_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
@@ -20,6 +21,7 @@ from app.core.state import AppState, state_holder
 from app.infrastructure.db import create_engine, create_session_factory
 from app.infrastructure.redis_client import create_redis_client
 from app.infrastructure.storage import build_storage
+from app.modules.projects import InMemoryProjectRepository
 
 # 客户端可透传的 request id 白名单：防止换行/控制字符注入日志
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -68,6 +70,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/api/v1/openapi.json",
     )
     app.state.settings = effective_settings
+    app.state.project_repository = InMemoryProjectRepository()
 
     app.add_middleware(
         CORSMiddleware,
@@ -97,6 +100,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     register_exception_handlers(app)
     app.include_router(health_router, prefix="/api/v1")
+    app.include_router(projects_router, prefix="/api/v1")
     return app
 
 

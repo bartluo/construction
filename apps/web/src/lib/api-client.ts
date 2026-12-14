@@ -136,6 +136,9 @@ export interface ApiEnvelope<T> {
     next_cursor?: string | null;
     limit?: number;
     has_more?: boolean;
+    page?: number;
+    total?: number;
+    total_pages?: number;
   };
 }
 
@@ -220,6 +223,67 @@ export function describeApiError(error: unknown): ApiErrorDescription {
         requestId: apiError.requestId,
       };
   }
+}
+
+export interface Project {
+  id: string;
+  code: string;
+  name: string;
+  status: string;
+  start_date: string | null;
+  end_date: string | null;
+  description: string | null;
+}
+
+export type ProjectInput = Pick<Project, "code" | "name" | "status" | "start_date" | "end_date" | "description">;
+
+export interface ProjectMember {
+  id: string;
+  name: string;
+  role: string;
+  status: string;
+}
+
+export type ProjectMemberInput = Pick<ProjectMember, "name" | "role" | "status">;
+
+const projectPath = (id: string) => `/api/v1/projects/${encodeURIComponent(id)}`;
+const memberPath = (projectId: string) => `${projectPath(projectId)}/members`;
+
+export function listProjects(query: { search?: string; status?: string; page: number; limit: number }) {
+  const params = new URLSearchParams({ page: String(query.page), limit: String(query.limit) });
+  if (query.search) params.set("search", query.search);
+  if (query.status) params.set("status", query.status);
+  return apiGetEnvelope<Project[]>(`/api/v1/projects?${params}`);
+}
+
+export function getProject(id: string) {
+  return apiGetEnvelope<Project>(projectPath(id));
+}
+
+export function createProject(input: ProjectInput) {
+  return apiRequest<ApiEnvelope<Project>>("/api/v1/projects", { method: "POST", body: input });
+}
+
+export function updateProject(id: string, input: ProjectInput) {
+  return apiRequest<ApiEnvelope<Project>>(projectPath(id), { method: "PATCH", body: input });
+}
+
+export function listProjectMembers(projectId: string, search = "") {
+  const params = new URLSearchParams();
+  if (search) params.set("search", search);
+  return apiGetEnvelope<ProjectMember[]>(`${memberPath(projectId)}${params.size ? `?${params}` : ""}`);
+}
+
+export function addProjectMember(projectId: string, input: ProjectMemberInput) {
+  return apiRequest<ApiEnvelope<ProjectMember>>(memberPath(projectId), { method: "POST", body: input });
+}
+
+export function updateProjectMember(projectId: string, memberId: string, input: Pick<ProjectMemberInput, "role" | "status">) {
+  return apiRequest<ApiEnvelope<ProjectMember>>(`${memberPath(projectId)}/${encodeURIComponent(memberId)}`, { method: "PATCH", body: input });
+}
+
+export function removeProjectMember(projectId: string, memberId: string) {
+  return apiRequest<ApiEnvelope<unknown>>(`${memberPath(projectId)}/${encodeURIComponent(memberId)}`, { method: "DELETE" });
 }
 
 export interface HealthResponse {
