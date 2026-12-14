@@ -1,6 +1,6 @@
 # P0-PROJECT-LOOP-001 实施报告
 
-状态：代码与本地检查已完成；CI 结果以本报告后续记录为准。本报告不代表正式身份认证、权限授权或持久化交付。
+状态：代码、本地检查和相关 CI 已完成。本报告不代表正式身份认证、权限授权或持久化交付。
 
 ## 实际功能与 API 契约
 
@@ -28,7 +28,7 @@
 
 ## CI 与交付记录
 
-待推送后记录实际 GitHub Actions Run ID 和各 Job 结果。由于 Git 提交不能在自身内容内记录自身哈希（修改报告会改变该哈希），最终完整交付 commit SHA 以提交后 Git HEAD 及交付消息为准，不在提交前虚构。
+功能提交完整 SHA：`4b6640d166a10b26cdc84866cf9e66ccfeb7a624`。GitHub Actions [backend-ci Run 49221588911](https://github.com/bartluo/construction/actions/runs/49221588911)：success，`api-test`、`worker-test`、`compose-validate` 均成功；[frontend-ci Run 49221588756](https://github.com/bartluo/construction/actions/runs/49221588756)：success，`web-check` 成功。CI 仅运行非数据库后端测试，没有执行 Alembic 或数据库用例。最终完整交付 commit SHA 将随本报告更新提交后在交付消息记录；Git 无法在同一提交内容内记录其自身哈希。
 
 ## 未完成事项
 
