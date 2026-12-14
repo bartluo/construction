@@ -10,7 +10,8 @@
 | fetch 核对 | 开发前与报告提交前均执行 `git fetch origin --prune`，远程 `main` 与本地基线一致，无他人新增提交 |
 | 功能代码 HEAD | `f143191b355310cb8ad5f1475a3e31388310cd47` |
 | 功能代码提交 | `f143191 feat(materials): add inventory management workspace and domain` |
-| 报告提交 | 见本文提交后的 Git 历史；CI 结果将在工作流完成后以单独提交回填 |
+| 报告提交 | `9066b6a docs(materials): add P1 material delivery report` |
+| CI 证据回填提交 | `9634a9d docs(materials): backfill CI run evidence` |
 | 存储方式 | 进程内内存存储；服务重启后数据全部丢失 |
 
 本阶段未修改项目管理、WBS、成本和已验收采购模块的业务实现。
