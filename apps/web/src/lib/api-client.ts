@@ -479,3 +479,368 @@ export async function fetchReadiness(options?: ApiClientOptions): Promise<Readin
   const envelope = await apiGetEnvelope<ReadinessResponse>("/api/v1/health/ready", options);
   return envelope.data;
 }
+
+// ---------------- 成本管理（运行时内存，重启即丢失） ----------------
+export type BudgetStatus = "draft" | "approved" | "closed";
+export type ContractStatus = "draft" | "active" | "completed" | "terminated";
+export type ExpenseStatus = "draft" | "confirmed" | "cancelled";
+export type SubjectType =
+  | "labor"
+  | "material"
+  | "machine"
+  | "subcontract"
+  | "labor_service"
+  | "measure"
+  | "overhead"
+  | "other";
+
+/** 后端金额以字符串形式返回精确 Decimal，前端仅用于展示与提交，不做浮点累计。 */
+export interface CostBudget {
+  id: string;
+  project_id: string;
+  name: string;
+  code: string;
+  total_amount: string;
+  currency: string;
+  compiled_on: string;
+  description: string;
+  status: BudgetStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CostBudgetInput {
+  name: string;
+  code: string;
+  total_amount: string;
+  currency?: string;
+  compiled_on: string;
+  description?: string;
+  status?: BudgetStatus;
+}
+
+export interface CostSubject {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  subject_type: SubjectType;
+  parent_id: string | null;
+  level: number;
+  description: string;
+  is_active: boolean;
+  budget_amount: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CostSubjectNode extends CostSubject {
+  children: CostSubjectNode[];
+}
+
+export interface CostSubjectInput {
+  code: string;
+  name: string;
+  subject_type: SubjectType;
+  parent_id?: string | null;
+  description?: string;
+  is_active?: boolean;
+  budget_amount?: string;
+}
+
+export interface CostContract {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  contract_type: string;
+  counterparty: string;
+  original_amount: string;
+  confirmed_change_amount: string;
+  current_amount: string;
+  signed_on: string;
+  status: ContractStatus;
+  note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CostContractInput {
+  code: string;
+  name: string;
+  contract_type: string;
+  counterparty?: string;
+  original_amount: string;
+  signed_on: string;
+  status?: ContractStatus;
+  note?: string;
+}
+
+export interface CostContractChange {
+  id: string;
+  project_id: string;
+  contract_id: string;
+  contract_code: string;
+  before_amount: string;
+  change_amount: string;
+  after_amount: string;
+  changed_on: string;
+  description: string;
+  confirmed: boolean;
+  created_at: string;
+}
+
+export interface CostContractChangeInput {
+  amount: string;
+  changed_on: string;
+  description?: string;
+  confirmed?: boolean;
+}
+
+export interface CostExpenseCorrection {
+  id: string;
+  project_id: string;
+  expense_id: string;
+  expense_code: string;
+  before_amount: string;
+  corrected_amount: string;
+  reason: string;
+  corrected_at: string;
+}
+
+export interface CostExpense {
+  id: string;
+  project_id: string;
+  code: string;
+  subject_id: string;
+  subject_name: string;
+  contract_id: string | null;
+  name: string;
+  amount: string;
+  spent_on: string;
+  payee: string;
+  handler: string;
+  description: string;
+  status: ExpenseStatus;
+  confirmed_at: string | null;
+  corrected_at: string | null;
+  created_at: string;
+  updated_at: string;
+  corrections: CostExpenseCorrection[];
+}
+
+export interface CostExpenseInput {
+  subject_id: string;
+  contract_id?: string | null;
+  name: string;
+  amount: string;
+  spent_on: string;
+  payee?: string;
+  handler?: string;
+  description?: string;
+}
+
+export interface CostExpenseFilters {
+  status?: ExpenseStatus | "";
+  subject_id?: string;
+  contract_id?: string;
+  date_from?: string;
+  date_to?: string;
+}
+
+export interface CostSummary {
+  project_id: string;
+  currency: string;
+  budget_total: string;
+  subject_budget_total: string;
+  contract_current_total: string;
+  confirmed_expense_total: string;
+  unconfirmed_expense_total: string;
+  remaining_budget: string;
+  execution_rate: string;
+  budget_count: number;
+  contract_count: number;
+  expense_count: number;
+  rule: string;
+}
+
+export interface SubjectBreakdown {
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  budget_amount: string;
+  confirmed_amount: string;
+  draft_amount: string;
+  variance: string;
+  over_budget: boolean;
+}
+
+export interface ContractBreakdown {
+  contract_id: string;
+  contract_code: string;
+  contract_name: string;
+  current_amount: string;
+  confirmed_amount: string;
+  remaining_amount: string;
+  over_contract: boolean;
+}
+
+export interface MonthBreakdown {
+  month: string;
+  confirmed_amount: string;
+  draft_amount: string;
+}
+
+export interface CostAnalysis extends CostSummary {
+  by_subject: SubjectBreakdown[];
+  by_contract: ContractBreakdown[];
+  by_month: MonthBreakdown[];
+}
+
+export type CostAlertKind =
+  | "near_budget"
+  | "over_budget"
+  | "subject_over_budget"
+  | "contract_overrun"
+  | "budget_missing";
+
+export interface CostAlert {
+  kind: CostAlertKind;
+  level: "info" | "warning" | "danger";
+  scope: string;
+  target_id: string | null;
+  message: string;
+  execution_rate: string | null;
+}
+
+export interface CostAlertReport {
+  project_id: string;
+  near_limit_percent: string;
+  alerts: CostAlert[];
+  rule: string;
+}
+
+function costPath(projectId: string): string {
+  return `${projectPath(projectId)}/cost`;
+}
+
+function queryString(params: Record<string, string | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value) search.set(key, value);
+  }
+  return search.size ? `?${search}` : "";
+}
+
+export function listCostBudgets(projectId: string) {
+  return apiGetEnvelope<CostBudget[]>(`${costPath(projectId)}/budgets?limit=100`);
+}
+
+export function createCostBudget(projectId: string, body: CostBudgetInput) {
+  return apiRequest<CostBudget>(`${costPath(projectId)}/budgets`, { method: "POST", body });
+}
+
+export function updateCostBudget(
+  projectId: string,
+  budgetId: string,
+  body: Partial<CostBudgetInput>,
+) {
+  return apiRequest<CostBudget>(`${costPath(projectId)}/budgets/${budgetId}`, {
+    method: "PATCH",
+    body,
+  });
+}
+
+export function listCostSubjects(projectId: string) {
+  return apiGetEnvelope<CostSubjectNode[]>(`${costPath(projectId)}/subjects?tree=true`);
+}
+
+export function createCostSubject(projectId: string, body: CostSubjectInput) {
+  return apiRequest<CostSubject>(`${costPath(projectId)}/subjects`, { method: "POST", body });
+}
+
+export function updateCostSubject(
+  projectId: string,
+  subjectId: string,
+  body: Partial<CostSubjectInput>,
+) {
+  return apiRequest<CostSubject>(`${costPath(projectId)}/subjects/${subjectId}`, {
+    method: "PATCH",
+    body,
+  });
+}
+
+export function seedDefaultCostSubjects(projectId: string) {
+  return apiRequest<CostSubject[]>(`${costPath(projectId)}/subjects/seed-defaults`, {
+    method: "POST",
+  });
+}
+
+export function listCostContracts(projectId: string) {
+  return apiGetEnvelope<CostContract[]>(`${costPath(projectId)}/contracts?limit=100`);
+}
+
+export function createCostContract(projectId: string, body: CostContractInput) {
+  return apiRequest<CostContract>(`${costPath(projectId)}/contracts`, { method: "POST", body });
+}
+
+export function listCostContractChanges(projectId: string, contractId: string) {
+  return apiGetEnvelope<CostContractChange[]>(
+    `${costPath(projectId)}/contracts/${contractId}/changes?limit=100`,
+  );
+}
+
+export function createCostContractChange(
+  projectId: string,
+  contractId: string,
+  body: CostContractChangeInput,
+) {
+  return apiRequest<CostContractChange>(
+    `${costPath(projectId)}/contracts/${contractId}/changes`,
+    { method: "POST", body },
+  );
+}
+
+export function listCostExpenses(projectId: string, filters: CostExpenseFilters = {}) {
+  const suffix = queryString({ ...filters, limit: "100" });
+  return apiGetEnvelope<CostExpense[]>(`${costPath(projectId)}/expenses${suffix}`);
+}
+
+export function createCostExpense(projectId: string, body: CostExpenseInput) {
+  return apiRequest<CostExpense>(`${costPath(projectId)}/expenses`, { method: "POST", body });
+}
+
+export function confirmCostExpense(projectId: string, expenseId: string) {
+  return apiRequest<CostExpense>(`${costPath(projectId)}/expenses/${expenseId}/confirm`, {
+    method: "POST",
+  });
+}
+
+export function cancelCostExpense(projectId: string, expenseId: string) {
+  return apiRequest<CostExpense>(`${costPath(projectId)}/expenses/${expenseId}/cancel`, {
+    method: "POST",
+  });
+}
+
+export function correctCostExpense(
+  projectId: string,
+  expenseId: string,
+  body: { corrected_amount: string; reason: string },
+) {
+  return apiRequest<CostExpense>(`${costPath(projectId)}/expenses/${expenseId}/corrections`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function getCostSummary(projectId: string) {
+  return apiGetEnvelope<CostSummary>(`${costPath(projectId)}/summary`);
+}
+
+export function getCostAnalysis(projectId: string) {
+  return apiGetEnvelope<CostAnalysis>(`${costPath(projectId)}/analysis`);
+}
+
+export function getCostAlerts(projectId: string) {
+  return apiGetEnvelope<CostAlertReport>(`${costPath(projectId)}/alerts`);
+}
