@@ -2145,7 +2145,7 @@ class InMemoryLaborRepository:
         if verify_status:
             items = [item for item in items if item.verify_status == verify_status]
         if warning:
-            items = [item for item in items if self._cert_warning_of(item) == warning]
+            items = [item for item in items if warning in self._cert_warning_kinds(item)]
         return [self._copy(item) for item in reversed(items)]
 
     @staticmethod

@@ -1130,3 +1130,180 @@ def test_warning_traceable_to_source_record(client: TestClient, project_id: str)
         if w["type"] == "training_incomplete" and w["target_id"] == training["id"]
     )
     assert "1 人" in training_warning["detail"]
+
+
+# ==================== 33. 人员停用与组合筛选 ====================
+def test_person_disable_and_query_filters(client: TestClient, project_id: str) -> None:
+    company = _company(client, project_id)
+    person = _active_person(
+        client, project_id, company_id=company["id"], trade="混凝土工", name="张三"
+    )
+    disabled = _data(
+        client.post(
+            _url(project_id, f"/persons/{person['id']}/disable"),
+            json={"reason": "离场后停用"},
+        )
+    )
+    assert disabled["status"] == "disabled"
+    assert disabled["status_events"][-1]["action"] == "disable"
+
+    msg = _error(
+        client.post(
+            _url(project_id, "/attendance"),
+            json={"person_id": person["id"], "attendance_date": _days(0).isoformat()},
+        ),
+        409,
+    )
+    assert "已退场或停用人员不能新增考勤记录" in msg
+
+    items, page = _page(
+        client.get(
+            _url(project_id, "/persons"),
+            params={
+                "status": "disabled",
+                "trade": "混凝土工",
+                "company_id": company["id"],
+                "keyword": "张三",
+            },
+        )
+    )
+    assert page["total"] == 1 and items[0]["id"] == person["id"]
+    active, active_page = _page(
+        client.get(_url(project_id, "/persons"), params={"status": "active"})
+    )
+    assert active_page["total"] == 0 and active == []
+
+
+# ==================== 34. 进场驳回后允许重新申请 ====================
+def test_entry_rejected_allows_reapply(client: TestClient, project_id: str) -> None:
+    person = _person(client, project_id)
+    first = dict(
+        _data(
+            client.post(
+                _url(project_id, "/entries"),
+                json={
+                    "person_id": person["id"],
+                    "entry_date": _days(-5).isoformat(),
+                    "id_checked": False,
+                    "safety_education": "pending",
+                },
+            ),
+            201,
+        )
+    )
+    rejected = _data(
+        client.post(
+            _url(project_id, f"/entries/{first['id']}/accept"),
+            json={"result": "rejected", "acceptor": "安全员", "reason": "证件资料不齐"},
+        )
+    )
+    assert rejected["result"] == "rejected"
+    assert rejected["reason"] == "证件资料不齐"
+    assert _data(client.get(_url(project_id, f"/persons/{person['id']}")))["status"] == "registered"
+
+    second = dict(
+        _data(
+            client.post(
+                _url(project_id, "/entries"),
+                json={
+                    "person_id": person["id"],
+                    "entry_date": _days(-4).isoformat(),
+                    "id_checked": True,
+                    "safety_education": "completed",
+                    "certificate_check": "passed",
+                    "idempotency_key": "entry-reapply-1",
+                },
+            ),
+            201,
+        )
+    )
+    assert second["id"] != first["id"]
+    accepted = _data(
+        client.post(
+            _url(project_id, f"/entries/{second['id']}/accept"),
+            json={"result": "passed", "acceptor": "安全员"},
+        )
+    )
+    assert accepted["result"] == "passed"
+    assert _data(client.get(_url(project_id, f"/persons/{person['id']}")))["status"] == "active"
+
+
+# ==================== 35. 请假驳回与证书预警筛选 ====================
+def test_leave_rejected_and_certificate_warning_filter(client: TestClient, project_id: str) -> None:
+    person = _active_person(client, project_id)
+    leave = dict(
+        _data(
+            client.post(
+                _url(project_id, "/leaves"),
+                json={
+                    "person_id": person["id"],
+                    "leave_type": "sick",
+                    "start_date": _days(-2).isoformat(),
+                    "end_date": _days(-1).isoformat(),
+                    "hours": "16",
+                    "reason": "就医",
+                },
+            ),
+            201,
+        )
+    )
+    rejected = _data(
+        client.post(
+            _url(project_id, f"/leaves/{leave['id']}/approve"),
+            json={"result": "rejected", "approver": "项目经理", "reason": "证明材料缺失"},
+        )
+    )
+    assert rejected["status"] == "rejected"
+    assert rejected["approver"] == "项目经理"
+
+    cert = dict(
+        _data(
+            client.post(
+                _url(project_id, "/certificates"),
+                json={
+                    "person_id": person["id"],
+                    "name": "临期特种证",
+                    "number": "C-FILTER",
+                    "expiry_date": _days(5).isoformat(),
+                },
+            ),
+            201,
+        )
+    )
+    expiring = _data(client.get(_url(project_id, "/certificates"), params={"warning": "expiring"}))
+    unverified = _data(
+        client.get(_url(project_id, "/certificates"), params={"warning": "unverified"})
+    )
+    assert [item["id"] for item in expiring] == [cert["id"]]
+    assert [item["id"] for item in unverified] == [cert["id"]]
+    assert all(item["verify_status"] == "unverified" for item in unverified)
+
+
+# ==================== 36. 工资幂等创建与草稿作废 ====================
+def test_wage_idempotent_create_and_cancel(client: TestClient, project_id: str) -> None:
+    person = _active_person(client, project_id)
+    payload = {
+        "person_id": person["id"],
+        "month": _month(),
+        "base_amount": "7500",
+        "bonus": "500",
+        "idempotency_key": "wage-idempotent-1",
+    }
+    first = _data(client.post(_url(project_id, "/wages"), json=payload), 201)
+    second = _data(
+        client.post(_url(project_id, "/wages"), json={**payload, "base_amount": "9999"}),
+        201,
+    )
+    assert second["id"] == first["id"]
+    assert second["base_amount"] == "7500.00"
+
+    cancelled = _data(
+        client.post(
+            _url(project_id, f"/wages/{first['id']}/cancel"),
+            json={"operator": "劳资员", "note": "人员信息更正，重新生成"},
+        )
+    )
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["status_events"][-1]["action"] == "cancel"
+    items, page = _page(client.get(_url(project_id, "/wages"), params={"status": "cancelled"}))
+    assert page["total"] == 1 and items[0]["id"] == first["id"]
