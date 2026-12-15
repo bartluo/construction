@@ -14,6 +14,7 @@ from app import __version__
 from app.api.cost import router as cost_router
 from app.api.equipment import router as equipment_router
 from app.api.health import router as health_router
+from app.api.labor import router as labor_router
 from app.api.logistics import router as logistics_router
 from app.api.materials import router as materials_router
 from app.api.procurement import router as procurement_router
@@ -31,6 +32,7 @@ from app.infrastructure.redis_client import create_redis_client
 from app.infrastructure.storage import build_storage
 from app.modules.cost import InMemoryCostRepository
 from app.modules.equipment import InMemoryEquipmentRepository
+from app.modules.labor import InMemoryLaborRepository
 from app.modules.logistics import InMemoryLogisticsRepository
 from app.modules.materials import InMemoryMaterialsRepository
 from app.modules.procurement import InMemoryProcurementRepository
@@ -122,6 +124,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             project_id, hazard_id
         ),
     )
+    # 劳务模块只通过只读查询关联 WBS 任务与安全培训记录，不写入其它模块存储
+    app.state.labor_repository = InMemoryLaborRepository(
+        wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
+        safety_training_lookup=lambda project_id, training_id: (
+            app.state.safety_repository.get_training(project_id, training_id)
+        ),
+    )
 
     app.add_middleware(
         CORSMiddleware,
@@ -160,6 +169,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(quality_router, prefix="/api/v1")
     app.include_router(safety_router, prefix="/api/v1")
     app.include_router(equipment_router, prefix="/api/v1")
+    app.include_router(labor_router, prefix="/api/v1")
     return app
 
 
