@@ -917,6 +917,10 @@ export interface StatusEvent {
   comment?: string;
   operator?: string;
   at?: string;
+  from_status?: string | null;
+  to_status?: string;
+  note?: string;
+  created_at?: string;
 }
 
 export interface PurchaseRequest {
@@ -6793,6 +6797,1100 @@ export function listEquipmentCosts(projectId: string, filters: EquipmentListFilt
 
 export function createEquipmentCost(projectId: string, input: EquipmentCostInput) {
   return writeEquipment<EquipmentCost>(`${equipmentPath(projectId)}/costs`, "POST", input);
+}
+
+export type LaborPersonStatus = "registered" | "pending_entry" | "active" | "exited" | "disabled";
+export type LaborGender = "male" | "female" | "other";
+export type LaborCompanyStatus = "active" | "inactive";
+export type LaborTeamStatus = "active" | "inactive";
+export type LaborEntryResult = "pending" | "passed" | "rejected";
+export type LaborExitResult = "pending" | "passed" | "rejected";
+export type LaborVerificationStatus = "unverified" | "pending" | "verified" | "rejected";
+export type LaborCertificateType = "special_operation" | "vocational" | "position" | "other";
+export type LaborAttendanceStatus =
+  | "normal"
+  | "late"
+  | "early_leave"
+  | "late_and_early"
+  | "absent"
+  | "leave"
+  | "rest"
+  | "overtime";
+export type LaborAttendanceSource = "manual" | "import";
+export type LaborLeaveType = "personal" | "sick" | "annual" | "marriage" | "bereavement" | "other";
+export type LaborApprovalStatus = "pending" | "approved" | "rejected";
+export type LaborTrainingType = "safety" | "pre_shift" | "disclosure" | "skill" | "other";
+export type LaborTrainingResult = "pending" | "completed" | "failed";
+export type LaborWageMethod = "daily" | "monthly" | "piece" | "other";
+export type LaborWageStatus =
+  | "draft"
+  | "pending_confirm"
+  | "confirmed"
+  | "pending_payment"
+  | "paid"
+  | "cancelled";
+export type LaborWarningType =
+  | "cert_expiring"
+  | "cert_expired"
+  | "cert_unverified"
+  | "training_incomplete"
+  | "wage_unconfirmed";
+
+export interface LaborStatusEvent extends StatusEvent {
+  action: string;
+  from_status: string | null;
+  to_status: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+export interface LaborAttachment {
+  name: string;
+  description: string;
+  url: string;
+}
+
+export interface LaborCheckItem {
+  name: string;
+  result: string;
+  note: string;
+}
+
+export interface LaborCompany {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  credit_code: string;
+  legal_representative: string;
+  contact: string;
+  phone: string;
+  qualification_level: string;
+  qualification_expiry: string | null;
+  status: LaborCompanyStatus;
+  note: string;
+  status_events: LaborStatusEvent[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LaborCompanyInput {
+  name: string;
+  credit_code: string;
+  legal_representative?: string;
+  contact?: string;
+  phone?: string;
+  qualification_level?: string;
+  qualification_expiry?: string | null;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface LaborCompanyPatch {
+  name?: string | null;
+  legal_representative?: string | null;
+  contact?: string | null;
+  phone?: string | null;
+  qualification_level?: string | null;
+  qualification_expiry?: string | null;
+  note?: string | null;
+}
+
+export interface LaborTeam {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  company_id: string | null;
+  company_name: string;
+  leader: string;
+  trade: string;
+  work_area: string;
+  planned_count: number;
+  current_count: number;
+  status: LaborTeamStatus;
+  note: string;
+  status_events: LaborStatusEvent[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LaborTeamInput {
+  name: string;
+  company_id?: string | null;
+  leader?: string;
+  trade?: string;
+  work_area?: string;
+  planned_count?: number;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface LaborTeamPatch {
+  name?: string | null;
+  company_id?: string | null;
+  leader?: string | null;
+  trade?: string | null;
+  work_area?: string | null;
+  planned_count?: number | null;
+  note?: string | null;
+}
+
+export interface TeamAssignment {
+  id: string;
+  project_id: string;
+  person_id: string;
+  person_name: string;
+  team_id: string;
+  team_name: string;
+  change_type: "assign" | "transfer_in" | "transfer_out" | "leader_change";
+  from_team_id: string | null;
+  from_team_name: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+export interface TeamHistory {
+  id: string;
+  project_id: string;
+  person_id: string;
+  person_name: string;
+  team_id: string;
+  team_name: string;
+  change_type: "assign" | "transfer_in" | "transfer_out" | "leader_change";
+  from_team_id: string | null;
+  from_team_name: string;
+  operator: string;
+  note: string;
+  created_at: string;
+}
+
+export interface LaborPerson {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  gender: LaborGender;
+  phone: string;
+  id_number: string;
+  unit: string;
+  company_id: string | null;
+  company_name: string;
+  team_id: string | null;
+  team_name: string;
+  trade: string;
+  position: string;
+  skill_level: string;
+  contact: string;
+  emergency_phone: string;
+  status: LaborPersonStatus;
+  note: string;
+  attachments: LaborAttachment[];
+  status_events: LaborStatusEvent[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LaborPersonInput {
+  name: string;
+  gender?: LaborGender;
+  phone?: string;
+  id_number?: string;
+  unit?: string;
+  company_id?: string | null;
+  team_id?: string | null;
+  trade?: string;
+  position?: string;
+  skill_level?: string;
+  contact?: string;
+  emergency_phone?: string;
+  note?: string;
+  attachments?: LaborAttachment[];
+  idempotency_key?: string | null;
+}
+
+export interface LaborPersonPatch {
+  name?: string | null;
+  gender?: LaborGender | null;
+  phone?: string | null;
+  id_number?: string | null;
+  unit?: string | null;
+  company_id?: string | null;
+  trade?: string | null;
+  position?: string | null;
+  skill_level?: string | null;
+  contact?: string | null;
+  emergency_phone?: string | null;
+  note?: string | null;
+}
+
+export interface LaborEntry {
+  id: string;
+  project_id: string;
+  code: string;
+  person_id: string;
+  person_code: string;
+  person_name: string;
+  company_id: string | null;
+  company_name: string;
+  team_id: string | null;
+  team_name: string;
+  trade: string;
+  position: string;
+  entry_date: string;
+  id_checked: boolean;
+  id_check_status: string;
+  materials: LaborCheckItem[];
+  safety_education: string;
+  certificate_check: string;
+  result: LaborEntryResult;
+  acceptor: string;
+  opinion: string;
+  reason: string;
+  accepted_at: string | null;
+  status_events: LaborStatusEvent[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LaborEntryInput {
+  person_id: string;
+  company_id?: string | null;
+  team_id?: string | null;
+  trade?: string;
+  position?: string;
+  entry_date: string;
+  id_checked?: boolean;
+  id_check_status?: string;
+  materials?: LaborCheckItem[];
+  safety_education?: string;
+  certificate_check?: string;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface LaborExit {
+  id: string;
+  project_id: string;
+  code: string;
+  person_id: string;
+  person_code: string;
+  person_name: string;
+  exit_date: string;
+  reason: string;
+  team_handling: string;
+  materials: LaborCheckItem[];
+  unpaid_wage_count: number;
+  pending_attendance_count: number;
+  result: LaborExitResult;
+  acceptor: string;
+  opinion: string;
+  reason_rejected: string;
+  accepted_at: string | null;
+  status_events: LaborStatusEvent[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LaborExitInput {
+  person_id: string;
+  exit_date: string;
+  reason?: string;
+  team_handling?: string;
+  materials?: LaborCheckItem[];
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface LaborCertificate {
+  id: string;
+  project_id: string;
+  code: string;
+  person_id: string;
+  person_code: string;
+  person_name: string;
+  name: string;
+  number: string;
+  issuer: string;
+  type: LaborCertificateType;
+  level: string;
+  issued_date: string | null;
+  expiry_date: string;
+  verify_status: LaborVerificationStatus;
+  verifier: string;
+  note: string;
+  attachments: LaborAttachment[];
+  status_events: LaborStatusEvent[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LaborCertificateInput {
+  person_id: string;
+  name: string;
+  number: string;
+  issuer?: string;
+  type?: LaborCertificateType;
+  level?: string;
+  issued_date?: string | null;
+  expiry_date: string;
+  note?: string;
+  attachments?: LaborAttachment[];
+  idempotency_key?: string | null;
+}
+
+export interface LaborAttendance {
+  id: string;
+  project_id: string;
+  code: string;
+  person_id: string;
+  person_code: string;
+  person_name: string;
+  team_id: string | null;
+  team_name: string;
+  trade: string;
+  attendance_date: string;
+  status: LaborAttendanceStatus;
+  check_in: string | null;
+  check_out: string | null;
+  late: boolean;
+  early_leave: boolean;
+  absent: boolean;
+  overtime_hours: string;
+  source: LaborAttendanceSource;
+  note: string;
+  corrections: AttendanceCorrection[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LaborAttendanceInput {
+  person_id: string;
+  attendance_date: string;
+  status?: LaborAttendanceStatus;
+  check_in?: string | null;
+  check_out?: string | null;
+  late?: boolean;
+  early_leave?: boolean;
+  absent?: boolean;
+  overtime_hours?: string;
+  source?: LaborAttendanceSource;
+  note?: string;
+}
+
+export interface LaborAttendanceCorrectionInput {
+  status?: LaborAttendanceStatus;
+  check_in?: string | null;
+  check_out?: string | null;
+  late?: boolean;
+  early_leave?: boolean;
+  absent?: boolean;
+  overtime_hours?: string;
+  reason: string;
+  operator?: string;
+}
+
+export interface LaborLeave {
+  id: string;
+  project_id: string;
+  code: string;
+  person_id: string;
+  person_code: string;
+  person_name: string;
+  leave_type: LaborLeaveType;
+  start_date: string;
+  end_date: string;
+  hours: string;
+  reason: string;
+  apply_date: string | null;
+  status: LaborApprovalStatus;
+  approver: string;
+  opinion: string;
+  approved_at: string | null;
+  status_events: LaborStatusEvent[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LaborLeaveInput {
+  person_id: string;
+  leave_type?: LaborLeaveType;
+  start_date: string;
+  end_date: string;
+  hours?: string;
+  reason?: string;
+  apply_date?: string | null;
+  idempotency_key?: string | null;
+}
+
+export interface TrainingParticipant {
+  person_id: string;
+  person_code: string;
+  person_name: string;
+  attended: boolean;
+  passed: boolean | null;
+  result: string;
+}
+
+export interface LaborTrainingParticipantInput {
+  person_id: string;
+  attended?: boolean;
+  passed?: boolean | null;
+  result?: string;
+}
+
+export interface LaborTraining {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  type: LaborTrainingType;
+  content: string;
+  location: string;
+  training_date: string | null;
+  lecturer: string;
+  duration_hours: string;
+  wbs_task_id: string | null;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  safety_training_id: string | null;
+  safety_training_name: string;
+  result: LaborTrainingResult;
+  participants: TrainingParticipant[];
+  attachments: LaborAttachment[];
+  status_events: LaborStatusEvent[];
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LaborTrainingInput {
+  name: string;
+  type?: LaborTrainingType;
+  content?: string;
+  location?: string;
+  training_date?: string | null;
+  lecturer?: string;
+  duration_hours?: string;
+  wbs_task_id?: string | null;
+  safety_training_id?: string | null;
+  participants?: TrainingParticipant[];
+  attachments?: LaborAttachment[];
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface AttendanceCorrection {
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  reason: string;
+  operator: string;
+  created_at: string;
+}
+
+export interface WageCorrection {
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  reason: string;
+  operator: string;
+  created_at: string;
+}
+
+export interface LaborWage {
+  id: string;
+  project_id: string;
+  code: string;
+  person_id: string;
+  person_code: string;
+  person_name: string;
+  company_id: string | null;
+  company_name: string;
+  team_id: string | null;
+  team_name: string;
+  month: string;
+  method: LaborWageMethod;
+  work_days: string;
+  hours: string;
+  quantity: string;
+  base_amount: string;
+  overtime_amount: string;
+  bonus: string;
+  deduction: string;
+  gross_amount: string;
+  net_amount: string;
+  attendance_summary: Record<string, unknown>;
+  status: LaborWageStatus;
+  paid_date: string | null;
+  note: string;
+  corrections: WageCorrection[];
+  status_events: LaborStatusEvent[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LaborWageInput {
+  person_id: string;
+  month: string;
+  method?: LaborWageMethod;
+  work_days?: string;
+  hours?: string;
+  quantity?: string;
+  base_amount?: string;
+  overtime_amount?: string;
+  bonus?: string;
+  deduction?: string;
+  note?: string;
+  idempotency_key?: string | null;
+}
+
+export interface LaborWagePatch {
+  method?: LaborWageMethod | null;
+  work_days?: string | null;
+  hours?: string | null;
+  quantity?: string | null;
+  base_amount?: string | null;
+  overtime_amount?: string | null;
+  bonus?: string | null;
+  deduction?: string | null;
+  note?: string | null;
+}
+
+export interface NameCount {
+  name: string;
+  count: number;
+}
+
+export interface MonthTrend {
+  month: string;
+  entries: number;
+  exits: number;
+}
+
+export interface LaborOverview {
+  total_persons: number;
+  active_persons: number;
+  exited_persons: number;
+  pending_entry_persons: number;
+  team_count: number;
+  today_attendance: number;
+  absent_count: number;
+  late_count: number;
+  early_leave_count: number;
+  cert_expiring_count: number;
+  cert_expired_count: number;
+  training_pending_count: number;
+  wage_total_amount: string;
+  wage_pending_count: number;
+  trade_distribution: NameCount[];
+  team_distribution: NameCount[];
+  entry_exit_trend: MonthTrend[];
+}
+
+export interface LaborStatistics {
+  month: string;
+  attendance_total: number;
+  normal_count: number;
+  late_count: number;
+  early_leave_count: number;
+  absent_count: number;
+  leave_count: number;
+  overtime_count: number;
+  by_team: NameCount[];
+  by_trade: NameCount[];
+}
+
+export interface LaborWarning {
+  type: LaborWarningType;
+  target_id: string;
+  target_name: string;
+  person_id: string | null;
+  person_name: string;
+  detail: string;
+  due_date: string | null;
+}
+
+export interface LaborArchiveEntry {
+  kind: string;
+  id: string;
+  code: string;
+  title: string;
+  status: string;
+  person_id: string;
+  person_code: string;
+  team_id: string | null;
+  team_name: string;
+  occurred_on: string;
+  detail: Record<string, unknown>;
+}
+
+export interface LaborArchive {
+  person: LaborPerson;
+  company: LaborCompany | null;
+  team_history: TeamHistory[];
+  entries: LaborEntry[];
+  exits: LaborExit[];
+  attendance: LaborAttendance[];
+  leaves: LaborLeave[];
+  certificates: LaborCertificate[];
+  trainings: LaborTraining[];
+  wages: LaborWage[];
+  warnings: LaborWarning[];
+  events: LaborStatusEvent[];
+}
+
+export interface LaborListFilters {
+  status?: string;
+  result?: string;
+  person_id?: string;
+  team_id?: string;
+  company_id?: string;
+  trade?: string;
+  type?: string;
+  warning?: string;
+  keyword?: string;
+  month?: string;
+  attendance_date?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface LaborArchiveFilters {
+  person_id?: string;
+  team_id?: string;
+  kind?: string;
+  keyword?: string;
+  month?: string;
+  page?: number;
+  limit?: number;
+}
+
+const laborPath = (projectId: string) => `${projectPath(projectId)}/labor`;
+
+function laborQuery(filters: Record<string, string | number | boolean | null | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value === undefined || value === null || value === "" || value === false) continue;
+    search.set(key, String(value));
+  }
+  return search.size ? `?${search}` : "";
+}
+
+async function writeLabor<T>(path: string, method: ApiMethod, body: unknown): Promise<T> {
+  const response = await apiRequest<ApiEnvelope<T>>(path, { method, body });
+  return response.data;
+}
+
+export function getLaborOverview(projectId: string) {
+  return apiGetEnvelope<LaborOverview>(`${laborPath(projectId)}/overview`);
+}
+
+export function getLaborStatistics(projectId: string, month?: string) {
+  return apiGetEnvelope<LaborStatistics>(
+    `${laborPath(projectId)}/statistics${laborQuery({ month })}`,
+  );
+}
+
+export function listLaborWarnings(projectId: string) {
+  return apiGetEnvelope<LaborWarning[]>(`${laborPath(projectId)}/warnings`);
+}
+
+export function listLaborArchive(projectId: string, filters: LaborArchiveFilters = {}) {
+  return apiGetEnvelope<LaborArchiveEntry[]>(
+    `${laborPath(projectId)}/archive${laborQuery({ ...filters, limit: filters.limit ?? 100 })}`,
+  );
+}
+
+export function getLaborArchive(projectId: string, personId: string) {
+  return apiGetEnvelope<LaborArchive>(
+    `${laborPath(projectId)}/archive/${encodeURIComponent(personId)}`,
+  );
+}
+
+export function listLaborCompanies(
+  projectId: string,
+  filters: { status?: string; keyword?: string } = {},
+) {
+  return apiGetEnvelope<LaborCompany[]>(`${laborPath(projectId)}/companies${laborQuery(filters)}`);
+}
+
+export function createLaborCompany(projectId: string, input: LaborCompanyInput) {
+  return writeLabor<LaborCompany>(`${laborPath(projectId)}/companies`, "POST", input);
+}
+
+export function updateLaborCompany(
+  projectId: string,
+  companyId: string,
+  input: LaborCompanyPatch,
+) {
+  return writeLabor<LaborCompany>(
+    `${laborPath(projectId)}/companies/${encodeURIComponent(companyId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function disableLaborCompany(
+  projectId: string,
+  companyId: string,
+  input: { reason?: string },
+) {
+  return writeLabor<LaborCompany>(
+    `${laborPath(projectId)}/companies/${encodeURIComponent(companyId)}/disable`,
+    "POST",
+    input,
+  );
+}
+
+export function listLaborTeams(
+  projectId: string,
+  filters: { status?: string; keyword?: string } = {},
+) {
+  return apiGetEnvelope<LaborTeam[]>(`${laborPath(projectId)}/teams${laborQuery(filters)}`);
+}
+
+export function createLaborTeam(projectId: string, input: LaborTeamInput) {
+  return writeLabor<LaborTeam>(`${laborPath(projectId)}/teams`, "POST", input);
+}
+
+export function updateLaborTeam(projectId: string, teamId: string, input: LaborTeamPatch) {
+  return writeLabor<LaborTeam>(
+    `${laborPath(projectId)}/teams/${encodeURIComponent(teamId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function disableLaborTeam(projectId: string, teamId: string, input: { reason?: string }) {
+  return writeLabor<LaborTeam>(
+    `${laborPath(projectId)}/teams/${encodeURIComponent(teamId)}/disable`,
+    "POST",
+    input,
+  );
+}
+
+export function listTeamMembers(projectId: string, teamId: string) {
+  return apiGetEnvelope<LaborPerson[]>(
+    `${laborPath(projectId)}/teams/${encodeURIComponent(teamId)}/members`,
+  );
+}
+
+export function assignTeamMember(
+  projectId: string,
+  teamId: string,
+  input: {
+    person_id: string;
+    note?: string;
+    operator?: string;
+    idempotency_key?: string;
+  },
+) {
+  return writeLabor<TeamAssignment>(
+    `${laborPath(projectId)}/teams/${encodeURIComponent(teamId)}/members`,
+    "POST",
+    input,
+  );
+}
+
+export function transferOutTeamMember(
+  projectId: string,
+  teamId: string,
+  input: { person_id: string; operator?: string; note?: string },
+) {
+  return writeLabor<TeamAssignment>(
+    `${laborPath(projectId)}/teams/${encodeURIComponent(teamId)}/transfer-out`,
+    "POST",
+    input,
+  );
+}
+
+export function changeTeamLeader(
+  projectId: string,
+  teamId: string,
+  input: {
+    leader: string;
+    note?: string;
+    operator?: string;
+  },
+) {
+  return writeLabor<TeamAssignment>(
+    `${laborPath(projectId)}/teams/${encodeURIComponent(teamId)}/leader`,
+    "POST",
+    input,
+  );
+}
+
+export function listTeamHistory(projectId: string, teamId: string) {
+  return apiGetEnvelope<TeamHistory[]>(
+    `${laborPath(projectId)}/teams/${encodeURIComponent(teamId)}/history`,
+  );
+}
+
+export function listLaborPersons(
+  projectId: string,
+  filters: {
+    status?: string;
+    trade?: string;
+    company_id?: string;
+    team_id?: string;
+    keyword?: string;
+    page?: number;
+    limit?: number;
+  } = {},
+) {
+  return apiGetEnvelope<LaborPerson[]>(`${laborPath(projectId)}/persons${laborQuery(filters)}`);
+}
+
+export function createLaborPerson(projectId: string, input: LaborPersonInput) {
+  return writeLabor<LaborPerson>(`${laborPath(projectId)}/persons`, "POST", input);
+}
+
+export function updateLaborPerson(projectId: string, personId: string, input: LaborPersonPatch) {
+  return writeLabor<LaborPerson>(
+    `${laborPath(projectId)}/persons/${encodeURIComponent(personId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function disableLaborPerson(
+  projectId: string,
+  personId: string,
+  input: { reason?: string },
+) {
+  return writeLabor<LaborPerson>(
+    `${laborPath(projectId)}/persons/${encodeURIComponent(personId)}/disable`,
+    "POST",
+    input,
+  );
+}
+
+export function listLaborEntries(projectId: string, filters: LaborListFilters = {}) {
+  return apiGetEnvelope<LaborEntry[]>(
+    `${laborPath(projectId)}/entries${laborQuery({ ...filters })}`,
+  );
+}
+
+export function createLaborEntry(projectId: string, input: LaborEntryInput) {
+  return writeLabor<LaborEntry>(`${laborPath(projectId)}/entries`, "POST", input);
+}
+
+export function acceptLaborEntry(
+  projectId: string,
+  entryId: string,
+  input: { result: string; acceptor: string; opinion?: string; reason?: string },
+) {
+  return writeLabor<LaborEntry>(
+    `${laborPath(projectId)}/entries/${encodeURIComponent(entryId)}/accept`,
+    "POST",
+    input,
+  );
+}
+
+export function listLaborExits(projectId: string, filters: LaborListFilters = {}) {
+  return apiGetEnvelope<LaborExit[]>(`${laborPath(projectId)}/exits${laborQuery({ ...filters })}`);
+}
+
+export function createLaborExit(projectId: string, input: LaborExitInput) {
+  return writeLabor<LaborExit>(`${laborPath(projectId)}/exits`, "POST", input);
+}
+
+export function acceptLaborExit(
+  projectId: string,
+  exitId: string,
+  input: { result: string; acceptor: string; opinion?: string; reason?: string },
+) {
+  return writeLabor<LaborExit>(
+    `${laborPath(projectId)}/exits/${encodeURIComponent(exitId)}/accept`,
+    "POST",
+    input,
+  );
+}
+
+export function listLaborCertificates(
+  projectId: string,
+  filters: { person_id?: string; warning?: string; keyword?: string; limit?: number } = {},
+) {
+  return apiGetEnvelope<LaborCertificate[]>(
+    `${laborPath(projectId)}/certificates${laborQuery(filters)}`,
+  );
+}
+
+export function createLaborCertificate(projectId: string, input: LaborCertificateInput) {
+  return writeLabor<LaborCertificate>(`${laborPath(projectId)}/certificates`, "POST", input);
+}
+
+export function updateLaborCertificate(
+  projectId: string,
+  certificateId: string,
+  input: Partial<LaborCertificateInput>,
+) {
+  return writeLabor<LaborCertificate>(
+    `${laborPath(projectId)}/certificates/${encodeURIComponent(certificateId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function verifyLaborCertificate(
+  projectId: string,
+  certificateId: string,
+  input: { status: "unverified" | "pending" | "verified" | "rejected"; verifier?: string; note?: string },
+) {
+  return writeLabor<LaborCertificate>(
+    `${laborPath(projectId)}/certificates/${encodeURIComponent(certificateId)}/verify`,
+    "POST",
+    input,
+  );
+}
+
+export function listLaborAttendance(
+  projectId: string,
+  filters: {
+    person_id?: string;
+    attendance_date?: string;
+    status?: string;
+    month?: string;
+    keyword?: string;
+    limit?: number;
+  } = {},
+) {
+  return apiGetEnvelope<LaborAttendance[]>(
+    `${laborPath(projectId)}/attendance${laborQuery(filters)}`,
+  );
+}
+
+export function createLaborAttendance(projectId: string, input: LaborAttendanceInput) {
+  return writeLabor<LaborAttendance>(`${laborPath(projectId)}/attendance`, "POST", input);
+}
+
+export function correctLaborAttendance(
+  projectId: string,
+  attendanceId: string,
+  input: LaborAttendanceCorrectionInput,
+) {
+  return writeLabor<LaborAttendance>(
+    `${laborPath(projectId)}/attendance/${encodeURIComponent(attendanceId)}/correct`,
+    "POST",
+    input,
+  );
+}
+
+export function listLaborLeaves(
+  projectId: string,
+  filters: { person_id?: string; status?: string; month?: string; limit?: number } = {},
+) {
+  return apiGetEnvelope<LaborLeave[]>(`${laborPath(projectId)}/leaves${laborQuery(filters)}`);
+}
+
+export function createLaborLeave(projectId: string, input: LaborLeaveInput) {
+  return writeLabor<LaborLeave>(`${laborPath(projectId)}/leaves`, "POST", input);
+}
+
+export function approveLaborLeave(
+  projectId: string,
+  leaveId: string,
+  input: { result: string; approver: string; opinion?: string; reason?: string },
+) {
+  return writeLabor<LaborLeave>(
+    `${laborPath(projectId)}/leaves/${encodeURIComponent(leaveId)}/approve`,
+    "POST",
+    input,
+  );
+}
+
+export function listLaborTrainings(
+  projectId: string,
+  filters: { type?: string; result?: string; keyword?: string; limit?: number } = {},
+) {
+  return apiGetEnvelope<LaborTraining[]>(
+    `${laborPath(projectId)}/trainings${laborQuery(filters)}`,
+  );
+}
+
+export function createLaborTraining(projectId: string, input: LaborTrainingInput) {
+  return writeLabor<LaborTraining>(`${laborPath(projectId)}/trainings`, "POST", input);
+}
+
+export function recordLaborTraining(
+  projectId: string,
+  trainingId: string,
+  input: { participants: LaborTrainingParticipantInput[]; note?: string },
+) {
+  return writeLabor<LaborTraining>(
+    `${laborPath(projectId)}/trainings/${encodeURIComponent(trainingId)}/record`,
+    "POST",
+    input,
+  );
+}
+
+export function listLaborWages(
+  projectId: string,
+  filters: {
+    person_id?: string;
+    month?: string;
+    status?: string;
+    keyword?: string;
+    limit?: number;
+  } = {},
+) {
+  return apiGetEnvelope<LaborWage[]>(`${laborPath(projectId)}/wages${laborQuery(filters)}`);
+}
+
+export function createLaborWage(projectId: string, input: LaborWageInput) {
+  return writeLabor<LaborWage>(`${laborPath(projectId)}/wages`, "POST", input);
+}
+
+export function updateLaborWage(projectId: string, wageId: string, input: LaborWagePatch) {
+  return writeLabor<LaborWage>(
+    `${laborPath(projectId)}/wages/${encodeURIComponent(wageId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function correctLaborWage(
+  projectId: string,
+  wageId: string,
+  input: { patch: Partial<LaborWageInput>; reason: string; operator?: string },
+) {
+  return writeLabor<LaborWage>(
+    `${laborPath(projectId)}/wages/${encodeURIComponent(wageId)}/correct`,
+    "POST",
+    input,
+  );
+}
+
+export function advanceLaborWage(
+  projectId: string,
+  wageId: string,
+  action: string,
+  input: { operator?: string; note?: string; paid_date?: string } = {},
+) {
+  return writeLabor<LaborWage>(
+    `${laborPath(projectId)}/wages/${encodeURIComponent(wageId)}/${encodeURIComponent(action)}`,
+    "POST",
+    input,
+  );
+}
+
+export function deleteLaborWage(projectId: string, wageId: string) {
+  return writeLabor<{ deleted: boolean }>(
+    `${laborPath(projectId)}/wages/${encodeURIComponent(wageId)}`,
+    "DELETE",
+    undefined,
+  );
 }
 
 

@@ -1,4 +1,4 @@
-import type { PermissionCode } from "@/lib/permissions/codes";
+import { PERMISSIONS, type PermissionCode } from "@/lib/permissions/codes";
 
 /**
  * 开发期静态菜单配置。
@@ -112,6 +112,18 @@ export const NAV_SECTIONS: readonly NavSection[] = [
         label: "设备管理",
         permission: "equipment:asset:read",
         description: "设备档案、进退场、检查保养与维修",
+      },
+    ],
+  },
+  {
+    id: "labor",
+    label: "劳务与人员管理",
+    items: [
+      {
+        href: "/labor",
+        label: "劳务工作台",
+        permission: PERMISSIONS.LABOR_VIEW,
+        description: "劳务公司、班组、人员档案、进退场、证书、考勤、培训交底与工资台账",
       },
     ],
   },

@@ -276,9 +276,39 @@ export const PERMISSION_CODES = [
   "equipment:statistics:read",
   "equipment:archive:read",
   "equipment:warning:read",
+  // labor: 劳务与人员管理
+  "labor:base:read",
+  "labor:base:create",
+  "labor:base:edit",
+  "labor:base:disable",
+  "labor:base:review",
+  "labor:base:export",
 ] as const;
 
 export type PermissionCode = (typeof PERMISSION_CODES)[number];
+
+export const PERMISSIONS = {
+  LABOR_VIEW: "labor:base:read",
+  LABOR_CREATE: "labor:base:create",
+  LABOR_EDIT: "labor:base:edit",
+  LABOR_DISABLE: "labor:base:disable",
+  LABOR_REVIEW: "labor:base:review",
+  LABOR_EXPORT: "labor:base:export",
+} as const satisfies Record<string, PermissionCode>;
+
+export const PERMISSION_GROUPS = {
+  labor: {
+    label: "劳务与人员管理",
+    codes: [
+      PERMISSIONS.LABOR_VIEW,
+      PERMISSIONS.LABOR_CREATE,
+      PERMISSIONS.LABOR_EDIT,
+      PERMISSIONS.LABOR_DISABLE,
+      PERMISSIONS.LABOR_REVIEW,
+      PERMISSIONS.LABOR_EXPORT,
+    ],
+  },
+} as const;
 
 const PERMISSION_CODE_SET: ReadonlySet<string> = new Set(PERMISSION_CODES);
 
