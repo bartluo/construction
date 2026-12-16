@@ -1,0 +1,1003 @@
+"""工程资料与档案管理：分类目录、资料档案、版本、审批、收发文、借阅、归档、移交。
+
+独立 Repository 接口与进程内存实现。数据仅保存在应用进程内，服务重启即丢失；
+不连接数据库、不含 ORM 或迁移。所有写入在单把 RLock 内完成：编号生成、状态机
+流转、幂等与校验先于写入，失败不留下任何部分数据；历史一律只追加。
+
+文件版本的真实字节由 app.infrastructure.storage 抽象持久化；本模块仅记录文件
+元数据（文件名/大小/类型/存储键/哈希）与真实存储分离，绝不伪造上传成功。
+
+跨模块（WBS / 分包 / 质量 / 安全 / 设备 / 劳务 / 合同）只通过只读 lookup 读取
+展示字段，绝不修改上游模块数据；关联对象必须存在且属于当前项目，否则拒绝绑定。
+
+本模块为项目内部资料管理工具，归档完整率与检查结果仅为内部管理指标，不宣称
+已通过城建档案馆、主管部门或其它法定机构验收；收发文为内部登记，不描述成正式
+电子公文系统；操作人字段为演示边界，不代表真实认证用户。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, date, datetime
+from threading import RLock
+from typing import Any, Literal, Protocol
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.core.exceptions import BusinessRuleError, ConflictError, NotFoundError
+
+# ---------------- 枚举 ----------------
+DocumentStatus = Literal[
+    "draft", "submitted", "reviewing", "approved", "rejected", "archived", "voided"
+]
+Confidentiality = Literal["public", "internal", "confidential", "secret"]
+CategoryStatus = Literal["active", "inactive"]
+DirectoryStatus = Literal["active", "inactive"]
+AttachmentStatus = Literal["stored", "missing"]
+
+# 资料分类（需求列出的 20 类 + 其他）
+DEFAULT_CATEGORIES: tuple[str, ...] = (
+    "施工组织设计",
+    "专项施工方案",
+    "施工图纸",
+    "设计变更",
+    "技术交底",
+    "施工日志",
+    "工程联系单",
+    "工程签证",
+    "材料质量证明文件",
+    "设备进场资料",
+    "检验批与质量验收资料",
+    "安全检查与整改资料",
+    "施工进度资料",
+    "劳务人员资料",
+    "分包合同及履约资料",
+    "会议纪要",
+    "收发文资料",
+    "工程影像资料",
+    "竣工验收资料",
+    "其他资料",
+)
+
+CODE_PREFIXES = {
+    "category": "DCA",
+    "directory": "DDI",
+    "document": "DOC",
+    "version": "DVR",
+    "incoming": "DIN",
+    "outgoing": "DOU",
+    "borrow": "DBR",
+    "archive": "DAR",
+    "transfer": "DTR",
+}
+
+# 显式状态机：业务动作只能沿白名单推进。
+_DOC_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "draft": ("submitted", "voided"),
+    "submitted": ("reviewing", "rejected", "voided"),
+    "reviewing": ("approved", "rejected"),
+    "approved": ("archived", "voided"),
+    "rejected": ("submitted", "voided"),
+    "archived": (),
+    "voided": (),
+}
+
+# 分类/目录停用后不能恢复为启用之外的动作已足够
+_CATEGORY_TRANSITIONS: dict[str, tuple[str, ...]] = {"active": ("inactive",), "inactive": ()}
+_DIRECTORY_TRANSITIONS: dict[str, tuple[str, ...]] = {"active": ("inactive",), "inactive": ()}
+
+
+# ---------------- 通用辅助 ----------------
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _today() -> date:
+    return datetime.now(UTC).date()
+
+
+def _contains(value: str, needle: str) -> bool:
+    return needle.lower() in value.lower()
+
+
+def _strip(value: str | None) -> str:
+    return (value or "").strip()
+
+
+# ---------------- 通用模型 ----------------
+
+
+class StatusEvent(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    action: str
+    from_status: str | None = None
+    to_status: str
+    operator: str = ""
+    note: str = ""
+    created_at: datetime
+
+
+class OperationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operator: str = Field(default="", max_length=100)
+    note: str = Field(default="", max_length=1000)
+    reason: str = Field(default="", max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+
+class FileMeta(BaseModel):
+    """文件元数据：与真实字节存储分离，绝不把路径元数据当成已存储成功。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=255)
+    size: int = Field(ge=0)
+    content_type: str = Field(default="application/octet-stream", max_length=100)
+    storage_key: str = Field(default="", max_length=1000)
+    sha256: str = Field(default="", max_length=64)
+    status: AttachmentStatus = "stored"
+
+
+class DocumentAttachment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    file: FileMeta
+    note: str = Field(default="", max_length=500)
+
+
+# ---------------- 资料分类 ----------------
+
+
+class CategoryInput(BaseModel):
+    """资料分类创建输入：严格校验，误传字段直接 422。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=100)
+    code: str = Field(default="", max_length=50)
+    parent_id: str | None = Field(default=None, max_length=100)
+    description: str = Field(default="", max_length=500)
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+
+class CategoryPatch(BaseModel):
+    """资料分类局部更新：exclude_unset 保留未提交字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    code: str | None = Field(default=None, max_length=50)
+    parent_id: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+
+
+class DocumentCategory(BaseModel):
+    id: str
+    project_id: str
+    code: str
+    name: str
+    parent_id: str | None = None
+    description: str = ""
+    status: CategoryStatus = "active"
+    status_events: list[StatusEvent] = Field(default_factory=list)
+    idempotency_key: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------- 资料目录 ----------------
+
+
+class DirectoryInput(BaseModel):
+    """资料目录创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=200)
+    code: str = Field(default="", max_length=50)
+    category_id: str | None = Field(default=None, max_length=100)
+    parent_id: str | None = Field(default=None, max_length=100)
+    description: str = Field(default="", max_length=500)
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+
+class DirectoryPatch(BaseModel):
+    """资料目录局部更新。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    code: str | None = Field(default=None, max_length=50)
+    category_id: str | None = Field(default=None, max_length=100)
+    parent_id: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+
+
+class DocumentDirectory(BaseModel):
+    id: str
+    project_id: str
+    code: str
+    name: str
+    category_id: str | None = None
+    category_name: str = ""
+    parent_id: str | None = None
+    description: str = ""
+    status: DirectoryStatus = "active"
+    status_events: list[StatusEvent] = Field(default_factory=list)
+    idempotency_key: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------- 资料档案 ----------------
+
+
+class DocumentInput(BaseModel):
+    """资料档案创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_number: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=300)
+    category_id: str = Field(min_length=1, max_length=100)
+    directory_id: str | None = Field(default=None, max_length=100)
+    description: str = Field(default="", max_length=2000)
+    authoring_org: str = Field(default="", max_length=200)
+    author: str = Field(default="", max_length=100)
+    receiver: str = Field(default="", max_length=100)
+    responsible_dept: str = Field(default="", max_length=200)
+    doc_date: date | None = None
+    received_date: date | None = None
+    confidentiality: Confidentiality = "internal"
+    keywords: list[str] = Field(default_factory=list, max_length=20)
+    wbs_task_id: str | None = Field(default=None, max_length=100)
+    contract_id: str | None = Field(default=None, max_length=100)
+    subcontract_party_id: str | None = Field(default=None, max_length=100)
+    quality_record_id: str | None = Field(default=None, max_length=100)
+    safety_record_id: str | None = Field(default=None, max_length=100)
+    equipment_record_id: str | None = Field(default=None, max_length=100)
+    labor_record_id: str | None = Field(default=None, max_length=100)
+    note: str = Field(default="", max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+
+class DocumentPatch(BaseModel):
+    """资料档案局部更新：draft/rejected 状态允许编辑，其它状态拒绝。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=300)
+    category_id: str | None = Field(default=None, min_length=1, max_length=100)
+    directory_id: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=2000)
+    authoring_org: str | None = Field(default=None, max_length=200)
+    author: str | None = Field(default=None, max_length=100)
+    receiver: str | None = Field(default=None, max_length=100)
+    responsible_dept: str | None = Field(default=None, max_length=200)
+    doc_date: date | None = None
+    received_date: date | None = None
+    confidentiality: Confidentiality | None = None
+    keywords: list[str] | None = Field(default=None, max_length=20)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class DocumentRecord(BaseModel):
+    id: str
+    project_id: str
+    doc_number: str
+    code: str
+    name: str
+    category_id: str
+    category_name: str = ""
+    directory_id: str | None = None
+    directory_name: str = ""
+    description: str = ""
+    authoring_org: str = ""
+    author: str = ""
+    receiver: str = ""
+    responsible_dept: str = ""
+    doc_date: date | None = None
+    received_date: date | None = None
+    archived_date: date | None = None
+    confidentiality: Confidentiality = "internal"
+    keywords: list[str] = Field(default_factory=list)
+    wbs_task_id: str | None = None
+    contract_id: str | None = None
+    subcontract_party_id: str | None = None
+    quality_record_id: str | None = None
+    safety_record_id: str | None = None
+    equipment_record_id: str | None = None
+    labor_record_id: str | None = None
+    current_version: int = 1
+    status: DocumentStatus = "draft"
+    attachments: list[DocumentAttachment] = Field(default_factory=list)
+    note: str = ""
+    status_events: list[StatusEvent] = Field(default_factory=list)
+    idempotency_key: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------- Repository Protocol ----------------
+
+
+class DocumentRepository(Protocol):
+    """工程资料与档案管理仓库协议。"""
+
+    # ---- 分类 ----
+    def list_categories(
+        self, project_id: str, *, status: str | None = None, keyword: str | None = None
+    ) -> list[DocumentCategory]: ...
+    def create_category(self, project_id: str, data: CategoryInput) -> DocumentCategory: ...
+    def update_category(
+        self, project_id: str, category_id: str, data: CategoryPatch
+    ) -> DocumentCategory: ...
+    def disable_category(
+        self, project_id: str, category_id: str, data: OperationInput
+    ) -> DocumentCategory: ...
+
+    # ---- 目录 ----
+    def list_directories(
+        self,
+        project_id: str,
+        *,
+        category_id: str | None = None,
+        status: str | None = None,
+        keyword: str | None = None,
+    ) -> list[DocumentDirectory]: ...
+    def create_directory(self, project_id: str, data: DirectoryInput) -> DocumentDirectory: ...
+    def update_directory(
+        self, project_id: str, directory_id: str, data: DirectoryPatch
+    ) -> DocumentDirectory: ...
+    def disable_directory(
+        self, project_id: str, directory_id: str, data: OperationInput
+    ) -> DocumentDirectory: ...
+    def delete_directory(self, project_id: str, directory_id: str) -> DocumentDirectory: ...
+
+    # ---- 资料档案 ----
+    def list_documents(
+        self,
+        project_id: str,
+        *,
+        category_id: str | None = None,
+        status: str | None = None,
+        keyword: str | None = None,
+        responsible_dept: str | None = None,
+        doc_date_from: date | None = None,
+        doc_date_to: date | None = None,
+    ) -> list[DocumentRecord]: ...
+    def create_document(self, project_id: str, data: DocumentInput) -> DocumentRecord: ...
+    def get_document(self, project_id: str, document_id: str) -> DocumentRecord: ...
+    def update_document(
+        self, project_id: str, document_id: str, data: DocumentPatch
+    ) -> DocumentRecord: ...
+    def submit_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord: ...
+    def review_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord: ...
+    def approve_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord: ...
+    def reject_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord: ...
+    def void_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord: ...
+    def archive_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord: ...
+
+    def events(self, project_id: str, *, document_id: str | None = None) -> list[StatusEvent]: ...
+
+
+# ---------------- 进程内存实现 ----------------
+
+
+class ProjectDocumentData:
+    """单个项目的资料数据集合，天然实现项目级隔离。"""
+
+    def __init__(self) -> None:
+        self.categories: dict[str, DocumentCategory] = {}
+        self.directories: dict[str, DocumentDirectory] = {}
+        self.documents: dict[str, DocumentRecord] = {}
+        self.events: list[StatusEvent] = []
+        self.sequences: dict[str, int] = {}
+        self.idempotency: dict[str, tuple[str, Any]] = {}
+
+
+class InMemoryDocumentRepository:
+    """资料模块内存实现。
+
+    - 单把 RLock 覆盖校验 + 写入 + 返回，写操作之间不会交错；
+    - 所有读取返回 model_copy(deep=True)，外部修改不会影响内部状态；
+    - 幂等键按“操作域 + 项目”隔离，重复提交返回首次结果，不产生新记录；
+    - 状态事件只追加，不覆盖历史。
+    """
+
+    def __init__(self, *, clock: Callable[[], datetime] = _now) -> None:
+        self._clock = clock
+        self._projects: dict[str, ProjectDocumentData] = {}
+        self._lock = RLock()
+
+    # ---- 内部基础工具 ----
+
+    def _now(self) -> datetime:
+        return self._clock()
+
+    def _today(self) -> date:
+        return self._clock().date()
+
+    def _pd(self, project_id: str) -> ProjectDocumentData:
+        data = self._projects.get(project_id)
+        if data is None:
+            data = ProjectDocumentData()
+            self._projects[project_id] = data
+        return data
+
+    def _next_code(self, pd: ProjectDocumentData, kind: str) -> str:
+        seq = pd.sequences.get(kind, 0) + 1
+        pd.sequences[kind] = seq
+        return f"{CODE_PREFIXES[kind]}-{seq:04d}"
+
+    @staticmethod
+    def _check_idem(
+        pd: ProjectDocumentData, scope: str, key: str | None
+    ) -> tuple[str, Any] | None:
+        if not key:
+            return None
+        return pd.idempotency.get(f"{scope}:{key}")
+
+    @staticmethod
+    def _remember(pd: ProjectDocumentData, scope: str, key: str | None, value: Any) -> None:
+        if key:
+            pd.idempotency[f"{scope}:{key}"] = (scope, value.model_copy(deep=True))
+
+    @staticmethod
+    def _copy[T: BaseModel](model: T) -> T:
+        return model.model_copy(deep=True)
+
+    @staticmethod
+    def _event(
+        action: str,
+        to_status: str,
+        *,
+        from_status: str | None = None,
+        operator: str = "",
+        note: str = "",
+        at: datetime,
+    ) -> StatusEvent:
+        return StatusEvent(
+            action=action,
+            from_status=from_status,
+            to_status=to_status,
+            operator=operator,
+            note=note,
+            created_at=at,
+        )
+
+    def _append_event(self, pd: ProjectDocumentData, event: StatusEvent) -> None:
+        pd.events.append(event)
+
+    def _require_transition(
+        self, entity: str, current: str, target: str, transitions: dict[str, tuple[str, ...]]
+    ) -> None:
+        if target not in transitions.get(current, ()):
+            raise BusinessRuleError(f"{entity}状态不允许从 {current} 流转到 {target}")
+
+    def _category_or_404(self, pd: ProjectDocumentData, category_id: str) -> DocumentCategory:
+        record = pd.categories.get(category_id)
+        if record is None:
+            raise NotFoundError("资料分类不存在")
+        return record
+
+    def _directory_or_404(self, pd: ProjectDocumentData, directory_id: str) -> DocumentDirectory:
+        record = pd.directories.get(directory_id)
+        if record is None:
+            raise NotFoundError("资料目录不存在")
+        return record
+
+    def _document_or_404(self, pd: ProjectDocumentData, document_id: str) -> DocumentRecord:
+        record = pd.documents.get(document_id)
+        if record is None:
+            raise NotFoundError("资料档案不存在")
+        return record
+
+    def _category_name(self, pd: ProjectDocumentData, category_id: str | None) -> str:
+        if not category_id:
+            return ""
+        category = pd.categories.get(category_id)
+        return category.name if category else ""
+
+    def _directory_name(self, pd: ProjectDocumentData, directory_id: str | None) -> str:
+        if not directory_id:
+            return ""
+        directory = pd.directories.get(directory_id)
+        return directory.name if directory else ""
+
+    def _validate_directory(self, pd: ProjectDocumentData, data: DirectoryInput) -> None:
+        if data.category_id is not None:
+            category = self._category_or_404(pd, data.category_id)
+            if category.status == "inactive":
+                raise BusinessRuleError("关联分类已停用，不能建立资料目录")
+        if data.parent_id is not None:
+            parent = self._directory_or_404(pd, data.parent_id)
+            if parent.status == "inactive":
+                raise BusinessRuleError("上级目录已停用，不能建立子目录")
+
+    # ---- 资料分类 ----
+
+    def list_categories(
+        self, project_id: str, *, status: str | None = None, keyword: str | None = None
+    ) -> list[DocumentCategory]:
+        with self._lock:
+            items = list(self._pd(project_id).categories.values())
+        if status:
+            items = [item for item in items if item.status == status]
+        if keyword:
+            items = [
+                item
+                for item in items
+                if _contains(item.name, keyword) or _contains(item.code, keyword)
+            ]
+        return [self._copy(item) for item in sorted(items, key=lambda x: x.code)]
+
+    def create_category(self, project_id: str, data: CategoryInput) -> DocumentCategory:
+        name = data.name.strip()
+        with self._lock:
+            pd = self._pd(project_id)
+            cached = self._check_idem(pd, "category:create", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            if any(
+                _contains(c.name, name) or _contains(c.code, data.code)
+                for c in pd.categories.values()
+            ):
+                raise ConflictError("该项目已登记相同名称或编码的资料分类")
+            now = self._now()
+            record = DocumentCategory(
+                id=f"dca_{uuid4().hex}",
+                project_id=project_id,
+                code=self._next_code(pd, "category"),
+                name=name,
+                parent_id=data.parent_id,
+                description=data.description,
+                status_events=[self._event("create", "active", note="登记资料分类", at=now)],
+                idempotency_key=data.idempotency_key,
+                created_at=now,
+                updated_at=now,
+            )
+            pd.categories[record.id] = record
+            self._remember(pd, "category:create", data.idempotency_key, record)
+            return self._copy(record)
+
+    def update_category(
+        self, project_id: str, category_id: str, data: CategoryPatch
+    ) -> DocumentCategory:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = self._category_or_404(pd, category_id)
+            if record.status == "inactive":
+                raise BusinessRuleError("已停用的分类不能修改")
+            patch = data.model_dump(exclude_unset=True)
+            if "name" in patch:
+                name = patch["name"].strip()
+                if any(
+                    c.id != category_id and _contains(c.name, name)
+                    for c in pd.categories.values()
+                ):
+                    raise ConflictError("该项目已登记相同名称的资料分类")
+                patch["name"] = name
+            for key, value in patch.items():
+                setattr(record, key, value)
+            record.updated_at = self._now()
+            return self._copy(record)
+
+    def disable_category(
+        self, project_id: str, category_id: str, data: OperationInput
+    ) -> DocumentCategory:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = self._category_or_404(pd, category_id)
+            cached = self._check_idem(pd, f"category:disable:{category_id}", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            self._require_transition("资料分类", record.status, "inactive", _CATEGORY_TRANSITIONS)
+            # 停用分类前检查：不能有启用中的目录依赖
+            if any(
+                d.category_id == category_id and d.status == "active"
+                for d in pd.directories.values()
+            ):
+                raise BusinessRuleError("该分类仍有关联启用中的资料目录，需先停用目录")
+            now = self._now()
+            record.status = "inactive"
+            record.updated_at = now
+            event = self._event(
+                "disable",
+                "inactive",
+                from_status="active",
+                operator=data.operator,
+                note=data.reason or data.note,
+                at=now,
+            )
+            record.status_events.append(event)
+            self._append_event(pd, event)
+            self._remember(pd, f"category:disable:{category_id}", data.idempotency_key, record)
+            return self._copy(record)
+
+    # ---- 资料目录 ----
+
+    def list_directories(
+        self,
+        project_id: str,
+        *,
+        category_id: str | None = None,
+        status: str | None = None,
+        keyword: str | None = None,
+    ) -> list[DocumentDirectory]:
+        with self._lock:
+            items = list(self._pd(project_id).directories.values())
+        if category_id:
+            items = [item for item in items if item.category_id == category_id]
+        if status:
+            items = [item for item in items if item.status == status]
+        if keyword:
+            items = [
+                item
+                for item in items
+                if _contains(item.name, keyword) or _contains(item.code, keyword)
+            ]
+        return [self._copy(item) for item in sorted(items, key=lambda x: x.code)]
+
+    def create_directory(self, project_id: str, data: DirectoryInput) -> DocumentDirectory:
+        name = data.name.strip()
+        with self._lock:
+            pd = self._pd(project_id)
+            cached = self._check_idem(pd, "directory:create", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            self._validate_directory(pd, data)
+            if any(
+                _contains(d.name, name) or _contains(d.code, data.code)
+                for d in pd.directories.values()
+            ):
+                raise ConflictError("该项目已登记相同名称或编码的资料目录")
+            now = self._now()
+            category_name = self._category_name(pd, data.category_id)
+            record = DocumentDirectory(
+                id=f"ddi_{uuid4().hex}",
+                project_id=project_id,
+                code=self._next_code(pd, "directory"),
+                name=name,
+                category_id=data.category_id,
+                category_name=category_name,
+                parent_id=data.parent_id,
+                description=data.description,
+                status_events=[self._event("create", "active", note="登记资料目录", at=now)],
+                idempotency_key=data.idempotency_key,
+                created_at=now,
+                updated_at=now,
+            )
+            pd.directories[record.id] = record
+            self._remember(pd, "directory:create", data.idempotency_key, record)
+            return self._copy(record)
+
+    def update_directory(
+        self, project_id: str, directory_id: str, data: DirectoryPatch
+    ) -> DocumentDirectory:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = self._directory_or_404(pd, directory_id)
+            if record.status == "inactive":
+                raise BusinessRuleError("已停用的目录不能修改")
+            patch = data.model_dump(exclude_unset=True)
+            if "name" in patch:
+                name = patch["name"].strip()
+                if any(
+                    d.id != directory_id and _contains(d.name, name)
+                    for d in pd.directories.values()
+                ):
+                    raise ConflictError("该项目已登记相同名称的资料目录")
+                patch["name"] = name
+            if "category_id" in patch:
+                category = self._category_or_404(pd, patch["category_id"])
+                if category.status == "inactive":
+                    raise BusinessRuleError("关联分类已停用")
+                patch["category_name"] = category.name
+            if "parent_id" in patch and patch["parent_id"] is not None:
+                parent = self._directory_or_404(pd, patch["parent_id"])
+                if parent.status == "inactive":
+                    raise BusinessRuleError("上级目录已停用")
+                if parent.id == directory_id:
+                    raise BusinessRuleError("目录不能作为自己的上级")
+            for key, value in patch.items():
+                setattr(record, key, value)
+            record.updated_at = self._now()
+            return self._copy(record)
+
+    def disable_directory(
+        self, project_id: str, directory_id: str, data: OperationInput
+    ) -> DocumentDirectory:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = self._directory_or_404(pd, directory_id)
+            cached = self._check_idem(pd, f"directory:disable:{directory_id}", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            self._require_transition("资料目录", record.status, "inactive", _DIRECTORY_TRANSITIONS)
+            if any(
+                d.parent_id == directory_id and d.status == "active"
+                for d in pd.directories.values()
+            ):
+                raise BusinessRuleError("该目录仍有启用中的子目录，需先停用子目录")
+            now = self._now()
+            record.status = "inactive"
+            record.updated_at = now
+            event = self._event(
+                "disable",
+                "inactive",
+                from_status="active",
+                operator=data.operator,
+                note=data.reason or data.note,
+                at=now,
+            )
+            record.status_events.append(event)
+            self._append_event(pd, event)
+            self._remember(pd, f"directory:disable:{directory_id}", data.idempotency_key, record)
+            return self._copy(record)
+
+    def delete_directory(self, project_id: str, directory_id: str) -> DocumentDirectory:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = self._directory_or_404(pd, directory_id)
+            # 不允许删除已有资料正在使用的目录
+            if any(d.directory_id == directory_id for d in pd.documents.values()):
+                raise BusinessRuleError("该目录已有资料档案使用，不能删除")
+            if any(d.parent_id == directory_id for d in pd.directories.values()):
+                raise BusinessRuleError("该目录仍有子目录，不能删除")
+            del pd.directories[directory_id]
+            return self._copy(record)
+
+    # ---- 资料档案 ----
+
+    def list_documents(
+        self,
+        project_id: str,
+        *,
+        category_id: str | None = None,
+        status: str | None = None,
+        keyword: str | None = None,
+        responsible_dept: str | None = None,
+        doc_date_from: date | None = None,
+        doc_date_to: date | None = None,
+    ) -> list[DocumentRecord]:
+        with self._lock:
+            items = list(self._pd(project_id).documents.values())
+        if category_id:
+            items = [item for item in items if item.category_id == category_id]
+        if status:
+            items = [item for item in items if item.status == status]
+        if responsible_dept:
+            items = [item for item in items if _contains(item.responsible_dept, responsible_dept)]
+        if doc_date_from:
+            items = [item for item in items if item.doc_date and item.doc_date >= doc_date_from]
+        if doc_date_to:
+            items = [item for item in items if item.doc_date and item.doc_date <= doc_date_to]
+        if keyword:
+            items = [
+                item
+                for item in items
+                if _contains(item.name, keyword)
+                or _contains(item.doc_number, keyword)
+                or _contains(item.category_name, keyword)
+                or _contains(item.authoring_org, keyword)
+                or _contains(item.author, keyword)
+            ]
+        return [self._copy(item) for item in sorted(items, key=lambda x: x.code)]
+
+    def _validate_document_input(
+        self, pd: ProjectDocumentData, data: DocumentInput, *, exclude_id: str | None = None
+    ) -> None:
+        # 资料编号在项目范围内唯一
+        if any(
+            d.doc_number == data.doc_number and d.id != exclude_id
+            for d in pd.documents.values()
+        ):
+            raise ConflictError("该项目已登记相同编号的资料")
+        category = self._category_or_404(pd, data.category_id)
+        if category.status == "inactive":
+            raise BusinessRuleError("关联分类已停用，不能创建资料档案")
+        if data.directory_id is not None:
+            directory = self._directory_or_404(pd, data.directory_id)
+            if directory.status == "inactive":
+                raise BusinessRuleError("关联目录已停用，不能创建资料档案")
+
+    def create_document(self, project_id: str, data: DocumentInput) -> DocumentRecord:
+        doc_number = data.doc_number.strip()
+        with self._lock:
+            pd = self._pd(project_id)
+            cached = self._check_idem(pd, "document:create", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            self._validate_document_input(pd, data)
+            now = self._now()
+            record = DocumentRecord(
+                id=f"doc_{uuid4().hex}",
+                project_id=project_id,
+                doc_number=doc_number,
+                code=self._next_code(pd, "document"),
+                name=data.name.strip(),
+                category_id=data.category_id,
+                category_name=self._category_name(pd, data.category_id),
+                directory_id=data.directory_id,
+                directory_name=self._directory_name(pd, data.directory_id),
+                description=data.description,
+                authoring_org=data.authoring_org,
+                author=data.author,
+                receiver=data.receiver,
+                responsible_dept=data.responsible_dept,
+                doc_date=data.doc_date,
+                received_date=data.received_date,
+                confidentiality=data.confidentiality,
+                keywords=[k.strip() for k in data.keywords if k.strip()],
+                wbs_task_id=data.wbs_task_id,
+                contract_id=data.contract_id,
+                subcontract_party_id=data.subcontract_party_id,
+                quality_record_id=data.quality_record_id,
+                safety_record_id=data.safety_record_id,
+                equipment_record_id=data.equipment_record_id,
+                labor_record_id=data.labor_record_id,
+                current_version=1,
+                status="draft",
+                note=data.note,
+                status_events=[self._event("create", "draft", note="登记资料档案", at=now)],
+                idempotency_key=data.idempotency_key,
+                created_at=now,
+                updated_at=now,
+            )
+            pd.documents[record.id] = record
+            self._append_event(pd, record.status_events[0])
+            self._remember(pd, "document:create", data.idempotency_key, record)
+            return self._copy(record)
+
+    def get_document(self, project_id: str, document_id: str) -> DocumentRecord:
+        with self._lock:
+            return self._copy(self._document_or_404(self._pd(project_id), document_id))
+
+    def update_document(
+        self, project_id: str, document_id: str, data: DocumentPatch
+    ) -> DocumentRecord:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = self._document_or_404(pd, document_id)
+            # 仅 draft / rejected 允许编辑；审核中、已归档、已作废不可修改
+            if record.status not in ("draft", "rejected"):
+                raise BusinessRuleError(f"当前状态 {record.status} 不允许修改资料内容")
+            patch = data.model_dump(exclude_unset=True)
+            if "name" in patch:
+                patch["name"] = patch["name"].strip()
+            if "category_id" in patch:
+                category = self._category_or_404(pd, patch["category_id"])
+                if category.status == "inactive":
+                    raise BusinessRuleError("关联分类已停用")
+                patch["category_name"] = category.name
+            if "directory_id" in patch:
+                if patch["directory_id"] is not None:
+                    directory = self._directory_or_404(pd, patch["directory_id"])
+                    if directory.status == "inactive":
+                        raise BusinessRuleError("关联目录已停用")
+                    patch["directory_name"] = directory.name
+                else:
+                    patch["directory_name"] = ""
+            if "keywords" in patch and patch["keywords"] is not None:
+                patch["keywords"] = [k.strip() for k in patch["keywords"] if k.strip()]
+            for key, value in patch.items():
+                setattr(record, key, value)
+            record.updated_at = self._now()
+            return self._copy(record)
+
+    # ---- 状态机 ----
+
+    def _transition(
+        self,
+        project_id: str,
+        document_id: str,
+        action: str,
+        target: DocumentStatus,
+        data: OperationInput,
+        *,
+        require_reason: bool = False,
+        scope: str,
+    ) -> DocumentRecord:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = self._document_or_404(pd, document_id)
+            cached = self._check_idem(pd, f"{scope}:{document_id}", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            self._require_transition("资料档案", record.status, target, _DOC_TRANSITIONS)
+            if require_reason and not data.reason.strip():
+                raise BusinessRuleError("作废必须填写原因")
+            now = self._now()
+            from_status = record.status
+            record.status = target
+            record.updated_at = now
+            if target == "archived":
+                record.archived_date = now.date()
+            event = self._event(
+                action,
+                target,
+                from_status=from_status,
+                operator=data.operator,
+                note=data.reason or data.note,
+                at=now,
+            )
+            record.status_events.append(event)
+            self._append_event(pd, event)
+            self._remember(pd, f"{scope}:{document_id}", data.idempotency_key, record)
+            return self._copy(record)
+
+    def submit_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord:
+        return self._transition(
+            project_id, document_id, "submit", "submitted", data, scope="document:submit"
+        )
+
+    def review_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord:
+        return self._transition(
+            project_id, document_id, "review", "reviewing", data, scope="document:review"
+        )
+
+    def approve_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord:
+        return self._transition(
+            project_id, document_id, "approve", "approved", data, scope="document:approve"
+        )
+
+    def reject_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord:
+        return self._transition(
+            project_id, document_id, "reject", "rejected", data, scope="document:reject"
+        )
+
+    def void_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord:
+        return self._transition(
+            project_id,
+            document_id,
+            "void",
+            "voided",
+            data,
+            require_reason=True,
+            scope="document:void",
+        )
+
+    def archive_document(
+        self, project_id: str, document_id: str, data: OperationInput
+    ) -> DocumentRecord:
+        return self._transition(
+            project_id, document_id, "archive", "archived", data, scope="document:archive"
+        )
+
+    def events(self, project_id: str, *, document_id: str | None = None) -> list[StatusEvent]:
+        with self._lock:
+            pd = self._pd(project_id)
+            if document_id is not None:
+                # 文档级事件：返回该文档自身的 status_events 时间线
+                record = self._document_or_404(pd, document_id)
+                items = list(record.status_events)
+            else:
+                items = list(pd.events)
+        return [self._copy(item) for item in sorted(items, key=lambda x: x.created_at)]

@@ -1,0 +1,419 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+
+import { DocumentWorkspace } from "@/app/(app)/documents/documents-workspace";
+
+const apiMocks = vi.hoisted(() => ({
+  createDocumentCategory: vi.fn(),
+  createDocumentDirectory: vi.fn(),
+  createDocumentRecord: vi.fn(),
+  deleteDocumentDirectory: vi.fn(),
+  disableDocumentCategory: vi.fn(),
+  disableDocumentDirectory: vi.fn(),
+  listDocumentCategories: vi.fn(),
+  listDocumentDirectories: vi.fn(),
+  listDocumentEvents: vi.fn(),
+  listDocumentRecords: vi.fn(),
+  listProjects: vi.fn(),
+  runDocumentAction: vi.fn(),
+  updateDocumentCategory: vi.fn(),
+  updateDocumentDirectory: vi.fn(),
+  updateDocumentRecord: vi.fn(),
+}));
+
+vi.mock("@/lib/api-client", () => ({
+  ...apiMocks,
+  describeApiError: (error: unknown) => ({
+    title: "请求失败",
+    description: error instanceof Error ? error.message : "未知错误",
+  }),
+}));
+
+const SECTION_NAMES = [
+  "资料总览",
+  "资料分类与目录",
+  "资料档案",
+  "文件版本管理",
+  "资料审批",
+  "收文管理",
+  "发文管理",
+  "资料借阅",
+  "资料归档",
+  "资料移交",
+  "资料检索",
+  "统计与预警",
+] as const;
+
+function envelope<T>(data: T) {
+  return { data };
+}
+
+function statusEvent(action: string, toStatus: string, at = "2026-12-01 10:00:00") {
+  return {
+    id: `${action}-1`,
+    action,
+    from_status: null,
+    to_status: toStatus,
+    operator: "演示用户",
+    note: "",
+    created_at: at,
+  };
+}
+
+function mockDocumentData(projectId: string, status = "draft") {
+  const isSecond = projectId === "p2";
+  const categoryName = isSecond ? "竣工验收资料" : "施工组织设计";
+  const docNumber = isSecond ? "ZL-P2-001" : "ZL-P1-001";
+  const docName = isSecond ? "竣工图册" : "桩基施工方案";
+
+  apiMocks.listDocumentCategories.mockResolvedValue(
+    envelope([
+      {
+        id: "cat-1",
+        project_id: projectId,
+        code: "DCA-0001",
+        name: categoryName,
+        parent_id: null,
+        description: "分类说明",
+        status: "active",
+        status_events: [statusEvent("create", "active")],
+        idempotency_key: null,
+        created_at: "2026-12-01 10:00:00",
+        updated_at: "2026-12-01 10:00:00",
+      },
+    ]),
+  );
+
+  apiMocks.listDocumentDirectories.mockResolvedValue(
+    envelope([
+      {
+        id: "dir-1",
+        project_id: projectId,
+        code: "DDI-0001",
+        name: "主体结构目录",
+        category_id: "cat-1",
+        category_name: categoryName,
+        parent_id: null,
+        description: "",
+        status: "active",
+        status_events: [statusEvent("create", "active")],
+        idempotency_key: null,
+        created_at: "2026-12-01 10:00:00",
+        updated_at: "2026-12-01 10:00:00",
+      },
+    ]),
+  );
+
+  apiMocks.listDocumentRecords.mockResolvedValue(
+    envelope([
+      {
+        id: "doc-1",
+        project_id: projectId,
+        doc_number: docNumber,
+        code: "DOC-0001",
+        name: docName,
+        category_id: "cat-1",
+        category_name: categoryName,
+        directory_id: "dir-1",
+        directory_name: "主体结构目录",
+        description: "",
+        authoring_org: "华建总包",
+        author: "张三",
+        receiver: "李四",
+        responsible_dept: "技术部",
+        doc_date: "2026-12-01",
+        received_date: null,
+        archived_date: null,
+        confidentiality: "internal",
+        keywords: [],
+        wbs_task_id: null,
+        contract_id: null,
+        subcontract_party_id: null,
+        quality_record_id: null,
+        safety_record_id: null,
+        equipment_record_id: null,
+        labor_record_id: null,
+        current_version: 1,
+        status,
+        attachments: [],
+        note: "",
+        status_events: [statusEvent("create", status)],
+        idempotency_key: null,
+        created_at: "2026-12-01 10:00:00",
+        updated_at: "2026-12-01 10:00:00",
+      },
+    ]),
+  );
+
+  apiMocks.listDocumentEvents.mockResolvedValue(envelope([statusEvent("create", "draft")]));
+}
+
+function setDefaults() {
+  apiMocks.listProjects.mockResolvedValue(
+    envelope([
+      { id: "p1", code: "PRJ-001", name: "示例项目", status: "active" },
+      { id: "p2", code: "PRJ-002", name: "第二个项目", status: "active" },
+    ]),
+  );
+  mockDocumentData("p1");
+
+  const writeMocks = [
+    apiMocks.createDocumentCategory,
+    apiMocks.createDocumentDirectory,
+    apiMocks.createDocumentRecord,
+    apiMocks.deleteDocumentDirectory,
+    apiMocks.disableDocumentCategory,
+    apiMocks.disableDocumentDirectory,
+    apiMocks.runDocumentAction,
+    apiMocks.updateDocumentCategory,
+    apiMocks.updateDocumentDirectory,
+    apiMocks.updateDocumentRecord,
+  ];
+  for (const mock of writeMocks) {
+    mock.mockResolvedValue({ id: "created-1" });
+  }
+}
+
+async function renderLoaded() {
+  render(<DocumentWorkspace />);
+  await waitFor(() => {
+    expect(apiMocks.listProjects).toHaveBeenCalledWith({ page: 1, limit: 100 });
+  });
+  await screen.findByRole("tabpanel");
+}
+
+function openTab(name: string): HTMLElement {
+  fireEvent.click(screen.getByRole("tab", { name }));
+  return screen.getByRole("tabpanel");
+}
+
+function changeField(root: HTMLElement, label: string, value: string) {
+  fireEvent.change(within(root).getByLabelText(label), { target: { value } });
+}
+
+function confirmDialog(confirmName = "确认") {
+  const dialog = screen.getByTestId("confirm-dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: confirmName }));
+}
+
+async function waitForReload(mock: { mock: { calls: readonly unknown[] } }, previous: number) {
+  await waitFor(() => expect(mock.mock.calls.length).toBeGreaterThan(previous));
+  await screen.findByRole("tabpanel");
+}
+
+describe("DocumentWorkspace", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    setDefaults();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("默认加载首个项目并渲染 12 个分区标签与真实总览统计", async () => {
+    await renderLoaded();
+
+    expect(screen.getByRole("combobox", { name: "选择项目" })).toHaveValue("p1");
+    expect(screen.getByLabelText("当前项目").textContent).toContain("示例项目");
+
+    const tabs = within(screen.getByRole("tablist", { name: "工程资料管理分区" }))
+      .getAllByRole("tab")
+      .map((tab) => tab.textContent?.trim() ?? "");
+    expect(tabs).toEqual([...SECTION_NAMES]);
+
+    const overview = within(await screen.findByRole("tabpanel")).getByRole("region", { name: "资料总览" });
+    expect(within(overview).getByText("资料总数")).toBeTruthy();
+    expect(within(overview).getByText("施工组织设计")).toBeTruthy();
+  });
+
+  it("切换项目时清空旧数据、回到总览并重新请求资料接口", async () => {
+    await renderLoaded();
+    openTab("资料档案");
+    expect(within(screen.getByRole("tabpanel")).getByText("桩基施工方案")).toBeTruthy();
+
+    mockDocumentData("p2");
+    vi.clearAllMocks();
+    mockDocumentData("p2");
+    fireEvent.change(screen.getByRole("combobox", { name: "选择项目" }), {
+      target: { value: "p2" },
+    });
+
+    await waitFor(() => expect(apiMocks.listDocumentRecords).toHaveBeenCalledWith("p2"));
+    await screen.findByRole("tabpanel");
+    expect(screen.getByRole("tab", { name: "资料总览" }).getAttribute("aria-selected")).toBe("true");
+    openTab("资料档案");
+    expect(within(screen.getByRole("tabpanel")).getByText("竣工图册")).toBeTruthy();
+    expect(within(screen.getByRole("tabpanel")).queryByText("桩基施工方案")).toBeNull();
+  });
+
+  it("资料加载失败时展示错误并可重试", async () => {
+    apiMocks.listDocumentRecords.mockRejectedValueOnce(new Error("资料服务不可用"));
+    render(<DocumentWorkspace />);
+    expect(await screen.findByText(/资料数据加载失败/)).toBeTruthy();
+
+    const previous = apiMocks.listDocumentRecords.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitForReload(apiMocks.listDocumentRecords, previous);
+    openTab("资料档案");
+    expect(within(screen.getByRole("tabpanel")).getByText("桩基施工方案")).toBeTruthy();
+  });
+
+  it("新增资料分类携带表单参数，成功后刷新分类列表", async () => {
+    await renderLoaded();
+    const panel = openTab("资料分类与目录");
+    const form = within(panel).getByRole("form", { name: "资料分类新增表单" });
+    changeField(form, "分类名称", "专项施工方案");
+    changeField(form, "分类编码", "ZX");
+
+    const previous = apiMocks.listDocumentCategories.mock.calls.length;
+    fireEvent.click(within(form).getByRole("button", { name: "新增分类" }));
+
+    await waitForReload(apiMocks.listDocumentCategories, previous);
+    expect(apiMocks.createDocumentCategory).toHaveBeenCalledWith("p1", {
+      name: "专项施工方案",
+      code: "ZX",
+      description: null,
+    });
+  });
+
+  it("编辑分类表单回填原值，保存后重新加载", async () => {
+    await renderLoaded();
+    const panel = openTab("资料分类与目录");
+    fireEvent.click(within(panel).getByRole("button", { name: "编辑-cat-1" }));
+
+    const form = within(panel).getByRole("form", { name: "资料分类编辑表单" });
+    expect(within(form).getByLabelText("分类名称")).toHaveValue("施工组织设计");
+    changeField(form, "分类名称", "施工组织设计（修订）");
+
+    const previous = apiMocks.listDocumentCategories.mock.calls.length;
+    fireEvent.click(within(form).getByRole("button", { name: "保存修改" }));
+
+    await waitForReload(apiMocks.listDocumentCategories, previous);
+    expect(apiMocks.updateDocumentCategory).toHaveBeenCalledWith("p1", "cat-1", {
+      name: "施工组织设计（修订）",
+      code: "DCA-0001",
+      description: "分类说明",
+    });
+  });
+
+  it("新增资料目录携带关联分类，删除目录需二次确认", async () => {
+    await renderLoaded();
+    const panel = openTab("资料分类与目录");
+    const form = within(panel).getByRole("form", { name: "资料目录新增表单" });
+    changeField(form, "目录名称", "地下室目录");
+    changeField(form, "关联分类", "cat-1");
+
+    fireEvent.click(within(form).getByRole("button", { name: "新增目录" }));
+    await waitFor(() =>
+      expect(apiMocks.createDocumentDirectory).toHaveBeenCalledWith("p1", {
+        name: "地下室目录",
+        category_id: "cat-1",
+        code: null,
+        description: null,
+      }),
+    );
+
+    // 取消删除不发请求
+    fireEvent.click(within(panel).getByRole("button", { name: "删除-dir-1" }));
+    confirmDialog("取消");
+    expect(apiMocks.deleteDocumentDirectory).not.toHaveBeenCalled();
+
+    // 确认删除调用接口
+    fireEvent.click(within(panel).getByRole("button", { name: "删除-dir-1" }));
+    confirmDialog("确认执行");
+    await waitFor(() =>
+      expect(apiMocks.deleteDocumentDirectory).toHaveBeenCalledWith("p1", "dir-1"),
+    );
+  });
+
+  it("登记资料档案携带表单参数并刷新列表", async () => {
+    await renderLoaded();
+    const panel = openTab("资料档案");
+    const form = within(panel).getByRole("form", { name: "资料档案新增表单" });
+    changeField(form, "资料编号", "ZL-2026-001");
+    changeField(form, "资料名称", "基础验收记录");
+    changeField(form, "资料类型", "cat-1");
+    changeField(form, "责任部门", "质量部");
+
+    const previous = apiMocks.listDocumentRecords.mock.calls.length;
+    fireEvent.click(within(form).getByRole("button", { name: "登记资料" }));
+
+    await waitForReload(apiMocks.listDocumentRecords, previous);
+    expect(apiMocks.createDocumentRecord).toHaveBeenCalledWith(
+      "p1",
+      expect.objectContaining({
+        doc_number: "ZL-2026-001",
+        name: "基础验收记录",
+        category_id: "cat-1",
+        responsible_dept: "质量部",
+      }),
+    );
+  });
+
+  it("草稿资料可提交审批，退回按钮在草稿状态下禁用", async () => {
+    await renderLoaded();
+    const panel = openTab("资料档案");
+    // 草稿状态下退回不可用，与后端状态机保持一致。
+    expect(within(panel).getByRole("button", { name: "退回-doc-1" }).hasAttribute("disabled")).toBe(true);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "提交-doc-1" }));
+    confirmDialog("确认");
+    await waitFor(() =>
+      expect(apiMocks.runDocumentAction).toHaveBeenCalledWith(
+        "p1",
+        "doc-1",
+        "submit",
+        expect.objectContaining({ operator: "", note: "", reason: "" }),
+      ),
+    );
+  });
+
+  it("已提交资料退回必须填写原因，填写后调用退回接口", async () => {
+    mockDocumentData("p1", "submitted");
+    await renderLoaded();
+    const panel = openTab("资料档案");
+    expect(within(panel).getByRole("button", { name: "提交-doc-1" }).hasAttribute("disabled")).toBe(true);
+
+    // 退回原因必填：空原因不调用接口
+    fireEvent.click(within(panel).getByRole("button", { name: "退回-doc-1" }));
+    confirmDialog("确认执行");
+    expect(apiMocks.runDocumentAction).not.toHaveBeenCalled();
+    expect(screen.getByText("请填写退回原因")).toBeTruthy();
+
+    changeField(screen.getByTestId("confirm-dialog"), "退回原因", "缺少监理签认页");
+    confirmDialog("确认执行");
+    await waitFor(() =>
+      expect(apiMocks.runDocumentAction).toHaveBeenCalledWith(
+        "p1",
+        "doc-1",
+        "reject",
+        expect.objectContaining({ reason: "缺少监理签认页" }),
+      ),
+    );
+  });
+
+  it("写操作提交中禁用按钮且重复点击只发送一次请求", async () => {
+    await renderLoaded();
+    const panel = openTab("资料档案");
+    const form = within(panel).getByRole("form", { name: "资料档案新增表单" });
+    changeField(form, "资料编号", "ZL-DUP-001");
+    changeField(form, "资料名称", "重复提交测试");
+    changeField(form, "资料类型", "cat-1");
+
+    let release: (value: unknown) => void = () => {};
+    apiMocks.createDocumentRecord.mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+
+    const submit = within(form).getByRole("button", { name: "登记资料" });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    await waitFor(() => expect(apiMocks.createDocumentRecord).toHaveBeenCalledTimes(1));
+    release({ id: "created-1" });
+    await screen.findByRole("tabpanel");
+  });
+});

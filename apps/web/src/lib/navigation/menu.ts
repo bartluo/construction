@@ -125,6 +125,12 @@ export const NAV_SECTIONS: readonly NavSection[] = [
         permission: "cost:sub_contract:read",
         description: "分包合同、清单、变更、计量、付款、预警与评价",
       },
+      {
+        href: "/documents",
+        label: "资料档案",
+        permission: "document:record:read",
+        description: "资料分类、目录、档案、版本、审批、收发文、借阅、归档、移交与统计",
+      },
     ],
   },
   {

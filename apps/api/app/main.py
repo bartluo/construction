@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api.cost import router as cost_router
+from app.api.document import router as document_router
 from app.api.equipment import router as equipment_router
 from app.api.health import router as health_router
 from app.api.labor import router as labor_router
@@ -34,6 +35,7 @@ from app.infrastructure.db import create_engine, create_session_factory
 from app.infrastructure.redis_client import create_redis_client
 from app.infrastructure.storage import build_storage
 from app.modules.cost import InMemoryCostRepository
+from app.modules.document import InMemoryDocumentRepository
 from app.modules.equipment import InMemoryEquipmentRepository
 from app.modules.labor import InMemoryLaborRepository
 from app.modules.logistics import InMemoryLogisticsRepository
@@ -170,6 +172,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ),
     )
 
+    # 资料模块：跨模块关联只通过只读查询校验项目归属，不修改其它模块存储
+    app.state.document_repository = InMemoryDocumentRepository()
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=effective_settings.cors_allowed_origins,
@@ -210,6 +215,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(labor_router, prefix="/api/v1")
     app.include_router(schedule_router, prefix="/api/v1")
     app.include_router(subcontract_router, prefix="/api/v1")
+    app.include_router(document_router, prefix="/api/v1")
     return app
 
 

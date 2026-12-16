@@ -9840,4 +9840,293 @@ export function actionSubcontractEvaluation(
   );
 }
 
+// ---------------- 工程资料与档案管理 ----------------
+
+export type DocumentStatusEvent = {
+  id: string;
+  action: string;
+  from_status: string | null;
+  to_status: string;
+  operator: string;
+  note: string;
+  created_at: string;
+};
+
+export type DocumentFileMeta = {
+  name: string;
+  size: number;
+  content_type: string;
+  storage_key: string;
+  sha256: string;
+  status: string;
+};
+
+export type DocumentAttachment = {
+  file: DocumentFileMeta;
+  note: string;
+};
+
+export type DocumentCategory = {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  parent_id: string | null;
+  description: string;
+  status: string;
+  status_events: DocumentStatusEvent[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type DocumentDirectory = {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  category_id: string | null;
+  category_name: string;
+  parent_id: string | null;
+  description: string;
+  status: string;
+  status_events: DocumentStatusEvent[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type DocumentRecord = {
+  id: string;
+  project_id: string;
+  doc_number: string;
+  code: string;
+  name: string;
+  category_id: string;
+  category_name: string;
+  directory_id: string | null;
+  directory_name: string;
+  description: string;
+  authoring_org: string;
+  author: string;
+  receiver: string;
+  responsible_dept: string;
+  doc_date: string | null;
+  received_date: string | null;
+  archived_date: string | null;
+  confidentiality: string;
+  keywords: string[];
+  wbs_task_id: string | null;
+  contract_id: string | null;
+  subcontract_party_id: string | null;
+  quality_record_id: string | null;
+  safety_record_id: string | null;
+  equipment_record_id: string | null;
+  labor_record_id: string | null;
+  current_version: number;
+  status: string;
+  attachments: DocumentAttachment[];
+  note: string;
+  status_events: DocumentStatusEvent[];
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type DocumentCategoryInput = {
+  name: string;
+  code?: string | null;
+  parent_id?: string | null;
+  description?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type DocumentDirectoryInput = {
+  name: string;
+  code?: string | null;
+  category_id?: string | null;
+  parent_id?: string | null;
+  description?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type DocumentRecordInput = {
+  doc_number: string;
+  name: string;
+  category_id: string;
+  directory_id?: string | null;
+  description?: string | null;
+  authoring_org?: string | null;
+  author?: string | null;
+  receiver?: string | null;
+  responsible_dept?: string | null;
+  doc_date?: string | null;
+  received_date?: string | null;
+  confidentiality?: string | null;
+  keywords?: string[];
+  note?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type DocumentOperationInput = {
+  operator?: string | null;
+  note?: string | null;
+  reason?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type DocumentFilters = {
+  category_id?: string;
+  status?: string;
+  keyword?: string;
+  responsible_dept?: string;
+  doc_date_from?: string;
+  doc_date_to?: string;
+  limit?: number;
+  page?: number;
+  cursor?: string;
+};
+
+function documentPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/documents`;
+}
+
+function documentQuery(filters: DocumentFilters): string {
+  const search = new URLSearchParams();
+  Object.entries(filters).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== "") search.set(key, String(value));
+  });
+  return search.size ? `?${search}` : "";
+}
+
+async function writeDocument<T>(path: string, method: ApiMethod, body?: unknown): Promise<T> {
+  const response = await apiRequest<ApiEnvelope<T>>(path, { method, body });
+  return response.data;
+}
+
+// 资料分类
+export function listDocumentCategories(projectId: string, filters: DocumentFilters = {}) {
+  return apiGetEnvelope<DocumentCategory[]>(
+    `${documentPath(projectId)}/categories${documentQuery(filters)}`,
+  );
+}
+
+export function createDocumentCategory(projectId: string, input: DocumentCategoryInput) {
+  return writeDocument<DocumentCategory>(`${documentPath(projectId)}/categories`, "POST", input);
+}
+
+export function updateDocumentCategory(
+  projectId: string,
+  categoryId: string,
+  input: Partial<DocumentCategoryInput>,
+) {
+  return writeDocument<DocumentCategory>(
+    `${documentPath(projectId)}/categories/${encodeURIComponent(categoryId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function disableDocumentCategory(
+  projectId: string,
+  categoryId: string,
+  input: DocumentOperationInput,
+) {
+  return writeDocument<DocumentCategory>(
+    `${documentPath(projectId)}/categories/${encodeURIComponent(categoryId)}/disable`,
+    "POST",
+    input,
+  );
+}
+
+// 资料目录
+export function listDocumentDirectories(projectId: string, filters: DocumentFilters = {}) {
+  return apiGetEnvelope<DocumentDirectory[]>(
+    `${documentPath(projectId)}/directories${documentQuery(filters)}`,
+  );
+}
+
+export function createDocumentDirectory(projectId: string, input: DocumentDirectoryInput) {
+  return writeDocument<DocumentDirectory>(`${documentPath(projectId)}/directories`, "POST", input);
+}
+
+export function updateDocumentDirectory(
+  projectId: string,
+  directoryId: string,
+  input: Partial<DocumentDirectoryInput>,
+) {
+  return writeDocument<DocumentDirectory>(
+    `${documentPath(projectId)}/directories/${encodeURIComponent(directoryId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function disableDocumentDirectory(
+  projectId: string,
+  directoryId: string,
+  input: DocumentOperationInput,
+) {
+  return writeDocument<DocumentDirectory>(
+    `${documentPath(projectId)}/directories/${encodeURIComponent(directoryId)}/disable`,
+    "POST",
+    input,
+  );
+}
+
+export function deleteDocumentDirectory(projectId: string, directoryId: string) {
+  return writeDocument<DocumentDirectory>(
+    `${documentPath(projectId)}/directories/${encodeURIComponent(directoryId)}`,
+    "DELETE",
+  );
+}
+
+// 资料档案
+export function listDocumentRecords(projectId: string, filters: DocumentFilters = {}) {
+  return apiGetEnvelope<DocumentRecord[]>(`${documentPath(projectId)}${documentQuery(filters)}`);
+}
+
+export function getDocumentRecord(projectId: string, documentId: string) {
+  return apiGetEnvelope<DocumentRecord>(
+    `${documentPath(projectId)}/${encodeURIComponent(documentId)}`,
+  );
+}
+
+export function createDocumentRecord(projectId: string, input: DocumentRecordInput) {
+  return writeDocument<DocumentRecord>(documentPath(projectId), "POST", input);
+}
+
+export function updateDocumentRecord(
+  projectId: string,
+  documentId: string,
+  input: Partial<DocumentRecordInput>,
+) {
+  return writeDocument<DocumentRecord>(
+    `${documentPath(projectId)}/${encodeURIComponent(documentId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+const DOCUMENT_ACTIONS = ["submit", "review", "approve", "reject", "void", "archive"] as const;
+export type DocumentAction = (typeof DOCUMENT_ACTIONS)[number];
+
+export function runDocumentAction(
+  projectId: string,
+  documentId: string,
+  action: DocumentAction,
+  input: DocumentOperationInput = {},
+) {
+  return writeDocument<DocumentRecord>(
+    `${documentPath(projectId)}/${encodeURIComponent(documentId)}/${action}`,
+    "POST",
+    input,
+  );
+}
+
+export function listDocumentEvents(projectId: string, documentId?: string) {
+  const suffix = documentId ? `?document_id=${encodeURIComponent(documentId)}` : "";
+  return apiGetEnvelope<DocumentStatusEvent[]>(`${documentPath(projectId)}/events${suffix}`);
+}
+
 
