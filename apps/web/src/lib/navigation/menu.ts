@@ -72,6 +72,12 @@ export const NAV_SECTIONS: readonly NavSection[] = [
         description: "任务、WBS 与基线",
       },
       {
+        href: "/schedule",
+        label: "施工计划",
+        permission: PERMISSIONS.SCHEDULE_VIEW,
+        description: "计划、逻辑关系、关键线路、基准、偏差与变更",
+      },
+      {
         href: "/cost",
         label: "工程成本",
         permission: "cost:actual_cost:read",

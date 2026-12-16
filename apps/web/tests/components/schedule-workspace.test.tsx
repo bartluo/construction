@@ -1,0 +1,760 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import ScheduleWorkspace from "@/app/(app)/schedule/schedule-workspace";
+
+const apiMocks = vi.hoisted(() => ({
+  listProjects: vi.fn(),
+  getScheduleOverview: vi.fn(),
+  getScheduleStatistics: vi.fn(),
+  listScheduleWarnings: vi.fn(),
+  listScheduleEvents: vi.fn(),
+  listSchedulePlans: vi.fn(),
+  createSchedulePlan: vi.fn(),
+  schedulePlanAction: vi.fn(),
+  listScheduleTasks: vi.fn(),
+  createScheduleTask: vi.fn(),
+  listScheduleRelations: vi.fn(),
+  createScheduleRelation: vi.fn(),
+  deleteScheduleRelation: vi.fn(),
+  listScheduleMilestones: vi.fn(),
+  createScheduleMilestone: vi.fn(),
+  completeScheduleMilestone: vi.fn(),
+  listScheduleBaselines: vi.fn(),
+  createScheduleBaseline: vi.fn(),
+  compareScheduleBaselineCurrent: vi.fn(),
+  compareScheduleBaselineVersions: vi.fn(),
+  calculateScheduleCpm: vi.fn(),
+  getScheduleCpm: vi.fn(),
+  getScheduleVariance: vi.fn(),
+  getSchedulePlanWarnings: vi.fn(),
+  listScheduleChanges: vi.fn(),
+  createScheduleChange: vi.fn(),
+  reviewScheduleChange: vi.fn(),
+  executeScheduleChange: vi.fn(),
+  getScheduleChangeImpact: vi.fn(),
+  listSchedulePlanVersions: vi.fn(),
+  copySchedulePlan: vi.fn(),
+  updateSchedulePlan: vi.fn(),
+  getSchedulePlan: vi.fn(),
+  updateScheduleTask: vi.fn(),
+  deleteScheduleTask: vi.fn(),
+  updateScheduleRelation: vi.fn(),
+  updateScheduleMilestone: vi.fn(),
+}));
+
+vi.mock("@/lib/api-client", () => ({ ...apiMocks }));
+
+const NOTICE = "InMemory 演示存储：施工计划数据仅保存在进程内存中，服务重启后丢失";
+
+const projectP1 = {
+  id: "p1",
+  code: "PRJ-001",
+  name: "示例项目",
+  status: "active",
+  start_date: null,
+  end_date: null,
+  description: null,
+};
+const projectP2 = {
+  id: "p2",
+  code: "PRJ-002",
+  name: "第二个项目",
+  status: "active",
+  start_date: null,
+  end_date: null,
+  description: null,
+};
+
+const plan1 = {
+  id: "plan-1",
+  project_id: "p1",
+  root_plan_id: "plan-1",
+  code: "PLAN-1",
+  name: "主体施工计划",
+  plan_type: "master",
+  version: 2,
+  start_date: "2026-01-01",
+  end_date: "2026-02-01",
+  compiler: "计划工程师",
+  compiled_date: "2026-01-01",
+  description: "专项测试",
+  status: "published",
+  predecessor_plan_id: null,
+  task_count: 2,
+  milestone_count: 1,
+  critical_duration: 8,
+  current_variance: 3.5,
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-05T00:00:00Z",
+};
+const plan2 = {
+  ...plan1,
+  id: "plan-2",
+  project_id: "p2",
+  code: "PLAN-2",
+  name: "第二项目施工计划",
+  status: "archived",
+};
+
+const statistics = {
+  project_id: "p1",
+  plan_count: 1,
+  published_plan_count: 1,
+  task_count: 2,
+  completed_task_count: 1,
+  in_progress_task_count: 1,
+  overdue_task_count: 1,
+  critical_task_count: 1,
+  critical_overdue_task_count: 1,
+  milestone_total: 1,
+  milestone_completed: 1,
+  milestone_completion_rate: 100,
+  overall_variance: 3.5,
+  forecast_finish_date: "2026-02-04",
+  risk_level: "high",
+  generated_at: "2026-01-10T00:00:00Z",
+};
+
+const tasks = [
+  {
+    id: "task-a",
+    project_id: "p1",
+    plan_id: "plan-1",
+    code: "A",
+    wbs_task_id: "wbs-a",
+    wbs_task_code: "WBS-A",
+    wbs_task_name: "WBS 任务 A",
+    name: "基础施工",
+    parent_id: null,
+    start_date: "2026-01-01",
+    end_date: "2026-01-04",
+    duration_days: 4,
+    actual_start: "2026-01-01",
+    actual_end: null,
+    planned_percent: 50,
+    actual_percent: 40,
+    status: "in_progress",
+    is_milestone: false,
+    is_critical: true,
+    responsible_unit: "一公司",
+    note: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-05T00:00:00Z",
+  },
+  {
+    id: "task-b",
+    project_id: "p1",
+    plan_id: "plan-1",
+    code: "B",
+    wbs_task_id: "wbs-b",
+    wbs_task_code: "WBS-B",
+    wbs_task_name: "WBS 任务 B",
+    name: "主体封顶",
+    parent_id: null,
+    start_date: "2026-01-05",
+    end_date: "2026-01-08",
+    duration_days: 4,
+    actual_start: null,
+    actual_end: null,
+    planned_percent: 0,
+    actual_percent: 0,
+    status: "not_started",
+    is_milestone: false,
+    is_critical: true,
+    responsible_unit: "二公司",
+    note: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-05T00:00:00Z",
+  },
+];
+
+const cpm = {
+  plan_id: "plan-1",
+  project_id: "p1",
+  version: 1,
+  calculated_at: "2026-01-10T00:00:00Z",
+  input_digest: "digest-cpm-123456",
+  total_duration_days: 8,
+  project_start: "2026-01-01",
+  project_finish: "2026-01-08",
+  critical_tasks: ["task-a", "task-b"],
+  critical_paths: [["A", "B"]],
+  tasks: [
+    {
+      task_id: "task-a",
+      code: "A",
+      name: "基础施工",
+      duration_days: 4,
+      es: 0,
+      ef: 4,
+      ls: 0,
+      lf: 4,
+      total_float: 0,
+      free_float: 0,
+      is_critical: true,
+      start_date: "2026-01-01",
+      end_date: "2026-01-04",
+    },
+    {
+      task_id: "task-b",
+      code: "B",
+      name: "主体封顶",
+      duration_days: 4,
+      es: 4,
+      ef: 8,
+      ls: 4,
+      lf: 8,
+      total_float: 0,
+      free_float: 0,
+      is_critical: true,
+      start_date: "2026-01-05",
+      end_date: "2026-01-08",
+    },
+  ],
+  unsupported_relations: [],
+  algorithm: "forward/backward pass",
+};
+
+const variance = {
+  plan_id: "plan-1",
+  project_id: "p1",
+  as_of: "2026-01-10",
+  planned_percent: 50,
+  actual_percent: 40,
+  progress_variance: -10,
+  planned_finish_date: "2026-01-08",
+  forecast_finish_date: "2026-01-11",
+  finish_variance_days: 3,
+  overdue_task_ids: ["task-a"],
+  due_7_days_task_ids: ["task-b"],
+  due_30_days_task_ids: [],
+  critical_delay_task_ids: ["task-a"],
+  tasks: [
+    {
+      task_id: "task-a",
+      code: "A",
+      name: "基础施工",
+      planned_start_date: "2026-01-01",
+      planned_end_date: "2026-01-04",
+      actual_start_date: "2026-01-01",
+      actual_end_date: null,
+      planned_percent: 50,
+      actual_percent: 40,
+      progress_variance: -10,
+      start_variance_days: 0,
+      finish_variance_days: 3,
+      total_float: 0,
+      is_critical: true,
+      is_overdue: true,
+      risk_reason: "关键任务延误",
+      forecast_end_date: "2026-01-07",
+    },
+  ],
+  milestones: [
+    {
+      milestone_id: "ms-1",
+      name: "基础验收",
+      planned_date: "2026-01-04",
+      actual_date: null,
+      variance_days: 2,
+      is_overdue: true,
+      importance: "high",
+      responsible_unit: "一公司",
+    },
+  ],
+};
+
+const relations = [
+  {
+    id: "rel-1",
+    project_id: "p1",
+    plan_id: "plan-1",
+    predecessor_id: "task-a",
+    successor_id: "task-b",
+    relation_type: "FS",
+    lag_days: 2,
+    lead_days: 0,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    reason: "施工顺序",
+  },
+];
+
+const milestones = [
+  {
+    id: "ms-1",
+    project_id: "p1",
+    plan_id: "plan-1",
+    code: "MS-1",
+    name: "基础验收",
+    task_id: "task-a",
+    planned_date: "2026-01-04",
+    actual_date: null,
+    milestone_type: "inspection",
+    importance: "high",
+    responsible_unit: "一公司",
+    note: null,
+    is_completed: false,
+    variance_days: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  },
+];
+
+const baseline = {
+  id: "baseline-1",
+  project_id: "p1",
+  plan_id: "plan-1",
+  root_plan_id: "plan-1",
+  version: 1,
+  name: "批准基准",
+  effective_date: "2026-01-01",
+  description: null,
+  created_at: "2026-01-01T00:00:00Z",
+  operator: "计划工程师",
+  task_count: 2,
+  duration_days: 8,
+  digest: "digest-baseline-123456",
+  tasks: [],
+  relations: [],
+  milestones: [],
+};
+
+const changes = [
+  {
+    id: "change-1",
+    project_id: "p1",
+    plan_id: "plan-1",
+    code: "CHG-1",
+    task_id: "task-a",
+    before_start_date: "2026-01-01",
+    before_end_date: "2026-01-04",
+    before_duration_days: 4,
+    after_start_date: "2026-01-02",
+    after_end_date: "2026-01-05",
+    after_duration_days: 4,
+    reason: "雨季影响",
+    impact_analysis: "关键任务延误 1 天",
+    applied_at: "2026-01-06T00:00:00Z",
+    status: "pending",
+    reviewer: null,
+    opinion: null,
+    reviewed_at: null,
+    executed_at: null,
+    new_plan_id: null,
+    cpm_before_digest: "digest-cpm-123456",
+    cpm_after_digest: null,
+    result: null,
+  },
+];
+
+const warnings = [
+  {
+    code: "OVERDUE_TASK",
+    level: "high",
+    target_type: "task",
+    target_id: "task-a",
+    target_name: "基础施工",
+    plan_id: "plan-1",
+    detail: "关键任务已逾期 3 天",
+    due_date: "2026-01-07",
+  },
+];
+
+const events = [
+  {
+    seq: 1,
+    project_id: "p1",
+    entity_type: "plan",
+    entity_id: "plan-1",
+    action: "publish",
+    from_status: "approved",
+    to_status: "published",
+    actor: "计划工程师",
+    reason: null,
+    at: "2026-01-05T00:00:00Z",
+  },
+];
+
+const diff = {
+  project_id: "p1",
+  plan_id: "plan-1",
+  from_version_id: "baseline-1",
+  from_version_name: "批准基准",
+  to_version_id: "current",
+  to_version_name: "当前计划",
+  changes: [
+    { task_id: "task-a", code: "A", name: "基础施工", field: "end_date", before: "2026-01-04", after: "2026-01-07" },
+  ],
+};
+
+function envelope<T>(data: T) {
+  return { data, notice: NOTICE };
+}
+
+function pageInfo(overrides: Record<string, unknown> = {}) {
+  return {
+    page: 1,
+    limit: 20,
+    total: 1,
+    total_pages: 2,
+    has_more: true,
+    has_prev: false,
+    cursor: null,
+    next_cursor: "cursor-2",
+    ...overrides,
+  };
+}
+
+function listed<T>(data: T[], page = pageInfo()) {
+  return { ...envelope(data), page };
+}
+
+async function renderWorkspace() {
+  render(<ScheduleWorkspace />);
+  await waitFor(() => expect(apiMocks.listSchedulePlans).toHaveBeenCalled());
+  await waitFor(() => expect(screen.getByRole("tabpanel")).toHaveAttribute("data-ready", "true"));
+}
+
+function openTab(name: string) {
+  fireEvent.click(screen.getByRole("tab", { name }));
+  return screen.getByRole("tabpanel");
+}
+
+beforeEach(() => {
+  apiMocks.listProjects.mockResolvedValue(envelope([projectP1, projectP2]));
+  apiMocks.getScheduleOverview.mockImplementation(async (projectId: string) =>
+    envelope({ project_id: projectId, statistics, plans: [plan1] }),
+  );
+  apiMocks.getScheduleStatistics.mockResolvedValue(envelope(statistics));
+  apiMocks.listScheduleWarnings.mockResolvedValue(envelope(warnings));
+  apiMocks.listScheduleEvents.mockResolvedValue(envelope(events));
+  apiMocks.listSchedulePlans.mockImplementation(async (projectId: string) =>
+    listed([projectId === "p2" ? plan2 : plan1]),
+  );
+  apiMocks.createSchedulePlan.mockResolvedValue(plan1);
+  apiMocks.schedulePlanAction.mockResolvedValue(plan1);
+  apiMocks.listScheduleTasks.mockResolvedValue(listed(tasks));
+  apiMocks.createScheduleTask.mockResolvedValue(tasks[0]);
+  apiMocks.listScheduleRelations.mockResolvedValue(envelope(relations));
+  apiMocks.createScheduleRelation.mockResolvedValue(relations[0]);
+  apiMocks.deleteScheduleRelation.mockResolvedValue({ deleted: true });
+  apiMocks.listScheduleMilestones.mockResolvedValue(envelope(milestones));
+  apiMocks.createScheduleMilestone.mockResolvedValue(milestones[0]);
+  apiMocks.completeScheduleMilestone.mockResolvedValue(milestones[0]);
+  apiMocks.listScheduleBaselines.mockResolvedValue(envelope([baseline]));
+  apiMocks.createScheduleBaseline.mockResolvedValue(baseline);
+  apiMocks.compareScheduleBaselineCurrent.mockResolvedValue(envelope(diff));
+  apiMocks.compareScheduleBaselineVersions.mockResolvedValue(envelope(diff));
+  apiMocks.calculateScheduleCpm.mockResolvedValue(envelope(cpm));
+  apiMocks.getScheduleCpm.mockResolvedValue(envelope(cpm));
+  apiMocks.getScheduleVariance.mockResolvedValue(envelope(variance));
+  apiMocks.getSchedulePlanWarnings.mockResolvedValue(envelope(warnings));
+  apiMocks.listScheduleChanges.mockResolvedValue(envelope(changes));
+  apiMocks.createScheduleChange.mockResolvedValue(changes[0]);
+  apiMocks.reviewScheduleChange.mockResolvedValue(changes[0]);
+  apiMocks.executeScheduleChange.mockResolvedValue(changes[0]);
+  apiMocks.getScheduleChangeImpact.mockResolvedValue(envelope({ change: changes[0], before: cpm, after: cpm }));
+  apiMocks.listSchedulePlanVersions.mockResolvedValue(envelope([plan1]));
+  apiMocks.copySchedulePlan.mockResolvedValue(plan1);
+  apiMocks.updateSchedulePlan.mockResolvedValue(plan1);
+  apiMocks.getSchedulePlan.mockResolvedValue(envelope(plan1));
+  apiMocks.updateScheduleTask.mockResolvedValue(tasks[0]);
+  apiMocks.deleteScheduleTask.mockResolvedValue({ deleted: true });
+  apiMocks.updateScheduleRelation.mockResolvedValue(relations[0]);
+  apiMocks.updateScheduleMilestone.mockResolvedValue(milestones[0]);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+  vi.restoreAllMocks();
+});
+
+describe("施工计划与关键线路工作台", () => {
+  it("渲染十二个分区与 InMemory 提示", async () => {
+    await renderWorkspace();
+    expect(screen.getAllByRole("tab")).toHaveLength(12);
+    expect(screen.getByText(/InMemory 演示存储/)).toBeInTheDocument();
+  });
+
+  it("加载项目级总览与统计", async () => {
+    await renderWorkspace();
+    expect(screen.getByText("计划总数")).toBeInTheDocument();
+    expect(screen.getAllByText("1").length).toBeGreaterThan(0);
+    expect(screen.getByText("整体进度偏差")).toBeInTheDocument();
+    expect(screen.getByText("3.5%")).toBeInTheDocument();
+  });
+
+  it("无计划时显示空状态", async () => {
+    apiMocks.listSchedulePlans.mockResolvedValue(listed([]));
+    render(<ScheduleWorkspace />);
+    await waitFor(() => expect(apiMocks.listSchedulePlans).toHaveBeenCalled());
+    const panel = openTab("计划列表");
+    expect(await within(panel).findByText("暂无符合条件的施工计划")).toBeInTheDocument();
+  });
+
+  it("加载失败时显示重试并可恢复", async () => {
+    apiMocks.getScheduleOverview.mockRejectedValueOnce(new Error("后端暂时不可用"));
+    render(<ScheduleWorkspace />);
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.getByText(/后端暂时不可用/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(apiMocks.getScheduleOverview).toHaveBeenCalledTimes(2);
+  });
+
+  it("切换项目时清空旧数据并重新加载计划", async () => {
+    await renderWorkspace();
+    fireEvent.change(screen.getByLabelText("选择计划项目"), { target: { value: "p2" } });
+    await waitFor(() =>
+      expect(apiMocks.getScheduleOverview).toHaveBeenCalledWith("p2"),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("主体施工计划")).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("option", { name: /第二项目施工计划/ })).toBeInTheDocument();
+  });
+
+  it("计划与任务支持搜索、筛选和分页", async () => {
+    await renderWorkspace();
+    let panel = openTab("计划列表");
+    fireEvent.change(within(panel).getByLabelText("搜索施工计划"), { target: { value: "主体" } });
+    await waitFor(() =>
+      expect(apiMocks.listSchedulePlans).toHaveBeenCalledWith(
+        "p1",
+        expect.objectContaining({ search: "主体" }),
+      ),
+    );
+    fireEvent.change(within(panel).getByLabelText("筛选计划状态"), { target: { value: "published" } });
+    await waitFor(() =>
+      expect(apiMocks.listSchedulePlans).toHaveBeenCalledWith(
+        "p1",
+        expect.objectContaining({ status: "published" }),
+      ),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "下一页" }));
+    await waitFor(() =>
+      expect(apiMocks.listSchedulePlans).toHaveBeenCalledWith(
+        "p1",
+        expect.objectContaining({ page: 2 }),
+      ),
+    );
+
+    panel = openTab("计划任务");
+    fireEvent.change(within(panel).getByLabelText("搜索计划任务"), { target: { value: "基础" } });
+    await waitFor(() =>
+      expect(apiMocks.listScheduleTasks).toHaveBeenCalledWith(
+        "p1",
+        "plan-1",
+        expect.objectContaining({ search: "基础" }),
+      ),
+    );
+    fireEvent.change(within(panel).getByLabelText("筛选任务状态"), { target: { value: "in_progress" } });
+    await waitFor(() =>
+      expect(apiMocks.listScheduleTasks).toHaveBeenCalledWith(
+        "p1",
+        "plan-1",
+        expect.objectContaining({ status: "in_progress" }),
+      ),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "下一页" }));
+    await waitFor(() =>
+      expect(apiMocks.listScheduleTasks).toHaveBeenCalledWith(
+        "p1",
+        "plan-1",
+        expect.objectContaining({ page: 2 }),
+      ),
+    );
+  });
+
+  it("创建计划时防重复提交，归档前需要确认", async () => {
+    await renderWorkspace();
+    const panel = openTab("计划列表");
+    let resolveCreate: () => void = () => {};
+    apiMocks.createSchedulePlan.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+    const form = panel.querySelector("form");
+    expect(form).not.toBeNull();
+    fireEvent.submit(form as HTMLFormElement);
+    fireEvent.submit(form as HTMLFormElement);
+    expect(apiMocks.createSchedulePlan).toHaveBeenCalledTimes(1);
+    resolveCreate();
+    await screen.findByText("计划创建成功");
+
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(within(panel).getAllByRole("button", { name: "归档" })[0]);
+    expect(confirmSpy).toHaveBeenCalledWith("确认归档该计划？");
+    expect(apiMocks.schedulePlanAction).not.toHaveBeenCalled();
+    confirmSpy.mockReturnValue(true);
+    fireEvent.click(within(panel).getAllByRole("button", { name: "归档" })[0]);
+    await waitFor(() =>
+      expect(apiMocks.schedulePlanAction).toHaveBeenCalledWith("p1", "plan-1", "archive"),
+    );
+  });
+
+  it("任务表展示 ES/EF/LS/LF/TF 与 WBS 只读说明", async () => {
+    await renderWorkspace();
+    const panel = openTab("计划任务");
+    expect(within(panel).getByText(/WBS 数据仅被读取用于存在性与项目归属校验/)).toBeInTheDocument();
+    ["ES", "EF", "LS", "LF", "TF"].forEach((header) => {
+      expect(within(panel).getByRole("columnheader", { name: header })).toBeInTheDocument();
+    });
+    ["0", "4", "8"].forEach((value) => {
+      expect(within(panel).getAllByText(value).length).toBeGreaterThan(0);
+    });
+  });
+
+  it("创建逻辑关系并展示可读关系链，删除需确认", async () => {
+    await renderWorkspace();
+    const panel = openTab("逻辑关系");
+    const chain = within(panel)
+      .getAllByText(/-FS-/)
+      .map((node) => node.closest("span"))
+      .find((node) => node?.textContent?.includes("A") && node.textContent.includes("B"));
+    expect(chain?.textContent).toContain("A");
+    expect(chain?.textContent).toContain("-FS-");
+    expect(chain?.textContent).toContain("B");
+    fireEvent.change(within(panel).getByLabelText("前置任务 ID"), { target: { value: "task-a" } });
+    fireEvent.change(within(panel).getByLabelText("后续任务 ID"), { target: { value: "task-b" } });
+    fireEvent.change(within(panel).getByLabelText("关系类型"), { target: { value: "SS" } });
+    fireEvent.change(within(panel).getByLabelText("滞后 Lag（天）"), { target: { value: "1" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "添加逻辑关系" }));
+    await waitFor(() =>
+      expect(apiMocks.createScheduleRelation).toHaveBeenCalledWith(
+        "p1",
+        "plan-1",
+        expect.objectContaining({
+          predecessor_id: "task-a",
+          successor_id: "task-b",
+          relation_type: "SS",
+          lag_days: 1,
+        }),
+      ),
+    );
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(within(panel).getByRole("button", { name: "删除" }));
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalled());
+    expect(apiMocks.deleteScheduleRelation).toHaveBeenCalledWith(
+      "p1",
+      "plan-1",
+      "rel-1",
+      "前端删除逻辑关系",
+    );
+  });
+
+  it("创建里程碑并记录完成日期", async () => {
+    await renderWorkspace();
+    const panel = openTab("里程碑");
+    fireEvent.change(within(panel).getByLabelText("里程碑名称"), { target: { value: "竣工验收" } });
+    fireEvent.change(within(panel).getByLabelText("计划日期"), { target: { value: "2026-02-01" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "添加里程碑" }));
+    await waitFor(() =>
+      expect(apiMocks.createScheduleMilestone).toHaveBeenCalledWith(
+        "p1",
+        "plan-1",
+        expect.objectContaining({ name: "竣工验收", planned_date: "2026-02-01" }),
+      ),
+    );
+    fireEvent.change(within(panel).getByLabelText("选择里程碑"), { target: { value: "ms-1" } });
+    fireEvent.change(within(panel).getByLabelText("实际日期"), { target: { value: "2026-02-03" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "确认完成" }));
+    await waitFor(() =>
+      expect(apiMocks.completeScheduleMilestone).toHaveBeenCalledWith("p1", "plan-1", "ms-1", {
+        actual_date: "2026-02-03",
+        result: "completed",
+      }),
+    );
+  });
+
+  it("创建基准并对比当前计划", async () => {
+    await renderWorkspace();
+    const panel = openTab("基准管理");
+    fireEvent.change(within(panel).getByLabelText("基准名称"), { target: { value: "新基准" } });
+    fireEvent.change(within(panel).getByLabelText("生效日期"), { target: { value: "2026-01-01" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "创建基准" }));
+    await waitFor(() =>
+      expect(apiMocks.createScheduleBaseline).toHaveBeenCalledWith(
+        "p1",
+        "plan-1",
+        expect.objectContaining({ name: "新基准" }),
+      ),
+    );
+    fireEvent.change(within(panel).getByLabelText("选择基准"), { target: { value: "baseline-1" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "对比当前计划" }));
+    await waitFor(() => expect(apiMocks.compareScheduleBaselineCurrent).toHaveBeenCalledWith("p1", "plan-1", "baseline-1"));
+    expect(await within(panel).findByText("对比结果")).toBeInTheDocument();
+    expect(within(panel).getByText("2026-01-04")).toBeInTheDocument();
+  });
+
+  it("重新计算 CPM 并展示关键路径与日期参数", async () => {
+    await renderWorkspace();
+    const panel = openTab("关键线路");
+    expect(within(panel).getByText("路径 1：")).toBeInTheDocument();
+    expect(within(panel).getByText(/A → B/)).toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "重新计算 CPM" }));
+    await waitFor(() => expect(apiMocks.calculateScheduleCpm).toHaveBeenCalledWith("p1", "plan-1"));
+  });
+
+  it("进度偏差展示计划实际对比与延期原因", async () => {
+    await renderWorkspace();
+    const panel = openTab("进度偏差");
+    expect(within(panel).getByText("关键任务延误")).toBeInTheDocument();
+    expect(await within(panel).findByText(/2026-01-11/)).toBeInTheDocument();
+    expect(within(panel).getByText("-10.0%")).toBeInTheDocument();
+  });
+
+  it("变更支持影响分析、审批与确认后执行", async () => {
+    await renderWorkspace();
+    const panel = openTab("计划变更");
+    fireEvent.click(within(panel).getByRole("button", { name: "影响分析" }));
+    await waitFor(() => expect(apiMocks.getScheduleChangeImpact).toHaveBeenCalledWith("p1", "plan-1", "change-1"));
+    expect(await within(panel).findByText("变更影响分析")).toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "批准" }));
+    await waitFor(() =>
+      expect(apiMocks.reviewScheduleChange).toHaveBeenCalledWith(
+        "p1",
+        "plan-1",
+        "change-1",
+        { result: "approved" },
+      ),
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(within(panel).getByRole("button", { name: "执行" }));
+    await waitFor(() => expect(apiMocks.executeScheduleChange).toHaveBeenCalledWith("p1", "plan-1", "change-1"));
+  });
+
+  it("延期风险按级别汇总预警", async () => {
+    await renderWorkspace();
+    const panel = openTab("延期风险");
+    expect(within(panel).getByText("高风险")).toBeInTheDocument();
+    expect(within(panel).getAllByText("关键任务已逾期 3 天").length).toBeGreaterThan(0);
+  });
+
+  it("版本历史展示版本与操作事件", async () => {
+    await renderWorkspace();
+    const panel = openTab("版本历史");
+    expect(within(panel).getByText("v2")).toBeInTheDocument();
+    expect(within(panel).getByText(/#1 plan · publish/)).toBeInTheDocument();
+  });
+
+  it("归档分区展示已归档计划并支持创建副本", async () => {
+    await renderWorkspace();
+    const panel = openTab("计划归档");
+    fireEvent.change(within(panel).getByLabelText("源计划"), { target: { value: "plan-1" } });
+    fireEvent.change(within(panel).getByLabelText("副本编码"), { target: { value: "PLAN-COPY" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "创建计划副本" }));
+    await waitFor(() =>
+      expect(apiMocks.copySchedulePlan).toHaveBeenCalledWith(
+        "p1",
+        "plan-1",
+        expect.objectContaining({ code: "PLAN-COPY" }),
+      ),
+    );
+  });
+});

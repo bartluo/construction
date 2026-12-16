@@ -1,0 +1,2491 @@
+"""施工计划与关键线路管理模块（InMemory 演示存储，不使用数据库）。
+
+本模块独立管理计划、计划任务、逻辑关系、里程碑、基准、变更与 CPM 结果；
+对 WBS 仅通过只读 lookup 做存在性与项目归属校验，不修改 WBS Repository。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import UTC, date, datetime, timedelta
+from threading import RLock
+from typing import Any, Literal, Protocol
+from uuid import uuid4
+
+from pydantic import BaseModel, Field, ValidationError, model_validator
+
+from app.core.exceptions import BusinessRuleError, ConflictError, NotFoundError
+from app.modules.wbs import WbsTask
+
+PLAN_TYPES = (
+    "master",
+    "level1",
+    "level2",
+    "level3",
+    "monthly",
+    "weekly",
+    "special",
+)
+PLAN_STATUS = ("draft", "pending_review", "approved", "rejected", "published", "archived")
+TASK_STATUS = ("not_started", "in_progress", "completed", "blocked")
+RELATION_TYPES = ("FS", "SS", "FF", "SF")
+MILESTONE_TYPES = ("milestone", "handover", "inspection", "opening", "closing", "other")
+IMPORTANCE_LEVELS = ("low", "medium", "high", "critical")
+CHANGE_STATUS = ("pending", "approved", "rejected", "executed")
+RISK_LEVELS = ("low", "medium", "high", "critical")
+
+STATUS_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "draft": ("pending_review",),
+    "pending_review": ("approved", "rejected"),
+    "approved": ("published", "draft"),
+    "rejected": ("draft",),
+    "published": ("archived",),
+    "archived": (),
+}
+
+WbsLookup = Callable[[str, str], WbsTask]
+
+
+class OperationInput(BaseModel):
+    """写操作通用字段：操作人、原因、幂等键。"""
+
+    operator: str | None = Field(default=None, max_length=100)
+    reason: str | None = Field(default=None, max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class SchedulePlanInput(OperationInput):
+    code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=200)
+    plan_type: Literal["master", "level1", "level2", "level3", "monthly", "weekly", "special"]
+    start_date: date
+    end_date: date
+    compiler: str = Field(min_length=1, max_length=100)
+    compiled_date: date | None = None
+    description: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _validate_dates(self) -> SchedulePlanInput:
+        if self.end_date < self.start_date:
+            raise ValueError("计划完成日期不得早于开始日期")
+        return self
+
+
+class SchedulePlanPatch(OperationInput):
+    name: str | None = Field(default=None, max_length=200)
+    plan_type: (
+        Literal["master", "level1", "level2", "level3", "monthly", "weekly", "special"] | None
+    ) = None
+    start_date: date | None = None
+    end_date: date | None = None
+    compiler: str | None = Field(default=None, max_length=100)
+    compiled_date: date | None = None
+    description: str | None = Field(default=None, max_length=2000)
+
+
+class PlanCopyInput(OperationInput):
+    code: str = Field(min_length=1, max_length=64)
+    name: str | None = Field(default=None, max_length=200)
+    start_date: date | None = None
+    end_date: date | None = None
+
+
+class PlanActionInput(OperationInput):
+    result: Literal["approved", "rejected"] | None = None
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class StatusEvent(BaseModel):
+    seq: int
+    entity_type: str
+    entity_id: str
+    action: str
+    from_status: str | None = None
+    to_status: str | None = None
+    actor: str | None = None
+    reason: str | None = None
+    at: datetime
+
+
+class SchedulePlan(BaseModel):
+    id: str
+    project_id: str
+    root_plan_id: str
+    code: str
+    name: str
+    plan_type: str
+    version: int
+    start_date: date
+    end_date: date
+    compiler: str
+    compiled_date: date | None = None
+    description: str | None = None
+    status: str
+    predecessor_plan_id: str | None = None
+    task_count: int = 0
+    milestone_count: int = 0
+    critical_duration: int | None = None
+    current_variance: float = 0.0
+    created_at: datetime
+    updated_at: datetime
+
+
+class ScheduleTaskInput(OperationInput):
+    code: str = Field(min_length=1, max_length=64)
+    wbs_task_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=200)
+    parent_id: str | None = None
+    start_date: date
+    end_date: date
+    duration_days: int | None = Field(default=None, ge=0)
+    status: Literal["not_started", "in_progress", "completed", "blocked"] = "not_started"
+    is_milestone: bool = False
+    responsible_unit: str | None = Field(default=None, max_length=200)
+    note: str | None = Field(default=None, max_length=1000)
+    actual_start: date | None = None
+    actual_end: date | None = None
+    actual_percent: float = Field(default=0.0, ge=0, le=100)
+
+    @model_validator(mode="after")
+    def _validate_dates(self) -> ScheduleTaskInput:
+        if self.end_date < self.start_date:
+            raise ValueError("任务完成日期不得早于开始日期")
+        if self.is_milestone and self.start_date != self.end_date:
+            raise ValueError("里程碑开始日期与完成日期必须相同且工期为零")
+        return self
+
+
+class ScheduleTaskPatch(OperationInput):
+    name: str | None = Field(default=None, max_length=200)
+    parent_id: str | None = None
+    start_date: date | None = None
+    end_date: date | None = None
+    duration_days: int | None = Field(default=None, ge=0)
+    status: Literal["not_started", "in_progress", "completed", "blocked"] | None = None
+    is_milestone: bool | None = None
+    responsible_unit: str | None = Field(default=None, max_length=200)
+    note: str | None = Field(default=None, max_length=1000)
+    actual_start: date | None = None
+    actual_end: date | None = None
+    actual_percent: float | None = Field(default=None, ge=0, le=100)
+
+
+class ScheduleTask(BaseModel):
+    id: str
+    project_id: str
+    plan_id: str
+    code: str
+    wbs_task_id: str
+    wbs_task_code: str
+    wbs_task_name: str
+    name: str
+    parent_id: str | None = None
+    start_date: date
+    end_date: date
+    duration_days: int
+    actual_start: date | None = None
+    actual_end: date | None = None
+    planned_percent: float = 0.0
+    actual_percent: float = 0.0
+    status: str
+    is_milestone: bool
+    is_critical: bool = False
+    responsible_unit: str | None = None
+    note: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class DependencyInput(OperationInput):
+    predecessor_id: str = Field(min_length=1, max_length=64)
+    successor_id: str = Field(min_length=1, max_length=64)
+    relation_type: Literal["FS", "SS", "FF", "SF"]
+    lag_days: int = Field(default=0, ge=-365, le=365)
+    lead_days: int = Field(default=0, ge=-365, le=365)
+
+    @model_validator(mode="after")
+    def _validate_shift(self) -> DependencyInput:
+        if self.lag_days > 0 and self.lead_days > 0:
+            raise ValueError("同一关系不得同时设置正的 Lag 与 Lead")
+        return self
+
+
+class DependencyPatch(OperationInput):
+    relation_type: Literal["FS", "SS", "FF", "SF"] | None = None
+    lag_days: int | None = Field(default=None, ge=-365, le=365)
+    lead_days: int | None = Field(default=None, ge=-365, le=365)
+
+
+class Dependency(BaseModel):
+    id: str
+    project_id: str
+    plan_id: str
+    predecessor_id: str
+    successor_id: str
+    relation_type: str
+    lag_days: int
+    lead_days: int
+    created_at: datetime
+    updated_at: datetime
+    reason: str | None = None
+
+
+class MilestoneInput(OperationInput):
+    name: str = Field(min_length=1, max_length=200)
+    task_id: str | None = None
+    planned_date: date
+    milestone_type: Literal[
+        "milestone", "handover", "inspection", "opening", "closing", "other"
+    ] = "milestone"
+    importance: Literal["low", "medium", "high", "critical"] = "medium"
+    responsible_unit: str | None = Field(default=None, max_length=200)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class MilestonePatch(OperationInput):
+    name: str | None = Field(default=None, max_length=200)
+    task_id: str | None = None
+    planned_date: date | None = None
+    milestone_type: Literal[
+        "milestone", "handover", "inspection", "opening", "closing", "other"
+    ] | None = None
+    importance: Literal["low", "medium", "high", "critical"] | None = None
+    responsible_unit: str | None = Field(default=None, max_length=200)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class MilestoneCompleteInput(OperationInput):
+    actual_date: date
+    result: Literal["completed", "reopened"] = "completed"
+
+
+class Milestone(BaseModel):
+    id: str
+    project_id: str
+    plan_id: str
+    code: str
+    name: str
+    task_id: str | None = None
+    planned_date: date
+    actual_date: date | None = None
+    milestone_type: str
+    importance: str
+    responsible_unit: str | None = None
+    note: str | None = None
+    is_completed: bool = False
+    variance_days: int | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class BaselineTask(BaseModel):
+    task_id: str
+    code: str
+    name: str
+    wbs_task_id: str
+    parent_id: str | None = None
+    start_date: date
+    end_date: date
+    duration_days: int
+    is_milestone: bool
+    responsible_unit: str | None = None
+
+
+class BaselineInput(OperationInput):
+    name: str = Field(min_length=1, max_length=200)
+    effective_date: date
+    description: str | None = Field(default=None, max_length=2000)
+
+
+class BaselineSnapshot(BaseModel):
+    id: str
+    project_id: str
+    plan_id: str
+    root_plan_id: str
+    version: int
+    name: str
+    effective_date: date
+    description: str | None = None
+    created_at: datetime
+    operator: str | None = None
+    task_count: int
+    duration_days: int
+    digest: str
+    tasks: list[BaselineTask]
+    relations: list[dict[str, Any]]
+    milestones: list[dict[str, Any]]
+
+
+class ChangeInput(OperationInput):
+    task_id: str = Field(min_length=1, max_length=64)
+    reason: str = Field(min_length=1, max_length=1000)
+    impact_analysis: str | None = Field(default=None, max_length=2000)
+    new_start_date: date | None = None
+    new_end_date: date | None = None
+    new_duration_days: int | None = Field(default=None, ge=0)
+
+
+class ChangeReviewInput(OperationInput):
+    result: Literal["approved", "rejected"]
+    opinion: str | None = Field(default=None, max_length=1000)
+
+
+class ChangeRecord(BaseModel):
+    id: str
+    project_id: str
+    plan_id: str
+    code: str
+    task_id: str
+    before_start_date: date
+    before_end_date: date
+    before_duration_days: int
+    after_start_date: date | None = None
+    after_end_date: date | None = None
+    after_duration_days: int | None = None
+    reason: str
+    impact_analysis: str | None = None
+    applied_at: datetime
+    status: str = "pending"
+    reviewer: str | None = None
+    opinion: str | None = None
+    reviewed_at: datetime | None = None
+    executed_at: datetime | None = None
+    new_plan_id: str | None = None
+    cpm_before_digest: str | None = None
+    cpm_after_digest: str | None = None
+    result: str | None = None
+
+
+class ScheduleEvent(BaseModel):
+    seq: int
+    project_id: str
+    entity_type: str
+    entity_id: str
+    action: str
+    from_status: str | None = None
+    to_status: str | None = None
+    actor: str | None = None
+    reason: str | None = None
+    at: datetime
+
+
+class CpmTaskResult(BaseModel):
+    task_id: str
+    code: str
+    name: str
+    duration_days: int
+    es: int
+    ef: int
+    ls: int
+    lf: int
+    total_float: int
+    free_float: int
+    is_critical: bool
+    start_date: date
+    end_date: date
+
+
+class CpmResult(BaseModel):
+    plan_id: str
+    project_id: str
+    version: int
+    calculated_at: datetime
+    input_digest: str
+    total_duration_days: int
+    project_start: date
+    project_finish: date
+    critical_tasks: list[str]
+    critical_paths: list[list[str]]
+    tasks: list[CpmTaskResult]
+    unsupported_relations: list[str] = Field(default_factory=list)
+    algorithm: str = "CPM forward/backward pass with FS/SS/FF/SF and lag/lead"
+
+
+class VarianceTask(BaseModel):
+    task_id: str
+    code: str
+    name: str
+    planned_start_date: date
+    planned_end_date: date
+    actual_start_date: date | None = None
+    actual_end_date: date | None = None
+    planned_percent: float
+    actual_percent: float
+    progress_variance: float
+    start_variance_days: int | None = None
+    finish_variance_days: int | None = None
+    total_float: int | None = None
+    is_critical: bool
+    is_overdue: bool
+    risk_reason: str | None = None
+    forecast_end_date: date | None = None
+
+
+class VarianceMilestone(BaseModel):
+    milestone_id: str
+    name: str
+    planned_date: date
+    actual_date: date | None
+    variance_days: int
+    is_overdue: bool
+    importance: str
+    responsible_unit: str | None = None
+
+
+class ScheduleVariance(BaseModel):
+    plan_id: str
+    project_id: str
+    as_of: date
+    planned_percent: float
+    actual_percent: float
+    progress_variance: float
+    planned_finish_date: date
+    forecast_finish_date: date
+    finish_variance_days: int
+    overdue_task_ids: list[str]
+    due_7_days_task_ids: list[str]
+    due_30_days_task_ids: list[str]
+    critical_delay_task_ids: list[str]
+    tasks: list[VarianceTask]
+    milestones: list[VarianceMilestone]
+
+
+class ScheduleWarning(BaseModel):
+    code: str
+    level: str
+    target_type: str
+    target_id: str
+    target_name: str
+    plan_id: str
+    detail: str
+    due_date: date | None = None
+
+
+class ScheduleStatistics(BaseModel):
+    project_id: str
+    plan_count: int
+    published_plan_count: int
+    task_count: int
+    completed_task_count: int
+    in_progress_task_count: int
+    overdue_task_count: int
+    critical_task_count: int
+    critical_overdue_task_count: int
+    milestone_total: int
+    milestone_completed: int
+    milestone_completion_rate: float
+    overall_variance: float
+    forecast_finish_date: date | None = None
+    risk_level: str
+    generated_at: datetime
+
+
+class VersionDiffItem(BaseModel):
+    task_id: str
+    code: str
+    name: str
+    field: str
+    before: Any
+    after: Any
+
+
+class VersionDiff(BaseModel):
+    project_id: str
+    plan_id: str
+    from_version_id: str
+    from_version_name: str
+    to_version_id: str
+    to_version_name: str
+    changes: list[VersionDiffItem]
+
+
+class CpmCalculationError(BusinessRuleError):
+    """依赖图不可计算时抛出，保留统一 422 错误格式。"""
+
+
+def _duration(task: ScheduleTask) -> int:
+    if task.is_milestone:
+        return 0
+    return (task.end_date - task.start_date).days + 1
+
+
+def _shift(relation: Dependency) -> int:
+    return relation.lag_days - relation.lead_days
+
+
+def _offset(relation: Dependency, predecessors: dict[str, ScheduleTask]) -> int:
+    """把四种关系统一为 successor.ES >= predecessor.ES + offset。"""
+    shift = _shift(relation)
+    predecessor = predecessors[relation.predecessor_id]
+    predecessor_duration = _duration(predecessor)
+    if relation.relation_type == "SS":
+        return shift
+    if relation.relation_type == "FS":
+        return predecessor_duration + shift
+    successor_duration = _duration(predecessors[relation.successor_id])
+    if relation.relation_type == "FF":
+        return predecessor_duration - successor_duration + shift
+    return shift - successor_duration + 1
+
+
+def _digest(tasks: list[ScheduleTask], relations: list[Dependency]) -> str:
+    payload = {
+        "tasks": [
+            {
+                "id": task.id,
+                "start": task.start_date.isoformat(),
+                "end": task.end_date.isoformat(),
+                "milestone": task.is_milestone,
+                "status": task.status,
+            }
+            for task in sorted(tasks, key=lambda item: item.id)
+        ],
+        "relations": [
+            {
+                "id": relation.id,
+                "predecessor": relation.predecessor_id,
+                "successor": relation.successor_id,
+                "type": relation.relation_type,
+                "lag": relation.lag_days,
+                "lead": relation.lead_days,
+            }
+            for relation in sorted(relations, key=lambda item: item.id)
+        ],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def calculate_cpm(
+    plan_id: str,
+    project_id: str,
+    tasks: list[ScheduleTask],
+    relations: list[Dependency],
+    version: int,
+) -> CpmResult:
+    """独立 CPM 服务：正向、反向、总时差/自由时差与关键线路枚举。"""
+    if not tasks:
+        return CpmResult(
+            plan_id=plan_id,
+            project_id=project_id,
+            version=version,
+            calculated_at=datetime.now(UTC),
+            input_digest=_digest([], []),
+            total_duration_days=0,
+            project_start=date.min,
+            project_finish=date.min,
+            critical_tasks=[],
+            critical_paths=[],
+            tasks=[],
+        )
+
+    by_id = {task.id: task for task in tasks}
+    offsets: dict[str, list[tuple[str, int, Dependency]]] = {task.id: [] for task in tasks}
+    indegree = {task.id: 0 for task in tasks}
+    for relation in relations:
+        if relation.predecessor_id not in by_id or relation.successor_id not in by_id:
+            raise CpmCalculationError("逻辑关系引用了不存在的计划任务")
+        offset = _offset(relation, by_id)
+        offsets[relation.predecessor_id].append(
+            (relation.successor_id, offset, relation)
+        )
+        indegree[relation.successor_id] += 1
+
+    origin = min(task.start_date for task in tasks)
+    release = {task.id: (task.start_date - origin).days for task in tasks}
+    es = dict(release)
+    queue = [task.id for task in tasks if indegree[task.id] == 0]
+    order: list[str] = []
+    while queue:
+        current = queue.pop(0)
+        order.append(current)
+        for successor, offset, _ in offsets[current]:
+            es[successor] = max(es[successor], es[current] + offset)
+            indegree[successor] -= 1
+            if indegree[successor] == 0:
+                queue.append(successor)
+    if len(order) != len(tasks):
+        remaining = [task.code for task in tasks if indegree[task.id] > 0]
+        raise CpmCalculationError(f"计划逻辑关系存在循环依赖，涉及任务：{', '.join(remaining)}")
+
+    ef = {
+        task_id: es[task_id] + max(_duration(by_id[task_id]) - 1, 0)
+        for task_id in es
+    }
+    project_finish_index = max(ef.values())
+    latest = {
+        task_id: project_finish_index - max(_duration(by_id[task_id]) - 1, 0)
+        for task_id in es
+    }
+    for task_id in reversed(order):
+        for successor, offset, _ in offsets[task_id]:
+            latest[task_id] = min(latest[task_id], latest[successor] - offset)
+
+    results: list[CpmTaskResult] = []
+    float_by_id: dict[str, int] = {}
+    for task in tasks:
+        total_float = latest[task.id] - es[task.id]
+        float_by_id[task.id] = total_float
+        free_float = total_float
+        for successor, offset, _ in offsets[task.id]:
+            free_float = min(free_float, es[successor] - es[task.id] - offset)
+        results.append(
+            CpmTaskResult(
+                task_id=task.id,
+                code=task.code,
+                name=task.name,
+                duration_days=_duration(task),
+                es=es[task.id],
+                ef=ef[task.id],
+                ls=latest[task.id],
+                lf=ef[task.id] + total_float,
+                total_float=total_float,
+                free_float=max(free_float, 0),
+                is_critical=total_float == 0,
+                start_date=origin + timedelta(days=es[task.id]),
+                end_date=origin + timedelta(days=ef[task.id]),
+            )
+        )
+    results.sort(key=lambda item: (item.es, item.code))
+
+    tight_edges: dict[str, list[str]] = {task.id: [] for task in tasks}
+    has_incoming_tight: set[str] = set()
+    for relation in relations:
+        offset = _offset(relation, by_id)
+        slack = es[relation.successor_id] - es[relation.predecessor_id] - offset
+        if (
+            slack == 0
+            and float_by_id[relation.predecessor_id] == 0
+            and float_by_id[relation.successor_id] == 0
+        ):
+            tight_edges[relation.predecessor_id].append(relation.successor_id)
+            has_incoming_tight.add(relation.successor_id)
+
+    critical_ids = [item.task_id for item in results if item.is_critical]
+    paths: list[list[str]] = []
+    if critical_ids:
+        roots = [
+            task_id for task_id in critical_ids if task_id not in has_incoming_tight
+        ]
+        for root in roots:
+            stack: list[tuple[str, list[str]]] = [(root, [root])]
+            while stack:
+                current, path = stack.pop()
+                successors = [s for s in tight_edges[current] if s not in path]
+                if not successors:
+                    paths.append(path)
+                    continue
+                for successor in successors:
+                    stack.append((successor, [*path, successor]))
+        if not paths:
+            paths = [[task_id] for task_id in critical_ids]
+    paths.sort(key=lambda path: [by_id[task_id].code for task_id in path])
+
+    paths_by_id = {item.task_id: item for item in results}
+    project_start = min(item.start_date for item in results)
+    project_end = max(item.end_date for item in results)
+    return CpmResult(
+        plan_id=plan_id,
+        project_id=project_id,
+        version=version,
+        calculated_at=datetime.now(UTC),
+        input_digest=_digest(tasks, relations),
+        total_duration_days=(project_end - project_start).days + 1,
+        project_start=project_start,
+        project_finish=project_end,
+        critical_tasks=critical_ids,
+        critical_paths=[[paths_by_id[task_id].code for task_id in path] for path in paths],
+        tasks=results,
+    )
+
+
+class ScheduleRepository(Protocol):
+    def create_plan(self, project_id: str, data: SchedulePlanInput) -> SchedulePlan: ...
+    def overview(self, project_id: str) -> dict[str, Any]: ...
+    def list_plans(self, project_id: str, *, search: str | None = None) -> list[SchedulePlan]: ...
+    def get_plan(self, project_id: str, plan_id: str) -> SchedulePlan: ...
+    def update_plan(
+        self, project_id: str, plan_id: str, data: SchedulePlanPatch
+    ) -> SchedulePlan: ...
+    def copy_plan(self, project_id: str, plan_id: str, data: PlanCopyInput) -> SchedulePlan: ...
+    def plan_action(
+        self, project_id: str, plan_id: str, action: str, data: PlanActionInput
+    ) -> SchedulePlan: ...
+    def version_history(self, project_id: str, plan_id: str) -> list[SchedulePlan]: ...
+    def list_tasks(self, project_id: str, plan_id: str) -> list[ScheduleTask]: ...
+    def add_task(self, project_id: str, plan_id: str, data: ScheduleTaskInput) -> ScheduleTask: ...
+    def update_task(
+        self, project_id: str, plan_id: str, task_id: str, data: ScheduleTaskPatch
+    ) -> ScheduleTask: ...
+    def remove_task(
+        self, project_id: str, plan_id: str, task_id: str, reason: str | None
+    ) -> None: ...
+    def list_relations(self, project_id: str, plan_id: str) -> list[Dependency]: ...
+    def add_relation(
+        self, project_id: str, plan_id: str, data: DependencyInput
+    ) -> Dependency: ...
+    def update_relation(
+        self,
+        project_id: str,
+        plan_id: str,
+        relation_id: str,
+        data: DependencyPatch,
+    ) -> Dependency: ...
+    def remove_relation(
+        self, project_id: str, plan_id: str, relation_id: str, reason: str | None
+    ) -> None: ...
+    def list_milestones(self, project_id: str, plan_id: str) -> list[Milestone]: ...
+    def add_milestone(
+        self, project_id: str, plan_id: str, data: MilestoneInput
+    ) -> Milestone: ...
+    def update_milestone(
+        self,
+        project_id: str,
+        plan_id: str,
+        milestone_id: str,
+        data: MilestonePatch,
+    ) -> Milestone: ...
+    def complete_milestone(
+        self,
+        project_id: str,
+        plan_id: str,
+        milestone_id: str,
+        data: MilestoneCompleteInput,
+    ) -> Milestone: ...
+    def create_baseline(
+        self, project_id: str, plan_id: str, data: BaselineInput
+    ) -> BaselineSnapshot: ...
+    def list_baselines(self, project_id: str, plan_id: str) -> list[BaselineSnapshot]: ...
+    def compare_baselines(
+        self,
+        project_id: str,
+        plan_id: str,
+        baseline_id: str,
+        other_baseline_id: str | None,
+    ) -> VersionDiff: ...
+    def calculate(self, project_id: str, plan_id: str) -> CpmResult: ...
+    def cpm_result(self, project_id: str, plan_id: str) -> CpmResult: ...
+    def variance(self, project_id: str, plan_id: str, today: date | None) -> ScheduleVariance: ...
+    def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]: ...
+    def statistics(self, project_id: str) -> ScheduleStatistics: ...
+    def list_changes(self, project_id: str, plan_id: str) -> list[ChangeRecord]: ...
+    def add_change(self, project_id: str, plan_id: str, data: ChangeInput) -> ChangeRecord: ...
+    def review_change(
+        self,
+        project_id: str,
+        plan_id: str,
+        change_id: str,
+        data: ChangeReviewInput,
+    ) -> ChangeRecord: ...
+    def execute_change(
+        self, project_id: str, plan_id: str, change_id: str, data: OperationInput
+    ) -> dict[str, Any]: ...
+    def events(self, project_id: str, entity_id: str | None) -> list[ScheduleEvent]: ...
+
+
+class InMemoryScheduleRepository:
+    """进程内计划仓储：写操作加锁，校验与写入在同一临界区内完成。"""
+
+    def __init__(self, *, wbs_lookup: WbsLookup) -> None:
+        self._wbs_lookup = wbs_lookup
+        self._plans: dict[str, dict[str, SchedulePlan]] = {}
+        self._tasks: dict[str, dict[str, dict[str, ScheduleTask]]] = {}
+        self._relations: dict[str, dict[str, dict[str, Dependency]]] = {}
+        self._milestones: dict[str, dict[str, dict[str, Milestone]]] = {}
+        self._baselines: dict[str, dict[str, dict[str, BaselineSnapshot]]] = {}
+        self._changes: dict[str, dict[str, dict[str, ChangeRecord]]] = {}
+        self._cpm: dict[str, dict[str, dict[str, CpmResult]]] = {}
+        self._events: dict[str, list[ScheduleEvent]] = {}
+        self._counters: dict[str, dict[str, int]] = {}
+        self._idempotency: dict[str, dict[str, Any]] = {}
+        self._lock = RLock()
+
+    # ---------- 内部工具 ----------
+    def _state(self, project_id: str) -> tuple[Any, ...]:
+        return (
+            self._plans.get(project_id, {}),
+            self._tasks.get(project_id, {}),
+            self._relations.get(project_id, {}),
+            self._milestones.get(project_id, {}),
+            self._baselines.get(project_id, {}),
+            self._changes.get(project_id, {}),
+            self._cpm.get(project_id, {}),
+            list(self._events.get(project_id, [])),
+            dict(self._counters.get(project_id, {})),
+            dict(self._idempotency.get(project_id, {})),
+        )
+
+    @contextmanager
+    def _atomic(self, project_id: str) -> Iterator[None]:
+        with self._lock:
+            snapshot = deepcopy(self._state(project_id))
+            try:
+                yield
+            except Exception:
+                (
+                    self._plans[project_id],
+                    self._tasks[project_id],
+                    self._relations[project_id],
+                    self._milestones[project_id],
+                    self._baselines[project_id],
+                    self._changes[project_id],
+                    self._cpm[project_id],
+                    self._events[project_id],
+                    self._counters[project_id],
+                    self._idempotency[project_id],
+                ) = snapshot
+                raise
+
+    def _plans_for(self, project_id: str) -> dict[str, SchedulePlan]:
+        return self._plans.setdefault(project_id, {})
+
+    def _tasks_for(self, project_id: str, plan_id: str) -> dict[str, ScheduleTask]:
+        return self._tasks.setdefault(project_id, {}).setdefault(plan_id, {})
+
+    def _relations_for(self, project_id: str, plan_id: str) -> dict[str, Dependency]:
+        return self._relations.setdefault(project_id, {}).setdefault(plan_id, {})
+
+    def _milestones_for(self, project_id: str, plan_id: str) -> dict[str, Milestone]:
+        return self._milestones.setdefault(project_id, {}).setdefault(plan_id, {})
+
+    def _baselines_for(self, project_id: str, plan_id: str) -> dict[str, BaselineSnapshot]:
+        return self._baselines.setdefault(project_id, {}).setdefault(plan_id, {})
+
+    def _changes_for(self, project_id: str, plan_id: str) -> dict[str, ChangeRecord]:
+        return self._changes.setdefault(project_id, {}).setdefault(plan_id, {})
+
+    def _cpm_for(self, project_id: str, plan_id: str) -> dict[str, CpmResult]:
+        return self._cpm.setdefault(project_id, {}).setdefault(plan_id, {})
+
+    def _counter(self, project_id: str, name: str) -> int:
+        counters = self._counters.setdefault(project_id, {})
+        counters[name] = counters.get(name, 0) + 1
+        return counters[name]
+
+    def _idem_key(self, project_id: str, operation: str, key: str | None) -> str | None:
+        return f"{operation}:{key}" if key else None
+
+    def _check_idem(
+        self, project_id: str, operation: str, key: str | None
+    ) -> tuple[str | None, Any]:
+        normalized = self._idem_key(project_id, operation, key)
+        if normalized is None:
+            return None, None
+        stored = self._idempotency.setdefault(project_id, {}).get(normalized)
+        return (normalized, stored) if stored is not None else (normalized, None)
+
+    def _remember(self, project_id: str, key: str | None, value: Any) -> None:
+        if key is not None:
+            self._idempotency.setdefault(project_id, {})[key] = value
+
+    def _event(
+        self,
+        project_id: str,
+        entity_type: str,
+        entity_id: str,
+        action: str,
+        *,
+        from_status: str | None = None,
+        to_status: str | None = None,
+        actor: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        events = self._events.setdefault(project_id, [])
+        events.append(
+            ScheduleEvent(
+                seq=len(events) + 1,
+                project_id=project_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                action=action,
+                from_status=from_status,
+                to_status=to_status,
+                actor=actor,
+                reason=reason,
+                at=datetime.now(UTC),
+            )
+        )
+
+    def _require_plan(self, project_id: str, plan_id: str) -> SchedulePlan:
+        plan = self._plans_for(project_id).get(plan_id)
+        if plan is None:
+            raise NotFoundError("施工计划不存在")
+        return plan
+
+    def _require_task(self, project_id: str, plan_id: str, task_id: str) -> ScheduleTask:
+        task = self._tasks_for(project_id, plan_id).get(task_id)
+        if task is None:
+            raise NotFoundError("计划任务不存在")
+        return task
+
+    def _require_relation(
+        self, project_id: str, plan_id: str, relation_id: str
+    ) -> Dependency:
+        relation = self._relations_for(project_id, plan_id).get(relation_id)
+        if relation is None:
+            raise NotFoundError("任务逻辑关系不存在")
+        return relation
+
+    def _require_milestone(
+        self, project_id: str, plan_id: str, milestone_id: str
+    ) -> Milestone:
+        milestone = self._milestones_for(project_id, plan_id).get(milestone_id)
+        if milestone is None:
+            raise NotFoundError("里程碑不存在")
+        return milestone
+
+    def _require_change(self, project_id: str, plan_id: str, change_id: str) -> ChangeRecord:
+        change = self._changes_for(project_id, plan_id).get(change_id)
+        if change is None:
+            raise NotFoundError("计划变更不存在")
+        return change
+
+    def _editable(self, plan: SchedulePlan) -> None:
+        if plan.status in {"published", "archived"}:
+            raise BusinessRuleError("已发布或已归档计划不得直接修改，请创建新版本或提交计划变更")
+
+    def _ensure_code(self, project_id: str, code: str, exclude: str | None = None) -> None:
+        if any(
+            plan.code == code and plan.id != exclude
+            for plan in self._plans_for(project_id).values()
+        ):
+            raise ConflictError("同一项目内计划编号已存在")
+
+    def _ensure_task_code(
+        self, project_id: str, plan_id: str, code: str, exclude: str | None = None
+    ) -> None:
+        if any(
+            task.code == code and task.id != exclude
+            for task in self._tasks_for(project_id, plan_id).values()
+        ):
+            raise ConflictError("同一计划内计划任务编号已存在")
+
+    def _validate_model(self, data: BaseModel, message: str) -> None:
+        try:
+            data.model_validate(data.model_dump())
+        except ValidationError as exc:
+            raise BusinessRuleError(
+                message,
+                details=[
+                    {"field": ".".join(map(str, error["loc"])), "message": error["msg"]}
+                    for error in exc.errors()
+                ],
+            ) from exc
+
+    def _recalculate(self, project_id: str, plan_id: str) -> CpmResult:
+        plan = self._require_plan(project_id, plan_id)
+        tasks = list(self._tasks_for(project_id, plan_id).values())
+        relations = list(self._relations_for(project_id, plan_id).values())
+        result = calculate_cpm(plan_id, project_id, tasks, relations, plan.version)
+        critical = set(result.critical_tasks)
+        tasks_for = self._tasks_for(project_id, plan_id)
+        for task_id, task in list(tasks_for.items()):
+            tasks_for[task_id] = task.model_copy(update={"is_critical": task_id in critical})
+        self._cpm_for(project_id, plan_id)[str(plan.version)] = result
+        self._refresh_plan_stats(project_id, plan_id)
+        return result
+
+    def _refresh_plan_stats(self, project_id: str, plan_id: str) -> None:
+        plans = self._plans_for(project_id)
+        plan = plans.get(plan_id)
+        if plan is None:
+            return
+        tasks = self._tasks_for(project_id, plan_id)
+        milestones = self._milestones_for(project_id, plan_id)
+        cpm = self._cpm_for(project_id, plan_id).get(str(plan.version))
+        plans[plan_id] = plan.model_copy(
+            update={
+                "task_count": len(tasks),
+                "milestone_count": len(milestones),
+                "critical_duration": cpm.total_duration_days if cpm else None,
+                "updated_at": datetime.now(UTC),
+            }
+        )
+
+    def _descendants(self, project_id: str, plan_id: str, task_id: str) -> list[str]:
+        tasks = self._tasks_for(project_id, plan_id)
+        found: list[str] = []
+        stack = [task_id]
+        while stack:
+            current = stack.pop()
+            for candidate_id, candidate in tasks.items():
+                if candidate.parent_id == current and candidate_id not in found:
+                    found.append(candidate_id)
+                    stack.append(candidate_id)
+        return found
+
+    # ---------- 计划 ----------
+    def create_plan(self, project_id: str, data: SchedulePlanInput) -> SchedulePlan:
+        key, cached = self._check_idem(project_id, "create_plan", data.idempotency_key)
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                self._ensure_code(project_id, data.code)
+                now = datetime.now(UTC)
+                plan_id = uuid4().hex
+                plan = SchedulePlan(
+                    id=plan_id,
+                    project_id=project_id,
+                    root_plan_id=plan_id,
+                    code=data.code,
+                    name=data.name,
+                    plan_type=data.plan_type,
+                    version=1,
+                    start_date=data.start_date,
+                    end_date=data.end_date,
+                    compiler=data.compiler,
+                    compiled_date=data.compiled_date or now.date(),
+                    description=data.description,
+                    status="draft",
+                    created_at=now,
+                    updated_at=now,
+                )
+                self._plans_for(project_id)[plan_id] = plan
+                self._event(
+                    project_id,
+                    "schedule_plan",
+                    plan_id,
+                    "create",
+                    to_status="draft",
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                self._remember(project_id, key, plan)
+                return plan
+
+    def list_plans(self, project_id: str, *, search: str | None = None) -> list[SchedulePlan]:
+        with self._lock:
+            term = search.casefold() if search else None
+            plans = [
+                plan.model_copy(deep=True)
+                for plan in self._plans_for(project_id).values()
+                if not term
+                or term in plan.code.casefold()
+                or term in plan.name.casefold()
+                or term in plan.plan_type.casefold()
+            ]
+            return sorted(plans, key=lambda plan: (plan.code, plan.version))
+
+    def get_plan(self, project_id: str, plan_id: str) -> SchedulePlan:
+        with self._lock:
+            return self._require_plan(project_id, plan_id).model_copy(deep=True)
+
+    def update_plan(
+        self, project_id: str, plan_id: str, data: SchedulePlanPatch
+    ) -> SchedulePlan:
+        key, cached = self._check_idem(project_id, f"update_plan:{plan_id}", data.idempotency_key)
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                self._editable(plan)
+                updated = plan.model_copy(
+                    update={
+                        "name": data.name if data.name is not None else plan.name,
+                        "plan_type": data.plan_type or plan.plan_type,
+                        "start_date": data.start_date or plan.start_date,
+                        "end_date": data.end_date or plan.end_date,
+                        "compiler": data.compiler or plan.compiler,
+                        "compiled_date": data.compiled_date or plan.compiled_date,
+                        "description": data.description or plan.description,
+                        "updated_at": datetime.now(UTC),
+                    }
+                )
+                if updated.end_date < updated.start_date:
+                    raise BusinessRuleError("计划完成日期不得早于开始日期")
+                self._plans_for(project_id)[plan_id] = updated
+                self._event(
+                    project_id,
+                    "schedule_plan",
+                    plan_id,
+                    "update",
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                self._remember(project_id, key, updated)
+                return updated
+
+    def plan_action(
+        self, project_id: str, plan_id: str, action: str, data: PlanActionInput
+    ) -> SchedulePlan:
+        key, cached = self._check_idem(
+            project_id, f"plan_action:{plan_id}:{action}", data.idempotency_key
+        )
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                current = plan.status
+                if action == "review":
+                    target_status: str | None = data.result
+                    if target_status not in STATUS_TRANSITIONS.get(current, ()):
+                        raise BusinessRuleError(
+                            f"计划状态 {current} 不允许审核为 {target_status or '空结果'}"
+                        )
+                elif action in {"submit", "publish", "archive", "revise"}:
+                    targets = {
+                        "submit": "pending_review",
+                        "publish": "published",
+                        "archive": "archived",
+                        "revise": "draft",
+                    }
+                    target_status = targets[action]
+                    if target_status not in STATUS_TRANSITIONS.get(current, ()):
+                        raise BusinessRuleError(
+                            f"计划状态 {current} 不允许执行 {action} 操作"
+                        )
+                else:
+                    raise BusinessRuleError(f"未知计划操作：{action}")
+                now = datetime.now(UTC)
+                updated = plan.model_copy(
+                    update={"status": target_status, "updated_at": now}
+                )
+                self._plans_for(project_id)[plan_id] = updated
+                self._event(
+                    project_id,
+                    "schedule_plan",
+                    plan_id,
+                    action,
+                    from_status=current,
+                    to_status=target_status,
+                    actor=data.operator,
+                    reason=data.comment or data.reason,
+                )
+                self._remember(project_id, key, updated)
+                return updated
+
+    def version_history(self, project_id: str, plan_id: str) -> list[SchedulePlan]:
+        with self._lock:
+            plan = self._require_plan(project_id, plan_id)
+            versions = [
+                item.model_copy(deep=True)
+                for item in self._plans_for(project_id).values()
+                if item.root_plan_id == plan.root_plan_id
+            ]
+            return sorted(versions, key=lambda item: item.version)
+
+    def copy_plan(self, project_id: str, plan_id: str, data: PlanCopyInput) -> SchedulePlan:
+        key, cached = self._check_idem(project_id, f"copy_plan:{plan_id}", data.idempotency_key)
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                source = self._require_plan(project_id, plan_id)
+                self._ensure_code(project_id, data.code)
+                now = datetime.now(UTC)
+                new_id = uuid4().hex
+                history = self.version_history(project_id, plan_id)
+                new_plan = SchedulePlan(
+                    id=new_id,
+                    project_id=project_id,
+                    root_plan_id=source.root_plan_id,
+                    code=data.code,
+                    name=data.name or source.name,
+                    plan_type=source.plan_type,
+                    version=max((item.version for item in history), default=0) + 1,
+                    start_date=data.start_date or source.start_date,
+                    end_date=data.end_date or source.end_date,
+                    compiler=source.compiler,
+                    compiled_date=now.date(),
+                    description=source.description,
+                    status="draft",
+                    predecessor_plan_id=source.id,
+                    created_at=now,
+                    updated_at=now,
+                )
+                if new_plan.end_date < new_plan.start_date:
+                    raise BusinessRuleError("复制后的计划完成日期不得早于开始日期")
+                self._plans_for(project_id)[new_id] = new_plan
+                task_map: dict[str, str] = {}
+                for task in self._tasks_for(project_id, plan_id).values():
+                    task_id = uuid4().hex
+                    task_map[task.id] = task_id
+                    copied = task.model_copy(
+                        update={
+                            "id": task_id,
+                            "plan_id": new_id,
+                            "parent_id": None,
+                            "is_critical": False,
+                            "created_at": now,
+                            "updated_at": now,
+                        }
+                    )
+                    self._tasks_for(project_id, new_id)[task_id] = copied
+                for task in self._tasks_for(project_id, plan_id).values():
+                    if task.parent_id and task.id in task_map:
+                        new_task_id = task_map[task.id]
+                        current = self._tasks_for(project_id, new_id)[new_task_id]
+                        self._tasks_for(project_id, new_id)[new_task_id] = current.model_copy(
+                            update={"parent_id": task_map.get(task.parent_id)}
+                        )
+                for relation in self._relations_for(project_id, plan_id).values():
+                    relation_id = uuid4().hex
+                    self._relations_for(project_id, new_id)[relation_id] = relation.model_copy(
+                        update={
+                            "id": relation_id,
+                            "plan_id": new_id,
+                            "predecessor_id": task_map[relation.predecessor_id],
+                            "successor_id": task_map[relation.successor_id],
+                            "created_at": now,
+                            "updated_at": now,
+                        }
+                    )
+                for milestone in self._milestones_for(project_id, plan_id).values():
+                    milestone_id = uuid4().hex
+                    self._milestones_for(project_id, new_id)[milestone_id] = milestone.model_copy(
+                        update={
+                            "id": milestone_id,
+                            "plan_id": new_id,
+                            "code": f"{milestone.code}-V{new_plan.version}",
+                            "task_id": task_map.get(milestone.task_id)
+                            if milestone.task_id
+                            else None,
+                            "created_at": now,
+                            "updated_at": now,
+                        }
+                    )
+                self._recalculate(project_id, new_id)
+                self._refresh_plan_stats(project_id, new_id)
+                self._event(
+                    project_id,
+                    "schedule_plan",
+                    new_id,
+                    "copy",
+                    from_status=source.status,
+                    to_status="draft",
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                copied_plan = self._plans_for(project_id)[new_id]
+                self._remember(project_id, key, copied_plan)
+                return copied_plan
+
+
+    # ---------- 计划任务 ----------
+    def list_tasks(self, project_id: str, plan_id: str) -> list[ScheduleTask]:
+        with self._lock:
+            self._require_plan(project_id, plan_id)
+            tasks = [
+                task.model_copy(deep=True)
+                for task in self._tasks_for(project_id, plan_id).values()
+            ]
+            return sorted(tasks, key=lambda task: (task.start_date, task.code))
+
+    def _wbs_task(self, project_id: str, wbs_task_id: str) -> WbsTask:
+        try:
+            task = self._wbs_lookup(project_id, wbs_task_id)
+        except NotFoundError as exc:
+            raise BusinessRuleError("WBS 任务不存在或不属于当前项目") from exc
+        if task is None or task.project_id != project_id:
+            raise BusinessRuleError("WBS 任务不存在或不属于当前项目")
+        return task
+
+    def _validate_task_dates(
+        self,
+        *,
+        start_date: date,
+        end_date: date,
+        is_milestone: bool,
+        duration_days: int | None,
+    ) -> int:
+        if end_date < start_date:
+            raise BusinessRuleError("任务完成日期不得早于开始日期")
+        computed = 0 if is_milestone else (end_date - start_date).days + 1
+        if is_milestone and start_date != end_date:
+            raise BusinessRuleError("里程碑工期必须为零，开始日期与完成日期必须相同")
+        if duration_days is not None and duration_days != computed:
+            raise BusinessRuleError("任务工期与计划起止日期不一致")
+        return computed
+
+    def add_task(self, project_id: str, plan_id: str, data: ScheduleTaskInput) -> ScheduleTask:
+        key, cached = self._check_idem(project_id, f"add_task:{plan_id}", data.idempotency_key)
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                self._editable(plan)
+                tasks = self._tasks_for(project_id, plan_id)
+                self._ensure_task_code(project_id, plan_id, data.code)
+                if any(task.wbs_task_id == data.wbs_task_id for task in tasks.values()):
+                    raise ConflictError("同一计划内不得重复关联同一 WBS 任务")
+                if data.parent_id and data.parent_id not in tasks:
+                    raise NotFoundError("父计划任务不存在")
+                wbs_task = self._wbs_task(project_id, data.wbs_task_id)
+                duration = self._validate_task_dates(
+                    start_date=data.start_date,
+                    end_date=data.end_date,
+                    is_milestone=data.is_milestone,
+                    duration_days=data.duration_days,
+                )
+                if data.parent_id:
+                    parent = tasks[data.parent_id]
+                    if data.start_date < parent.start_date or data.end_date > parent.end_date:
+                        raise BusinessRuleError("子任务日期范围必须包含在父任务日期范围内")
+                if data.status == "completed" and data.actual_percent < 100:
+                    raise BusinessRuleError("已完成任务的实际完成百分比必须为 100")
+                now = datetime.now(UTC)
+                task = ScheduleTask(
+                    id=uuid4().hex,
+                    project_id=project_id,
+                    plan_id=plan_id,
+                    code=data.code,
+                    wbs_task_id=data.wbs_task_id,
+                    wbs_task_code=wbs_task.code,
+                    wbs_task_name=wbs_task.name,
+                    name=data.name,
+                    parent_id=data.parent_id,
+                    start_date=data.start_date,
+                    end_date=data.end_date,
+                    duration_days=duration,
+                    actual_start=data.actual_start,
+                    actual_end=data.actual_end,
+                    actual_percent=data.actual_percent,
+                    status=data.status,
+                    is_milestone=data.is_milestone,
+                    responsible_unit=data.responsible_unit,
+                    note=data.note,
+                    created_at=now,
+                    updated_at=now,
+                )
+                tasks[task.id] = task
+                self._recalculate(project_id, plan_id)
+                self._event(
+                    project_id,
+                    "schedule_task",
+                    task.id,
+                    "create",
+                    to_status=task.status,
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                created = tasks[task.id]
+                self._remember(project_id, key, created)
+                return created
+
+    def update_task(
+        self, project_id: str, plan_id: str, task_id: str, data: ScheduleTaskPatch
+    ) -> ScheduleTask:
+        key, cached = self._check_idem(project_id, f"update_task:{task_id}", data.idempotency_key)
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                self._editable(plan)
+                tasks = self._tasks_for(project_id, plan_id)
+                task = self._require_task(project_id, plan_id, task_id)
+                if data.parent_id:
+                    descendants = self._descendants(project_id, plan_id, task_id)
+                    if data.parent_id in descendants or data.parent_id == task_id:
+                        raise BusinessRuleError("父任务不能是自身或自己的后代")
+                    if data.parent_id not in tasks:
+                        raise NotFoundError("父计划任务不存在")
+                start_date = data.start_date or task.start_date
+                end_date = data.end_date or task.end_date
+                is_milestone = task.is_milestone if data.is_milestone is None else data.is_milestone
+                duration = self._validate_task_dates(
+                    start_date=start_date,
+                    end_date=end_date,
+                    is_milestone=is_milestone,
+                    duration_days=data.duration_days,
+                )
+                new_status = data.status or task.status
+                new_percent = (
+                    task.actual_percent if data.actual_percent is None else data.actual_percent
+                )
+                if task.status == "completed" and new_status != "completed" and not data.reason:
+                    raise BusinessRuleError("已完成任务重新打开必须填写原因")
+                if new_status == "completed" and new_percent < 100:
+                    raise BusinessRuleError("已完成任务的实际完成百分比必须为 100")
+                if data.parent_id:
+                    parent = tasks[data.parent_id]
+                    if start_date < parent.start_date or end_date > parent.end_date:
+                        raise BusinessRuleError("子任务日期范围必须包含在父任务日期范围内")
+                updated = task.model_copy(
+                    update={
+                        "name": data.name or task.name,
+                        "parent_id": data.parent_id,
+                        "start_date": start_date,
+                        "end_date": end_date,
+                        "duration_days": duration,
+                        "status": new_status,
+                        "is_milestone": is_milestone,
+                        "actual_start": data.actual_start or task.actual_start,
+                        "actual_end": data.actual_end or task.actual_end,
+                        "actual_percent": new_percent,
+                        "responsible_unit": data.responsible_unit or task.responsible_unit,
+                        "note": data.note or task.note,
+                        "updated_at": datetime.now(UTC),
+                    }
+                )
+                tasks[task_id] = updated
+                self._recalculate(project_id, plan_id)
+                self._event(
+                    project_id,
+                    "schedule_task",
+                    task_id,
+                    "update",
+                    from_status=task.status,
+                    to_status=updated.status,
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                result = tasks[task_id]
+                self._remember(project_id, key, result)
+                return result
+
+    def remove_task(
+        self, project_id: str, plan_id: str, task_id: str, reason: str | None
+    ) -> None:
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                self._editable(plan)
+                tasks = self._tasks_for(project_id, plan_id)
+                task = self._require_task(project_id, plan_id, task_id)
+                affected = {task_id, *self._descendants(project_id, plan_id, task_id)}
+                relations = self._relations_for(project_id, plan_id)
+                for relation_id, relation in list(relations.items()):
+                    if relation.predecessor_id in affected or relation.successor_id in affected:
+                        del relations[relation_id]
+                        self._event(
+                            project_id,
+                            "dependency",
+                            relation_id,
+                            "delete_cascade",
+                            actor=reason,
+                            reason=reason,
+                        )
+                milestones = self._milestones_for(project_id, plan_id)
+                for milestone_id, milestone in list(milestones.items()):
+                    if milestone.task_id in affected:
+                        milestones[milestone_id] = milestone.model_copy(
+                            update={"task_id": None, "updated_at": datetime.now(UTC)}
+                        )
+                for affected_id in affected:
+                    tasks.pop(affected_id, None)
+                self._recalculate(project_id, plan_id)
+                self._event(
+                    project_id,
+                    "schedule_task",
+                    task_id,
+                    "delete",
+                    from_status=task.status,
+                    actor=reason,
+                    reason=reason,
+                )
+
+        # ---------- 任务逻辑关系 ----------
+    def list_relations(self, project_id: str, plan_id: str) -> list[Dependency]:
+        with self._lock:
+            self._require_plan(project_id, plan_id)
+            return [
+                relation.model_copy(deep=True)
+                for relation in self._relations_for(project_id, plan_id).values()
+            ]
+
+    def _validate_relations(
+        self,
+        project_id: str,
+        plan_id: str,
+        relations: list[Dependency],
+    ) -> None:
+        tasks = list(self._tasks_for(project_id, plan_id).values())
+        version = self._require_plan(project_id, plan_id).version
+        calculate_cpm(plan_id, project_id, tasks, relations, version)
+
+    def add_relation(
+        self, project_id: str, plan_id: str, data: DependencyInput
+    ) -> Dependency:
+        key, cached = self._check_idem(project_id, f"add_relation:{plan_id}", data.idempotency_key)
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                self._editable(plan)
+                tasks = self._tasks_for(project_id, plan_id)
+                if data.predecessor_id == data.successor_id:
+                    raise BusinessRuleError("任务不得依赖自身")
+                if data.predecessor_id not in tasks or data.successor_id not in tasks:
+                    raise NotFoundError("逻辑关系引用的计划任务不存在")
+                relations = self._relations_for(project_id, plan_id)
+                if any(
+                    relation.predecessor_id == data.predecessor_id
+                    and relation.successor_id == data.successor_id
+                    and relation.relation_type == data.relation_type
+                    for relation in relations.values()
+                ):
+                    raise ConflictError("相同依赖关系已存在")
+                now = datetime.now(UTC)
+                relation = Dependency(
+                    id=uuid4().hex,
+                    project_id=project_id,
+                    plan_id=plan_id,
+                    predecessor_id=data.predecessor_id,
+                    successor_id=data.successor_id,
+                    relation_type=data.relation_type,
+                    lag_days=data.lag_days,
+                    lead_days=data.lead_days,
+                    created_at=now,
+                    updated_at=now,
+                    reason=data.reason,
+                )
+                tentative = [*relations.values(), relation]
+                self._validate_relations(project_id, plan_id, tentative)
+                relations[relation.id] = relation
+                self._recalculate(project_id, plan_id)
+                self._event(
+                    project_id,
+                    "dependency",
+                    relation.id,
+                    "create",
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                self._remember(project_id, key, relation)
+                return relation
+
+    def update_relation(
+        self,
+        project_id: str,
+        plan_id: str,
+        relation_id: str,
+        data: DependencyPatch,
+    ) -> Dependency:
+        key, cached = self._check_idem(
+            project_id, f"update_relation:{relation_id}", data.idempotency_key
+        )
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                self._editable(plan)
+                relations = self._relations_for(project_id, plan_id)
+                relation = self._require_relation(project_id, plan_id, relation_id)
+                updated = relation.model_copy(
+                    update={
+                        "relation_type": data.relation_type or relation.relation_type,
+                        "lag_days": relation.lag_days if data.lag_days is None else data.lag_days,
+                        "lead_days": (
+                            relation.lead_days if data.lead_days is None else data.lead_days
+                        ),
+                        "updated_at": datetime.now(UTC),
+                        "reason": data.reason or relation.reason,
+                    }
+                )
+                if updated.lag_days > 0 and updated.lead_days > 0:
+                    raise BusinessRuleError("同一关系不得同时设置正的 Lag 与 Lead")
+                tentative = [
+                    updated if item.id == relation_id else item
+                    for item in relations.values()
+                ]
+                self._validate_relations(project_id, plan_id, tentative)
+                relations[relation_id] = updated
+                self._recalculate(project_id, plan_id)
+                self._event(
+                    project_id,
+                    "dependency",
+                    relation_id,
+                    "update",
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                self._remember(project_id, key, updated)
+                return updated
+
+    def remove_relation(
+        self, project_id: str, plan_id: str, relation_id: str, reason: str | None
+    ) -> None:
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                self._editable(plan)
+                relations = self._relations_for(project_id, plan_id)
+                self._require_relation(project_id, plan_id, relation_id)
+                del relations[relation_id]
+                self._recalculate(project_id, plan_id)
+                self._event(
+                    project_id,
+                    "dependency",
+                    relation_id,
+                    "delete",
+                    actor=reason,
+                    reason=reason,
+                )
+
+    # ---------- 里程碑 ----------
+    def list_milestones(self, project_id: str, plan_id: str) -> list[Milestone]:
+        with self._lock:
+            self._require_plan(project_id, plan_id)
+            items = [
+                item.model_copy(deep=True)
+                for item in self._milestones_for(project_id, plan_id).values()
+            ]
+            return sorted(items, key=lambda item: (item.planned_date, item.code))
+
+    def add_milestone(
+        self, project_id: str, plan_id: str, data: MilestoneInput
+    ) -> Milestone:
+        key, cached = self._check_idem(project_id, f"add_milestone:{plan_id}", data.idempotency_key)
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                self._editable(plan)
+                tasks = self._tasks_for(project_id, plan_id)
+                if data.task_id:
+                    if data.task_id not in tasks:
+                        raise NotFoundError("里程碑关联任务不存在")
+                    linked = tasks[data.task_id]
+                    if not linked.is_milestone:
+                        raise BusinessRuleError("里程碑必须关联标记为里程碑的计划任务")
+                    if linked.start_date != data.planned_date:
+                        raise BusinessRuleError("里程碑计划日期必须与关联任务日期一致")
+                now = datetime.now(UTC)
+                milestone = Milestone(
+                    id=uuid4().hex,
+                    project_id=project_id,
+                    plan_id=plan_id,
+                    code=f"MS-{self._counter(project_id, f'milestone:{plan_id}'):04d}",
+                    name=data.name,
+                    task_id=data.task_id,
+                    planned_date=data.planned_date,
+                    milestone_type=data.milestone_type,
+                    importance=data.importance,
+                    responsible_unit=data.responsible_unit,
+                    note=data.note,
+                    variance_days=0,
+                    created_at=now,
+                    updated_at=now,
+                )
+                milestones = self._milestones_for(project_id, plan_id)
+                milestones[milestone.id] = milestone
+                self._refresh_plan_stats(project_id, plan_id)
+                self._event(
+                    project_id,
+                    "milestone",
+                    milestone.id,
+                    "create",
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                self._remember(project_id, key, milestone)
+                return milestone
+
+    def update_milestone(
+        self,
+        project_id: str,
+        plan_id: str,
+        milestone_id: str,
+        data: MilestonePatch,
+    ) -> Milestone:
+        key, cached = self._check_idem(
+            project_id, f"update_milestone:{milestone_id}", data.idempotency_key
+        )
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                self._editable(plan)
+                milestones = self._milestones_for(project_id, plan_id)
+                milestone = self._require_milestone(project_id, plan_id, milestone_id)
+                task_id = milestone.task_id if data.task_id is None else data.task_id
+                planned_date = data.planned_date or milestone.planned_date
+                if task_id:
+                    task = self._require_task(project_id, plan_id, task_id)
+                    if not task.is_milestone:
+                        raise BusinessRuleError("里程碑必须关联标记为里程碑的计划任务")
+                    if task.start_date != planned_date:
+                        raise BusinessRuleError("里程碑计划日期必须与关联任务日期一致")
+                updated = milestone.model_copy(
+                    update={
+                        "name": data.name or milestone.name,
+                        "task_id": task_id,
+                        "planned_date": planned_date,
+                        "milestone_type": data.milestone_type or milestone.milestone_type,
+                        "importance": data.importance or milestone.importance,
+                        "responsible_unit": data.responsible_unit or milestone.responsible_unit,
+                        "note": data.note or milestone.note,
+                        "updated_at": datetime.now(UTC),
+                    }
+                )
+                milestones[milestone_id] = updated
+                self._event(
+                    project_id,
+                    "milestone",
+                    milestone_id,
+                    "update",
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                self._remember(project_id, key, updated)
+                return updated
+
+    def complete_milestone(
+        self,
+        project_id: str,
+        plan_id: str,
+        milestone_id: str,
+        data: MilestoneCompleteInput,
+    ) -> Milestone:
+        key, cached = self._check_idem(
+            project_id, f"complete_milestone:{milestone_id}", data.idempotency_key
+        )
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                self._editable(plan)
+                milestones = self._milestones_for(project_id, plan_id)
+                milestone = self._require_milestone(project_id, plan_id, milestone_id)
+                if data.result == "reopened":
+                    if not milestone.is_completed and not data.reason:
+                        raise BusinessRuleError("撤销里程碑完成状态必须填写原因")
+                    actual_date = None
+                    completed = False
+                else:
+                    actual_date = data.actual_date
+                    completed = True
+                updated = milestone.model_copy(
+                    update={
+                        "actual_date": actual_date,
+                        "is_completed": completed,
+                        "variance_days": (
+                            (actual_date - milestone.planned_date).days
+                            if actual_date
+                            else None
+                        ),
+                        "updated_at": datetime.now(UTC),
+                    }
+                )
+                milestones[milestone_id] = updated
+                self._event(
+                    project_id,
+                    "milestone",
+                    milestone_id,
+                    "complete" if completed else "reopen",
+                    from_status="completed" if milestone.is_completed else "open",
+                    to_status="completed" if completed else "open",
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                self._remember(project_id, key, updated)
+                return updated
+
+
+    # ---------- 基准与版本 ----------
+    def create_baseline(
+        self, project_id: str, plan_id: str, data: BaselineInput
+    ) -> BaselineSnapshot:
+        key, cached = self._check_idem(project_id, f"baseline:{plan_id}", data.idempotency_key)
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                baselines = self._baselines_for(project_id, plan_id)
+                tasks = list(self._tasks_for(project_id, plan_id).values())
+                relations = list(self._relations_for(project_id, plan_id).values())
+                milestones = list(self._milestones_for(project_id, plan_id).values())
+                if not tasks:
+                    raise BusinessRuleError("计划任务为空，不能创建基准")
+                version = max((item.version for item in baselines.values()), default=0) + 1
+                snapshot_tasks = [
+                    BaselineTask(
+                        task_id=task.id,
+                        code=task.code,
+                        name=task.name,
+                        wbs_task_id=task.wbs_task_id,
+                        parent_id=task.parent_id,
+                        start_date=task.start_date,
+                        end_date=task.end_date,
+                        duration_days=task.duration_days,
+                        is_milestone=task.is_milestone,
+                        responsible_unit=task.responsible_unit,
+                    )
+                    for task in sorted(tasks, key=lambda item: item.code)
+                ]
+                snapshot_relations = [
+                    {
+                        "id": relation.id,
+                        "predecessor_id": relation.predecessor_id,
+                        "successor_id": relation.successor_id,
+                        "relation_type": relation.relation_type,
+                        "lag_days": relation.lag_days,
+                        "lead_days": relation.lead_days,
+                    }
+                    for relation in sorted(relations, key=lambda item: item.id)
+                ]
+                snapshot_milestones = [
+                    {
+                        "id": item.id,
+                        "code": item.code,
+                        "name": item.name,
+                        "task_id": item.task_id,
+                        "planned_date": item.planned_date.isoformat(),
+                        "importance": item.importance,
+                        "responsible_unit": item.responsible_unit,
+                    }
+                    for item in sorted(milestones, key=lambda item: item.code)
+                ]
+                digest_source = {
+                    "tasks": [item.model_dump(mode="json") for item in snapshot_tasks],
+                    "relations": snapshot_relations,
+                    "milestones": snapshot_milestones,
+                }
+                digest_raw = json.dumps(
+                    digest_source, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                )
+                cpm = self._cpm_for(project_id, plan_id).get(str(plan.version))
+                if cpm is None:
+                    cpm = calculate_cpm(
+                        plan_id, project_id, tasks, relations, plan.version
+                    )
+                    self._cpm_for(project_id, plan_id)[str(plan.version)] = cpm
+                now = datetime.now(UTC)
+                baseline = BaselineSnapshot(
+                    id=uuid4().hex,
+                    project_id=project_id,
+                    plan_id=plan_id,
+                    root_plan_id=plan.root_plan_id,
+                    version=version,
+                    name=data.name,
+                    effective_date=data.effective_date,
+                    description=data.description,
+                    created_at=now,
+                    operator=data.operator,
+                    task_count=len(snapshot_tasks),
+                    duration_days=cpm.total_duration_days,
+                    digest=hashlib.sha256(digest_raw.encode("utf-8")).hexdigest(),
+                    tasks=snapshot_tasks,
+                    relations=snapshot_relations,
+                    milestones=snapshot_milestones,
+                )
+                baselines[baseline.id] = baseline
+                self._event(
+                    project_id,
+                    "baseline",
+                    baseline.id,
+                    "create",
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                self._remember(project_id, key, baseline)
+                return baseline
+
+    def list_baselines(self, project_id: str, plan_id: str) -> list[BaselineSnapshot]:
+        with self._lock:
+            self._require_plan(project_id, plan_id)
+            items = [
+                item.model_copy(deep=True)
+                for item in self._baselines_for(project_id, plan_id).values()
+            ]
+            return sorted(items, key=lambda item: item.version)
+
+    def compare_baselines(
+        self,
+        project_id: str,
+        plan_id: str,
+        baseline_id: str,
+        other_baseline_id: str | None,
+    ) -> VersionDiff:
+        with self._lock:
+            self._require_plan(project_id, plan_id)
+            baselines = self._baselines_for(project_id, plan_id)
+            before = baselines.get(baseline_id)
+            if before is None:
+                raise NotFoundError("基准版本不存在")
+            after = (
+                baselines.get(other_baseline_id)
+                if other_baseline_id
+                else self._current_baseline_view(project_id, plan_id)
+            )
+            if after is None:
+                raise NotFoundError("用于比较的基准或当前计划不存在")
+            changes: list[VersionDiffItem] = []
+            before_tasks = {item.task_id: item for item in before.tasks}
+            after_tasks = {item.task_id: item for item in after.tasks}
+            for task_id in sorted(set(before_tasks) | set(after_tasks)):
+                old = before_tasks.get(task_id)
+                new = after_tasks.get(task_id)
+                if old is None or new is None:
+                    label = new if new is not None else old
+                    assert label is not None
+                    changes.append(
+                        VersionDiffItem(
+                            task_id=task_id,
+                            code=label.code,
+                            name=label.name,
+                            field="existence",
+                            before="present" if old else "absent",
+                            after="present" if new else "absent",
+                        )
+                    )
+                    continue
+                fields = (
+                    "start_date",
+                    "end_date",
+                    "duration_days",
+                    "is_milestone",
+                    "responsible_unit",
+                )
+                for field in fields:
+                    old_value = getattr(old, field)
+                    new_value = getattr(new, field)
+                    if old_value != new_value:
+                        changes.append(
+                            VersionDiffItem(
+                                task_id=task_id,
+                                code=new.code,
+                                name=new.name,
+                                field=field,
+                                before=old_value,
+                                after=new_value,
+                            )
+                        )
+            return VersionDiff(
+                project_id=project_id,
+                plan_id=plan_id,
+                from_version_id=before.id,
+                from_version_name=before.name,
+                to_version_id=after.id,
+                to_version_name=after.name,
+                changes=changes,
+            )
+
+    def _current_baseline_view(
+        self, project_id: str, plan_id: str
+    ) -> BaselineSnapshot | None:
+        plan = self._require_plan(project_id, plan_id)
+        tasks = list(self._tasks_for(project_id, plan_id).values())
+        if not tasks:
+            return None
+        cpm = self._cpm_for(project_id, plan_id).get(str(plan.version))
+        return BaselineSnapshot(
+            id=f"current-{plan.id}",
+            project_id=project_id,
+            plan_id=plan_id,
+            root_plan_id=plan.root_plan_id,
+            version=plan.version,
+            name="当前计划",
+            effective_date=datetime.now(UTC).date(),
+            created_at=datetime.now(UTC),
+            task_count=len(tasks),
+            duration_days=cpm.total_duration_days if cpm else 0,
+            digest=cpm.input_digest if cpm else "",
+            tasks=[
+                BaselineTask(
+                    task_id=task.id,
+                    code=task.code,
+                    name=task.name,
+                    wbs_task_id=task.wbs_task_id,
+                    parent_id=task.parent_id,
+                    start_date=task.start_date,
+                    end_date=task.end_date,
+                    duration_days=task.duration_days,
+                    is_milestone=task.is_milestone,
+                    responsible_unit=task.responsible_unit,
+                )
+                for task in tasks
+            ],
+            relations=[],
+            milestones=[],
+        )
+
+    def calculate(self, project_id: str, plan_id: str) -> CpmResult:
+        with self._atomic(project_id):
+            with self._lock:
+                return self._recalculate(project_id, plan_id)
+
+    def cpm_result(self, project_id: str, plan_id: str) -> CpmResult:
+        with self._lock:
+            plan = self._require_plan(project_id, plan_id)
+            result = self._cpm_for(project_id, plan_id).get(str(plan.version))
+            if result is None:
+                return calculate_cpm(
+                    plan_id,
+                    project_id,
+                    list(self._tasks_for(project_id, plan_id).values()),
+                    list(self._relations_for(project_id, plan_id).values()),
+                    plan.version,
+                )
+            return result
+
+
+    # ---------- 偏差、预警与统计 ----------
+    @staticmethod
+    def _planned_percent(task: ScheduleTask, today: date) -> float:
+        if task.is_milestone:
+            return 100.0 if today >= task.start_date else 0.0
+        if today <= task.start_date:
+            return 0.0
+        if today >= task.end_date:
+            return 100.0
+        span = (task.end_date - task.start_date).days
+        return round((today - task.start_date).days / span * 100, 2) if span > 0 else 100.0
+
+    def _variance_unlocked(self, project_id: str, plan_id: str, today: date) -> ScheduleVariance:
+        plan = self._require_plan(project_id, plan_id)
+        tasks = list(self._tasks_for(project_id, plan_id).values())
+        milestones = list(self._milestones_for(project_id, plan_id).values())
+        cpm = self._cpm_for(project_id, plan_id).get(str(plan.version))
+        cpm_by_id = {item.task_id: item for item in cpm.tasks} if cpm else {}
+        task_rows: list[VarianceTask] = []
+        for task in sorted(tasks, key=lambda item: (item.start_date, item.code)):
+            planned_percent = self._planned_percent(task, today)
+            variance = round(task.actual_percent - planned_percent, 2)
+            start_variance = (
+                (task.actual_start - task.start_date).days if task.actual_start else None
+            )
+            if task.actual_end:
+                forecast_end = task.actual_end
+            elif task.actual_start:
+                remaining = max(0, 100 - task.actual_percent)
+                span = max(_duration(task), 1)
+                forecast_end = task.actual_start + timedelta(
+                    days=round(span * remaining / 100)
+                )
+            else:
+                forecast_end = task.end_date
+            finish_variance = (forecast_end - task.end_date).days
+            is_critical = task.id in cpm_by_id and cpm_by_id[task.id].is_critical
+            is_overdue = today > task.end_date and task.actual_percent < 100
+            risk_reason = None
+            if is_overdue and is_critical:
+                risk_reason = "关键任务已逾期"
+            elif is_overdue:
+                risk_reason = "任务已逾期"
+            elif is_critical and finish_variance > 0:
+                risk_reason = "关键任务预测延期"
+            task_rows.append(
+                VarianceTask(
+                    task_id=task.id,
+                    code=task.code,
+                    name=task.name,
+                    planned_start_date=task.start_date,
+                    planned_end_date=task.end_date,
+                    actual_start_date=task.actual_start,
+                    actual_end_date=task.actual_end,
+                    planned_percent=planned_percent,
+                    actual_percent=task.actual_percent,
+                    progress_variance=variance,
+                    start_variance_days=start_variance,
+                    finish_variance_days=finish_variance,
+                    total_float=cpm_by_id[task.id].total_float if task.id in cpm_by_id else None,
+                    is_critical=is_critical,
+                    is_overdue=is_overdue,
+                    risk_reason=risk_reason,
+                    forecast_end_date=forecast_end,
+                )
+            )
+        milestone_rows: list[VarianceMilestone] = []
+        for milestone in milestones:
+            actual_date = milestone.actual_date
+            variance_days = (
+                (actual_date - milestone.planned_date).days
+                if actual_date
+                else (today - milestone.planned_date).days
+            )
+            milestone_rows.append(
+                VarianceMilestone(
+                    milestone_id=milestone.id,
+                    name=milestone.name,
+                    planned_date=milestone.planned_date,
+                    actual_date=actual_date,
+                    variance_days=variance_days,
+                    is_overdue=milestone.planned_date < today and not milestone.is_completed,
+                    importance=milestone.importance,
+                    responsible_unit=milestone.responsible_unit,
+                )
+            )
+        overdue = [row.task_id for row in task_rows if row.is_overdue]
+        due_7 = [
+            row.task_id
+            for row in task_rows
+            if row.actual_percent < 100
+            and today <= row.planned_end_date <= today + timedelta(days=7)
+        ]
+        due_30 = [
+            row.task_id
+            for row in task_rows
+            if row.actual_percent < 100
+            and today <= row.planned_end_date <= today + timedelta(days=30)
+        ]
+        critical_delay = [
+            row.task_id
+            for row in task_rows
+            if row.is_critical and (row.is_overdue or (row.finish_variance_days or 0) > 0)
+        ]
+        planned_percent = (
+            round(sum(row.planned_percent for row in task_rows) / len(task_rows), 2)
+            if task_rows
+            else 0.0
+        )
+        actual_percent = (
+            round(sum(row.actual_percent for row in task_rows) / len(task_rows), 2)
+            if task_rows
+            else 0.0
+        )
+        forecast_finish = max(
+            (row.forecast_end_date for row in task_rows if row.forecast_end_date),
+            default=plan.end_date,
+        )
+        return ScheduleVariance(
+            plan_id=plan_id,
+            project_id=project_id,
+            as_of=today,
+            planned_percent=planned_percent,
+            actual_percent=actual_percent,
+            progress_variance=round(actual_percent - planned_percent, 2),
+            planned_finish_date=plan.end_date,
+            forecast_finish_date=forecast_finish,
+            finish_variance_days=(forecast_finish - plan.end_date).days,
+            overdue_task_ids=overdue,
+            due_7_days_task_ids=due_7,
+            due_30_days_task_ids=due_30,
+            critical_delay_task_ids=critical_delay,
+            tasks=task_rows,
+            milestones=milestone_rows,
+        )
+
+    def variance(
+        self, project_id: str, plan_id: str, today: date | None = None
+    ) -> ScheduleVariance:
+        with self._lock:
+            self._require_plan(project_id, plan_id)
+            return self._variance_unlocked(project_id, plan_id, today or datetime.now(UTC).date())
+
+    def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]:
+        with self._lock:
+            self._require_plan(project_id, plan_id)
+            today = datetime.now(UTC).date()
+            variance = self._variance_unlocked(project_id, plan_id, today)
+            result: list[ScheduleWarning] = []
+            for row in variance.tasks:
+                if row.risk_reason:
+                    level = "critical" if row.is_critical and row.is_overdue else "high"
+                    result.append(
+                        ScheduleWarning(
+                            code="TASK_DELAY",
+                            level=level,
+                            target_type="task",
+                            target_id=row.task_id,
+                            target_name=row.name,
+                            plan_id=plan_id,
+                            detail=row.risk_reason,
+                            due_date=row.planned_end_date,
+                        )
+                    )
+            for milestone_row in variance.milestones:
+                if milestone_row.is_overdue:
+                    result.append(
+                        ScheduleWarning(
+                            code="MILESTONE_OVERDUE",
+                            level=(
+                                "critical"
+                                if milestone_row.importance == "critical"
+                                else "high"
+                            ),
+                            target_type="milestone",
+                            target_id=milestone_row.milestone_id,
+                            target_name=milestone_row.name,
+                            plan_id=plan_id,
+                            detail=f"里程碑逾期 {milestone_row.variance_days} 天",
+                            due_date=milestone_row.planned_date,
+                        )
+                    )
+            result.sort(key=lambda item: (item.due_date or date.max, item.target_id))
+            return result
+
+    def statistics(self, project_id: str) -> ScheduleStatistics:
+        with self._lock:
+            plans = list(self._plans_for(project_id).values())
+            variances = [
+                self._variance_unlocked(project_id, plan.id, datetime.now(UTC).date())
+                for plan in plans
+            ]
+            tasks = [
+                task
+                for plan in plans
+                for task in self._tasks_for(project_id, plan.id).values()
+            ]
+            milestones = [
+                milestone
+                for plan in plans
+                for milestone in self._milestones_for(project_id, plan.id).values()
+            ]
+            overdue = {task_id for variance in variances for task_id in variance.overdue_task_ids}
+            critical_delay = {
+                task_id for variance in variances for task_id in variance.critical_delay_task_ids
+            }
+            warning_count = sum(len(self.warnings(project_id, plan.id)) for plan in plans)
+            completed = sum(1 for task in tasks if task.actual_percent >= 100)
+            in_progress = sum(1 for task in tasks if 0 < task.actual_percent < 100)
+            critical = sum(1 for task in tasks if task.is_critical)
+            milestone_completed = sum(1 for item in milestones if item.is_completed)
+            rate = round(milestone_completed / len(milestones) * 100, 2) if milestones else 0.0
+            variance_value = (
+                round(sum(item.progress_variance for item in variances) / len(variances), 2)
+                if variances
+                else 0.0
+            )
+            if critical_delay or warning_count >= 5:
+                level = "critical"
+            elif overdue or warning_count > 0:
+                level = "high"
+            elif variance_value < -10:
+                level = "medium"
+            else:
+                level = "low"
+            return ScheduleStatistics(
+                project_id=project_id,
+                plan_count=len(plans),
+                published_plan_count=sum(1 for plan in plans if plan.status == "published"),
+                task_count=len(tasks),
+                completed_task_count=completed,
+                in_progress_task_count=in_progress,
+                overdue_task_count=len(overdue),
+                critical_task_count=critical,
+                critical_overdue_task_count=len(critical_delay),
+                milestone_total=len(milestones),
+                milestone_completed=milestone_completed,
+                milestone_completion_rate=rate,
+                overall_variance=variance_value,
+                forecast_finish_date=max(
+                    (item.forecast_finish_date for item in variances), default=None
+                ),
+                risk_level=level,
+                generated_at=datetime.now(UTC),
+            )
+
+
+    def overview(self, project_id: str) -> dict[str, Any]:
+        with self._lock:
+            plans = sorted(
+                (plan.model_copy(deep=True) for plan in self._plans_for(project_id).values()),
+                key=lambda plan: (plan.code, plan.version),
+            )
+            return {
+                "project_id": project_id,
+                "statistics": self.statistics(project_id),
+                "plans": plans,
+                "notice": "InMemory 演示存储：计划数据仅保存在进程内存中，服务重启后丢失。",
+            }
+
+    # ---------- 计划变更 ----------
+    def list_changes(self, project_id: str, plan_id: str) -> list[ChangeRecord]:
+        with self._lock:
+            self._require_plan(project_id, plan_id)
+            return [
+                item.model_copy(deep=True)
+                for item in self._changes_for(project_id, plan_id).values()
+            ]
+
+    def add_change(self, project_id: str, plan_id: str, data: ChangeInput) -> ChangeRecord:
+        key, cached = self._check_idem(project_id, f"change:{plan_id}", data.idempotency_key)
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                self._require_plan(project_id, plan_id)
+                task = self._require_task(project_id, plan_id, data.task_id)
+                start_date = data.new_start_date or task.start_date
+                end_date = data.new_end_date or task.end_date
+                if end_date < start_date:
+                    raise BusinessRuleError("变更后完成日期不得早于开始日期")
+                computed = 0 if task.is_milestone else (end_date - start_date).days + 1
+                if data.new_duration_days is not None and data.new_duration_days != computed:
+                    raise BusinessRuleError("变更后工期与起止日期不一致")
+                now = datetime.now(UTC)
+                change = ChangeRecord(
+                    id=uuid4().hex,
+                    project_id=project_id,
+                    plan_id=plan_id,
+                    code=f"CHG-{self._counter(project_id, f'change:{plan_id}'):04d}",
+                    task_id=data.task_id,
+                    before_start_date=task.start_date,
+                    before_end_date=task.end_date,
+                    before_duration_days=task.duration_days,
+                    after_start_date=start_date,
+                    after_end_date=end_date,
+                    after_duration_days=computed,
+                    reason=data.reason,
+                    impact_analysis=data.impact_analysis,
+                    applied_at=now,
+                    cpm_before_digest=self.cpm_result(project_id, plan_id).input_digest,
+                )
+                self._changes_for(project_id, plan_id)[change.id] = change
+                self._event(
+                    project_id,
+                    "schedule_change",
+                    change.id,
+                    "create",
+                    actor=data.operator,
+                    reason=data.reason,
+                )
+                self._remember(project_id, key, change)
+                return change
+
+    def review_change(
+        self,
+        project_id: str,
+        plan_id: str,
+        change_id: str,
+        data: ChangeReviewInput,
+    ) -> ChangeRecord:
+        key, cached = self._check_idem(
+            project_id, f"review_change:{change_id}", data.idempotency_key
+        )
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                self._require_plan(project_id, plan_id)
+                changes = self._changes_for(project_id, plan_id)
+                change = self._require_change(project_id, plan_id, change_id)
+                if change.status != "pending":
+                    raise BusinessRuleError("只有待审核的变更可以审核")
+                updated = change.model_copy(
+                    update={
+                        "status": data.result,
+                        "reviewer": data.operator,
+                        "opinion": data.opinion,
+                        "reviewed_at": datetime.now(UTC),
+                    }
+                )
+                changes[change_id] = updated
+                self._event(
+                    project_id,
+                    "schedule_change",
+                    change_id,
+                    "review",
+                    from_status="pending",
+                    to_status=data.result,
+                    actor=data.operator,
+                    reason=data.opinion,
+                )
+                self._remember(project_id, key, updated)
+                return updated
+
+    def execute_change(
+        self, project_id: str, plan_id: str, change_id: str, data: OperationInput
+    ) -> dict[str, Any]:
+        key, cached = self._check_idem(
+            project_id, f"execute_change:{change_id}", data.idempotency_key
+        )
+        if cached is not None:
+            return cached
+        with self._atomic(project_id):
+            with self._lock:
+                plan = self._require_plan(project_id, plan_id)
+                changes = self._changes_for(project_id, plan_id)
+                change = self._require_change(project_id, plan_id, change_id)
+                if change.status != "approved":
+                    raise BusinessRuleError("只有审核通过的变更可以执行")
+                before_cpm = self.cpm_result(project_id, plan_id)
+                suffix = f"-CHG-{change.code[-4:]}"
+                new_code = f"{plan.code}{suffix}"[:64]
+                new_plan = self.copy_plan(
+                    project_id,
+                    plan_id,
+                    PlanCopyInput(
+                        code=new_code,
+                        name=f"{plan.name}（变更 {change.code}）"[:200],
+                        reason=change.reason,
+                        operator=data.operator,
+                    ),
+                )
+                old_task = self._require_task(project_id, plan_id, change.task_id)
+                candidates = [
+                    task
+                    for task in self._tasks_for(project_id, new_plan.id).values()
+                    if task.wbs_task_id == old_task.wbs_task_id
+                ]
+                if len(candidates) != 1:
+                    raise BusinessRuleError("变更任务在新版本中无法唯一定位")
+                target = candidates[0]
+                after_start = change.after_start_date or target.start_date
+                after_end = change.after_end_date or target.end_date
+                duration = 0 if target.is_milestone else (after_end - after_start).days + 1
+                self._tasks_for(project_id, new_plan.id)[target.id] = target.model_copy(
+                    update={
+                        "start_date": after_start,
+                        "end_date": after_end,
+                        "duration_days": duration,
+                        "updated_at": datetime.now(UTC),
+                    }
+                )
+                after_cpm = self._recalculate(project_id, new_plan.id)
+                updated_change = change.model_copy(
+                    update={
+                        "status": "executed",
+                        "executed_at": datetime.now(UTC),
+                        "new_plan_id": new_plan.id,
+                        "cpm_after_digest": after_cpm.input_digest,
+                        "result": "applied",
+                    }
+                )
+                changes[change_id] = updated_change
+                self._event(
+                    project_id,
+                    "schedule_change",
+                    change_id,
+                    "execute",
+                    from_status="approved",
+                    to_status="executed",
+                    actor=data.operator,
+                    reason=change.reason,
+                )
+                payload = {
+                    "change": updated_change,
+                    "source_plan": self.get_plan(project_id, plan_id),
+                    "new_plan": self.get_plan(project_id, new_plan.id),
+                    "cpm_before": {
+                        "version": before_cpm.version,
+                        "digest": before_cpm.input_digest,
+                        "total_duration_days": before_cpm.total_duration_days,
+                        "critical_paths": before_cpm.critical_paths,
+                    },
+                    "cpm_after": {
+                        "version": after_cpm.version,
+                        "digest": after_cpm.input_digest,
+                        "total_duration_days": after_cpm.total_duration_days,
+                        "critical_paths": after_cpm.critical_paths,
+                    },
+                    "total_duration_change_days": (
+                        after_cpm.total_duration_days - before_cpm.total_duration_days
+                    ),
+                }
+                self._remember(project_id, key, payload)
+                return payload
+
+    def events(self, project_id: str, entity_id: str | None = None) -> list[ScheduleEvent]:
+        with self._lock:
+            items = self._events.get(project_id, [])
+            return [
+                item.model_copy(deep=True)
+                for item in items
+                if entity_id is None
+                or item.entity_id == entity_id
+                or item.entity_id.startswith(f"{entity_id}:")
+            ]
+
+
+
+
+
+
+

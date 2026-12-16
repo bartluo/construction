@@ -1,0 +1,1356 @@
+"""P1-SCHEDULE-001 施工计划与关键线路管理专项测试。
+
+覆盖计划状态机、WBS 只读关联、四种依赖关系、CPM 计算、基准、偏差、
+变更、预警、统计、项目隔离、幂等、并发与失败原子性。
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import get_settings
+from app.main import create_app
+from app.modules.schedule import (
+    CpmCalculationError,
+    Dependency,
+    ScheduleTask,
+    calculate_cpm,
+)
+
+BASE = "/api/v1/projects"
+START = date(2026, 1, 1)
+BASE_DATE = "2026-01-01"
+
+
+@pytest.fixture()
+def client() -> TestClient:
+    get_settings.cache_clear()
+    return TestClient(create_app())
+
+
+def _new_project(client: TestClient, code: str) -> str:
+    response = client.post(BASE, json={"code": code, "name": f"{code} 项目"})
+    assert response.status_code == 201, response.text
+    return str(response.json()["data"]["id"])
+
+
+@pytest.fixture()
+def project_id(client: TestClient) -> str:
+    return _new_project(client, "P-SCHEDULE-001")
+
+
+@pytest.fixture()
+def other_project_id(client: TestClient) -> str:
+    return _new_project(client, "P-SCHEDULE-002")
+
+
+def _url(project_id: str, suffix: str = "") -> str:
+    return f"{BASE}/{project_id}/schedule{suffix}"
+
+
+def _data(response: Any, status_code: int = 200) -> Any:
+    assert response.status_code == status_code, response.text
+    body = response.json()
+    assert "data" in body, response.text
+    assert body.get("notice"), response.text
+    return body["data"]
+
+
+def _page(response: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "data" in body and "page" in body, response.text
+    return list(body["data"]), dict(body["page"])
+
+
+def _error(response: Any, status_code: int) -> str:
+    assert response.status_code == status_code, response.text
+    return str(response.json()["error"]["message"])
+
+
+def _day(offset: int) -> date:
+    return START + timedelta(days=offset)
+
+
+def _iso(offset: int) -> str:
+    return _day(offset).isoformat()
+
+
+def _plan(
+    client: TestClient,
+    project_id: str,
+    code: str = "PLAN-1",
+    **extra: Any,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "code": code,
+        "name": f"{code} 施工计划",
+        "plan_type": "master",
+        "start_date": _iso(0),
+        "end_date": _iso(30),
+        "compiler": "计划工程师",
+        "compiled_date": _iso(0),
+        "description": "专项测试计划",
+    }
+    payload.update(extra)
+    return _data(client.post(_url(project_id, "/plans"), json=payload), 201)
+
+
+def _wbs(client: TestClient, project_id: str, code: str) -> dict[str, Any]:
+    return _data(
+        client.post(
+            f"{BASE}/{project_id}/wbs",
+            json={
+                "code": code,
+                "name": f"WBS {code}",
+                "planned_start": _iso(0),
+                "planned_end": _iso(10),
+            },
+        ),
+        201,
+    )
+
+
+def _task(
+    client: TestClient,
+    project_id: str,
+    plan_id: str,
+    code: str,
+    wbs_task_id: str,
+    *,
+    start: int = 0,
+    end: int = 2,
+    is_milestone: bool = False,
+    **extra: Any,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "code": code,
+        "wbs_task_id": wbs_task_id,
+        "name": f"任务 {code}",
+        "start_date": _iso(start),
+        "end_date": _iso(start if is_milestone else end),
+        "is_milestone": is_milestone,
+        "responsible_unit": "一公司",
+    }
+    payload.update(extra)
+    return _data(
+        client.post(_url(project_id, f"/plans/{plan_id}/tasks"), json=payload),
+        201,
+    )
+
+
+def _cpm_task(
+    task_id: str,
+    code: str,
+    start_offset: int,
+    duration: int,
+    *,
+    is_milestone: bool = False,
+) -> ScheduleTask:
+    duration_days = 0 if is_milestone else duration
+    now = datetime.now(UTC)
+    return ScheduleTask(
+        id=task_id,
+        project_id="P-SCHEDULE-001",
+        plan_id="PLAN-1",
+        code=code,
+        wbs_task_id=f"WBS-{code}",
+        wbs_task_code=f"WBS-{code}",
+        wbs_task_name=f"WBS {code}",
+        name=code,
+        start_date=_day(start_offset),
+        end_date=_day(start_offset if is_milestone else start_offset + duration - 1),
+        duration_days=duration_days,
+        status="not_started",
+        is_milestone=is_milestone,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _relation(
+    predecessor: str,
+    successor: str,
+    relation_type: str,
+    *,
+    lag_days: int = 0,
+    lead_days: int = 0,
+) -> Dependency:
+    now = datetime.now(UTC)
+    return Dependency(
+        id=f"{predecessor}-{successor}-{relation_type}",
+        project_id="P-SCHEDULE-001",
+        plan_id="PLAN-1",
+        predecessor_id=predecessor,
+        successor_id=successor,
+        relation_type=relation_type,
+        lag_days=lag_days,
+        lead_days=lead_days,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _cpm(tasks: list[ScheduleTask], relations: list[Dependency]):
+    return calculate_cpm("PLAN-1", "P-SCHEDULE-001", tasks, relations, 1)
+
+
+# ---------------- 计划、状态机与任务 ----------------
+def test_plan_crud(client: TestClient, project_id: str) -> None:
+    created = _plan(client, project_id)
+    plan_id = created["id"]
+    assert created["status"] == "draft"
+    fetched = _data(client.get(_url(project_id, f"/plans/{plan_id}")))
+    assert fetched["code"] == "PLAN-1"
+    updated = _data(
+        client.patch(
+            _url(project_id, f"/plans/{plan_id}"), json={"name": "总控计划（修订）"}
+        )
+    )
+    assert updated["name"] == "总控计划（修订）"
+    items, page = _page(client.get(_url(project_id, "/plans?search=PLAN")))
+    assert len(items) == 1 and page["total"] == 1
+
+
+def test_plan_state_machine(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    assert _data(client.post(_url(project_id, f"/plans/{plan_id}/submit"), json={}))[
+        "status"
+    ] == "pending_review"
+    assert _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/review"),
+            json={"result": "approved"},
+        )
+    )["status"] == "approved"
+    assert _data(client.post(_url(project_id, f"/plans/{plan_id}/publish"), json={}))[
+        "status"
+    ] == "published"
+    error = _error(
+        client.post(_url(project_id, f"/plans/{plan_id}/submit"), json={}), 422
+    )
+    assert "不允许" in error
+    assert _data(client.post(_url(project_id, f"/plans/{plan_id}/archive"), json={}))[
+        "status"
+    ] == "archived"
+
+
+def test_published_plan_cannot_be_edited(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    _data(client.post(_url(project_id, f"/plans/{plan_id}/submit"), json={}))
+    _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/review"), json={"result": "approved"}
+        )
+    )
+    _data(client.post(_url(project_id, f"/plans/{plan_id}/publish"), json={}))
+    error = _error(
+        client.patch(
+            _url(project_id, f"/plans/{plan_id}"), json={"name": "不得覆盖"}
+        ),
+        422,
+    )
+    assert "不得直接修改" in error
+
+
+def test_plan_copy_and_version_history(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    copied = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/copy"),
+            json={"code": "PLAN-1-V2", "name": "第二版"},
+        ),
+        201,
+    )
+    assert copied["version"] == 2 and copied["predecessor_plan_id"] == plan_id
+    versions, _ = _page(client.get(_url(project_id, f"/plans/{plan_id}/versions")))
+    assert [item["version"] for item in versions] == [1, 2]
+
+
+def test_plan_idempotency(client: TestClient, project_id: str) -> None:
+    payload = {
+        "code": "PLAN-IDEM",
+        "name": "幂等计划",
+        "plan_type": "monthly",
+        "start_date": _iso(0),
+        "end_date": _iso(10),
+        "compiler": "计划员",
+        "idempotency_key": "plan-create-001",
+    }
+    first = _data(client.post(_url(project_id, "/plans"), json=payload), 201)
+    second = _data(client.post(_url(project_id, "/plans"), json=payload), 201)
+    assert first["id"] == second["id"]
+
+
+def test_task_wbs_link_readonly(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-T1")
+    task = _task(client, project_id, plan_id, "TASK-1", wbs["id"])
+    assert task["wbs_task_code"] == "WBS-T1"
+    wbs_after = _data(client.get(f"{BASE}/{project_id}/wbs/{wbs['id']}"))
+    assert wbs_after["code"] == "WBS-T1"
+
+
+def test_cross_project_wbs_rejected(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    foreign_wbs = _wbs(client, other_project_id, "WBS-FOREIGN")
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/tasks"),
+            json={
+                "code": "TASK-X",
+                "wbs_task_id": foreign_wbs["id"],
+                "name": "跨项目任务",
+                "start_date": _iso(0),
+                "end_date": _iso(2),
+            },
+        ),
+        422,
+    )
+    assert "不属于当前项目" in error
+
+
+def test_duplicate_wbs_link_rejected(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-DUP")
+    _task(client, project_id, plan_id, "TASK-1", wbs["id"])
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/tasks"),
+            json={
+                "code": "TASK-2",
+                "wbs_task_id": wbs["id"],
+                "name": "重复关联",
+                "start_date": _iso(0),
+                "end_date": _iso(2),
+            },
+        ),
+        409,
+    )
+    assert "重复关联" in error
+
+
+def test_task_date_duration_consistency(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-DATE")
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/tasks"),
+            json={
+                "code": "TASK-DATE",
+                "wbs_task_id": wbs["id"],
+                "name": "工期不一致",
+                "start_date": _iso(0),
+                "end_date": _iso(3),
+                "duration_days": 2,
+            },
+        ),
+        422,
+    )
+    assert "工期与计划起止日期不一致" in error
+
+
+def test_milestone_task_zero_duration(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-MS")
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-MS",
+        wbs["id"],
+        start=5,
+        end=5,
+        is_milestone=True,
+    )
+    assert task["duration_days"] == 0
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/tasks"),
+            json={
+                "code": "TASK-BAD-MS",
+                "wbs_task_id": wbs["id"],
+                "name": "错误里程碑",
+                "start_date": _iso(5),
+                "end_date": _iso(6),
+                "is_milestone": True,
+            },
+        ),
+        422,
+    )
+    assert error == "请求参数校验失败"
+
+
+def test_task_complete_requires_reason_to_reopen(
+    client: TestClient, project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-REOPEN")
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-REOPEN",
+        wbs["id"],
+        status="completed",
+        actual_percent=100,
+    )
+    error = _error(
+        client.patch(
+            _url(project_id, f"/plans/{plan_id}/tasks/{task['id']}"),
+            json={"status": "in_progress"},
+        ),
+        422,
+    )
+    assert "必须填写原因" in error
+    reopened = _data(
+        client.patch(
+            _url(project_id, f"/plans/{plan_id}/tasks/{task['id']}"),
+            json={"status": "in_progress", "reason": "现场条件变化"},
+        )
+    )
+    assert reopened["status"] == "in_progress"
+
+
+def _publish_plan(client: TestClient, project_id: str, plan_id: str) -> None:
+    _data(client.post(_url(project_id, f"/plans/{plan_id}/submit"), json={"operator": "测试"}))
+    _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/review"),
+            json={"result": "approved", "operator": "测试"},
+        )
+    )
+    _data(client.post(_url(project_id, f"/plans/{plan_id}/publish"), json={"operator": "测试"}))
+
+
+def _add_relation(
+    client: TestClient,
+    project_id: str,
+    plan_id: str,
+    predecessor_id: str,
+    successor_id: str,
+    relation_type: str = "FS",
+    **extra: Any,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "predecessor_id": predecessor_id,
+        "successor_id": successor_id,
+        "relation_type": relation_type,
+        "operator": "计划工程师",
+    }
+    payload.update(extra)
+    return _data(
+        client.post(_url(project_id, f"/plans/{plan_id}/relations"), json=payload), 201
+    )
+
+
+def _cpm_row(result: Any, code: str) -> dict[str, Any]:
+    return next(item for item in result["tasks"] if item["code"] == code)
+
+
+# ---------------- CPM 与逻辑关系 ----------------
+def test_cpm_fs_relation_with_lag() -> None:
+    first = _cpm_task("a", "A", 0, 3)
+    second = _cpm_task("b", "B", 0, 2)
+    result = _cpm([first, second], [_relation("a", "b", "FS", lag_days=1)])
+    rows = {item.code: item for item in result.tasks}
+    assert (rows["A"].es, rows["A"].ef, rows["A"].ls, rows["A"].lf) == (0, 2, 0, 2)
+    assert (rows["B"].es, rows["B"].ef, rows["B"].ls, rows["B"].lf) == (4, 5, 4, 5)
+    assert rows["A"].total_float == rows["B"].total_float == 0
+    assert result.total_duration_days == 6
+    assert result.critical_paths == [["A", "B"]]
+
+
+def test_cpm_ss_relation() -> None:
+    first = _cpm_task("a", "A", 0, 3)
+    second = _cpm_task("b", "B", 0, 2)
+    result = _cpm([first, second], [_relation("a", "b", "SS", lag_days=2)])
+    rows = {item.code: item for item in result.tasks}
+    assert rows["B"].es == 2 and rows["B"].ef == 3
+    assert rows["A"].total_float == rows["B"].total_float == 0
+    assert result.critical_paths == [["A", "B"]]
+
+
+def test_cpm_ff_relation() -> None:
+    first = _cpm_task("a", "A", 0, 3)
+    second = _cpm_task("b", "B", 0, 2)
+    result = _cpm([first, second], [_relation("a", "b", "FF", lag_days=1)])
+    rows = {item.code: item for item in result.tasks}
+    assert rows["B"].es == 2 and rows["B"].ef == 3
+    assert rows["A"].total_float == rows["B"].total_float == 0
+
+
+def test_cpm_sf_relation() -> None:
+    first = _cpm_task("a", "A", 0, 3)
+    second = _cpm_task("b", "B", 0, 2)
+    result = _cpm([first, second], [_relation("a", "b", "SF", lag_days=3)])
+    rows = {item.code: item for item in result.tasks}
+    assert rows["B"].es == 2 and rows["B"].ef == 3
+    assert rows["A"].total_float == rows["B"].total_float == 0
+
+
+def test_cpm_lead_reduces_relation_offset() -> None:
+    first = _cpm_task("a", "A", 0, 3)
+    second = _cpm_task("b", "B", 0, 2)
+    with_lag = _cpm([first, second], [_relation("a", "b", "FS", lag_days=2)])
+    with_lead = _cpm(
+        [first, second], [_relation("a", "b", "FS", lag_days=2, lead_days=1)]
+    )
+    assert _cpm_row(with_lag.model_dump(mode="json"), "B")["es"] == 5
+    assert _cpm_row(with_lead.model_dump(mode="json"), "B")["es"] == 4
+
+
+def test_cpm_rejects_self_dependency_via_api(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SELF")
+    task = _task(client, project_id, plan_id, "TASK-SELF", wbs["id"])
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/relations"),
+            json={
+                "predecessor_id": task["id"],
+                "successor_id": task["id"],
+                "relation_type": "FS",
+            },
+        ),
+        422,
+    )
+    assert "不得依赖自身" in error
+
+
+def test_cpm_rejects_duplicate_relation_via_api(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    first = _task(
+        client, project_id, plan_id, "TASK-A", _wbs(client, project_id, "WBS-DR-A")["id"]
+    )
+    second = _task(
+        client, project_id, plan_id, "TASK-B", _wbs(client, project_id, "WBS-DR-B")["id"]
+    )
+    _add_relation(client, project_id, plan_id, first["id"], second["id"], "FS")
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/relations"),
+            json={
+                "predecessor_id": first["id"],
+                "successor_id": second["id"],
+                "relation_type": "FS",
+            },
+        ),
+        409,
+    )
+    assert "相同依赖关系已存在" in error
+
+
+def test_cpm_rejects_cycle_via_api_and_keeps_state(
+    client: TestClient, project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    first = _task(
+        client, project_id, plan_id, "TASK-A", _wbs(client, project_id, "WBS-CY-A")["id"]
+    )
+    second = _task(
+        client, project_id, plan_id, "TASK-B", _wbs(client, project_id, "WBS-CY-B")["id"]
+    )
+    _add_relation(client, project_id, plan_id, first["id"], second["id"], "FS")
+    before = _data(client.post(_url(project_id, f"/plans/{plan_id}/cpm/calculate")))
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/relations"),
+            json={
+                "predecessor_id": second["id"],
+                "successor_id": first["id"],
+                "relation_type": "FS",
+            },
+        ),
+        422,
+    )
+    assert "循环依赖" in error
+    relations, _ = _page(client.get(_url(project_id, f"/plans/{plan_id}/relations")))
+    assert len(relations) == 1
+    after = _data(client.post(_url(project_id, f"/plans/{plan_id}/cpm/calculate")))
+    assert after["input_digest"] == before["input_digest"]
+
+
+def test_cpm_multiple_critical_paths() -> None:
+    tasks = [
+        _cpm_task("a", "A", 0, 3),
+        _cpm_task("b", "B", 0, 2),
+        _cpm_task("c", "C", 0, 3),
+        _cpm_task("d", "D", 0, 2),
+    ]
+    relations = [
+        _relation("a", "b", "FS"),
+        _relation("c", "d", "FS"),
+    ]
+    result = _cpm(tasks, relations)
+    assert result.critical_paths == [["A", "B"], ["C", "D"]]
+    assert set(result.critical_tasks) == {"a", "b", "c", "d"}
+
+
+def test_cpm_es_ef_ls_lf_and_total_float() -> None:
+    tasks = [
+        _cpm_task("a", "A", 0, 3),
+        _cpm_task("b", "B", 0, 2),
+        _cpm_task("c", "C", 0, 1),
+    ]
+    result = _cpm(tasks, [_relation("a", "b", "FS")]).model_dump(mode="json")
+    first = _cpm_row(result, "A")
+    second = _cpm_row(result, "B")
+    floating = _cpm_row(result, "C")
+    assert (first["es"], first["ef"], first["ls"], first["lf"]) == (0, 2, 0, 2)
+    assert (second["es"], second["ef"], second["ls"], second["lf"]) == (3, 4, 3, 4)
+    assert floating["total_float"] == 4 and floating["lf"] == 4
+    assert floating["is_critical"] is False
+
+
+def test_cpm_free_float_from_loose_relation() -> None:
+    tasks = [_cpm_task("a", "A", 0, 2), _cpm_task("b", "B", 5, 2)]
+    result = _cpm(tasks, [_relation("a", "b", "FS")]).model_dump(mode="json")
+    first = _cpm_row(result, "A")
+    assert first["total_float"] == 3
+    assert first["free_float"] == 3
+
+
+def test_cpm_zero_duration_milestone() -> None:
+    tasks = [
+        _cpm_task("a", "A", 0, 2),
+        _cpm_task("m", "M", 2, 0, is_milestone=True),
+    ]
+    result = _cpm(tasks, [_relation("a", "m", "FS")]).model_dump(mode="json")
+    milestone = _cpm_row(result, "M")
+    assert milestone["duration_days"] == 0
+    assert milestone["es"] == milestone["ef"] == 2
+    assert result["critical_paths"] == [["A", "M"]]
+
+
+def test_cpm_without_dependencies() -> None:
+    tasks = [_cpm_task("a", "A", 0, 2), _cpm_task("b", "B", 5, 1)]
+    result = _cpm(tasks, []).model_dump(mode="json")
+    assert _cpm_row(result, "A")["total_float"] == 4
+    assert _cpm_row(result, "B")["total_float"] == 0
+    assert result["critical_tasks"] == ["b"]
+
+
+def test_cpm_rejects_cycle_directly() -> None:
+    tasks = [_cpm_task("a", "A", 0, 2), _cpm_task("b", "B", 0, 2)]
+    relations = [_relation("a", "b", "FS"), _relation("b", "a", "FS")]
+    with pytest.raises(CpmCalculationError, match="循环依赖"):
+        _cpm(tasks, relations)
+
+
+def test_cpm_digest_stable_and_traceable(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-DIGEST")
+    task = _task(client, project_id, plan_id, "TASK-A", wbs["id"])
+    first = _data(client.post(_url(project_id, f"/plans/{plan_id}/cpm/calculate")))
+    second = _data(client.post(_url(project_id, f"/plans/{plan_id}/cpm/calculate")))
+    assert len(first["input_digest"]) == 64
+    assert first["input_digest"] == second["input_digest"]
+    _data(
+        client.patch(
+            _url(project_id, f"/plans/{plan_id}/tasks/{task['id']}"),
+            json={"start_date": _iso(1), "end_date": _iso(3)},
+        )
+    )
+    changed = _data(client.post(_url(project_id, f"/plans/{plan_id}/cpm/calculate")))
+    assert changed["input_digest"] != first["input_digest"]
+
+
+# ---------------- 里程碑、基准与偏差 ----------------
+def test_milestone_create_update_complete_and_reopen(
+    client: TestClient, project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-MS-LIFE")
+    task = _task(
+        client, project_id, plan_id, "TASK-MS", wbs["id"], start=5, end=5, is_milestone=True
+    )
+    milestone = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/milestones"),
+            json={
+                "name": "主体结构封顶",
+                "task_id": task["id"],
+                "planned_date": _iso(5),
+                "importance": "critical",
+                "operator": "计划员",
+            },
+        ),
+        201,
+    )
+    assert milestone["code"].startswith("MS-") and milestone["variance_days"] == 0
+    updated = _data(
+        client.patch(
+            _url(project_id, f"/plans/{plan_id}/milestones/{milestone['id']}"),
+            json={"name": "主体封顶验收", "importance": "high"},
+        )
+    )
+    assert updated["name"] == "主体封顶验收" and updated["importance"] == "high"
+    completed = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/milestones/{milestone['id']}/complete"),
+            json={"actual_date": _iso(6), "operator": "计划员"},
+        )
+    )
+    assert completed["is_completed"] is True and completed["variance_days"] == 1
+    reopened = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/milestones/{milestone['id']}/complete"),
+            json={
+                "result": "reopened",
+                "actual_date": _iso(6),
+                "reason": "验收资料不全",
+                "operator": "计划员",
+            },
+        )
+    )
+    assert reopened["is_completed"] is False and reopened["actual_date"] is None
+
+
+def test_milestone_must_link_milestone_task(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    normal = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-NORMAL",
+        _wbs(client, project_id, "WBS-MS-NORMAL")["id"],
+        start=5,
+        end=6,
+    )
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/milestones"),
+            json={
+                "name": "错误关联",
+                "task_id": normal["id"],
+                "planned_date": _iso(5),
+            },
+        ),
+        422,
+    )
+    assert "必须关联标记为里程碑的计划任务" in error
+    milestone_task = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-MS-ONLY",
+        _wbs(client, project_id, "WBS-MS-ONLY")["id"],
+        start=8,
+        end=8,
+        is_milestone=True,
+    )
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/milestones"),
+            json={
+                "name": "日期不一致",
+                "task_id": milestone_task["id"],
+                "planned_date": _iso(9),
+            },
+        ),
+        422,
+    )
+    assert "计划日期必须与关联任务日期一致" in error
+
+
+def test_baseline_snapshot_immutable_and_compare(
+    client: TestClient, project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-BASE",
+        _wbs(client, project_id, "WBS-BASE")["id"],
+    )
+    baseline = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/baselines"),
+            json={"name": "批准基准", "effective_date": _iso(0), "operator": "计划员"},
+        ),
+        201,
+    )
+    assert baseline["version"] == 1 and len(baseline["digest"]) == 64
+    assert baseline["tasks"][0]["start_date"] == _iso(0)
+    _data(
+        client.patch(
+            _url(project_id, f"/plans/{plan_id}/tasks/{task['id']}"),
+            json={"start_date": _iso(2), "end_date": _iso(4)},
+        )
+    )
+    response = client.patch(
+        _url(project_id, f"/plans/{plan_id}/baselines/{baseline['id']}"),
+        json={"name": "不得修改"},
+    )
+    assert response.status_code in (404, 405)
+    stored, _ = _page(client.get(_url(project_id, f"/plans/{plan_id}/baselines")))
+    assert stored[0]["tasks"][0]["start_date"] == _iso(0)
+    diff = _data(
+        client.get(
+            _url(project_id, f"/plans/{plan_id}/baselines/compare"),
+            params={"baseline_id": baseline["id"]},
+        )
+    )
+    changed = [item for item in diff["changes"] if item["field"] == "start_date"]
+    assert len(changed) == 1 and changed[0]["after"] == _iso(2)
+
+
+def test_baseline_compare_between_versions(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-BASE-V",
+        _wbs(client, project_id, "WBS-BASE-V")["id"],
+    )
+    first = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/baselines"),
+            json={"name": "基准 V1", "effective_date": _iso(0)},
+        ),
+        201,
+    )
+    _data(
+        client.patch(
+            _url(project_id, f"/plans/{plan_id}/tasks/{task['id']}"),
+            json={"start_date": _iso(3), "end_date": _iso(5)},
+        )
+    )
+    second = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/baselines"),
+            json={"name": "基准 V2", "effective_date": _iso(3)},
+        ),
+        201,
+    )
+    assert second["version"] == 2 and second["digest"] != first["digest"]
+    diff = _data(
+        client.get(
+            _url(project_id, f"/plans/{plan_id}/baselines/{first['id']}/compare"),
+            params={"other_baseline_id": second["id"]},
+        )
+    )
+    assert diff["from_version_name"] == "基准 V1"
+    assert diff["to_version_name"] == "基准 V2"
+    assert any(item["field"] == "start_date" for item in diff["changes"])
+
+
+def test_baseline_requires_tasks(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/baselines"),
+            json={"name": "空计划基准", "effective_date": _iso(0)},
+        ),
+        422,
+    )
+    assert "计划任务为空" in error
+
+
+def test_variance_progress_and_forecast(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    delayed = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-DELAY",
+        _wbs(client, project_id, "WBS-VAR-A")["id"],
+        actual_start=_iso(0),
+        actual_percent=10,
+    )
+    _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-DONE",
+        _wbs(client, project_id, "WBS-VAR-B")["id"],
+        actual_percent=100,
+    )
+    variance = _data(
+        client.get(
+            _url(project_id, f"/plans/{plan_id}/variance"), params={"as_of": _iso(1)}
+        )
+    )
+    row = next(item for item in variance["tasks"] if item["task_id"] == delayed["id"])
+    assert row["planned_percent"] == 50
+    assert row["progress_variance"] == -40
+    assert row["forecast_end_date"] == _iso(3)
+    assert row["finish_variance_days"] == 1
+    assert variance["planned_percent"] == 50 and variance["actual_percent"] == 55
+    assert variance["progress_variance"] == 5
+    assert variance["forecast_finish_date"] == _iso(3)
+
+
+def test_variance_due_windows_and_critical_delay(
+    client: TestClient, project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    first = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-CRIT",
+        _wbs(client, project_id, "WBS-VW-A")["id"],
+        actual_start=_iso(0),
+        actual_percent=10,
+    )
+    second = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-FOLLOW",
+        _wbs(client, project_id, "WBS-VW-B")["id"],
+        start=3,
+        end=5,
+    )
+    overdue = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-OVERDUE",
+        _wbs(client, project_id, "WBS-VW-C")["id"],
+        start=-10,
+        end=-1,
+        actual_percent=50,
+    )
+    _add_relation(client, project_id, plan_id, first["id"], second["id"], "FS")
+    variance = _data(
+        client.get(
+            _url(project_id, f"/plans/{plan_id}/variance"), params={"as_of": _iso(0)}
+        )
+    )
+    assert overdue["id"] in variance["overdue_task_ids"]
+    assert first["id"] in variance["due_7_days_task_ids"]
+    assert first["id"] in variance["due_30_days_task_ids"]
+    assert first["id"] in variance["critical_delay_task_ids"]
+    row = next(item for item in variance["tasks"] if item["task_id"] == first["id"])
+    assert row["risk_reason"] == "关键任务预测延期"
+
+
+def test_warnings_trace_to_task_and_milestone(
+    client: TestClient, project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    first = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-WARN-A",
+        _wbs(client, project_id, "WBS-WARN-A")["id"],
+        actual_percent=50,
+    )
+    second = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-WARN-B",
+        _wbs(client, project_id, "WBS-WARN-B")["id"],
+        start=3,
+        end=5,
+        actual_percent=50,
+    )
+    _add_relation(client, project_id, plan_id, first["id"], second["id"], "FS")
+    milestone = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/milestones"),
+            json={"name": "逾期验收", "planned_date": _iso(5), "importance": "critical"},
+        ),
+        201,
+    )
+    warnings = _data(client.get(_url(project_id, "/warnings"), params={"plan_id": plan_id}))
+    task_warning = next(
+        item for item in warnings if item["target_id"] == first["id"]
+    )
+    milestone_warning = next(
+        item for item in warnings if item["target_id"] == milestone["id"]
+    )
+    assert task_warning["code"] == "TASK_DELAY"
+    assert task_warning["level"] == "critical"
+    assert milestone_warning["code"] == "MILESTONE_OVERDUE"
+    assert milestone_warning["target_type"] == "milestone"
+
+
+def test_statistics_counts_and_risk(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-STAT-A",
+        _wbs(client, project_id, "WBS-STAT-A")["id"],
+        actual_percent=100,
+        status="completed",
+    )
+    _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-STAT-B",
+        _wbs(client, project_id, "WBS-STAT-B")["id"],
+        actual_percent=50,
+        status="in_progress",
+    )
+    milestone = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/milestones"),
+            json={"name": "统计里程碑", "planned_date": _iso(3)},
+        ),
+        201,
+    )
+    _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/milestones/{milestone['id']}/complete"),
+            json={"actual_date": _iso(3)},
+        )
+    )
+    stats = _data(client.get(_url(project_id, "/statistics")))
+    assert stats["plan_count"] == 1
+    assert stats["task_count"] == 2
+    assert stats["completed_task_count"] == 1
+    assert stats["in_progress_task_count"] == 1
+    assert stats["milestone_total"] == 1 and stats["milestone_completed"] == 1
+    assert stats["milestone_completion_rate"] == 100
+    assert stats["risk_level"] in {"low", "medium", "high", "critical"}
+
+
+# ---------------- 变更、隔离与事件 ----------------
+def test_change_review_execute_and_impact(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    first = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-CHG-A",
+        _wbs(client, project_id, "WBS-CHG-A")["id"],
+    )
+    second = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-CHG-B",
+        _wbs(client, project_id, "WBS-CHG-B")["id"],
+        start=3,
+        end=5,
+    )
+    _add_relation(client, project_id, plan_id, first["id"], second["id"], "FS")
+    change = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/changes"),
+            json={
+                "task_id": second["id"],
+                "reason": "设计变更导致工期顺延",
+                "impact_analysis": "关键线路延长 3 天",
+                "new_start_date": _iso(6),
+                "new_end_date": _iso(8),
+                "new_duration_days": 3,
+            },
+        ),
+        201,
+    )
+    assert change["status"] == "pending" and change["before_start_date"] == _iso(3)
+    _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/changes/{change['id']}/review"),
+            json={"result": "approved", "opinion": "同意", "operator": "审批人"},
+        )
+    )
+    executed = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/changes/{change['id']}/execute"),
+            json={"operator": "计划员"},
+        )
+    )
+    new_plan = executed["new_plan"]
+    assert new_plan["id"] != plan_id and new_plan["version"] == 2
+    assert executed["cpm_before"]["digest"] != executed["cpm_after"]["digest"]
+    assert executed["total_duration_change_days"] == 3
+    tasks, _ = _page(
+        client.get(
+            _url(project_id, f"/plans/{new_plan['id']}/tasks"), params={"search": "CHG-B"}
+        )
+    )
+    assert tasks[0]["start_date"] == _iso(6) and tasks[0]["end_date"] == _iso(8)
+    impact = _data(
+        client.get(
+            _url(project_id, f"/plans/{plan_id}/changes/{change['id']}/impact")
+        )
+    )
+    assert impact["change"]["status"] == "executed"
+    assert impact["after"]["input_digest"] == executed["cpm_after"]["digest"]
+
+
+def test_change_execute_requires_approval(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-CHG-REV",
+        _wbs(client, project_id, "WBS-CHG-REV")["id"],
+    )
+    change = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/changes"),
+            json={"task_id": task["id"], "reason": "等待审批"},
+        ),
+        201,
+    )
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/changes/{change['id']}/execute"),
+            json={},
+        ),
+        422,
+    )
+    assert "审核通过" in error
+    _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/changes/{change['id']}/review"),
+            json={"result": "rejected"},
+        )
+    )
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/changes/{change['id']}/execute"),
+            json={},
+        ),
+        422,
+    )
+    assert "审核通过" in error
+
+
+def test_plan_code_unique_under_concurrency(client: TestClient) -> None:
+    project_id = _new_project(client, "P-SCHEDULE-CONC")
+    payload = {
+        "code": "PLAN-CONC",
+        "name": "并发唯一计划",
+        "plan_type": "weekly",
+        "start_date": BASE_DATE,
+        "end_date": "2026-01-07",
+        "compiler": "计划员",
+    }
+
+    def create() -> int:
+        return client.post(_url(project_id, "/plans"), json=payload).status_code
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        statuses = list(pool.map(lambda _: create(), range(8)))
+    assert statuses.count(201) == 1
+    assert statuses.count(409) == 7
+
+
+def test_project_isolation_for_schedule_resources(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-ISO",
+        _wbs(client, project_id, "WBS-ISO")["id"],
+    )
+    assert client.get(_url(other_project_id, f"/plans/{plan_id}")).status_code == 404
+    assert client.get(_url(other_project_id, f"/plans/{plan_id}/tasks")).status_code == 404
+    assert (
+        client.patch(
+            _url(other_project_id, f"/plans/{plan_id}/tasks/{task['id']}"),
+            json={"name": "跨项目修改"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(_url(other_project_id, f"/plans/{plan_id}/cpm/calculate")).status_code
+        == 404
+    )
+
+
+def test_task_delete_cascades_relations_and_milestone_link(
+    client: TestClient, project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    milestone_task = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-MS-CASCADE",
+        _wbs(client, project_id, "WBS-CASCADE-A")["id"],
+        start=0,
+        end=0,
+        is_milestone=True,
+    )
+    successor = _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-CASCADE-B",
+        _wbs(client, project_id, "WBS-CASCADE-B")["id"],
+        start=1,
+        end=3,
+    )
+    _add_relation(
+        client, project_id, plan_id, milestone_task["id"], successor["id"], "FS"
+    )
+    milestone = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/milestones"),
+            json={
+                "name": "级联里程碑",
+                "task_id": milestone_task["id"],
+                "planned_date": _iso(0),
+            },
+        ),
+        201,
+    )
+    client.delete(
+        _url(project_id, f"/plans/{plan_id}/tasks/{milestone_task['id']}"),
+        params={"reason": "任务取消"},
+    )
+    relations, _ = _page(client.get(_url(project_id, f"/plans/{plan_id}/relations")))
+    milestones, _ = _page(client.get(_url(project_id, f"/plans/{plan_id}/milestones")))
+    tasks, _ = _page(client.get(_url(project_id, f"/plans/{plan_id}/tasks")))
+    assert relations == []
+    assert milestones[0]["id"] == milestone["id"]
+    assert milestones[0]["task_id"] is None
+    assert [item["id"] for item in tasks] == [successor["id"]]
+
+
+def test_events_history_and_filters(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    _data(client.post(_url(project_id, f"/plans/{plan_id}/submit"), json={}))
+    _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/review"), json={"result": "approved"}
+        )
+    )
+    events, _ = _page(client.get(_url(project_id, "/events")))
+    actions = [item["action"] for item in events]
+    assert {"create", "submit", "review"}.issubset(set(actions))
+    filtered, _ = _page(
+        client.get(_url(project_id, "/events"), params={"entity_id": plan_id})
+    )
+    assert filtered and all(item["entity_id"] == plan_id for item in filtered)
+    assert [item["seq"] for item in events] == sorted(item["seq"] for item in events)
+
+
+def test_task_search_status_and_pagination(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    cases = (
+        ("TASK-A", "not_started"),
+        ("TASK-B", "completed"),
+        ("TASK-C", "not_started"),
+    )
+    for code, status in cases:
+        _task(
+            client,
+            project_id,
+            plan_id,
+            code,
+            _wbs(client, project_id, f"WBS-{code}")["id"],
+            status=status,
+            actual_percent=100 if status == "completed" else 0,
+        )
+    found, _ = _page(
+        client.get(_url(project_id, f"/plans/{plan_id}/tasks"), params={"search": "task-a"})
+    )
+    assert len(found) == 1 and found[0]["code"] == "TASK-A"
+    done, _ = _page(
+        client.get(
+            _url(project_id, f"/plans/{plan_id}/tasks"), params={"status": "completed"}
+        )
+    )
+    assert len(done) == 1 and done[0]["code"] == "TASK-B"
+    items, page = _page(
+        client.get(
+            _url(project_id, f"/plans/{plan_id}/tasks"), params={"limit": 1, "page": 2}
+        )
+    )
+    assert len(items) == 1 and page["total"] == 3
+
+
+def test_overview_and_api_notices(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    _task(
+        client,
+        project_id,
+        plan_id,
+        "TASK-OVERVIEW",
+        _wbs(client, project_id, "WBS-OVERVIEW")["id"],
+    )
+    overview = _data(client.get(_url(project_id, "/overview")))
+    assert overview["project_id"] == project_id
+    assert overview["plans"][0]["id"] == plan_id
+    assert overview["statistics"]["task_count"] == 1
+    assert "InMemory" in overview["notice"]
+    stats_response = client.get(_url(project_id, "/statistics"))
+    assert stats_response.status_code == 200
+    assert "InMemory" in stats_response.json()["notice"]
+    events, _ = _page(client.get(_url(project_id, "/events")))
+    assert events
+
+
+def test_published_plan_blocks_task_and_relation_writes(
+    client: TestClient, project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-LOCK")
+    first = _task(client, project_id, plan_id, "TASK-LOCK-A", wbs["id"])
+    second_wbs = _data(
+        client.post(
+            f"{BASE}/{project_id}/wbs",
+            json={
+                "code": "WBS-LOCK-B",
+                "name": "WBS-LOCK-B",
+                "planned_start": BASE_DATE,
+                "planned_end": "2026-01-10",
+            },
+        ),
+        201,
+    )
+    second = _task(client, project_id, plan_id, "TASK-LOCK-B", second_wbs["id"])
+    _publish_plan(client, project_id, plan_id)
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/tasks"),
+            json={
+                "code": "TASK-LOCK-C",
+                "wbs_task_id": wbs["id"],
+                "name": "发布后新增",
+                "start_date": BASE_DATE,
+                "end_date": "2026-01-02",
+            },
+        ),
+        422,
+    )
+    assert "不得直接修改" in error
+    error = _error(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/relations"),
+            json={
+                "predecessor_id": first["id"],
+                "successor_id": second["id"],
+                "relation_type": "FS",
+            },
+        ),
+        422,
+    )
+    assert "不得直接修改" in error
+    error = _error(
+        client.patch(
+            _url(project_id, f"/plans/{plan_id}/tasks/{first['id']}"),
+            json={"name": "发布后修改"},
+        ),
+        422,
+    )
+    assert "不得直接修改" in error
+

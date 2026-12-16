@@ -7893,4 +7893,843 @@ export function deleteLaborWage(projectId: string, wageId: string) {
   );
 }
 
+// ---------- 施工计划与关键线路 ----------
+export type SchedulePlanType =
+  | "master"
+  | "level1"
+  | "level2"
+  | "level3"
+  | "monthly"
+  | "weekly"
+  | "special";
+export type SchedulePlanStatus =
+  | "draft"
+  | "pending_review"
+  | "approved"
+  | "rejected"
+  | "published"
+  | "archived";
+export type ScheduleTaskStatus = "not_started" | "in_progress" | "completed" | "blocked";
+export type ScheduleRelationType = "FS" | "SS" | "FF" | "SF";
+export type ScheduleImportance = "low" | "medium" | "high" | "critical";
+export type ScheduleRiskLevel = "low" | "medium" | "high" | "critical";
+
+export const SCHEDULE_PLAN_TYPE_LABELS: Record<SchedulePlanType, string> = {
+  master: "总控计划",
+  level1: "一级计划",
+  level2: "二级计划",
+  level3: "三级计划",
+  monthly: "月度计划",
+  weekly: "周计划",
+  special: "专项计划",
+};
+
+export const SCHEDULE_PLAN_STATUS_LABELS: Record<SchedulePlanStatus, string> = {
+  draft: "草稿",
+  pending_review: "待审核",
+  approved: "已批准",
+  rejected: "已驳回",
+  published: "已发布",
+  archived: "已归档",
+};
+
+export const SCHEDULE_TASK_STATUS_LABELS: Record<ScheduleTaskStatus, string> = {
+  not_started: "未开始",
+  in_progress: "进行中",
+  completed: "已完成",
+  blocked: "受阻",
+};
+
+export interface ScheduleOperation {
+  operator?: string | null;
+  reason?: string | null;
+  idempotency_key?: string | null;
+}
+
+export interface SchedulePlan extends ScheduleOperation {
+  id: string;
+  project_id: string;
+  root_plan_id: string;
+  code: string;
+  name: string;
+  plan_type: string;
+  version: number;
+  start_date: string;
+  end_date: string;
+  compiler: string;
+  compiled_date: string | null;
+  description: string | null;
+  status: string;
+  predecessor_plan_id: string | null;
+  task_count: number;
+  milestone_count: number;
+  critical_duration: number | null;
+  current_variance: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SchedulePlanInput extends ScheduleOperation {
+  code: string;
+  name: string;
+  plan_type: SchedulePlanType;
+  start_date: string;
+  end_date: string;
+  compiler: string;
+  compiled_date?: string | null;
+  description?: string | null;
+}
+
+export interface SchedulePlanPatch extends ScheduleOperation {
+  name?: string | null;
+  plan_type?: SchedulePlanType | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  compiler?: string | null;
+  compiled_date?: string | null;
+  description?: string | null;
+}
+
+export interface SchedulePlanCopyInput extends ScheduleOperation {
+  code: string;
+  name?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+}
+
+export interface SchedulePlanActionInput extends ScheduleOperation {
+  result?: "approved" | "rejected" | null;
+  comment?: string | null;
+}
+
+export interface ScheduleTask extends ScheduleOperation {
+  id: string;
+  project_id: string;
+  plan_id: string;
+  code: string;
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  name: string;
+  parent_id: string | null;
+  start_date: string;
+  end_date: string;
+  duration_days: number;
+  actual_start: string | null;
+  actual_end: string | null;
+  planned_percent: number;
+  actual_percent: number;
+  status: string;
+  is_milestone: boolean;
+  is_critical: boolean;
+  responsible_unit: string | null;
+  note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduleTaskInput extends ScheduleOperation {
+  code: string;
+  wbs_task_id: string;
+  name: string;
+  parent_id?: string | null;
+  start_date: string;
+  end_date: string;
+  duration_days?: number | null;
+  status?: ScheduleTaskStatus;
+  is_milestone?: boolean;
+  responsible_unit?: string | null;
+  note?: string | null;
+  actual_start?: string | null;
+  actual_end?: string | null;
+  actual_percent?: number;
+}
+
+export interface ScheduleTaskPatch extends ScheduleOperation {
+  name?: string | null;
+  parent_id?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  duration_days?: number | null;
+  status?: ScheduleTaskStatus | null;
+  is_milestone?: boolean | null;
+  responsible_unit?: string | null;
+  note?: string | null;
+  actual_start?: string | null;
+  actual_end?: string | null;
+  actual_percent?: number | null;
+}
+
+export interface ScheduleDependency extends ScheduleOperation {
+  id: string;
+  project_id: string;
+  plan_id: string;
+  predecessor_id: string;
+  successor_id: string;
+  relation_type: string;
+  lag_days: number;
+  lead_days: number;
+  created_at: string;
+  updated_at: string;
+  reason: string | null;
+}
+
+export interface ScheduleDependencyInput extends ScheduleOperation {
+  predecessor_id: string;
+  successor_id: string;
+  relation_type: ScheduleRelationType;
+  lag_days?: number;
+  lead_days?: number;
+}
+
+export interface ScheduleDependencyPatch extends ScheduleOperation {
+  relation_type?: ScheduleRelationType | null;
+  lag_days?: number | null;
+  lead_days?: number | null;
+}
+
+export interface ScheduleMilestone extends ScheduleOperation {
+  id: string;
+  project_id: string;
+  plan_id: string;
+  code: string;
+  name: string;
+  task_id: string | null;
+  planned_date: string;
+  actual_date: string | null;
+  milestone_type: string;
+  importance: string;
+  responsible_unit: string | null;
+  note: string | null;
+  is_completed: boolean;
+  variance_days: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduleMilestoneInput extends ScheduleOperation {
+  name: string;
+  task_id?: string | null;
+  planned_date: string;
+  milestone_type?: "milestone" | "handover" | "inspection" | "opening" | "closing" | "other";
+  importance?: ScheduleImportance;
+  responsible_unit?: string | null;
+  note?: string | null;
+}
+
+export interface ScheduleMilestonePatch extends ScheduleOperation {
+  name?: string | null;
+  task_id?: string | null;
+  planned_date?: string | null;
+  milestone_type?: ScheduleMilestoneInput["milestone_type"] | null;
+  importance?: ScheduleImportance | null;
+  responsible_unit?: string | null;
+  note?: string | null;
+}
+
+export interface ScheduleMilestoneCompleteInput extends ScheduleOperation {
+  actual_date: string;
+  result?: "completed" | "reopened";
+}
+
+export interface ScheduleBaselineTask {
+  task_id: string;
+  code: string;
+  name: string;
+  wbs_task_id: string;
+  parent_id: string | null;
+  start_date: string;
+  end_date: string;
+  duration_days: number;
+  is_milestone: boolean;
+  responsible_unit: string | null;
+}
+
+export interface ScheduleBaseline extends ScheduleOperation {
+  id: string;
+  project_id: string;
+  plan_id: string;
+  root_plan_id: string;
+  version: number;
+  name: string;
+  effective_date: string;
+  description: string | null;
+  created_at: string;
+  operator: string | null;
+  task_count: number;
+  duration_days: number;
+  digest: string;
+  tasks: ScheduleBaselineTask[];
+  relations: Array<Record<string, unknown>>;
+  milestones: Array<Record<string, unknown>>;
+}
+
+export interface ScheduleBaselineInput extends ScheduleOperation {
+  name: string;
+  effective_date: string;
+  description?: string | null;
+}
+
+export interface ScheduleChange extends ScheduleOperation {
+  id: string;
+  project_id: string;
+  plan_id: string;
+  code: string;
+  task_id: string;
+  before_start_date: string;
+  before_end_date: string;
+  before_duration_days: number;
+  after_start_date: string | null;
+  after_end_date: string | null;
+  after_duration_days: number | null;
+  reason: string;
+  impact_analysis: string | null;
+  applied_at: string;
+  status: string;
+  reviewer: string | null;
+  opinion: string | null;
+  reviewed_at: string | null;
+  executed_at: string | null;
+  new_plan_id: string | null;
+  cpm_before_digest: string | null;
+  cpm_after_digest: string | null;
+  result: string | null;
+}
+
+export interface ScheduleChangeInput extends ScheduleOperation {
+  task_id: string;
+  reason: string;
+  impact_analysis?: string | null;
+  new_start_date?: string | null;
+  new_end_date?: string | null;
+  new_duration_days?: number | null;
+}
+
+export interface ScheduleChangeReviewInput extends ScheduleOperation {
+  result: "approved" | "rejected";
+  opinion?: string | null;
+}
+
+export interface ScheduleEvent {
+  seq: number;
+  project_id: string;
+  entity_type: string;
+  entity_id: string;
+  action: string;
+  from_status: string | null;
+  to_status: string | null;
+  actor: string | null;
+  reason: string | null;
+  at: string;
+}
+
+export interface ScheduleCpmTask {
+  task_id: string;
+  code: string;
+  name: string;
+  duration_days: number;
+  es: number;
+  ef: number;
+  ls: number;
+  lf: number;
+  total_float: number;
+  free_float: number;
+  is_critical: boolean;
+  start_date: string;
+  end_date: string;
+}
+
+export interface ScheduleCpmResult {
+  plan_id: string;
+  project_id: string;
+  version: number;
+  calculated_at: string;
+  input_digest: string;
+  total_duration_days: number;
+  project_start: string;
+  project_finish: string;
+  critical_tasks: string[];
+  critical_paths: string[][];
+  tasks: ScheduleCpmTask[];
+  unsupported_relations: string[];
+  algorithm: string;
+}
+
+export interface ScheduleVarianceTask {
+  task_id: string;
+  code: string;
+  name: string;
+  planned_start_date: string;
+  planned_end_date: string;
+  actual_start_date: string | null;
+  actual_end_date: string | null;
+  planned_percent: number;
+  actual_percent: number;
+  progress_variance: number;
+  start_variance_days: number | null;
+  finish_variance_days: number | null;
+  total_float: number | null;
+  is_critical: boolean;
+  is_overdue: boolean;
+  risk_reason: string | null;
+  forecast_end_date: string | null;
+}
+
+export interface ScheduleVarianceMilestone {
+  milestone_id: string;
+  name: string;
+  planned_date: string;
+  actual_date: string | null;
+  variance_days: number;
+  is_overdue: boolean;
+  importance: string;
+  responsible_unit: string | null;
+}
+
+export interface ScheduleVariance {
+  plan_id: string;
+  project_id: string;
+  as_of: string;
+  planned_percent: number;
+  actual_percent: number;
+  progress_variance: number;
+  planned_finish_date: string;
+  forecast_finish_date: string;
+  finish_variance_days: number;
+  overdue_task_ids: string[];
+  due_7_days_task_ids: string[];
+  due_30_days_task_ids: string[];
+  critical_delay_task_ids: string[];
+  tasks: ScheduleVarianceTask[];
+  milestones: ScheduleVarianceMilestone[];
+}
+
+export interface ScheduleWarning {
+  code: string;
+  level: string;
+  target_type: string;
+  target_id: string;
+  target_name: string;
+  plan_id: string;
+  detail: string;
+  due_date: string | null;
+}
+
+export interface ScheduleStatistics {
+  project_id: string;
+  plan_count: number;
+  published_plan_count: number;
+  task_count: number;
+  completed_task_count: number;
+  in_progress_task_count: number;
+  overdue_task_count: number;
+  critical_task_count: number;
+  critical_overdue_task_count: number;
+  milestone_total: number;
+  milestone_completed: number;
+  milestone_completion_rate: number;
+  overall_variance: number;
+  forecast_finish_date: string | null;
+  risk_level: string;
+  generated_at: string;
+}
+
+export interface ScheduleVersionDiffItem {
+  task_id: string;
+  code: string;
+  name: string;
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+
+export interface ScheduleVersionDiff {
+  project_id: string;
+  plan_id: string;
+  from_version_id: string;
+  from_version_name: string;
+  to_version_id: string;
+  to_version_name: string;
+  changes: ScheduleVersionDiffItem[];
+}
+
+export interface ScheduleOverview {
+  project_id: string;
+  statistics: ScheduleStatistics;
+  plans: SchedulePlan[];
+  notice?: string;
+}
+
+export interface ScheduleChangeImpact {
+  change: ScheduleChange;
+  before: ScheduleCpmResult;
+  after: ScheduleCpmResult | null;
+}
+
+export interface ScheduleListFilters {
+  search?: string;
+  status?: string;
+  page?: number;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface SchedulePageInfo {
+  page: number;
+  limit: number;
+  total: number | null;
+  total_pages: number | null;
+  has_more: boolean;
+  has_prev: boolean;
+  cursor: string | null;
+  next_cursor: string | null;
+}
+
+function schedulePath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/schedule`;
+}
+
+function scheduleQuery<T extends object>(filters: T): string {
+  const search = new URLSearchParams();
+  Object.entries(filters).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== "") search.set(key, String(value));
+  });
+  return search.size ? `?${search}` : "";
+}
+
+async function writeSchedule<T>(path: string, method: ApiMethod, body?: unknown): Promise<T> {
+  const response = await apiRequest<ApiEnvelope<T>>(path, { method, body });
+  return response.data;
+}
+
+export function getScheduleOverview(projectId: string) {
+  return apiGetEnvelope<ScheduleOverview>(`${schedulePath(projectId)}/overview`);
+}
+
+export function getScheduleStatistics(projectId: string) {
+  return apiGetEnvelope<ScheduleStatistics>(`${schedulePath(projectId)}/statistics`);
+}
+
+export function listScheduleWarnings(projectId: string, planId?: string) {
+  return apiGetEnvelope<ScheduleWarning[]>(
+    `${schedulePath(projectId)}/warnings${scheduleQuery({ plan_id: planId })}`,
+  );
+}
+
+export function listScheduleEvents(
+  projectId: string,
+  filters: { entity_id?: string; page?: number; limit?: number } = {},
+) {
+  return apiGetEnvelope<ScheduleEvent[]>(
+    `${schedulePath(projectId)}/events${scheduleQuery(filters)}`,
+  );
+}
+
+export function listSchedulePlans(projectId: string, filters: ScheduleListFilters = {}) {
+  return apiGetEnvelope<SchedulePlan[]>(
+    `${schedulePath(projectId)}/plans${scheduleQuery(filters)}`,
+  );
+}
+
+export function createSchedulePlan(projectId: string, input: SchedulePlanInput) {
+  return writeSchedule<SchedulePlan>(`${schedulePath(projectId)}/plans`, "POST", input);
+}
+
+export function getSchedulePlan(projectId: string, planId: string) {
+  return apiGetEnvelope<SchedulePlan>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}`,
+  );
+}
+
+export function updateSchedulePlan(
+  projectId: string,
+  planId: string,
+  input: SchedulePlanPatch,
+) {
+  return writeSchedule<SchedulePlan>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function copySchedulePlan(
+  projectId: string,
+  planId: string,
+  input: SchedulePlanCopyInput,
+) {
+  return writeSchedule<SchedulePlan>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/copy`,
+    "POST",
+    input,
+  );
+}
+
+export function schedulePlanAction(
+  projectId: string,
+  planId: string,
+  action: "submit" | "review" | "publish" | "archive" | "revise",
+  input: SchedulePlanActionInput = {},
+) {
+  return writeSchedule<SchedulePlan>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/${action}`,
+    "POST",
+    input,
+  );
+}
+
+export function listSchedulePlanVersions(projectId: string, planId: string) {
+  return apiGetEnvelope<SchedulePlan[]>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/versions`,
+  );
+}
+
+export function listScheduleTasks(
+  projectId: string,
+  planId: string,
+  filters: ScheduleListFilters = {},
+) {
+  return apiGetEnvelope<ScheduleTask[]>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/tasks${scheduleQuery(filters)}`,
+  );
+}
+
+export function createScheduleTask(projectId: string, planId: string, input: ScheduleTaskInput) {
+  return writeSchedule<ScheduleTask>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/tasks`,
+    "POST",
+    input,
+  );
+}
+
+export function updateScheduleTask(
+  projectId: string,
+  planId: string,
+  taskId: string,
+  input: ScheduleTaskPatch,
+) {
+  return writeSchedule<ScheduleTask>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/tasks/${encodeURIComponent(taskId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function deleteScheduleTask(
+  projectId: string,
+  planId: string,
+  taskId: string,
+  reason?: string,
+) {
+  return writeSchedule<{ deleted: boolean }>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/tasks/${encodeURIComponent(taskId)}${scheduleQuery({ reason })}`,
+    "DELETE",
+  );
+}
+
+export function listScheduleRelations(projectId: string, planId: string) {
+  return apiGetEnvelope<ScheduleDependency[]>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/relations`,
+  );
+}
+
+export function createScheduleRelation(
+  projectId: string,
+  planId: string,
+  input: ScheduleDependencyInput,
+) {
+  return writeSchedule<ScheduleDependency>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/relations`,
+    "POST",
+    input,
+  );
+}
+
+export function updateScheduleRelation(
+  projectId: string,
+  planId: string,
+  relationId: string,
+  input: ScheduleDependencyPatch,
+) {
+  return writeSchedule<ScheduleDependency>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/relations/${encodeURIComponent(relationId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function deleteScheduleRelation(
+  projectId: string,
+  planId: string,
+  relationId: string,
+  reason?: string,
+) {
+  return writeSchedule<{ deleted: boolean }>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/relations/${encodeURIComponent(relationId)}${scheduleQuery({ reason })}`,
+    "DELETE",
+  );
+}
+
+export function listScheduleMilestones(
+  projectId: string,
+  planId: string,
+  filters: ScheduleListFilters = {},
+) {
+  return apiGetEnvelope<ScheduleMilestone[]>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/milestones${scheduleQuery(filters)}`,
+  );
+}
+
+export function createScheduleMilestone(
+  projectId: string,
+  planId: string,
+  input: ScheduleMilestoneInput,
+) {
+  return writeSchedule<ScheduleMilestone>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/milestones`,
+    "POST",
+    input,
+  );
+}
+
+export function updateScheduleMilestone(
+  projectId: string,
+  planId: string,
+  milestoneId: string,
+  input: ScheduleMilestonePatch,
+) {
+  return writeSchedule<ScheduleMilestone>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/milestones/${encodeURIComponent(milestoneId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function completeScheduleMilestone(
+  projectId: string,
+  planId: string,
+  milestoneId: string,
+  input: ScheduleMilestoneCompleteInput,
+) {
+  return writeSchedule<ScheduleMilestone>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/milestones/${encodeURIComponent(milestoneId)}/complete`,
+    "POST",
+    input,
+  );
+}
+
+export function listScheduleBaselines(projectId: string, planId: string) {
+  return apiGetEnvelope<ScheduleBaseline[]>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/baselines`,
+  );
+}
+
+export function createScheduleBaseline(
+  projectId: string,
+  planId: string,
+  input: ScheduleBaselineInput,
+) {
+  return writeSchedule<ScheduleBaseline>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/baselines`,
+    "POST",
+    input,
+  );
+}
+
+export function compareScheduleBaselineCurrent(
+  projectId: string,
+  planId: string,
+  baselineId: string,
+) {
+  return apiGetEnvelope<ScheduleVersionDiff>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/baselines/compare${scheduleQuery({ baseline_id: baselineId })}`,
+  );
+}
+
+export function compareScheduleBaselineVersions(
+  projectId: string,
+  planId: string,
+  baselineId: string,
+  otherBaselineId: string,
+) {
+  return apiGetEnvelope<ScheduleVersionDiff>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/baselines/${encodeURIComponent(baselineId)}/compare${scheduleQuery({ other_baseline_id: otherBaselineId })}`,
+  );
+}
+
+export function calculateScheduleCpm(projectId: string, planId: string) {
+  return writeSchedule<ScheduleCpmResult>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/cpm/calculate`,
+    "POST",
+  );
+}
+
+export function getScheduleCpm(projectId: string, planId: string) {
+  return apiGetEnvelope<ScheduleCpmResult>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/cpm`,
+  );
+}
+
+export function getScheduleVariance(projectId: string, planId: string, asOf?: string) {
+  return apiGetEnvelope<ScheduleVariance>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/variance${scheduleQuery({ as_of: asOf })}`,
+  );
+}
+
+export function getSchedulePlanWarnings(projectId: string, planId: string) {
+  return apiGetEnvelope<ScheduleWarning[]>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/warnings`,
+  );
+}
+
+export function listScheduleChanges(projectId: string, planId: string) {
+  return apiGetEnvelope<ScheduleChange[]>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/changes`,
+  );
+}
+
+export function createScheduleChange(projectId: string, planId: string, input: ScheduleChangeInput) {
+  return writeSchedule<ScheduleChange>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/changes`,
+    "POST",
+    input,
+  );
+}
+
+export function reviewScheduleChange(
+  projectId: string,
+  planId: string,
+  changeId: string,
+  input: ScheduleChangeReviewInput,
+) {
+  return writeSchedule<ScheduleChange>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/changes/${encodeURIComponent(changeId)}/review`,
+    "POST",
+    input,
+  );
+}
+
+export function executeScheduleChange(
+  projectId: string,
+  planId: string,
+  changeId: string,
+  input: ScheduleOperation = {},
+) {
+  return writeSchedule<ScheduleChange>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/changes/${encodeURIComponent(changeId)}/execute`,
+    "POST",
+    input,
+  );
+}
+
+export function getScheduleChangeImpact(
+  projectId: string,
+  planId: string,
+  changeId: string,
+) {
+  return apiGetEnvelope<ScheduleChangeImpact>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/changes/${encodeURIComponent(changeId)}/impact`,
+  );
+}
+
 
