@@ -10533,4 +10533,87 @@ export function receiveTransferRecord(
   );
 }
 
+/** 资料检索条件：全部可选，多个条件之间为“且”关系。 */
+export interface DocumentSearchInput {
+  keyword?: string;
+  category_id?: string | null;
+  status?: string | null;
+  confidentiality?: string | null;
+  responsible_dept?: string;
+  keyword_tag?: string;
+  doc_date_from?: string | null;
+  doc_date_to?: string | null;
+  has_link?: boolean | null;
+}
+
+export interface DocumentStatusCount {
+  key: string;
+  label: string;
+  count: number;
+}
+
+/** 项目资料统计：内部管理口径，不代表法定验收结论。 */
+export interface DocumentStatistics {
+  total_documents: number;
+  by_status: DocumentStatusCount[];
+  by_category: DocumentStatusCount[];
+  overdue_borrows: number;
+  pending_incoming: number;
+  pending_outgoing: number;
+  pending_archive: number;
+  version_files: number;
+  archive_completeness: number;
+}
+
+export type DocumentWarningLevel = "info" | "warning" | "critical";
+
+export interface DocumentWarning {
+  code: string;
+  level: DocumentWarningLevel;
+  title: string;
+  detail: string;
+  count: number;
+  document_ids: string[];
+}
+
+export type DocumentLinkModule =
+  | "wbs"
+  | "subcontract"
+  | "quality"
+  | "safety"
+  | "equipment"
+  | "labor"
+  | "procurement";
+
+/** 跨模块只读关联：仅回显上游名称，不修改上游模块数据。 */
+export interface DocumentLink {
+  module: DocumentLinkModule;
+  module_label: string;
+  record_id: string;
+  name: string;
+  code: string;
+  exists: boolean;
+}
+
+export function searchDocumentRecords(projectId: string, input: DocumentSearchInput) {
+  return apiRequest<ApiEnvelope<DocumentRecord[]>>(`${documentPath(projectId)}/search`, {
+    method: "POST",
+    body: input,
+  });
+}
+
+export function getDocumentStatistics(projectId: string) {
+  return apiGetEnvelope<DocumentStatistics>(`${documentPath(projectId)}/statistics`);
+}
+
+export function listDocumentWarnings(projectId: string) {
+  return apiGetEnvelope<DocumentWarning[]>(`${documentPath(projectId)}/warnings`);
+}
+
+export function listDocumentLinks(projectId: string, documentId: string) {
+  return apiGetEnvelope<DocumentLink[]>(
+    `${documentPath(projectId)}/${encodeURIComponent(documentId)}/links`,
+  );
+}
+
 

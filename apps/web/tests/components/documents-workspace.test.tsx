@@ -26,8 +26,12 @@ const apiMocks = vi.hoisted(() => ({
   listDocumentCategories: vi.fn(),
   listDocumentDirectories: vi.fn(),
   listDocumentEvents: vi.fn(),
+  listDocumentLinks: vi.fn(),
   listDocumentRecords: vi.fn(),
   listDocumentVersions: vi.fn(),
+  listDocumentWarnings: vi.fn(),
+  getDocumentStatistics: vi.fn(),
+  searchDocumentRecords: vi.fn(),
   listIncomingRecords: vi.fn(),
   listOutgoingRecords: vi.fn(),
   listProjects: vi.fn(),
@@ -303,6 +307,87 @@ function mockDocumentData(projectId: string, status = "draft") {
         status_events: [],
         created_at: "2026-12-02 10:00:00",
         updated_at: "2026-12-02 10:00:00",
+      },
+    ]),
+  );
+
+  apiMocks.getDocumentStatistics.mockResolvedValue(
+    envelope({
+      total_documents: 1,
+      by_status: [
+        { key: "draft", label: "草稿", count: 1 },
+        { key: "archived", label: "已归档", count: 0 },
+      ],
+      by_category: [{ key: "专项施工方案", label: "专项施工方案", count: 1 }],
+      overdue_borrows: 0,
+      pending_incoming: 1,
+      pending_outgoing: 0,
+      pending_archive: 0,
+      version_files: 1,
+      archive_completeness: 0.5,
+    }),
+  );
+  apiMocks.listDocumentWarnings.mockResolvedValue(
+    envelope([
+      {
+        code: "incoming_unreceived",
+        level: "warning",
+        title: "收文待签收",
+        detail: "已登记但尚未签收的收文。",
+        count: 1,
+        document_ids: ["doc-1"],
+      },
+    ]),
+  );
+  apiMocks.searchDocumentRecords.mockResolvedValue(
+    envelope([
+      {
+        id: "doc-1",
+        project_id: projectId,
+        doc_number: docNumber,
+        code: "DOC-0001",
+        name: docName,
+        category_id: "cat-1",
+        category_name: "专项施工方案",
+        directory_id: null,
+        directory_name: "",
+        description: "",
+        authoring_org: "项目经理部",
+        author: "资料员",
+        receiver: "",
+        responsible_dept: "技术部",
+        doc_date: "2026-12-01",
+        received_date: null,
+        archived_date: null,
+        confidentiality: "internal",
+        keywords: [],
+        wbs_task_id: null,
+        contract_id: null,
+        subcontract_party_id: null,
+        quality_record_id: null,
+        safety_record_id: null,
+        equipment_record_id: null,
+        labor_record_id: null,
+        current_version: 1,
+        status,
+        attachments: [],
+        note: "",
+        status_events: [],
+        idempotency_key: null,
+        created_at: "2026-12-02 09:00:00",
+        updated_at: "2026-12-02 09:00:00",
+      },
+    ]),
+  );
+  apiMocks.listDocumentLinks.mockResolvedValue(
+    envelope([
+      {
+        module: "wbs",
+        module_label: "WBS 任务",
+        record_id: "wbs-1",
+        name: "主体结构",
+        code: "1",
+        exists: true,
       },
     ]),
   );
@@ -853,5 +938,96 @@ describe("DocumentWorkspace", () => {
       }),
     );
     expect(apiMocks.receiveTransferRecord).not.toHaveBeenCalled();
+  });
+
+  it("资料检索：提交组合条件并展示命中结果", async () => {
+    await renderLoaded();
+    const panel = openTab("资料检索");
+    expect(within(panel).getByText(/结果将在此展示/)).toBeTruthy();
+
+    const form = within(panel).getByRole("form", { name: "资料检索条件" });
+    fireEvent.change(within(form).getByLabelText("关键字"), { target: { value: " 施工方案 " } });
+    fireEvent.change(within(form).getByLabelText("资料分类"), { target: { value: "cat-1" } });
+    fireEvent.change(within(form).getByLabelText("审批状态"), { target: { value: "draft" } });
+    fireEvent.change(within(form).getByLabelText("资料日期起"), {
+      target: { value: "2026-12-01" },
+    });
+    fireEvent.click(within(form).getByRole("button", { name: "检索" }));
+
+    await waitFor(() =>
+      expect(apiMocks.searchDocumentRecords).toHaveBeenCalledWith("p1", {
+        keyword: "施工方案",
+        responsible_dept: "",
+        keyword_tag: "",
+        category_id: "cat-1",
+        status: "draft",
+        doc_date_from: "2026-12-01",
+      }),
+    );
+    await waitFor(() => expect(within(panel).getByText("共检索到 1 条资料")).toBeTruthy());
+    expect(within(panel).getByText("专项施工方案")).toBeTruthy();
+  });
+
+  it("资料检索：查看跨模块关联为只读回显", async () => {
+    await renderLoaded();
+    const panel = openTab("资料检索");
+    fireEvent.click(within(panel).getByRole("button", { name: "检索" }));
+    await waitFor(() => expect(within(panel).getByText("共检索到 1 条资料")).toBeTruthy());
+
+    fireEvent.click(within(panel).getByRole("button", { name: "查看关联-doc-1" }));
+    await waitFor(() =>
+      expect(apiMocks.listDocumentLinks).toHaveBeenCalledWith("p1", "doc-1"),
+    );
+    await waitFor(() =>
+      expect(within(panel).getByLabelText("关联信息-doc-1").textContent).toContain(
+        "WBS 任务：1 主体结构",
+      ),
+    );
+  });
+
+  it("资料检索：无匹配结果给出空态提示", async () => {
+    apiMocks.searchDocumentRecords.mockResolvedValueOnce(envelope([]));
+    await renderLoaded();
+    const panel = openTab("资料检索");
+    fireEvent.click(within(panel).getByRole("button", { name: "检索" }));
+    await waitFor(() =>
+      expect(within(panel).getByText("没有符合条件的资料，可放宽条件后重试。")).toBeTruthy(),
+    );
+  });
+
+  it("资料检索：失败提示并支持重试", async () => {
+    apiMocks.searchDocumentRecords.mockRejectedValueOnce(new Error("检索服务不可用"));
+    await renderLoaded();
+    const panel = openTab("资料检索");
+    fireEvent.click(within(panel).getByRole("button", { name: "检索" }));
+    await waitFor(() =>
+      expect(within(panel).getByText("检索失败：检索服务不可用")).toBeTruthy(),
+    );
+
+    fireEvent.click(within(panel).getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(apiMocks.searchDocumentRecords).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(within(panel).getByText("共检索到 1 条资料")).toBeTruthy());
+  });
+
+  it("统计与预警：展示统计口径与内部预警", async () => {
+    await renderLoaded();
+    const panel = openTab("统计与预警");
+    await waitFor(() =>
+      expect(within(panel).getByLabelText("资料统计概览")).toBeTruthy(),
+    );
+    expect(within(panel).getByText("50%")).toBeTruthy();
+    expect(within(panel).getByText("【关注】收文待签收（1 项）")).toBeTruthy();
+    expect(within(panel).getByText("统计与预警均为内部管理口径，不代表法定档案验收或合规结论。")).toBeTruthy();
+  });
+
+  it("统计与预警：加载失败可重试", async () => {
+    apiMocks.getDocumentStatistics.mockRejectedValueOnce(new Error("统计服务不可用"));
+    await renderLoaded();
+    const panel = openTab("统计与预警");
+    await waitFor(() =>
+      expect(within(panel).getByText("统计加载失败：统计服务不可用")).toBeTruthy(),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(within(panel).getByLabelText("资料统计概览")).toBeTruthy());
   });
 });

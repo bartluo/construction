@@ -30,6 +30,7 @@ from app.modules.document import (
     DocumentInput,
     DocumentPatch,
     DocumentRepository,
+    DocumentSearchInput,
     IncomingInput,
     OperationInput,
     OutgoingInput,
@@ -376,6 +377,30 @@ def receive_transfer(
     return result(repo.receive_transfer(project_id, transfer_id, data))
 
 
+# ---------------- 检索 / 统计 / 预警 / 跨模块关联 ----------------
+
+
+@router.post("/search", description=NOTICE)
+def search_documents(
+    project_id: str, request: Request, repo: RepositoryDep, data: DocumentSearchInput
+) -> dict[str, Any]:
+    """检索条件放在请求体，避免长条件拼进 URL；无分页参数时一次返回全部匹配项。"""
+    _ensure_project(request, project_id)
+    return result(repo.search_documents(project_id, data))
+
+
+@router.get("/statistics", description=NOTICE)
+def statistics(project_id: str, request: Request, repo: RepositoryDep) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.statistics(project_id))
+
+
+@router.get("/warnings", description=NOTICE)
+def warnings(project_id: str, request: Request, repo: RepositoryDep) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.warnings(project_id))
+
+
 # ---------------- 资料档案 ----------------
 
 
@@ -424,6 +449,14 @@ def create_document(
 ) -> dict[str, Any]:
     _ensure_project(request, project_id)
     return result(repo.create_document(project_id, data))
+
+
+@router.get("/{document_id}/links", description=NOTICE)
+def document_links(
+    project_id: str, document_id: str, request: Request, repo: RepositoryDep
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.document_links(project_id, document_id))
 
 
 @router.get("/{document_id}", description=NOTICE)

@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 
 from app.core.state import state_holder
 from app.infrastructure.storage import build_storage
+from app.main import build_document_link_resolver
 from app.modules.document import InMemoryDocumentRepository
 
 BASE = "/api/v1/projects"
@@ -30,7 +31,10 @@ BASE = "/api/v1/projects"
 def client(client: TestClient) -> Iterator[TestClient]:
     """每个用例使用独立的资料仓储，避免用例间数据串扰（复用会话级应用实例）。"""
     original = client.app.state.document_repository
-    client.app.state.document_repository = InMemoryDocumentRepository()
+    # 复用应用工厂注入的只读关联解析器，保证跨模块关联校验与生产一致
+    client.app.state.document_repository = InMemoryDocumentRepository(
+        link_resolver=build_document_link_resolver(client.app),
+    )
     try:
         yield client
     finally:
@@ -971,3 +975,210 @@ def test_transfer_list_and_isolation(
         _url(other_project_id, f"/transfers/{transfer['id']}/hand-over"), json={}
     )
     assert _error(response, 404) == "移交记录不存在"
+
+
+# ---------------- 检索 / 统计 / 预警 ----------------
+
+
+def test_search_documents_filters(client: TestClient, project_id: str) -> None:
+    cat_a = _category(client, project_id, "施工组织设计")
+    cat_b = _category(client, project_id, "会议纪要")
+    first = _document(
+        client,
+        project_id,
+        cat_a["id"],
+        doc_number="ZL-100",
+        name="主体结构施工方案",
+        keywords=["主体", "方案"],
+        confidentiality="confidential",
+        doc_date="2026-11-01",
+        responsible_dept="技术部",
+    )
+    second = _document(
+        client,
+        project_id,
+        cat_b["id"],
+        doc_number="HY-200",
+        name="监理例会纪要",
+        doc_date="2026-12-05",
+        responsible_dept="项目部",
+    )
+
+    def search(**payload: Any) -> list[dict[str, Any]]:
+        return _data(client.post(_url(project_id, "/search"), json=payload))
+
+    assert {d["id"] for d in search()} == {first["id"], second["id"]}
+    assert [d["id"] for d in search(keyword="施工方案")] == [first["id"]]
+    assert [d["id"] for d in search(category_id=cat_b["id"])] == [second["id"]]
+    assert [d["id"] for d in search(confidentiality="confidential")] == [first["id"]]
+    assert [d["id"] for d in search(keyword_tag="方案")] == [first["id"]]
+    assert [d["id"] for d in search(responsible_dept="技术")] == [first["id"]]
+    assert [d["id"] for d in search(doc_date_from="2026-12-01")] == [second["id"]]
+    assert [d["id"] for d in search(doc_date_to="2026-11-30")] == [first["id"]]
+    assert [d["id"] for d in search(status="draft")] == [first["id"], second["id"]]
+    assert search(status="archived") == []
+    # has_link 为 False 时只返回没有任何跨模块关联的资料
+    assert len(search(has_link=False)) == 2
+
+    # 未知检索字段严格拒绝
+    invalid = client.post(_url(project_id, "/search"), json={"unknown_field": 1})
+    assert invalid.status_code == 422
+
+
+def test_search_scoped_by_project(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    cat = _category(client, project_id)
+    _document(client, project_id, cat["id"])
+    other_cat = _category(client, other_project_id, "施工图纸")
+    _document(client, other_project_id, other_cat["id"], doc_number="TU-001")
+    mine = _data(client.post(_url(project_id, "/search"), json={}))
+    assert len(mine) == 1
+    theirs = _data(client.post(_url(other_project_id, "/search"), json={}))
+    assert [d["doc_number"] for d in theirs] == ["TU-001"]
+
+
+def test_statistics_and_warnings(client: TestClient, project_id: str) -> None:
+    cat = _category(client, project_id)
+    draft = _document(client, project_id, cat["id"], doc_number="ZL-001")
+    approved = _document(client, project_id, cat["id"], doc_number="ZL-002")
+    for action in ("submit", "review", "approve"):
+        _op(client, project_id, approved["id"], action)
+    voided = _document(client, project_id, cat["id"], doc_number="ZL-003")
+    _op(client, project_id, voided["id"], "void", reason="重复登记")
+
+    # 收文未签收
+    _data(
+        client.post(
+            _url(project_id, "/incoming"),
+            json={"title": "监理通知", "received_date": "2026-12-01"},
+        ),
+        201,
+    )
+
+    stats = _data(client.get(_url(project_id, "/statistics")))
+    assert stats["total_documents"] == 3
+    status_counts = {item["key"]: item["count"] for item in stats["by_status"]}
+    assert status_counts["draft"] == 1
+    assert status_counts["approved"] == 1
+    assert status_counts["voided"] == 1
+    assert stats["by_category"][0]["label"] == cat["name"]
+    assert stats["by_category"][0]["count"] == 3
+    assert stats["pending_incoming"] == 1
+    assert stats["pending_archive"] == 1
+
+    warnings = {item["code"]: item for item in _data(client.get(_url(project_id, "/warnings")))}
+    assert warnings["incoming_unreceived"]["count"] == 1
+    assert warnings["approved_unarchived"]["document_ids"] == [approved["id"]]
+    assert warnings["document_without_version"]["count"] == 2  # 作废资料不计入
+    assert draft["id"] in warnings["document_without_version"]["document_ids"]
+    assert "borrow_overdue" not in warnings
+
+
+def test_warnings_overdue_borrow(client: TestClient, project_id: str) -> None:
+    """借阅登记时计划归还日必须不早于当天，逾期由时间推移形成，故回拨仓储时钟模拟。"""
+    now = datetime.now(UTC)
+    tick = [now]
+    client.app.state.document_repository = InMemoryDocumentRepository(
+        clock=lambda: tick[0],
+        link_resolver=build_document_link_resolver(client.app),
+    )
+    doc = _archived_document(client, project_id)
+    borrow = _data(
+        client.post(
+            _url(project_id, "/borrows"),
+            json={
+                "document_id": doc["id"],
+                "borrower": "借阅人甲",
+                "planned_return_date": (now + timedelta(days=3)).date().isoformat(),
+            },
+        ),
+        201,
+    )
+    _data(client.post(_url(project_id, f"/borrows/{borrow['id']}/approve"), json={}))
+    _data(client.post(_url(project_id, f"/borrows/{borrow['id']}/lend"), json={}))
+    tick[0] = now + timedelta(days=10)
+    stats = _data(client.get(_url(project_id, "/statistics")))
+    assert stats["overdue_borrows"] == 1
+    overdue = [
+        item
+        for item in _data(client.get(_url(project_id, "/warnings")))
+        if item["code"] == "borrow_overdue"
+    ]
+    assert overdue and overdue[0]["level"] == "critical"
+    assert overdue[0]["document_ids"] == [doc["id"]]
+
+
+# ---------------- 跨模块只读关联 ----------------
+
+
+def _wbs_task(client: TestClient, pid: str, code: str = "1", name: str = "主体结构") -> dict:
+    response = client.post(f"{BASE}/{pid}/wbs", json={"code": code, "name": name})
+    assert response.status_code == 201, response.text
+    return dict(response.json()["data"])
+
+
+def test_document_link_to_wbs_is_readonly(
+    client: TestClient, project_id: str
+) -> None:
+    task = _wbs_task(client, project_id)
+    cat = _category(client, project_id)
+    doc = _document(client, project_id, cat["id"], wbs_task_id=task["id"])
+    links = _data(client.get(_url(project_id, f"/{doc['id']}/links")))
+    assert len(links) == 1
+    assert links[0]["module"] == "wbs"
+    assert links[0]["module_label"] == "WBS 任务"
+    assert links[0]["code"] == task["code"]
+    assert links[0]["name"] == task["name"]
+    assert links[0]["exists"] is True
+    # 只读：上游任务未被改动
+    upstream = client.get(f"{BASE}/{project_id}/wbs/{task['id']}")
+    assert upstream.status_code == 200
+    assert upstream.json()["data"] == task
+
+
+def test_document_link_rejects_foreign_or_missing(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    foreign_task = _wbs_task(client, other_project_id, code="X1", name="外部任务")
+    cat = _category(client, project_id)
+    # 跨项目 ID：存在但不属于当前项目
+    cross = client.post(
+        _url(project_id),
+        json={
+            "doc_number": "ZL-CROSS",
+            "name": "跨项目关联",
+            "category_id": cat["id"],
+            "wbs_task_id": foreign_task["id"],
+        },
+    )
+    assert "不存在或不属于当前项目" in _error(cross, 422)
+    # 完全不存在的 ID
+    missing = client.post(
+        _url(project_id),
+        json={
+            "doc_number": "ZL-MISS",
+            "name": "不存在关联",
+            "category_id": cat["id"],
+            "wbs_task_id": "wbs_missing",
+        },
+    )
+    assert _error(missing, 422)
+    assert _data(client.get(_url(project_id))) == []
+
+
+def test_document_link_missing_upstream_marked(
+    client: TestClient, project_id: str
+) -> None:
+    task = _wbs_task(client, project_id)
+    cat = _category(client, project_id)
+    doc = _document(client, project_id, cat["id"], wbs_task_id=task["id"])
+    # 模拟上游记录在资料侧保留、但上游已不可查：直接删除上游任务
+    delete = client.delete(f"{BASE}/{project_id}/wbs/{task['id']}")
+    if delete.status_code != 200:
+        pytest.skip("WBS 未提供删除接口，无法模拟上游记录消失")
+    links = _data(client.get(_url(project_id, f"/{doc['id']}/links")))
+    assert links[0]["exists"] is False
+    assert links[0]["name"] == ""
+    # 资料本身不被删除或改写
+    assert _data(client.get(_url(project_id, f"/{doc['id']}")))["wbs_task_id"] == task["id"]

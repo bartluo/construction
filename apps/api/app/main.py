@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -56,6 +57,44 @@ def _resolve_request_id(header_value: str | None) -> str:
     if header_value and _REQUEST_ID_PATTERN.match(header_value):
         return header_value
     return new_request_id()
+
+
+def build_document_link_resolver(
+    app: FastAPI,
+) -> Callable[[str, str, str], tuple[str, str] | None]:
+    """资料模块跨模块关联的只读解析器：(project_id, module, record_id) -> (code, name)。
+
+    只调用其它模块的 get 查询，不写入上游存储；记录不存在或不属于当前项目返回 None。
+    """
+
+    def resolver(project_id: str, module: str, record_id: str) -> tuple[str, str] | None:
+        try:
+            if module == "wbs":
+                task = app.state.task_repository.get(project_id, record_id)
+                return (task.code, task.name)
+            if module == "subcontract":
+                party = app.state.subcontract_repository.get_party(project_id, record_id)
+                return (party.code, party.name)
+            if module == "quality":
+                issue = app.state.quality_repository.get_issue(project_id, record_id)
+                return (issue.code, issue.title)
+            if module == "safety":
+                issue = app.state.safety_repository.get_issue(project_id, record_id)
+                return (issue.code, issue.title)
+            if module == "equipment":
+                equipment = app.state.equipment_repository.get_equipment(project_id, record_id)
+                return (equipment.code, equipment.name)
+            if module == "labor":
+                person = app.state.labor_repository.get_person(project_id, record_id)
+                return (person.code, person.name)
+            if module == "procurement":
+                order = app.state.procurement_repository.get_order(project_id, record_id)
+                return (order.code, order.request_code)
+        except NotFoundError:
+            return None
+        return None
+
+    return resolver
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -175,7 +214,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     # 资料模块：跨模块关联只通过只读查询校验项目归属，不修改其它模块存储
-    app.state.document_repository = InMemoryDocumentRepository()
+    app.state.document_repository = InMemoryDocumentRepository(
+        link_resolver=build_document_link_resolver(app),
+    )
 
     app.add_middleware(
         CORSMiddleware,

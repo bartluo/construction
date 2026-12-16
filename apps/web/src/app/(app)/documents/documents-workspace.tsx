@@ -37,6 +37,8 @@ import {
   DocumentRecordSection,
 } from "./sections";
 import { DocumentVersionSection } from "./version-section";
+import { DocumentSearchSection } from "./search-section";
+import { DocumentStatisticsSection } from "./statistics-section";
 import {
   DOCUMENT_SECTIONS,
   emptyDocumentData,
@@ -215,6 +217,10 @@ export function DocumentWorkspace() {
         return <DocumentArchiveSection {...common} />;
       case "资料移交":
         return <DocumentTransferSection {...common} />;
+      case "资料检索":
+        return <DocumentSearchSection {...common} />;
+      case "统计与预警":
+        return <DocumentStatisticsSection key={refresh} {...common} />;
       default:
         return (
           <p role="status" className="text-sm text-muted-foreground">

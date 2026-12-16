@@ -628,6 +628,100 @@ class DocumentRecord(BaseModel):
     updated_at: datetime
 
 
+# ---------------- 检索 / 统计 / 跨模块关联 ----------------
+
+LinkModule = Literal[
+    "wbs", "subcontract", "quality", "safety", "equipment", "labor", "procurement"
+]
+
+# 资料档案上保存的外键字段与所属模块一一对应
+LINK_FIELDS: dict[LinkModule, str] = {
+    "wbs": "wbs_task_id",
+    "subcontract": "subcontract_party_id",
+    "quality": "quality_record_id",
+    "safety": "safety_record_id",
+    "equipment": "equipment_record_id",
+    "labor": "labor_record_id",
+    "procurement": "contract_id",
+}
+
+MODULE_LABELS: dict[LinkModule, str] = {
+    "wbs": "WBS 任务",
+    "subcontract": "分包单位",
+    "quality": "质量问题",
+    "safety": "安全问题",
+    "equipment": "设备档案",
+    "labor": "劳务人员",
+    "procurement": "采购合同",
+}
+
+
+class DocumentSearchInput(BaseModel):
+    """资料检索条件：全部可选，多个条件之间为“且”关系。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    keyword: str = Field(default="", max_length=200)
+    category_id: str | None = Field(default=None, max_length=100)
+    status: DocumentStatus | None = None
+    confidentiality: Confidentiality | None = None
+    responsible_dept: str = Field(default="", max_length=200)
+    keyword_tag: str = Field(default="", max_length=100)
+    doc_date_from: date | None = None
+    doc_date_to: date | None = None
+    has_link: bool | None = None
+
+
+class StatusCount(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    label: str
+    count: int
+
+
+class DocumentStatistics(BaseModel):
+    """项目资料统计：按状态与分类汇总，全部为内部管理口径。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_documents: int = 0
+    by_status: list[StatusCount] = Field(default_factory=list)
+    by_category: list[StatusCount] = Field(default_factory=list)
+    overdue_borrows: int = 0
+    pending_incoming: int = 0
+    pending_outgoing: int = 0
+    pending_archive: int = 0
+    version_files: int = 0
+    archive_completeness: float = 0.0
+
+
+class DocumentWarning(BaseModel):
+    """预警项：只描述内部管理提醒，不构成法定合规结论。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str
+    level: Literal["info", "warning", "critical"]
+    title: str
+    detail: str
+    count: int
+    document_ids: list[str] = Field(default_factory=list)
+
+
+class DocumentLink(BaseModel):
+    """跨模块只读关联：只回显上游名称，不修改上游模块数据。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    module: LinkModule
+    module_label: str
+    record_id: str
+    name: str
+    code: str = ""
+    exists: bool = True
+
+
 # ---------------- Repository Protocol ----------------
 
 
@@ -756,6 +850,14 @@ class DocumentRepository(Protocol):
         self, project_id: str, transfer_id: str, data: OperationInput
     ) -> TransferRecord: ...
 
+    # ---- 检索 / 统计 / 关联 ----
+    def search_documents(
+        self, project_id: str, data: DocumentSearchInput
+    ) -> list[DocumentRecord]: ...
+    def statistics(self, project_id: str) -> DocumentStatistics: ...
+    def warnings(self, project_id: str) -> list[DocumentWarning]: ...
+    def document_links(self, project_id: str, document_id: str) -> list[DocumentLink]: ...
+
 
 # ---------------- 进程内存实现 ----------------
 
@@ -791,8 +893,15 @@ class InMemoryDocumentRepository:
     - 状态事件只追加，不覆盖历史。
     """
 
-    def __init__(self, *, clock: Callable[[], datetime] = _now) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], datetime] = _now,
+        link_resolver: Callable[[str, LinkModule, str], tuple[str, str] | None] | None = None,
+    ) -> None:
         self._clock = clock
+        # 跨模块关联只做只读查询：(project_id, module, record_id) -> (code, name) 或 None
+        self._link_resolver = link_resolver
         self._projects: dict[str, ProjectDocumentData] = {}
         self._lock = RLock()
 
@@ -930,7 +1039,7 @@ class InMemoryDocumentRepository:
             if cached is not None:
                 return self._copy(cached[1])
             if any(
-                _contains(c.name, name) or _contains(c.code, data.code)
+                _contains(c.name, name) or (data.code and _contains(c.code, data.code))
                 for c in pd.categories.values()
             ):
                 raise ConflictError("该项目已登记相同名称或编码的资料分类")
@@ -1038,7 +1147,7 @@ class InMemoryDocumentRepository:
                 return self._copy(cached[1])
             self._validate_directory(pd, data)
             if any(
-                _contains(d.name, name) or _contains(d.code, data.code)
+                _contains(d.name, name) or (data.code and _contains(d.code, data.code))
                 for d in pd.directories.values()
             ):
                 raise ConflictError("该项目已登记相同名称或编码的资料目录")
@@ -1176,7 +1285,12 @@ class InMemoryDocumentRepository:
         return [self._copy(item) for item in sorted(items, key=lambda x: x.code)]
 
     def _validate_document_input(
-        self, pd: ProjectDocumentData, data: DocumentInput, *, exclude_id: str | None = None
+        self,
+        project_id: str,
+        pd: ProjectDocumentData,
+        data: DocumentInput,
+        *,
+        exclude_id: str | None = None,
     ) -> None:
         # 资料编号在项目范围内唯一
         if any(
@@ -1191,6 +1305,14 @@ class InMemoryDocumentRepository:
             directory = self._directory_or_404(pd, data.directory_id)
             if directory.status == "inactive":
                 raise BusinessRuleError("关联目录已停用，不能创建资料档案")
+        self._validate_links(project_id, data)
+
+    def _validate_links(self, project_id: str, data: DocumentInput) -> None:
+        """登记跨模块关联前，只读校验上游记录存在且属于当前项目。"""
+        for module, field in LINK_FIELDS.items():
+            record_id = getattr(data, field)
+            if record_id:
+                self._resolve_link(project_id, module, record_id)
 
     def create_document(self, project_id: str, data: DocumentInput) -> DocumentRecord:
         doc_number = data.doc_number.strip()
@@ -1199,7 +1321,7 @@ class InMemoryDocumentRepository:
             cached = self._check_idem(pd, "document:create", data.idempotency_key)
             if cached is not None:
                 return self._copy(cached[1])
-            self._validate_document_input(pd, data)
+            self._validate_document_input(project_id, pd, data)
             now = self._now()
             record = DocumentRecord(
                 id=f"doc_{uuid4().hex}",
@@ -1995,3 +2117,244 @@ class InMemoryDocumentRepository:
         self, project_id: str, transfer_id: str, data: OperationInput
     ) -> TransferRecord:
         return self._transfer_transition(project_id, transfer_id, "receive", "received", data)
+
+    # ---- 检索 / 统计 / 预警 / 关联 ----
+
+    def search_documents(
+        self, project_id: str, data: DocumentSearchInput
+    ) -> list[DocumentRecord]:
+        """多条件组合检索；条件之间为“且”，日期区间按资料日期过滤。"""
+        with self._lock:
+            items = list(self._pd(project_id).documents.values())
+        if data.keyword.strip():
+            needle = data.keyword.strip()
+            items = [
+                item
+                for item in items
+                if _contains(item.name, needle)
+                or _contains(item.doc_number, needle)
+                or _contains(item.code, needle)
+                or _contains(item.description, needle)
+            ]
+        if data.category_id:
+            items = [item for item in items if item.category_id == data.category_id]
+        if data.status:
+            items = [item for item in items if item.status == data.status]
+        if data.confidentiality:
+            items = [item for item in items if item.confidentiality == data.confidentiality]
+        if data.responsible_dept.strip():
+            dept = data.responsible_dept.strip()
+            items = [item for item in items if _contains(item.responsible_dept, dept)]
+        if data.keyword_tag.strip():
+            tag = data.keyword_tag.strip()
+            items = [item for item in items if any(_contains(k, tag) for k in item.keywords)]
+        if data.doc_date_from:
+            start = data.doc_date_from
+            items = [item for item in items if item.doc_date and item.doc_date >= start]
+        if data.doc_date_to:
+            end = data.doc_date_to
+            items = [item for item in items if item.doc_date and item.doc_date <= end]
+        if data.has_link is not None:
+            items = [
+                item
+                for item in items
+                if any(getattr(item, field) for field in LINK_FIELDS.values()) == data.has_link
+            ]
+        return [self._copy(item) for item in sorted(items, key=lambda x: x.code)]
+
+    def statistics(self, project_id: str) -> DocumentStatistics:
+        """按状态与分类汇总，并给出借阅逾期、待签收、待归档等运营口径计数。"""
+        today = self._today()
+        with self._lock:
+            pd = self._pd(project_id)
+            documents = list(pd.documents.values())
+            borrows = [self._copy(b) for b in pd.borrows.values()]
+            versions = {k: list(v) for k, v in pd.versions.items()}
+            incoming = list(pd.incoming.values())
+            outgoing = list(pd.outgoing.values())
+            completeness = self.archive_completeness(project_id)
+        status_order: tuple[DocumentStatus, ...] = (
+            "draft",
+            "submitted",
+            "reviewing",
+            "approved",
+            "rejected",
+            "archived",
+            "voided",
+        )
+        status_labels = {
+            "draft": "草稿",
+            "submitted": "已提交",
+            "reviewing": "审核中",
+            "approved": "已审批",
+            "rejected": "已退回",
+            "archived": "已归档",
+            "voided": "已作废",
+        }
+        by_status = [
+            StatusCount(
+                key=key,
+                label=status_labels[key],
+                count=sum(1 for d in documents if d.status == key),
+            )
+            for key in status_order
+        ]
+        category_counts: dict[str, int] = {}
+        for doc in documents:
+            category_counts[doc.category_name or doc.category_id] = (
+                category_counts.get(doc.category_name or doc.category_id, 0) + 1
+            )
+        by_category = [
+            StatusCount(key=name, label=name, count=count)
+            for name, count in sorted(category_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        overdue = 0
+        for borrow in borrows:
+            if borrow.status == "lent" and borrow.planned_return_date:
+                if borrow.planned_return_date < today:
+                    overdue += 1
+        return DocumentStatistics(
+            total_documents=len(documents),
+            by_status=by_status,
+            by_category=by_category,
+            overdue_borrows=overdue,
+            pending_incoming=sum(1 for i in incoming if i.status == "registered"),
+            pending_outgoing=sum(1 for o in outgoing if o.status == "issued"),
+            pending_archive=sum(1 for d in documents if d.status == "approved"),
+            version_files=sum(
+                len(v.attachments) for items in versions.values() for v in items
+            ),
+            archive_completeness=completeness.completeness_rate,
+        )
+
+    def warnings(self, project_id: str) -> list[DocumentWarning]:
+        """内部预警：逾期借阅、待签收收文、待确认发文、已审批未归档、缺附件。"""
+        today = self._today()
+        with self._lock:
+            pd = self._pd(project_id)
+            documents = list(pd.documents.values())
+            borrows = [self._copy(b) for b in pd.borrows.values()]
+            incoming = list(pd.incoming.values())
+            outgoing = list(pd.outgoing.values())
+            versions = {k: list(v) for k, v in pd.versions.items()}
+        items: list[DocumentWarning] = []
+
+        overdue = [
+            b
+            for b in borrows
+            if b.status == "lent" and b.planned_return_date and b.planned_return_date < today
+        ]
+        if overdue:
+            items.append(
+                DocumentWarning(
+                    code="borrow_overdue",
+                    level="critical",
+                    title="借阅逾期未归还",
+                    detail="计划归还日期已过且仍处于借出状态的资料借阅。",
+                    count=len(overdue),
+                    document_ids=sorted({b.document_id for b in overdue}),
+                )
+            )
+
+        pending_incoming = [i for i in incoming if i.status == "registered"]
+        if pending_incoming:
+            items.append(
+                DocumentWarning(
+                    code="incoming_unreceived",
+                    level="warning",
+                    title="收文待签收",
+                    detail="已登记但尚未签收的收文。",
+                    count=len(pending_incoming),
+                    document_ids=sorted(
+                        {i.document_id for i in pending_incoming if i.document_id}
+                    ),
+                )
+            )
+
+        pending_outgoing = [o for o in outgoing if o.status == "issued"]
+        if pending_outgoing:
+            items.append(
+                DocumentWarning(
+                    code="outgoing_unacknowledged",
+                    level="info",
+                    title="发文待确认",
+                    detail="已发出但对方尚未确认签收的发文。",
+                    count=len(pending_outgoing),
+                    document_ids=sorted(
+                        {o.document_id for o in pending_outgoing if o.document_id}
+                    ),
+                )
+            )
+
+        unarchived = [d for d in documents if d.status == "approved"]
+        if unarchived:
+            items.append(
+                DocumentWarning(
+                    code="approved_unarchived",
+                    level="warning",
+                    title="已审批未归档",
+                    detail="审批通过但尚未完成归档检查的资料。",
+                    count=len(unarchived),
+                    document_ids=[d.id for d in unarchived],
+                )
+            )
+
+        without_files = [
+            d
+            for d in documents
+            if d.status not in ("voided",) and not versions.get(d.id)
+        ]
+        if without_files:
+            items.append(
+                DocumentWarning(
+                    code="document_without_version",
+                    level="warning",
+                    title="资料缺少文件版本",
+                    detail="未作废但尚无任何文件版本的资料档案。",
+                    count=len(without_files),
+                    document_ids=[d.id for d in without_files],
+                )
+            )
+        return items
+
+    def _resolve_link(
+        self, project_id: str, module: LinkModule, record_id: str
+    ) -> tuple[str, str]:
+        """跨模块只读校验：记录不存在或不属于当前项目一律拒绝，不改上游数据。"""
+        if self._link_resolver is None:
+            raise BusinessRuleError(
+                f"未配置{MODULE_LABELS[module]}关联校验，不能登记跨模块关联"
+            )
+        resolved = self._link_resolver(project_id, module, record_id)
+        if resolved is None:
+            raise BusinessRuleError(
+                f"{MODULE_LABELS[module]} {record_id} 不存在或不属于当前项目"
+            )
+        return resolved
+
+    def document_links(self, project_id: str, document_id: str) -> list[DocumentLink]:
+        """回显资料已有的跨模块关联；上游已不存在时标记 exists=False，不做删除。"""
+        with self._lock:
+            record = self._document_or_404(self._pd(project_id), document_id)
+        links: list[DocumentLink] = []
+        for module, field in LINK_FIELDS.items():
+            record_id = getattr(record, field)
+            if not record_id:
+                continue
+            resolved = (
+                self._link_resolver(project_id, module, record_id)
+                if self._link_resolver is not None
+                else None
+            )
+            code, name = resolved if resolved is not None else ("", "")
+            links.append(
+                DocumentLink(
+                    module=module,
+                    module_label=MODULE_LABELS[module],
+                    record_id=record_id,
+                    code=code,
+                    name=name,
+                    exists=resolved is not None,
+                )
+            )
+        return links
