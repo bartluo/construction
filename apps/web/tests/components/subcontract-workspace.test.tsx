@@ -48,6 +48,7 @@ const apiMocks = vi.hoisted(() => ({
   reviewSubcontractChange: vi.fn(),
   reviewSubcontractMeasurement: vi.fn(),
   reviewSubcontractPayment: vi.fn(),
+  updateSubcontractParty: vi.fn(),
   verifySubcontractCertificate: vi.fn(),
 }));
 
@@ -107,6 +108,7 @@ function mockSubcontractData(projectId: string) {
       code: "SUB-P-001",
       name: partyName,
       credit_code: "91310000MA1K000001",
+      legal_representative: "王建国",
       party_type: "专业分包",
       contact: "联系人甲",
       phone: "13800000001",
@@ -123,6 +125,7 @@ function mockSubcontractData(projectId: string) {
       code: "SUB-P-002",
       name: secondPartyName,
       credit_code: "91310000MA1K000002",
+      legal_representative: "李建华",
       party_type: "劳务分包",
       contact: "联系人乙",
       phone: "13800000002",
@@ -685,6 +688,7 @@ describe("SubcontractWorkspace", () => {
 
     changeField(form, "单位名称", "新分包单位");
     changeField(form, "统一社会信用代码", "91310000MA1K999999");
+    changeField(form, "法定代表人", "王建国");
     changeField(form, "联系人", "新联系人");
     fireEvent.click(within(form).getByRole("button", { name: "新增单位档案" }));
 
@@ -694,12 +698,51 @@ describe("SubcontractWorkspace", () => {
         expect.objectContaining({
           name: "新分包单位",
           credit_code: "91310000MA1K999999",
+          legal_representative: "王建国",
           contact: "新联系人",
         }),
       );
     });
     await waitForReload(apiMocks.listSubcontractParties, before);
     expect(await screen.findByText("单位档案已创建")).toBeTruthy();
+  });
+
+  it("单位编辑表单回填法定代表人，保存后重新加载显示更新值", async () => {
+    const data = mockSubcontractData("p1");
+    const updatedParty = { ...data.parties[0], legal_representative: "王建国改" };
+    // 首次（初始加载）返回原数据；编辑保存触发的重载返回更新后的法定代表人
+    apiMocks.listSubcontractParties
+      .mockResolvedValueOnce(envelope(data.parties))
+      .mockResolvedValue(envelope([updatedParty, data.parties[1]]));
+    apiMocks.updateSubcontractParty.mockResolvedValue(createdEntity());
+
+    await renderLoaded();
+    const panel = openTab("单位档案");
+
+    // 列表展示法定代表人
+    expect(within(panel).getByText("王建国")).toBeTruthy();
+
+    // 点击编辑，表单回填原值
+    fireEvent.click(within(panel).getByRole("button", { name: "编辑-party-1" }));
+    const editForm = within(panel).getByRole("form", { name: "单位档案编辑表单" });
+    expect(within(editForm).getByLabelText("法定代表人")).toHaveValue("王建国");
+
+    // 修改并保存
+    changeField(editForm, "法定代表人", "王建国改");
+    fireEvent.click(within(editForm).getByRole("button", { name: "保存修改" }));
+
+    await waitFor(() => {
+      expect(apiMocks.updateSubcontractParty).toHaveBeenCalledWith(
+        "p1",
+        "party-1",
+        expect.objectContaining({ legal_representative: "王建国改" }),
+      );
+    });
+
+    // 保存成功后重新加载并显示更新值
+    await waitFor(() => {
+      expect(within(screen.getByRole("tabpanel")).getByText("王建国改")).toBeTruthy();
+    });
   });
 
   it("单位停用有二次确认，取消不发请求而确认调用停用接口", async () => {

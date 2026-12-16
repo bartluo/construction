@@ -235,6 +235,7 @@ export function SubcontractOverviewSection({ data }: DataSectionProps) {
 const partyFields: FieldConfig[] = [
   field("name", "单位名称", { required: true }),
   field("credit_code", "统一社会信用代码"),
+  field("legal_representative", "法定代表人"),
   field("party_type", "单位类型"),
   field("contact", "联系人"),
   field("phone", "联系电话"),
@@ -247,6 +248,7 @@ export function SubcontractPartySection(props: DataSectionProps) {
     { key: "code", header: "编码" },
     { key: "name", header: "单位名称" },
     { key: "credit_code", header: "信用代码" },
+    { key: "legal_representative", header: "法定代表人" },
     { key: "party_type", header: "单位类型" },
     { key: "contact", header: "联系人" },
     { key: "phone", header: "电话" },
@@ -270,6 +272,9 @@ export function SubcontractPartySection(props: DataSectionProps) {
             createSubcontractParty(props.projectId, {
               name: str(values.name),
               credit_code: str(values.credit_code),
+              legal_representative: values.legal_representative
+                ? str(values.legal_representative)
+                : null,
               party_type: str(values.party_type),
               contact: str(values.contact),
               phone: str(values.phone),
@@ -285,6 +290,9 @@ export function SubcontractPartySection(props: DataSectionProps) {
             updateSubcontractParty(props.projectId, id, {
               name: str(values.name),
               credit_code: str(values.credit_code),
+              legal_representative: values.legal_representative
+                ? str(values.legal_representative)
+                : null,
               party_type: str(values.party_type),
               contact: str(values.contact),
               phone: str(values.phone),

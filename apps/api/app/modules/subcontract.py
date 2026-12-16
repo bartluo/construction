@@ -252,6 +252,7 @@ class PartyInput(BaseModel):
 
     name: str = Field(min_length=1, max_length=200)
     credit_code: str = Field(default="", max_length=18)
+    legal_representative: str | None = Field(default=None, max_length=100)
     party_type: str = Field(default="professional", max_length=50)
     contact: str = Field(default="", max_length=100)
     phone: str = Field(default="", max_length=30)
@@ -267,6 +268,7 @@ class PartyPatch(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=200)
     credit_code: str | None = Field(default=None, max_length=18)
+    legal_representative: str | None = Field(default=None, max_length=100)
     party_type: str | None = Field(default=None, max_length=50)
     contact: str | None = Field(default=None, max_length=100)
     phone: str | None = Field(default=None, max_length=30)
@@ -280,6 +282,7 @@ class SubcontractParty(BaseModel):
     code: str
     name: str
     credit_code: str = ""
+    legal_representative: str | None = None
     party_type: str = "professional"
     contact: str = ""
     phone: str = ""
@@ -1649,6 +1652,7 @@ class InMemorySubcontractRepository:
                 code=self._next_code(pd, "party"),
                 name=data.name.strip(),
                 credit_code=credit_code,
+                legal_representative=data.legal_representative,
                 party_type=data.party_type,
                 contact=data.contact,
                 phone=data.phone,

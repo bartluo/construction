@@ -1146,7 +1146,7 @@ def test_extra_forbid_and_unknown_field_returns_422(client: TestClient, project_
     _error(
         client.post(
             _url(project_id, "/parties"),
-            json={"name": "未知单位", "credit_code": USCC_2, "legal_representative": "某人"},
+            json={"name": "未知单位", "credit_code": USCC_2, "legal_rep": "某人"},
         ),
         422,
     )
@@ -1176,7 +1176,7 @@ def test_extra_forbid_and_unknown_field_returns_422(client: TestClient, project_
     _error(
         client.patch(
             _url(project_id, f"/parties/{party['id']}"),
-            json={"legal_representative": "某人"},
+            json={"legal_rep": "某人"},
         ),
         422,
     )
@@ -1357,3 +1357,87 @@ def test_overview_and_statistics_include_frontend_fields(
     assert "confirmed_quantity" in statistics["measurement_summary"]
     assert "paid_amount" in statistics["payment_summary"]
     assert "count" in statistics["evaluation_summary"]
+
+
+def test_party_legal_representative_roundtrip(client: TestClient, project_id: str) -> None:
+    """创建单位提交法定代表人，查询返回一致；PATCH 修改后返回新值。"""
+    party = _data(
+        client.post(
+            _url(project_id, "/parties"),
+            json={
+                "name": "上海华建分包",
+                "credit_code": USCC_1,
+                "legal_representative": "王建国",
+                "party_type": "专业分包",
+                "contact": "张工",
+            },
+        ),
+        201,
+    )
+    assert party["legal_representative"] == "王建国"
+
+    # 查询返回一致
+    fetched = _data(client.get(_url(project_id, f"/parties/{party['id']}")))
+    assert fetched["legal_representative"] == "王建国"
+
+    # PATCH 修改法定代表人
+    patched = _data(
+        client.patch(
+            _url(project_id, f"/parties/{party['id']}"),
+            json={"legal_representative": "李建华"},
+        )
+    )
+    assert patched["legal_representative"] == "李建华"
+    assert patched["name"] == "上海华建分包"
+    assert patched["credit_code"] == USCC_1
+
+    # 再次查询返回新值
+    fetched_again = _data(client.get(_url(project_id, f"/parties/{party['id']}")))
+    assert fetched_again["legal_representative"] == "李建华"
+
+
+def test_party_legal_representative_patch_preserves_unset(
+    client: TestClient, project_id: str
+) -> None:
+    """PATCH 不提交法定代表人时，原值保持不变。"""
+    party = _party(client, project_id, legal_representative="王建国")
+    assert party["legal_representative"] == "王建国"
+
+    patched = _data(
+        client.patch(
+            _url(project_id, f"/parties/{party['id']}"),
+            json={"phone": "13900000000"},
+        )
+    )
+    assert patched["legal_representative"] == "王建国"
+    assert patched["phone"] == "13900000000"
+
+
+def test_party_without_legal_representative_compatible(
+    client: TestClient, project_id: str
+) -> None:
+    """不传该字段创建单位时，兼容性正常，返回 None。"""
+    party = _party(client, project_id)
+    assert party["legal_representative"] is None
+
+    fetched = _data(client.get(_url(project_id, f"/parties/{party['id']}")))
+    assert fetched["legal_representative"] is None
+
+
+def test_party_legal_representative_cross_project_isolation(
+    client: TestClient, project_id: str
+) -> None:
+    """创建单位后，跨项目访问（查询/修改）仍隔离。"""
+    party = _party(client, project_id, legal_representative="王建国")
+    other = _new_project(client, "P-SUB-OTHER-FIX02")
+
+    # 跨项目查询 404
+    _error(client.get(_url(other, f"/parties/{party['id']}")), 404)
+    # 跨项目修改 404
+    _error(
+        client.patch(
+            _url(other, f"/parties/{party['id']}"),
+            json={"legal_representative": "越权修改"},
+        ),
+        404,
+    )

@@ -8762,6 +8762,7 @@ export type SubcontractParty = {
   code: string;
   name: string;
   credit_code: string;
+  legal_representative: string | null;
   party_type: string;
   contact: string;
   phone: string;
@@ -9202,6 +9203,7 @@ export type SubcontractFilters = {
 export type SubcontractPartyInput = {
   name: string;
   credit_code?: string | null;
+  legal_representative?: string | null;
   party_type?: string | null;
   contact?: string | null;
   phone?: string | null;
