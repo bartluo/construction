@@ -432,3 +432,98 @@ P1-SUBCONTRACT-001 后端与前端功能代码、专项测试和既有回归均�
 ## F8. 修复结论
 
 P1-SUBCONTRACT-001-FIX-01 在基线 `50b93ea` 上直接完成：前后端字段契约统一、关键输入模型 `extra="forbid"` 严格校验、PATCH 保留未提交字段、合同仅 `draft` 可编辑与清单重算由后端保证、单位/证照/合同/清单编辑闭环补齐。后端 402 全量与前端 209 全量测试通过，修复功能提交 `764e272` 的后端三个 CI Job 与前端 CI Job 全部 success。数据库治理红线保持未越界。
+
+---
+
+# 追加：P1-SUBCONTRACT-001-FIX-02 补回分包单位法定代表人字段
+
+## F2-1. 修复目标与基线
+
+原始分包单位档案需求包含法定代表人字段；上一轮字段契约修复误删，本轮完整补回，保证「前端创建 → API Client → 后端输入模型 → Repository → 后端响应 → 前端列表展示 → 编辑回填 → PATCH 更新 → 再次查询」全链路往返一致。
+
+| 项目 | 值 |
+| --- | --- |
+| 仓库 | `bartluo/construction` |
+| 分支 | `main` |
+| 修复基线 SHA | `6527cea46f84657b0c629c3272a3004b624585b1` |
+| 修复功能提交 SHA | `04316ddcff3e53a91927938fec54894500ac3118` |
+| 修复前最终功能 HEAD | `6527cea46f84657b0c629c3272a3004b624585b1` |
+| 修复后最终功能 HEAD | `04316ddcff3e53a91927938fec54894500ac3118` |
+
+## F2-2. 修改文件清单（基线 `6527cea` → 功能提交 `04316dd`）
+
+| 文件 | 变更 | 说明 |
+| --- | --- | --- |
+| `apps/api/app/modules/subcontract.py` | 修改 | `SubcontractParty` 领域模型、`PartyInput`、`PartyPatch` 增加 `legal_representative: str \| None`；`create_party` 构造时携带该字段；Repository 深拷贝/查询自动保留 || `apps/api/tests/test_subcontract.py` | 修改 | 新增 4 个 API 层测试（创建往返、PATCH 修改、PATCH 保留未提交、不传兼容、跨项目隔离）；原 extra=forbid 测试改用真正未知字段 `legal_rep` |
+| `apps/web/src/lib/api-client.ts` | 修改 | `SubcontractParty` 与 `SubcontractPartyInput` 增加 `legal_representative` |
+| `apps/web/src/app/(app)/subcontracts/sections.tsx` | 修改 | 单位分区表单加“法定代表人”字段、列表加“法定代表人”列、create/update payload 提交该字段 |
+| `apps/web/tests/components/subcontract-workspace.test.tsx` | 修改 | mock 数据加字段；新增创建提交断言；新增编辑回填/保存后重载显示更新值测试 |
+
+说明：`resource-section.tsx` 无需改动——编辑回填按字段 key 自动完成；证书等级与有效期继续由资质证照模型管理，不在单位模型中重复维护。
+
+## F2-3. 字段契约
+
+- 类型：`legal_representative: str | None`（`PartyInput`/`PartyPatch`/`SubcontractParty` 一致）。
+- 创建：`PartyInput.legal_representative`（可选，默认 `None`）→ `create_party` 写入 `SubcontractParty.legal_representative`。
+- PATCH：`PartyPatch.legal_representative` 经 `model_dump(exclude_unset=True)` 更新；未提交该字段时原值保留。
+- 响应：`get_party`/`list_parties`/创建/更新均返回 `legal_representative`。
+- 兼容性：不传该字段创建时返回 `None`，既有内存数据与旧请求不报错。
+- 前端：表单字段 key `legal_representative` 自动回填；编辑保存提交该字段；列表列 `legal_representative` 显示。
+
+## F2-4. 后端测试（真实 API 层 / TestClient，新增 4 个）
+
+| 测试 | 断言 |
+| --- | --- |
+| `test_party_legal_representative_roundtrip` | 创建提交“王建国”→查询一致；PATCH 改“李建华”→查询返回新值 |
+| `test_party_legal_representative_patch_preserves_unset` | 创建带法定代表人，PATCH 只改 `phone` → `legal_representative` 原值保留 |
+| `test_party_without_legal_representative_compatible` | 不传该字段创建 → 返回 `None`，兼容 |
+| `test_party_legal_representative_cross_project_isolation` | 创建后跨项目查询/修改均 404 |
+
+## F2-5. 前端测试（新增 1 个 + 扩展创建用例）
+
+- 新增 `单位编辑表单回填法定代表人，保存后重新加载显示更新值`：点击编辑 → 表单回填“王建国”→ 修改“王建国改”→ 保存 → 断言 `updateSubcontractParty` 收到新值 → 重载后表格显示“王建国改”。
+- 扩展 `分包单位创建携带表单参数并在成功后刷新列表`：填写“法定代表人”→ 断言 `createSubcontractParty` payload 含 `legal_representative: "王建国"`。
+
+## F2-6. 验证结果
+
+### 后端
+
+- Ruff：`ruff check app/modules/subcontract.py app/api/subcontract.py tests/test_subcontract.py` → All checks passed!
+- Mypy：`mypy app/modules/subcontract.py app/api/subcontract.py` → Success: no issues found
+- 分包专项：`pytest tests/test_subcontract.py -q` → 33 passed
+- 全量回归：`pytest -q --ignore=tests/test_b1_database.py` → 386 passed
+
+### 前端
+
+- ESLint：`next lint` → No ESLint warnings or errors
+- TypeScript：`tsc --noEmit` → exit 0
+- Vitest：全量 20 files / 210 tests passed（分包 15）
+- Next.js production build → exit 0，`/subcontracts` 生成
+
+## F2-7. 修复 CI 核验（真实 GitHub Actions）
+
+| Workflow | Run ID | Commit | Job | 结论 |
+| --- | --- | --- | --- | --- |
+| backend-ci | `49804769038` | `04316ddcff3e53a91927938fec54894500ac3118` | `compose-validate` (`153445859133`) | success |
+| backend-ci | `49804769038` | `04316ddcff3e53a91927938fec54894500ac3118` | `worker-test` (`153445858808`) | success |
+| backend-ci | `49804769038` | `04316ddcff3e53a91927938fec54894500ac3118` | `api-test` (`153445859090`) | success（Ruff/Mypy/Pytest） |
+| frontend-ci | `49804769021` | `04316ddcff3e53a91927938fec54894500ac3118` | `web-check` (`153445858388`) | success（ESLint/TS/Vitest/Next build） |
+
+## F2-8. 数据库治理边界（本轮重申）
+
+| 项 | 状态 | 本轮执行 |
+| --- | --- | --- |
+| GD-06 | DEFER | 未实施 |
+| GD-07 | HOLD | 未实施 |
+| G0 / Design Gate | HOLD | 未实施 |
+| B1 / B2 / B3 | NOT AUTHORIZED | 未实施 |
+| ORM 模型 / Alembic Migration | NOT AUTHORIZED | 未新增、未修改 |
+| DDL / DML | NOT AUTHORIZED | 未执行 |
+| PostgreSQL 连接 | NOT AUTHORIZED | 未连接业务库 |
+| 九张业务表读写 | NOT AUTHORIZED | 未触碰 |
+
+本轮仅修改内存仓储与 Pydantic 模型，仍使用 `InMemorySubcontractRepository`，不引入任何持久化。
+
+## F2-9. 修复结论
+
+P1-SUBCONTRACT-001-FIX-02 在基线 `6527cea` 上完整补回分包单位法定代表人字段，实现创建→查询→编辑→PATCH→再次查询全链路往返一致；字段可选以兼容既有内存数据与旧请求，证书等级与有效期仍由资质证照模型独立管理。后端专项 33 与全量 386 通过，前端全量 210 通过，修复功能提交的后端三个 CI Job 与前端 CI Job 全部 success。数据库治理红线保持未越界。
