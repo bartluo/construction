@@ -205,3 +205,230 @@ $node = "D:\Program Files\Python\Python312\Lib\site-packages\playwright\driver\n
 ## 10. 验收结论
 
 P1-SUBCONTRACT-001 后端与前端功能代码、专项测试和既有回归均已提交并推送 `main`；最终功能 HEAD 的三个后端 CI Job（compose-validate、worker-test、api-test）与前端 CI Job（web-check）均为 success。数据库治理红线保持未越界，模块按内存仓储、只读跨模块关联、Decimal 金额规则与演示边界交付。
+
+---
+
+# 追加：P1-SUBCONTRACT-001-FIX-01 前后端字段契约统一与档案编辑闭环
+
+## F1. 基线、修复提交与最终状态
+
+| 项目 | 值 |
+| --- | --- |
+| 仓库 | `bartluo/construction` |
+| 分支 | `main` |
+| 修复基线 SHA | `50b93ead56e3f90d536a71357342753cc47a3fad` |
+| 修复功能提交 SHA | `764e27204106033579598d0157e85cb6b8cab6a7` |
+| 报告提交前最终功能 HEAD | `764e27204106033579598d0157e85cb6b8cab6a7` |
+| 报告提交后 HEAD | 以 `git rev-parse HEAD` 实际输出为准（见交付摘要） |
+
+说明：本修复在基线 `50b93ea`（P1-SUBCONTRACT-001 交付报告提交）之上直接修复，功能代码与报告分开提交。
+
+## F2. 修复变更清单（基线 `50b93ea` → 修复功能提交 `764e272`）
+
+| 文件 | 变更 | 说明 |
+| --- | --- | --- |
+| `apps/api/app/modules/subcontract.py` | 修改 | 关键 Input/Patch 模型启用 `extra="forbid"`；总览/统计补前端所需字段并修复统计引用；`update_contract` 收紧为仅 `draft` 可编辑；清单 PATCH 重算金额与有效/剩余工程量 |
+| `apps/api/tests/test_subcontract.py` | 修改 | 新增 9 个专项测试（字段往返、PATCH 保留未提交、extra=forbid 422、草稿可编辑/生效归档阻断、清单重算、跨项目隔离、评价状态机、总览统计字段） |
+| `apps/web/src/lib/api-client.ts` | 修改 | 分包类型与 API 函数统一为后端响应字段；核验/审批/动作输入参数对齐 |
+| `apps/web/src/app/(app)/subcontracts/sections.tsx` | 修改 | 各分区表单与列对齐后端字段；单位/证照/合同/清单编辑接入既有 PATCH；总览与档案读取真实响应字段 |
+| `apps/web/src/app/(app)/subcontracts/resource-section.tsx` | 修改 | 增加编辑能力：字段回填、成功刷新、失败保留表单、防重复提交、可编辑条件 |
+| `apps/web/tests/components/subcontract-workspace.test.tsx` | 修改 | mock 数据与断言统一为对齐后的字段契约 |
+
+## F3. 前后端字段契约统一（关键对照）
+
+### F3.1 分包单位（SubcontractParty）
+
+| 字段 | 说明 |
+| --- | --- |
+| `id / project_id / code` | 主键与归属 |
+| `name / credit_code` | 名称、统一社会信用代码 |
+| `party_type` | 分包类型（professional / labor 等） |
+| `contact / phone / address` | 联系方式 |
+| `status / status_events / note` | 状态、事件、备注 |
+| `created_at / updated_at` | 时间戳 |
+
+前端此前使用 `legal_representative / qualification_level / qualification_expiry`，已删除，统一为 `party_type`。
+
+### F3.2 资质证照（SubcontractCertificate）
+
+| 字段 | 说明 |
+| --- | --- |
+| `party_id / party_name` | 归属单位 |
+| `code / name / certificate_no` | 编号、名称、证书号 |
+| `level` | 资质等级 |
+| `valid_from / valid_to` | 有效期起止（日期） |
+| `verify_status` | 核验状态：unverified / pending / verified / rejected / expired |
+| `verify_events` | 核验事件（只追加） |
+| `attachments / note` | 附件与备注 |
+
+前端此前使用 `issued_at / expires_at / scope / status / verify_result / verified_at / verifier`，已统一为上述字段。核验动作输入为 `{ verify_status, operator?, note?, idempotency_key? }`。
+
+### F3.3 合同（SubcontractContract）
+
+| 字段 | 说明 |
+| --- | --- |
+| `party_id` | 签约单位 |
+| `code / name` | 合同编号、名称 |
+| `contract_type / scope / work_area` | 合同类型、范围、工作区域 |
+| `pricing_method` | 计价方式：fixed_total / unit_price / provisional / other |
+| `status` | draft / active / archived |
+| `signed_date / planned_start / planned_end` | 签订与计划工期（日期） |
+| `tax_rate / amount_ex_tax / tax_amount / amount_incl_tax` | 税率与金额（字符串 Decimal） |
+| `payment_terms` | 付款条款列表 |
+| `quality_requirement / safety_requirement / duration_requirement` | 质量/安全/工期要求 |
+| `retention_ratio` | 保留金比例 |
+
+前端此前使用 `terms / version / archived_at`，已删除；合同列表金额列使用 `confirmed_measurement_amount / paid_amount / unpaid_amount`。
+
+### F3.4 清单（SubcontractItem）
+
+| 字段 | 说明 |
+| --- | --- |
+| `code / name` | 清单项编号、名称 |
+| `unit / quantity / unit_price / amount` | 单位、工程量、单价、金额 |
+| `location / work_area / scope_description` | 部位、区域、范围描述 |
+| `confirmed_quantity / confirmed_amount` | 已计量工程量与金额 |
+| `approved_quantity_adjustment` | 已批准数量调整 |
+| `effective_quantity / remaining_quantity` | 有效工程量、剩余可计量 |
+| `over_contract / note` | 是否超合同、备注 |
+
+前端此前使用 `specification / amount_ex_tax / tax_rate / tax_amount / amount_incl_tax / confirmed_amount_ex_tax`，已统一为上述字段；PATCH 后 `amount / effective_quantity / remaining_quantity` 由后端重算。
+
+### F3.5 变更（SubcontractChange）
+
+| 字段 | 说明 |
+| --- | --- |
+| `code / kind` | 编号、类型（variation / supplementary） |
+| `reason / scope_change` | 原因、范围变化 |
+| `amount_delta` | 金额增减 |
+| `amount_before_ex_tax / amount_after_ex_tax` | 变更前后不含税金额 |
+| `status / approval_history` | 状态与审批历史（只追加） |
+
+前端此前使用 `title / amount_delta_ex_tax / tax_delta / amount_delta_incl_tax / original_amount_ex_tax / new_amount_ex_tax / review_note / reviewer / reviewed_at`，已统一。
+
+### F3.6 进退场（SubcontractEntry / SubcontractExit）
+
+- 进场：`party_id / contract_id / code / planned_date / actual_date / work_area / scope / site_manager / status / note`。前端此前使用 `person_count / entry_date`，已删除；表单提交 `planned_date / work_area / scope / site_manager / note`。
+- 退场：`entry_id / code / planned_date / actual_date / reason / status`。前端此前使用 `person_count / exit_date / work_area / note`，已删除；表单提交 `entry_id / planned_date / reason`。
+
+### F3.7 计量（SubcontractMeasurement）
+
+| 字段 | 说明 |
+| --- | --- |
+| `contract_id / item_id / item_code / item_name` | 归属合同与清单项 |
+| `code / period` | 申报编号、期间 |
+| `declared_quantity / reviewed_quantity / confirmed_quantity` | 申报/复核/确认工程量 |
+| `unit / unit_price / declared_date / reporter` | 单位、单价、申报日期、申报人 |
+| `confirmed_amount` | 确认金额 |
+| `status / correction_of / over_contract` | 状态、更正来源、是否超合同 |
+| `reviewer / review_comment / reviewed_at` | 审核人、审核意见、审核时间 |
+
+前端申报表单新增 `declared_date / reporter / location`；审核动作输入 `reviewer` 改为 `operator`。
+
+### F3.8 付款（SubcontractPayment）
+
+| 字段 | 说明 |
+| --- | --- |
+| `contract_id / code / period` | 归属合同、编号、期间 |
+| `requested_date / payment_reference` | 申请日期、支付登记号 |
+| `review_comment / reviewer / reviewed_at` | 审核信息 |
+| `status / note / idempotency_key` | 状态、备注、幂等键 |
+
+前端此前使用 `term_name / apply_date / applicant / measurement_ids / retention_deduction / bond_deduction / advance_deduction / other_deduction / net_amount / over_limit_exception / exception_reason / paid_at`，已统一；审核输入用 `reference`（PaymentReviewInput 字段）。
+
+### F3.9 关联（SubcontractRelation）
+
+| 字段 | 说明 |
+| --- | --- |
+| `schedule_task_code / schedule_task_name` | 进度任务编码与名称（只读） |
+| `schedule_planned_percent / schedule_actual_percent` | 计划/实际进度百分比 |
+
+前端此前使用 `planned_percent / actual_percent / note`，已删除；列用 `schedule_task_name / schedule_planned_percent / schedule_actual_percent`。
+
+### F3.10 评价（SubcontractEvaluation）
+
+| 字段 | 说明 |
+| --- | --- |
+| `contract_id / code` | 归属合同、编号 |
+| `management_score / overall_score` | 管理评分、综合评分 |
+| `comment / evaluator` | 评价意见、评价人 |
+| `status` | draft / submitted / finalized |
+
+前端此前使用 `party_id / cooperation_score / total_score / level / reviewer / improvement`，已删除；动作仅 `submit / finalize`，参数 `operator`。
+
+### F3.11 预警（SubcontractWarning）
+
+| 字段 | 说明 |
+| --- | --- |
+| `type / level / message` | 类型、级别、消息 |
+| `party_code / contract_code` | 关联单位/合同编码 |
+| `source_type / source_id / source_code / detail` | 来源与详情 |
+
+前端此前使用 `kind / title / due_date / created_at`，已删除；总览预警卡显示真实 `warning.message`。
+
+### F3.12 总览与统计（SubcontractOverview / SubcontractStatistics）
+
+- 总览：`party_count / contract_count / active_contract_count / item_count / measurement_count / payment_count / evaluation_count / on_site_party_count / payable_amount / paid_amount / confirmed_quantity_total / warning_count`。金额字段两位小数、`confirmed_quantity_total` 三位工程量精度。
+- 统计：`month / contract_summary / measurement_summary / payment_summary / evaluation_summary`；保留 `contract_performance / party_performance`。
+- 档案平均分读 `archive.performance.average_evaluation_score`。
+
+## F4. 编辑闭环（补齐档案编辑）
+
+| 分区 | 编辑方式 | 说明 |
+| --- | --- | --- |
+| 单位档案 | 行内编辑 → PATCH `/parties/{id}` | 复用 `ResourceSection` 编辑能力 |
+| 资质证照 | 行内编辑 → PATCH `/certificates/{id}` | 编辑载荷不含 `party_id` |
+| 合同管理 | 行内编辑 → PATCH `/contracts/{id}` | 仅 `draft` 可编辑（`canEdit` 与后端一致）；生效/归档后 PATCH 返回 422 |
+| 清单管理 | 行内编辑 → PATCH `/contracts/{id}/items/{item_id}` | 归档合同清单编辑 422；PATCH 重算金额与工程量 |
+
+编辑闭环统一行为：进入编辑回填表单（`aria-label` 区分新建/编辑）、提交按钮“保存修改”、`saving` 阻断重复提交、成功（返回非 `false`）后刷新列表并退出编辑、失败保留表单与编辑状态。PATCH 载荷裁剪不可 Patch 字段（`party_id / contract_id / code`）以通过 `extra="forbid"`。
+
+## F5. 自动化测试结果
+
+### F5.1 后端（基线 373 → 本次 402 全量通过）
+
+- Ruff：`ruff check` 分包模块与测试 → All checks passed!
+- Mypy：`mypy app/modules/subcontract.py app/api/subcontract.py` → Success: no issues found
+- 分包专项：`pytest tests/test_subcontract.py -q` → 29 passed
+- 全量回归：`pytest -q --ignore=tests/test_b1_database.py` → 402 passed
+
+新增 9 个专项测试覆盖：单位/合同字段往返与 PATCH 保留未提交、证照往返与过期预警、extra=forbid 未知字段 422、草稿可编辑而生效/归档阻断、清单 PATCH 重算、归档合同清单编辑阻断、跨项目 PATCH 隔离、评价状态机、总览/统计前端字段。
+
+### F5.2 前端（全量 209 passed / 20 files）
+
+- ESLint：`--max-warnings 0` → exit 0
+- TypeScript：`tsc --noEmit` → exit 0
+- Vitest：全量 20 files / 209 tests passed（分包 14 tests）
+- Next.js production build：exit 0，`/subcontracts` 生成
+
+分包 14 个测试覆盖：12 分区渲染、各分区写入、停用/核验/生效/审批/审核动作、编辑回填保存、防重复提交、项目切换清空重载、失败提示与重试、日期与核验状态显示。
+
+## F6. 修复 CI 核验（真实 Job 结果）
+
+| Workflow | Run ID | Commit | Job | 结论 |
+| --- | --- | --- | --- | --- |
+| backend-ci | `49788350628` | `764e27204106033579598d0157e85cb6b8cab6a7` | `compose-validate` (`153389194716`) | success |
+| backend-ci | `49788350628` | `764e27204106033579598d0157e85cb6b8cab6a7` | `worker-test` (`153389194569`) | success |
+| backend-ci | `49788350628` | `764e27204106033579598d0157e85cb6b8cab6a7` | `api-test` (`153389194738`) | success（402 passed） |
+| frontend-ci | `49788350661` | `764e27204106033579598d0157e85cb6b8cab6a7` | `web-check` (`153389193928`) | success（20 files / 209 tests） |
+
+说明：以上结果来自 GitHub Actions 真实运行日志，非本地模拟。
+
+## F7. 数据库治理边界（本次修复重申）
+
+| 项 | 状态 | 本次执行 |
+| --- | --- | --- |
+| GD-06 | DEFER | 未实施 |
+| GD-07 | HOLD | 未实施 |
+| G0 / Design Gate | HOLD | 未实施 |
+| B1 / B2 / B3 | NOT AUTHORIZED | 未实施 |
+| ORM 模型 / Alembic Migration | NOT AUTHORIZED | 未新增、未修改 |
+| DDL / DML | NOT AUTHORIZED | 未执行 |
+| PostgreSQL 连接 | NOT AUTHORIZED | 未连接业务库 |
+| 九张业务表读写 | NOT AUTHORIZED | 未触碰 |
+
+本次修复仅修改内存仓储与 Pydantic 模型，仍使用 `InMemorySubcontractRepository`，不引入任何持久化。
+
+## F8. 修复结论
+
+P1-SUBCONTRACT-001-FIX-01 在基线 `50b93ea` 上直接完成：前后端字段契约统一、关键输入模型 `extra="forbid"` 严格校验、PATCH 保留未提交字段、合同仅 `draft` 可编辑与清单重算由后端保证、单位/证照/合同/清单编辑闭环补齐。后端 402 全量与前端 209 全量测试通过，修复功能提交 `764e272` 的后端三个 CI Job 与前端 CI Job 全部 success。数据库治理红线保持未越界。
