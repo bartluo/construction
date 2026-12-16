@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -13,6 +13,10 @@ from fastapi.testclient import TestClient
 
 from app.core.config import get_settings
 from app.main import create_app
+
+# 后端逾期与时限判定统一按 UTC 时间比较，测试日期基准同样取 UTC 当日，
+# 避免在 UTC+8 等时区跨日窗口内出现"本地日期比 UTC 日期晚一天"的误判。
+_TODAY = datetime.now(UTC).date()
 
 BASE = "/api/v1/projects"
 
@@ -182,7 +186,7 @@ def _issue(
         "description": "现场实测保护层偏小",
         "responsible_unit": "钢筋班",
         "responsible_person": "李四",
-        "rectification_deadline": deadline or (date.today() + timedelta(days=7)).isoformat(),
+        "rectification_deadline": deadline or (_TODAY + timedelta(days=7)).isoformat(),
         **extra,
     }
     if lot is not None:
@@ -196,7 +200,7 @@ def _rectification(
     payload = {
         "responsible_unit": "钢筋班",
         "responsible_person": "李四",
-        "deadline": (date.today() + timedelta(days=5)).isoformat(),
+        "deadline": (_TODAY + timedelta(days=5)).isoformat(),
         "requirement": "增加保护层垫块并复测",
         "measures": "补加垫块、重新绑扎",
         "operator": "质检员",
@@ -239,7 +243,7 @@ def _review(
                 _url(project_id, f"/issues/{issue['id']}/reviews"),
                 json={
                     "reviewer": "王监理",
-                    "reviewed_at": date.today().isoformat(),
+                    "reviewed_at": _TODAY.isoformat(),
                     "result": result,
                     "opinion": opinion,
                 },
@@ -491,7 +495,7 @@ def test_issue_registration_and_severity_validation(client: TestClient, project_
                 "location": "现场",
                 "responsible_unit": "钢筋班",
                 "responsible_person": "李四",
-                "rectification_deadline": (date.today() + timedelta(days=3)).isoformat(),
+                "rectification_deadline": (_TODAY + timedelta(days=3)).isoformat(),
             },
         ),
         422,
@@ -516,7 +520,7 @@ def test_issue_links_wbs_task(client: TestClient, project_id: str) -> None:
                     "location": "现场",
                     "responsible_unit": "钢筋班",
                     "responsible_person": "李四",
-                    "rectification_deadline": (date.today() + timedelta(days=7)).isoformat(),
+                    "rectification_deadline": (_TODAY + timedelta(days=7)).isoformat(),
                     "wbs_task_id": "task-not-exist",
                 },
             ),
@@ -542,7 +546,7 @@ def test_rectification_notice_and_duplicate_protection(client: TestClient, proje
                 json={
                     "responsible_unit": "钢筋班",
                     "responsible_person": "李四",
-                    "deadline": (date.today() + timedelta(days=5)).isoformat(),
+                    "deadline": (_TODAY + timedelta(days=5)).isoformat(),
                     "requirement": "增加保护层垫块并复测",
                     "measures": "补加垫块、重新绑扎",
                     "operator": "质检员",
@@ -583,13 +587,11 @@ def test_rectification_submit_and_return(client: TestClient, project_id: str) ->
 
 
 def test_rectification_overdue_marking(client: TestClient, project_id: str) -> None:
-    # 逾期判定按 UTC 自然日进行，测试日期同样以 UTC 当日为基准，避免本地时区跨日误判。
-    utc_today = datetime.now(UTC).date()
     issue = _issue(
-        client, project_id, deadline=(utc_today - timedelta(days=3)).isoformat()
+        client, project_id, deadline=(_TODAY - timedelta(days=3)).isoformat()
     )
     rec = _rectification(
-        client, project_id, issue, deadline=(utc_today - timedelta(days=1)).isoformat()
+        client, project_id, issue, deadline=(_TODAY - timedelta(days=1)).isoformat()
     )
     overdue = _data(client.post(_url(project_id, "/rectifications/mark-overdue")))
     assert [row["id"] for row in overdue] == [rec["id"]]
@@ -642,7 +644,7 @@ def test_review_history_not_overwritten(client: TestClient, project_id: str) -> 
             _url(project_id, f"/issues/{issue['id']}/reviews"),
             json={
                 "reviewer": "王监理",
-                "reviewed_at": date.today().isoformat(),
+                "reviewed_at": _TODAY.isoformat(),
                 "result": "passed",
                 "opinion": "复查通过",
             },
@@ -663,7 +665,7 @@ def test_review_requires_opinion_and_rectification(client: TestClient, project_i
             _url(project_id, f"/issues/{issue['id']}/reviews"),
             json={
                 "reviewer": "王监理",
-                "reviewed_at": date.today().isoformat(),
+                "reviewed_at": _TODAY.isoformat(),
                 "result": "passed",
                 "opinion": "同意关闭",
             },
@@ -677,7 +679,7 @@ def test_review_requires_opinion_and_rectification(client: TestClient, project_i
             _url(project_id, f"/issues/{issue['id']}/reviews"),
             json={
                 "reviewer": "王监理",
-                "reviewed_at": date.today().isoformat(),
+                "reviewed_at": _TODAY.isoformat(),
                 "result": "passed",
                 "opinion": "",
             },
@@ -794,7 +796,7 @@ def test_material_unqualified_requires_documents_and_converts(
                     "severity": "critical",
                     "responsible_unit": "供应商",
                     "responsible_person": "供应商代表",
-                    "rectification_deadline": (date.today() + timedelta(days=5)).isoformat(),
+                    "rectification_deadline": (_TODAY + timedelta(days=5)).isoformat(),
                 },
             ),
             201,
@@ -810,7 +812,7 @@ def test_material_unqualified_requires_documents_and_converts(
                     "severity": "critical",
                     "responsible_unit": "供应商",
                     "responsible_person": "供应商代表",
-                    "rectification_deadline": (date.today() + timedelta(days=5)).isoformat(),
+                    "rectification_deadline": (_TODAY + timedelta(days=5)).isoformat(),
                 },
             ),
             201,
@@ -1026,7 +1028,7 @@ def test_failed_operation_leaves_no_partial_data(client: TestClient, project_id:
             json={
                 "responsible_unit": "",
                 "responsible_person": "李四",
-                "deadline": date.today().isoformat(),
+                "deadline": _TODAY.isoformat(),
                 "requirement": "整改",
             },
         ),
