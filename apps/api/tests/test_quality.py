@@ -583,9 +583,13 @@ def test_rectification_submit_and_return(client: TestClient, project_id: str) ->
 
 
 def test_rectification_overdue_marking(client: TestClient, project_id: str) -> None:
-    issue = _issue(client, project_id, deadline=(date.today() - timedelta(days=3)).isoformat())
+    # 逾期判定按 UTC 自然日进行，测试日期同样以 UTC 当日为基准，避免本地时区跨日误判。
+    utc_today = datetime.now(UTC).date()
+    issue = _issue(
+        client, project_id, deadline=(utc_today - timedelta(days=3)).isoformat()
+    )
     rec = _rectification(
-        client, project_id, issue, deadline=(date.today() - timedelta(days=1)).isoformat()
+        client, project_id, issue, deadline=(utc_today - timedelta(days=1)).isoformat()
     )
     overdue = _data(client.post(_url(project_id, "/rectifications/mark-overdue")))
     assert [row["id"] for row in overdue] == [rec["id"]]

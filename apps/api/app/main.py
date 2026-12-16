@@ -13,6 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
+from app.api.change import router as change_router
 from app.api.cost import router as cost_router
 from app.api.document import router as document_router
 from app.api.equipment import router as equipment_router
@@ -35,6 +36,7 @@ from app.core.state import AppState, state_holder
 from app.infrastructure.db import create_engine, create_session_factory
 from app.infrastructure.redis_client import create_redis_client
 from app.infrastructure.storage import build_storage
+from app.modules.change import InMemoryChangeRepository
 from app.modules.cost import InMemoryCostRepository
 from app.modules.document import InMemoryDocumentRepository
 from app.modules.equipment import InMemoryEquipmentRepository
@@ -90,6 +92,57 @@ def build_document_link_resolver(
             if module == "procurement":
                 order = app.state.procurement_repository.get_order(project_id, record_id)
                 return (order.code, order.request_code)
+        except NotFoundError:
+            return None
+        return None
+
+    return resolver
+
+
+def build_change_link_resolver(
+    app: FastAPI,
+) -> Callable[[str, str, str], tuple[str, str] | None]:
+    """变更模块跨模块关联的只读解析器：(project_id, module, record_id) -> (code, name)。
+
+    只调用其它模块的 get 查询，不写入上游存储；记录不存在或不属于当前项目返回 None。
+    施工计划任务需要 plan_id，变更模块只关联计划本身。
+    """
+
+    def resolver(project_id: str, module: str, record_id: str) -> tuple[str, str] | None:
+        try:
+            if module == "wbs":
+                task = app.state.task_repository.get(project_id, record_id)
+                return (task.code, task.name)
+            if module == "schedule":
+                plan = app.state.schedule_repository.get_plan(project_id, record_id)
+                return (plan.code, plan.name)
+            if module == "contract":
+                contract = app.state.cost_repository.get_contract(project_id, record_id)
+                return (contract.code, contract.name)
+            if module == "cost_subject":
+                subject = app.state.cost_repository.get_subject(project_id, record_id)
+                return (subject.code, subject.name)
+            if module == "subcontract":
+                party = app.state.subcontract_repository.get_party(project_id, record_id)
+                return (party.code, party.name)
+            if module == "procurement":
+                order = app.state.procurement_repository.get_order(project_id, record_id)
+                return (order.code, order.request_code)
+            if module == "quality":
+                issue = app.state.quality_repository.get_issue(project_id, record_id)
+                return (issue.code, issue.title)
+            if module == "safety":
+                issue = app.state.safety_repository.get_issue(project_id, record_id)
+                return (issue.code, issue.title)
+            if module == "equipment":
+                equipment = app.state.equipment_repository.get_equipment(project_id, record_id)
+                return (equipment.code, equipment.name)
+            if module == "labor":
+                person = app.state.labor_repository.get_person(project_id, record_id)
+                return (person.code, person.name)
+            if module == "document":
+                document = app.state.document_repository.get_document(project_id, record_id)
+                return (document.code, document.name)
         except NotFoundError:
             return None
         return None
@@ -217,6 +270,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.document_repository = InMemoryDocumentRepository(
         link_resolver=build_document_link_resolver(app),
     )
+    # 变更模块：WBS / 计划 / 合同 / 成本科目 / 分包 / 资料 均只读校验
+    app.state.change_repository = InMemoryChangeRepository(
+        link_resolver=build_change_link_resolver(app),
+    )
 
     app.add_middleware(
         CORSMiddleware,
@@ -259,6 +316,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(schedule_router, prefix="/api/v1")
     app.include_router(subcontract_router, prefix="/api/v1")
     app.include_router(document_router, prefix="/api/v1")
+    app.include_router(change_router, prefix="/api/v1")
     return app
 
 
