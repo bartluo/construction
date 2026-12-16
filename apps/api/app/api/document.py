@@ -7,14 +7,19 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 from datetime import date
 from typing import Annotated, Any
+from urllib.parse import quote
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 
 from app.api.projects import paginate, result
 from app.api.projects import repository as projects_repository
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import BusinessRuleError, NotFoundError
 from app.modules.document import (
     CategoryInput,
     CategoryPatch,
@@ -24,6 +29,8 @@ from app.modules.document import (
     DocumentPatch,
     DocumentRepository,
     OperationInput,
+    UploadInput,
+    VersionInput,
 )
 
 NOTICE = (
@@ -285,3 +292,77 @@ def archive_document(
 ) -> dict[str, Any]:
     _ensure_project(request, project_id)
     return result(repo.archive_document(project_id, document_id, data))
+
+
+# ---------------- 文件版本 ----------------
+
+
+@router.post("/files/upload", status_code=status.HTTP_201_CREATED, description=NOTICE)
+async def upload_file(
+    project_id: str, request: Request, repo: RepositoryDep, data: UploadInput
+) -> dict[str, Any]:
+    """附件上传：真实字节写入存储抽象，返回服务端生成的存储键与哈希。
+
+    上传本身不登记版本；只有真实落盘后才能通过新增版本接口引用该存储键。
+    """
+    _ensure_project(request, project_id)
+    try:
+        raw = base64.b64decode(data.content_base64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise BusinessRuleError("文件内容不是合法的 base64 编码") from exc
+    if not raw:
+        raise BusinessRuleError("上传文件内容为空")
+    name = data.name.replace("\\", "/").split("/")[-1].strip() or "attachment"
+    storage = request.app.state.storage
+    storage_key = await storage.save(f"documents/{project_id}/{uuid4().hex}/{name}", raw)
+    # 回读确认对象确实存在，避免把失败的写入当成成功。
+    if not await storage.exists(storage_key):
+        raise BusinessRuleError("附件保存失败，请重试")
+    return result(
+        {
+            "file": {
+                "name": name,
+                "size": len(raw),
+                "content_type": data.content_type,
+                "storage_key": storage_key,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "status": "stored",
+            },
+            "note": data.note,
+        }
+    )
+
+
+@router.get("/files/download", description=NOTICE)
+async def download_file(project_id: str, request: Request, storage_key: str) -> Response:
+    """按存储键下载附件字节；存储键必须属于当前项目的上传目录。"""
+    _ensure_project(request, project_id)
+    prefix = f"documents/{project_id}/"
+    if not storage_key.startswith(prefix):
+        raise BusinessRuleError("存储键不属于当前项目")
+    storage = request.app.state.storage
+    if not await storage.exists(storage_key):
+        raise NotFoundError("附件不存在")
+    raw = await storage.read(storage_key)
+    filename = quote(storage_key.rsplit("/", 1)[-1])
+    return Response(
+        content=raw,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/{document_id}/versions", description=NOTICE)
+def list_versions(
+    project_id: str, document_id: str, request: Request, repo: RepositoryDep
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.list_versions(project_id, document_id))
+
+
+@router.post("/{document_id}/versions", status_code=status.HTTP_201_CREATED, description=NOTICE)
+def add_version(
+    project_id: str, document_id: str, request: Request, repo: RepositoryDep, data: VersionInput
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.add_version(project_id, document_id, data))

@@ -1,32 +1,46 @@
-﻿"""P1-DOCUMENT-001 工程资料与档案管理专项测试（D1 分类/目录/档案/状态机）。
+"""P1-DOCUMENT-001 工程资料与档案管理专项测试（D1 分类/目录/档案/状态机，D2 文件版本）。
 
 全部通过真实 API 层 TestClient 验证：分类与目录 CRUD、资料档案创建/查询/修改、
 项目隔离、资料编号唯一性、审批状态机、非法状态转换阻断、作废原因必填、
-事件历史完整性。后续子阶段（版本/收发文/借阅/归档/移交/统计）在各自阶段补充。
+事件历史完整性、附件真实落盘与版本只追加。后续子阶段（收发文/借阅/归档/移交/
+统计）在各自阶段补充。
 """
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
+import base64
+import hashlib
+from collections.abc import Iterator
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.core.config import get_settings
-from app.main import create_app
+from app.core.state import state_holder
+from app.infrastructure.storage import build_storage
+from app.modules.document import InMemoryDocumentRepository
 
 BASE = "/api/v1/projects"
 
 
 @pytest.fixture()
-def client() -> TestClient:
-    get_settings.cache_clear()
-    return TestClient(create_app())
+def client(client: TestClient) -> Iterator[TestClient]:
+    """每个用例使用独立的资料仓储，避免用例间数据串扰（复用会话级应用实例）。"""
+    original = client.app.state.document_repository
+    client.app.state.document_repository = InMemoryDocumentRepository()
+    try:
+        yield client
+    finally:
+        client.app.state.document_repository = original
 
 
 def _new_project(client: TestClient, code: str) -> str:
-    response = client.post(BASE, json={"code": code, "name": f"{code} 项目"})
+    # 项目仓储为会话级共享，编码追加唯一后缀避免跨用例冲突
+    unique = f"{code}-{uuid4().hex[:8].upper()}"
+    response = client.post(BASE, json={"code": unique, "name": f"{unique} 项目"})
     assert response.status_code == 201, response.text
     return str(response.json()["data"]["id"])
 
@@ -142,7 +156,11 @@ def test_category_crud(client: TestClient, project_id: str) -> None:
     assert updated["name"] == "施工方案"
 
     # 停用
-    disabled = _data(client.post(_url(project_id, f"/categories/{cat['id']}/disable"), json={"reason": "分类调整"}))
+    disabled = _data(
+        client.post(
+            _url(project_id, f"/categories/{cat['id']}/disable"), json={"reason": "分类调整"}
+        )
+    )
     assert disabled["status"] == "inactive"
     assert disabled["status_events"][-1]["action"] == "disable"
 
@@ -153,10 +171,14 @@ def test_category_duplicate_conflict(client: TestClient, project_id: str) -> Non
     assert "已登记相同名称" in _error(response, 409)
 
 
-def test_category_disable_with_active_directory_blocked(client: TestClient, project_id: str) -> None:
+def test_category_disable_with_active_directory_blocked(
+    client: TestClient, project_id: str
+) -> None:
     cat = _category(client, project_id)
     _directory(client, project_id, cat["id"])
-    response = client.post(_url(project_id, f"/categories/{cat['id']}/disable"), json={"reason": "停用"})
+    response = client.post(
+        _url(project_id, f"/categories/{cat['id']}/disable"), json={"reason": "停用"}
+    )
     assert "关联启用中的资料目录" in _error(response, 422)
 
 
@@ -169,7 +191,9 @@ def test_directory_crud(client: TestClient, project_id: str) -> None:
     assert d["category_name"] == cat["name"]
     assert d["code"].startswith("DDI-")
 
-    items, _ = _page(client.get(_url(project_id, "/directories"), params={"category_id": cat["id"]}))
+    items, _ = _page(
+        client.get(_url(project_id, "/directories"), params={"category_id": cat["id"]})
+    )
     assert len(items) == 1
 
     updated = _data(
@@ -177,7 +201,11 @@ def test_directory_crud(client: TestClient, project_id: str) -> None:
     )
     assert updated["name"] == "主体目录"
 
-    disabled = _data(client.post(_url(project_id, f"/directories/{d['id']}/disable"), json={"reason": "目录停用"}))
+    disabled = _data(
+        client.post(
+            _url(project_id, f"/directories/{d['id']}/disable"), json={"reason": "目录停用"}
+        )
+    )
     assert disabled["status"] == "inactive"
 
 
@@ -258,9 +286,7 @@ def test_document_number_can_repeat_across_projects(
 def test_document_update_only_in_draft(client: TestClient, project_id: str) -> None:
     cat = _category(client, project_id)
     doc = _document(client, project_id, cat["id"])
-    updated = _data(
-        client.patch(_url(project_id, f"/{doc['id']}"), json={"name": "修改后的名称"})
-    )
+    updated = _data(client.patch(_url(project_id, f"/{doc['id']}"), json={"name": "修改后的名称"}))
     assert updated["name"] == "修改后的名称"
 
 
@@ -368,3 +394,180 @@ def test_project_isolation(client: TestClient, project_id: str, other_project_id
     # 其它项目不能操作该档案
     response = client.post(_url(other_project_id, f"/{doc['id']}/submit"), json={})
     assert _error(response, 404) == "资料档案不存在"
+
+
+# ---------------- 文件版本 ----------------
+
+
+@pytest.fixture()
+def storage_client(tmp_path: Any, client: TestClient) -> Iterator[TestClient]:
+    """复用会话级客户端，仅替换资料仓储与存储根目录。
+
+    不重新 create_app：AppState 是进程级单例，第二个应用的 lifespan 退出会
+    关闭全局引擎，导致后续依赖真实 PG/Redis 的用例失败。
+    """
+    original_repo = client.app.state.document_repository
+    original_storage = client.app.state.storage
+    original_current = state_holder.current
+    client.app.state.document_repository = InMemoryDocumentRepository()
+    client.app.state.storage = build_storage("local", str(tmp_path))
+    if original_current is not None:
+        state_holder.current = replace(original_current, storage=client.app.state.storage)
+    try:
+        yield client
+    finally:
+        client.app.state.document_repository = original_repo
+        client.app.state.storage = original_storage
+        state_holder.current = original_current
+
+
+@pytest.fixture()
+def storage_project(storage_client: TestClient) -> tuple[TestClient, str, str]:
+    pid = _new_project(storage_client, "P-DOC-VER")
+    cat = _category(storage_client, pid)
+    doc = _document(storage_client, pid, cat["id"])
+    return storage_client, pid, doc["id"]
+
+
+def _upload(
+    client: TestClient, pid: str, name: str = "方案.pdf", raw: bytes = b"v1-bytes"
+) -> dict[str, Any]:
+    payload = {
+        "name": name,
+        "content_type": "application/pdf",
+        "content_base64": base64.b64encode(raw).decode(),
+        "note": "",
+    }
+    return _data(client.post(_url(pid, "/files/upload"), json=payload), 201)
+
+
+def test_upload_persists_real_bytes(storage_project: tuple[TestClient, str, str]) -> None:
+    client, pid, _ = storage_project
+    raw = b"%PDF-1.4 real bytes"
+    uploaded = _upload(client, pid, "施工方案.pdf", raw)
+    file_meta = uploaded["file"]
+    assert file_meta["status"] == "stored"
+    assert file_meta["size"] == len(raw)
+    assert file_meta["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert file_meta["storage_key"].startswith(f"documents/{pid}/")
+
+    # 通过存储键能取回完全一致的字节
+    response = client.get(
+        _url(pid, "/files/download"), params={"storage_key": file_meta["storage_key"]}
+    )
+    assert response.status_code == 200
+    assert response.content == raw
+
+
+def test_upload_rejects_invalid_base64_and_empty(
+    storage_project: tuple[TestClient, str, str],
+) -> None:
+    client, pid, _ = storage_project
+    bad = client.post(
+        _url(pid, "/files/upload"),
+        json={"name": "x.bin", "content_type": "application/octet-stream", "content_base64": "@@@"},
+    )
+    assert "base64" in _error(bad, 422)
+    empty = client.post(
+        _url(pid, "/files/upload"),
+        json={"name": "x.bin", "content_type": "application/octet-stream", "content_base64": ""},
+    )
+    assert empty.status_code == 422
+
+
+def test_download_rejects_foreign_storage_key(
+    storage_project: tuple[TestClient, str, str],
+) -> None:
+    client, pid, _ = storage_project
+    response = client.get(
+        _url(pid, "/files/download"), params={"storage_key": "documents/other/x.pdf"}
+    )
+    assert "不属于当前项目" in _error(response, 422)
+    missing = client.get(
+        _url(pid, "/files/download"), params={"storage_key": f"documents/{pid}/none.pdf"}
+    )
+    assert _error(missing, 404) == "附件不存在"
+
+
+def test_add_version_appends_history(storage_project: tuple[TestClient, str, str]) -> None:
+    client, pid, doc_id = storage_project
+    first = _upload(client, pid, "v1.pdf", b"v1")
+    v1 = _data(
+        client.post(
+            _url(pid, f"/{doc_id}/versions"),
+            json={"attachments": [first], "change_note": "初版", "operator": "张三"},
+        ),
+        201,
+    )
+    assert v1["version_no"] == 2
+    assert v1["code"].startswith("DVR-")
+    second = _upload(client, pid, "v2.pdf", b"v2")
+    v2 = _data(
+        client.post(
+            _url(pid, f"/{doc_id}/versions"),
+            json={"attachments": [second], "change_note": "修订", "operator": "李四"},
+        ),
+        201,
+    )
+    assert v2["version_no"] == 3
+
+    # 历史版本不被覆盖，版本号递增
+    versions = _data(client.get(_url(pid, f"/{doc_id}/versions")))
+    assert [v["version_no"] for v in versions] == [2, 3]
+    assert versions[0]["attachments"][0]["file"]["name"] == "v1.pdf"
+    assert versions[1]["attachments"][0]["file"]["name"] == "v2.pdf"
+
+    doc = _data(client.get(_url(pid, f"/{doc_id}")))
+    assert doc["current_version"] == 3
+    events = _data(client.get(_url(pid, "/events"), params={"document_id": doc_id}))
+    assert [e["action"] for e in events][-2:] == ["version", "version"]
+
+
+def test_version_requires_stored_attachment(
+    storage_project: tuple[TestClient, str, str],
+) -> None:
+    client, pid, doc_id = storage_project
+    no_attachment = client.post(_url(pid, f"/{doc_id}/versions"), json={"attachments": []})
+    assert "至少需要上传一个文件" in _error(no_attachment, 422)
+
+    # 未落盘的元数据不能登记为版本
+    fake = {
+        "file": {
+            "name": "fake.pdf",
+            "size": 10,
+            "content_type": "application/pdf",
+            "storage_key": "",
+            "sha256": "",
+            "status": "stored",
+        },
+        "note": "",
+    }
+    response = client.post(_url(pid, f"/{doc_id}/versions"), json={"attachments": [fake]})
+    assert "尚未完成存储" in _error(response, 422)
+
+
+def test_version_blocked_after_archive(storage_project: tuple[TestClient, str, str]) -> None:
+    client, pid, doc_id = storage_project
+    uploaded = _upload(client, pid)
+    _data(
+        client.post(_url(pid, f"/{doc_id}/versions"), json={"attachments": [uploaded]}),
+        201,
+    )
+    _op(client, pid, doc_id, "submit")
+    _op(client, pid, doc_id, "review")
+    _op(client, pid, doc_id, "approve")
+    _op(client, pid, doc_id, "archive")
+
+    response = client.post(_url(pid, f"/{doc_id}/versions"), json={"attachments": [uploaded]})
+    assert "不允许新增文件版本" in _error(response, 422)
+
+
+def test_version_idempotent(storage_project: tuple[TestClient, str, str]) -> None:
+    client, pid, doc_id = storage_project
+    uploaded = _upload(client, pid)
+    payload = {"attachments": [uploaded], "idempotency_key": "ver-key-1"}
+    first = _data(client.post(_url(pid, f"/{doc_id}/versions"), json=payload), 201)
+    second = _data(client.post(_url(pid, f"/{doc_id}/versions"), json=payload), 201)
+    assert first["id"] == second["id"]
+    versions = _data(client.get(_url(pid, f"/{doc_id}/versions")))
+    assert len(versions) == 1

@@ -16,6 +16,7 @@ import {
   type DocumentCategory,
   type DocumentDirectory,
   type DocumentRecord,
+  type DocumentStatusEvent,
 } from "@/lib/api-client";
 
 import {
@@ -460,5 +461,73 @@ export function DocumentRecordSection({ projectId, data, saving, loading, error,
       }
       emptyText="暂无资料档案，请先登记。"
     />
+  );
+}
+
+/** 资料审批：按状态汇总待办，并展示只追加的状态事件历史。 */
+export function DocumentApprovalSection({ data, loading, error, onRetry, saving }: SectionProps) {
+  const pending = data.documents.filter((item) => ["submitted", "reviewing"].includes(item.status));
+  const documentById = new Map(data.documents.map((item) => [item.id, item]));
+  const events = [...data.events].sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+
+  const columns: ResourceColumn<DocumentRecord>[] = [
+    { key: "doc_number", header: "资料编号" },
+    { key: "name", header: "资料名称" },
+    { key: "category_name", header: "资料类型" },
+    { key: "responsible_dept", header: "责任部门" },
+    { key: "status", header: "状态", render: (r) => labelOf(r.status) },
+    { key: "updated_at", header: "最近更新" },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <ResourceSection<DocumentRecord>
+        title="待审批资料"
+        description="仅展示已提交与审核中的资料；审批动作在“资料档案”分区执行，状态流转由后端状态机校验。"
+        notice="审批状态为项目内部管理流程，不代表行政主管部门审批结论。"
+        records={pending}
+        columns={columns}
+        loading={loading}
+        saving={saving}
+        error={error}
+        onRetry={onRetry}
+        emptyText="当前没有待审批资料。"
+      />
+
+      <ResourceSection<DocumentStatusEvent>
+        title="审批事件历史"
+        description="事件只追加不修改，用于追溯每次状态流转、退回与作废原因。"
+        records={events}
+        columns={[
+          { key: "created_at", header: "时间" },
+          {
+            key: "document",
+            header: "资料",
+            render: (event) => {
+              const doc = documentById.get(event.document_id ?? "");
+              return doc ? `${doc.doc_number} ${doc.name}` : (event.document_id ?? "—");
+            },
+          },
+          { key: "action", header: "动作" },
+          {
+            key: "from_status",
+            header: "原状态",
+            render: (event) => labelOf(event.from_status),
+          },
+          {
+            key: "to_status",
+            header: "新状态",
+            render: (event) => labelOf(event.to_status),
+          },
+          { key: "operator", header: "操作人", render: (event) => event.operator || "—" },
+          { key: "note", header: "说明", render: (event) => event.note || "—" },
+        ]}
+        loading={loading}
+        saving={saving}
+        error={error}
+        onRetry={onRetry}
+        emptyText="暂无审批事件。"
+      />
+    </div>
   );
 }

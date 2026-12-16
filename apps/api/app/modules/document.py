@@ -112,6 +112,8 @@ def _strip(value: str | None) -> str:
 
 class StatusEvent(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex)
+    # 项目级事件流需要资料归属，便于前端把事件关联回具体档案
+    document_id: str = ""
     action: str
     from_status: str | None = None
     to_status: str
@@ -147,6 +149,53 @@ class DocumentAttachment(BaseModel):
 
     file: FileMeta
     note: str = Field(default="", max_length=500)
+
+
+# ---------------- 文件版本 ----------------
+
+
+class FileUploadInput(BaseModel):
+    """附件上传元数据：file 必填，storage_key/sha256/status 由服务端写入。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    file: FileMeta
+    note: str = Field(default="", max_length=500)
+
+
+class UploadInput(BaseModel):
+    """上传请求体：以 base64 携带字节，避免新增 multipart 依赖。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=255)
+    content_type: str = Field(default="application/octet-stream", max_length=100)
+    content_base64: str = Field(min_length=1)
+    note: str = Field(default="", max_length=500)
+
+
+class VersionInput(BaseModel):
+    """新增资料版本：至少携带一个已真实落盘的附件。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    attachments: list[FileUploadInput] = Field(default_factory=list)
+    change_note: str = Field(default="", max_length=500)
+    operator: str = Field(default="", max_length=100)
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+
+class DocumentVersion(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    project_id: str
+    document_id: str
+    code: str
+    version_no: int = Field(ge=1)
+    change_note: str = ""
+    operator: str = ""
+    attachments: list[DocumentAttachment] = Field(default_factory=list)
+    idempotency_key: str | None = None
+    created_at: datetime
 
 
 # ---------------- 资料分类 ----------------
@@ -393,11 +442,19 @@ class DocumentRepository(Protocol):
     def archive_document(
         self, project_id: str, document_id: str, data: OperationInput
     ) -> DocumentRecord: ...
-
     def events(self, project_id: str, *, document_id: str | None = None) -> list[StatusEvent]: ...
+
+    # ---- 文件版本 ----
+    def list_versions(self, project_id: str, document_id: str) -> list[DocumentVersion]: ...
+    def add_version(
+        self, project_id: str, document_id: str, data: VersionInput
+    ) -> DocumentVersion: ...
 
 
 # ---------------- 进程内存实现 ----------------
+
+# 审批通过后不允许再新增文件版本，避免与已审批内容不一致。
+_VERSION_FROZEN_STATUSES: tuple[str, ...] = ("approved", "archived", "voided")
 
 
 class ProjectDocumentData:
@@ -407,6 +464,8 @@ class ProjectDocumentData:
         self.categories: dict[str, DocumentCategory] = {}
         self.directories: dict[str, DocumentDirectory] = {}
         self.documents: dict[str, DocumentRecord] = {}
+        # 文档 ID -> 版本列表；版本只追加，不覆盖历史版本。
+        self.versions: dict[str, list[DocumentVersion]] = {}
         self.events: list[StatusEvent] = []
         self.sequences: dict[str, int] = {}
         self.idempotency: dict[str, tuple[str, Any]] = {}
@@ -482,7 +541,11 @@ class InMemoryDocumentRepository:
             created_at=at,
         )
 
-    def _append_event(self, pd: ProjectDocumentData, event: StatusEvent) -> None:
+    def _append_event(
+        self, pd: ProjectDocumentData, event: StatusEvent, document_id: str = ""
+    ) -> None:
+        if document_id:
+            event.document_id = document_id
         pd.events.append(event)
 
     def _require_transition(
@@ -862,7 +925,7 @@ class InMemoryDocumentRepository:
                 updated_at=now,
             )
             pd.documents[record.id] = record
-            self._append_event(pd, record.status_events[0])
+            self._append_event(pd, record.status_events[0], record.id)
             self._remember(pd, "document:create", data.idempotency_key, record)
             return self._copy(record)
 
@@ -939,7 +1002,7 @@ class InMemoryDocumentRepository:
                 at=now,
             )
             record.status_events.append(event)
-            self._append_event(pd, event)
+            self._append_event(pd, event, document_id)
             self._remember(pd, f"{scope}:{document_id}", data.idempotency_key, record)
             return self._copy(record)
 
@@ -1001,3 +1064,66 @@ class InMemoryDocumentRepository:
             else:
                 items = list(pd.events)
         return [self._copy(item) for item in sorted(items, key=lambda x: x.created_at)]
+
+    # ---- 文件版本 ----
+
+    def list_versions(self, project_id: str, document_id: str) -> list[DocumentVersion]:
+        with self._lock:
+            pd = self._pd(project_id)
+            self._document_or_404(pd, document_id)
+            items = list(pd.versions.get(document_id, []))
+        return [self._copy(item) for item in sorted(items, key=lambda x: x.version_no)]
+
+    def add_version(
+        self, project_id: str, document_id: str, data: VersionInput
+    ) -> DocumentVersion:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = self._document_or_404(pd, document_id)
+            cached = self._check_idem(
+                pd, f"version:add:{document_id}", data.idempotency_key
+            )
+            if cached is not None:
+                return self._copy(cached[1])
+            if record.status in _VERSION_FROZEN_STATUSES:
+                raise BusinessRuleError(f"资料已{record.status}，不允许新增文件版本")
+            if not data.attachments:
+                raise BusinessRuleError("新增版本至少需要上传一个文件")
+            for upload in data.attachments:
+                # 只有真实落盘的附件才能成为版本内容，元数据不能代替字节。
+                if not upload.file.storage_key.strip():
+                    raise BusinessRuleError("附件尚未完成存储，不能登记为新版本")
+                if upload.file.status != "stored":
+                    raise BusinessRuleError("附件存储状态异常，不能登记为新版本")
+            now = self._now()
+            history = pd.versions.setdefault(document_id, [])
+            version = DocumentVersion(
+                project_id=project_id,
+                document_id=document_id,
+                code=self._next_code(pd, "version"),
+                version_no=record.current_version + 1,
+                change_note=data.change_note.strip(),
+                operator=data.operator,
+                attachments=[
+                    DocumentAttachment(file=self._copy(upload.file), note=upload.note)
+                    for upload in data.attachments
+                ],
+                idempotency_key=data.idempotency_key,
+                created_at=now,
+            )
+            # 历史版本保持原样，仅追加新版本并同步档案的当前版本号。
+            history.append(version)
+            record.current_version = version.version_no
+            record.updated_at = now
+            event = self._event(
+                "version",
+                record.status,
+                from_status=record.status,
+                operator=data.operator,
+                note=f"新增版本 V{version.version_no}：{data.change_note.strip()}",
+                at=now,
+            )
+            record.status_events.append(event)
+            self._append_event(pd, event, document_id)
+            self._remember(pd, f"version:add:{document_id}", data.idempotency_key, version)
+            return self._copy(version)

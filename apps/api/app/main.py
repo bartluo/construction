@@ -78,6 +78,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             storage=storage,
         )
         app.state.logger = logger
+        # 路由层通过 request.app.state.storage 复用同一存储抽象
+        app.state.storage = storage
         logger.info("api startup complete env=%s", effective_settings.app_env)
         try:
             yield

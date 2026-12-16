@@ -17,10 +17,12 @@ import {
 } from "@/lib/api-client";
 
 import {
+  DocumentApprovalSection,
   DocumentCategoryDirectorySection,
   DocumentOverviewSection,
   DocumentRecordSection,
 } from "./sections";
+import { DocumentVersionSection } from "./version-section";
 import {
   DOCUMENT_SECTIONS,
   emptyDocumentData,
@@ -163,6 +165,10 @@ export function DocumentWorkspace() {
         return <DocumentCategoryDirectorySection {...common} />;
       case "资料档案":
         return <DocumentRecordSection {...common} />;
+      case "文件版本管理":
+        return <DocumentVersionSection {...common} />;
+      case "资料审批":
+        return <DocumentApprovalSection {...common} />;
       default:
         return (
           <p role="status" className="text-sm text-muted-foreground">

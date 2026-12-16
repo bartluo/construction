@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { DocumentWorkspace } from "@/app/(app)/documents/documents-workspace";
 
 const apiMocks = vi.hoisted(() => ({
+  addDocumentVersion: vi.fn(),
   createDocumentCategory: vi.fn(),
   createDocumentDirectory: vi.fn(),
   createDocumentRecord: vi.fn(),
@@ -14,11 +15,13 @@ const apiMocks = vi.hoisted(() => ({
   listDocumentDirectories: vi.fn(),
   listDocumentEvents: vi.fn(),
   listDocumentRecords: vi.fn(),
+  listDocumentVersions: vi.fn(),
   listProjects: vi.fn(),
   runDocumentAction: vi.fn(),
   updateDocumentCategory: vi.fn(),
   updateDocumentDirectory: vi.fn(),
   updateDocumentRecord: vi.fn(),
+  uploadDocumentFile: vi.fn(),
 }));
 
 vi.mock("@/lib/api-client", () => ({
@@ -51,6 +54,7 @@ function envelope<T>(data: T) {
 function statusEvent(action: string, toStatus: string, at = "2026-12-01 10:00:00") {
   return {
     id: `${action}-1`,
+    document_id: "doc-1",
     action,
     from_status: null,
     to_status: toStatus,
@@ -165,6 +169,8 @@ function setDefaults() {
     apiMocks.disableDocumentCategory,
     apiMocks.disableDocumentDirectory,
     apiMocks.runDocumentAction,
+    apiMocks.addDocumentVersion,
+    apiMocks.uploadDocumentFile,
     apiMocks.updateDocumentCategory,
     apiMocks.updateDocumentDirectory,
     apiMocks.updateDocumentRecord,
@@ -415,5 +421,91 @@ describe("DocumentWorkspace", () => {
     await waitFor(() => expect(apiMocks.createDocumentRecord).toHaveBeenCalledTimes(1));
     release({ id: "created-1" });
     await screen.findByRole("tabpanel");
+  });
+
+  it("文件版本管理：上传成功后可登记版本并展示历史", async () => {
+    apiMocks.listDocumentVersions.mockResolvedValue(
+      envelope([
+        {
+          id: "ver-1",
+          project_id: "p1",
+          document_id: "doc-1",
+          code: "DVR-0001",
+          version_no: 1,
+          change_note: "初版",
+          operator: "张三",
+          attachments: [],
+          idempotency_key: null,
+          created_at: "2026-12-01 10:00:00",
+        },
+      ]),
+    );
+    apiMocks.uploadDocumentFile.mockResolvedValue({
+      file: {
+        name: "方案.pdf",
+        size: 2048,
+        content_type: "application/pdf",
+        storage_key: "documents/p1/abc/方案.pdf",
+        sha256: "a".repeat(64),
+        status: "stored",
+      },
+      note: "",
+    });
+
+    await renderLoaded();
+    const panel = openTab("文件版本管理");
+    changeField(panel, "选择资料", "doc-1");
+    await waitFor(() => expect(apiMocks.listDocumentVersions).toHaveBeenCalledWith("p1", "doc-1"));
+    expect(within(panel).getByText("初版")).toBeTruthy();
+
+    const file = new File(["hello"], "方案.pdf", { type: "application/pdf" });
+    fireEvent.change(within(panel).getByLabelText("选择文件"), { target: { files: [file] } });
+    await waitFor(() => expect(apiMocks.uploadDocumentFile).toHaveBeenCalledTimes(1));
+    expect(apiMocks.uploadDocumentFile).toHaveBeenCalledWith(
+      "p1",
+      expect.objectContaining({ name: "方案.pdf", content_type: "application/pdf" }),
+    );
+
+    changeField(panel, "变更说明", "补充监理签认页");
+    fireEvent.click(within(panel).getByRole("button", { name: "登记版本" }));
+    await waitFor(() =>
+      expect(apiMocks.addDocumentVersion).toHaveBeenCalledWith(
+        "p1",
+        "doc-1",
+        expect.objectContaining({ change_note: "补充监理签认页" }),
+      ),
+    );
+    // 提交的附件必须是服务端确认落盘后的元数据
+    const [, , input] = apiMocks.addDocumentVersion.mock.calls[0];
+    expect(input.attachments[0].file.storage_key).toBe("documents/p1/abc/方案.pdf");
+  });
+
+  it("文件版本管理：未上传文件时不提交版本", async () => {
+    apiMocks.listDocumentVersions.mockResolvedValue(envelope([]));
+    await renderLoaded();
+    const panel = openTab("文件版本管理");
+    changeField(panel, "选择资料", "doc-1");
+    await waitFor(() => expect(apiMocks.listDocumentVersions).toHaveBeenCalled());
+
+    changeField(panel, "变更说明", "只填说明");
+    // 未上传文件时登记按钮保持禁用，与后端“必须有已落盘附件”的校验一致
+    expect(
+      within(panel).getByRole("button", { name: "登记版本" }).hasAttribute("disabled"),
+    ).toBe(true);
+    fireEvent.click(within(panel).getByRole("button", { name: "登记版本" }));
+    expect(apiMocks.addDocumentVersion).not.toHaveBeenCalled();
+  });
+
+  it("资料审批分区展示待审批资料与只追加的事件历史", async () => {
+    mockDocumentData("p1", "reviewing");
+    await renderLoaded();
+    const panel = openTab("资料审批");
+
+    const pending = within(panel).getByRole("region", { name: "待审批资料" });
+    expect(await within(pending).findByText("桩基施工方案")).toBeTruthy();
+
+    // 事件历史按“编号 名称”关联回具体资料
+    const history = within(panel).getByRole("region", { name: "审批事件历史" });
+    expect(await within(history).findByText("ZL-P1-001 桩基施工方案")).toBeTruthy();
   });
 });

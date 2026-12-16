@@ -9844,6 +9844,7 @@ export function actionSubcontractEvaluation(
 
 export type DocumentStatusEvent = {
   id: string;
+  document_id?: string;
   action: string;
   from_status: string | null;
   to_status: string;
@@ -10127,6 +10128,56 @@ export function runDocumentAction(
 export function listDocumentEvents(projectId: string, documentId?: string) {
   const suffix = documentId ? `?document_id=${encodeURIComponent(documentId)}` : "";
   return apiGetEnvelope<DocumentStatusEvent[]>(`${documentPath(projectId)}/events${suffix}`);
+}
+
+// 文件版本
+export type DocumentVersion = {
+  id: string;
+  project_id: string;
+  document_id: string;
+  code: string;
+  version_no: number;
+  change_note: string;
+  operator: string;
+  attachments: DocumentAttachment[];
+  idempotency_key: string | null;
+  created_at: string;
+};
+
+export type DocumentUploadInput = {
+  name: string;
+  content_type: string;
+  content_base64: string;
+  note?: string;
+};
+
+export type DocumentVersionInput = {
+  attachments: DocumentAttachment[];
+  change_note?: string;
+  operator?: string;
+  idempotency_key?: string | null;
+};
+
+export function uploadDocumentFile(projectId: string, input: DocumentUploadInput) {
+  return writeDocument<DocumentAttachment>(`${documentPath(projectId)}/files/upload`, "POST", input);
+}
+
+export function listDocumentVersions(projectId: string, documentId: string) {
+  return apiGetEnvelope<DocumentVersion[]>(
+    `${documentPath(projectId)}/${encodeURIComponent(documentId)}/versions`,
+  );
+}
+
+export function addDocumentVersion(
+  projectId: string,
+  documentId: string,
+  input: DocumentVersionInput,
+) {
+  return writeDocument<DocumentVersion>(
+    `${documentPath(projectId)}/${encodeURIComponent(documentId)}/versions`,
+    "POST",
+    input,
+  );
 }
 
 
