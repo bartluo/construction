@@ -946,3 +946,414 @@ def test_payment_reject_and_idempotent_application(client: TestClient, project_i
         ),
         422,
     )
+
+
+# ============ P1-FIX-01 字段契约、严格校验与编辑闭环 ============
+def test_party_contract_roundtrip_and_patch_preserves_unset(
+    client: TestClient, project_id: str
+) -> None:
+    """单位/合同创建往返包含全部字段，PATCH 保留未提交字段。"""
+    party = _data(
+        client.post(
+            _url(project_id, "/parties"),
+            json={
+                "name": "上海华建分包",
+                "credit_code": USCC_1,
+                "party_type": "专业分包",
+                "contact": "张工",
+                "phone": "13800000000",
+                "address": "上海市浦东新区",
+                "note": "长期合作",
+            },
+        ),
+        201,
+    )
+    assert party["name"] == "上海华建分包"
+    assert party["party_type"] == "专业分包"
+    assert party["contact"] == "张工"
+    assert party["phone"] == "13800000000"
+    assert party["address"] == "上海市浦东新区"
+    assert party["note"] == "长期合作"
+    assert party["status"] == "active"
+
+    # PATCH 只更新电话，其余字段保留
+    patched = _data(
+        client.patch(
+            _url(project_id, f"/parties/{party['id']}"),
+            json={"phone": "13900000000"},
+        )
+    )
+    assert patched["id"] == party["id"]
+    assert patched["phone"] == "13900000000"
+    assert patched["name"] == "上海华建分包"
+    assert patched["party_type"] == "专业分包"
+    assert patched["address"] == "上海市浦东新区"
+    assert patched["note"] == "长期合作"
+    assert patched["credit_code"] == USCC_1
+
+    contract = _data(
+        client.post(
+            _url(project_id, "/contracts"),
+            json={
+                "party_id": party["id"],
+                "name": "主体分包合同",
+                "contract_type": "专业分包",
+                "scope": "主体结构",
+                "work_area": "A区",
+                "signed_date": "2026-01-01",
+                "pricing_method": "unit_price",
+                "amount_ex_tax": "100000.00",
+                "tax_rate": "0.09",
+                "planned_start": "2026-02-01",
+                "planned_end": "2026-12-31",
+                "note": "主合同",
+            },
+        ),
+        201,
+    )
+    assert contract["party_id"] == party["id"]
+    assert contract["contract_type"] == "专业分包"
+    assert contract["scope"] == "主体结构"
+    assert contract["work_area"] == "A区"
+    assert contract["signed_date"] == "2026-01-01"
+    assert contract["pricing_method"] == "unit_price"
+    assert contract["amount_ex_tax"] == "100000.00"
+    assert contract["tax_rate"] == "0.0900"
+    assert contract["planned_start"] == "2026-02-01"
+    assert contract["planned_end"] == "2026-12-31"
+    assert contract["note"] == "主合同"
+    assert contract["status"] == "draft"
+
+    # 合同 PATCH 保留未提交字段
+    patched_contract = _data(
+        client.patch(
+            _url(project_id, f"/contracts/{contract['id']}"),
+            json={"scope": "主体结构及二次结构"},
+        )
+    )
+    assert patched_contract["scope"] == "主体结构及二次结构"
+    assert patched_contract["name"] == "主体分包合同"
+    assert patched_contract["amount_ex_tax"] == "100000.00"
+    assert patched_contract["tax_rate"] == "0.0900"
+    assert patched_contract["party_id"] == party["id"]
+    assert patched_contract["status"] == "draft"
+
+
+def test_certificate_roundtrip_expiry_and_verify(client: TestClient, project_id: str) -> None:
+    """证照创建往返、过期判定与核验状态登记。"""
+    party = _party(client, project_id)
+    past = _days(-30).isoformat()
+    future = _days(365).isoformat()
+    cert = _data(
+        client.post(
+            _url(project_id, "/certificates"),
+            json={
+                "party_id": party["id"],
+                "name": "安全生产许可证",
+                "certificate_no": "AQ-2026-001",
+                "level": "二级",
+                "valid_from": past,
+                "valid_to": future,
+                "note": "在有效期内",
+            },
+        ),
+        201,
+    )
+    assert cert["party_id"] == party["id"]
+    assert cert["name"] == "安全生产许可证"
+    assert cert["certificate_no"] == "AQ-2026-001"
+    assert cert["level"] == "二级"
+    assert cert["valid_from"] == past
+    assert cert["valid_to"] == future
+    assert cert["note"] == "在有效期内"
+    assert cert["verify_status"] == "unverified"
+    assert cert["party_name"] == party["name"]
+
+    # PATCH 保留未提交字段
+    patched = _data(
+        client.patch(
+            _url(project_id, f"/certificates/{cert['id']}"),
+            json={"level": "一级"},
+        )
+    )
+    assert patched["level"] == "一级"
+    assert patched["name"] == "安全生产许可证"
+    assert patched["certificate_no"] == "AQ-2026-001"
+    assert patched["valid_to"] == future
+    assert patched["party_id"] == party["id"]
+
+    # 核验状态登记
+    verified = _data(
+        client.post(
+            _url(project_id, f"/certificates/{cert['id']}/verify"),
+            json={"verify_status": "verified", "operator": "质检员", "note": "已核验"},
+        )
+    )
+    assert verified["verify_status"] == "verified"
+
+    # 过期证照通过核验登记为 expired，且预警识别证书过期
+    expired = _data(
+        client.post(
+            _url(project_id, "/certificates"),
+            json={
+                "party_id": party["id"],
+                "name": "资质证书",
+                "certificate_no": "ZZ-2020-001",
+                "level": "三级",
+                "valid_from": _days(-800).isoformat(),
+                "valid_to": _days(-30).isoformat(),
+            },
+        ),
+        201,
+    )
+    # verify_status 可登记为 expired（枚举合法）
+    marked = _data(
+        client.post(
+            _url(project_id, f"/certificates/{expired['id']}/verify"),
+            json={"verify_status": "expired", "operator": "管理员", "note": "证照已过期"},
+        )
+    )
+    assert marked["verify_status"] == "expired"
+
+    # 已核验且有效期过去的证书产生 certificate_expired 预警
+    expiring = _data(
+        client.post(
+            _url(project_id, "/certificates"),
+            json={
+                "party_id": party["id"],
+                "name": "资质证书B",
+                "certificate_no": "ZZ-2020-002",
+                "level": "三级",
+                "valid_from": _days(-800).isoformat(),
+                "valid_to": _days(-30).isoformat(),
+            },
+        ),
+        201,
+    )
+    _data(
+        client.post(
+            _url(project_id, f"/certificates/{expiring['id']}/verify"),
+            json={"verify_status": "verified", "operator": "管理员"},
+        )
+    )
+    warning_types = {w["type"] for w in _data(client.get(_url(project_id, "/warnings")))}
+    assert "certificate_expired" in warning_types
+
+
+def test_extra_forbid_and_unknown_field_returns_422(client: TestClient, project_id: str) -> None:
+    """误传字段与不存在的字段名必须 422，不允许静默忽略。"""
+    party = _party(client, project_id)
+    _error(
+        client.post(
+            _url(project_id, "/parties"),
+            json={"name": "未知单位", "credit_code": USCC_2, "legal_representative": "某人"},
+        ),
+        422,
+    )
+    _error(
+        client.post(
+            _url(project_id, "/parties"),
+            json={"name": "未知单位", "credit_code": USCC_2, "not_a_field": "x"},
+        ),
+        422,
+    )
+    contract = _contract(client, project_id, party["id"])
+    _error(
+        client.post(
+            _url(project_id, f"/contracts/{contract['id']}/items"),
+            json={
+                "code": "BOQ-X",
+                "name": "土方",
+                "unit": "m3",
+                "quantity": "10",
+                "unit_price": "5",
+                "specification": "规格",
+            },
+        ),
+        422,
+    )
+    # PATCH 误传字段同样 422
+    _error(
+        client.patch(
+            _url(project_id, f"/parties/{party['id']}"),
+            json={"legal_representative": "某人"},
+        ),
+        422,
+    )
+
+
+def test_draft_contract_editable_but_active_archived_blocked(
+    client: TestClient, project_id: str
+) -> None:
+    """草稿合同可编辑；生效/归档合同编辑被阻断。"""
+    party = _party(client, project_id)
+    contract = _contract(client, project_id, party["id"], amount="50000.00")
+    _data(
+        client.patch(
+            _url(project_id, f"/contracts/{contract['id']}"),
+            json={"scope": "草稿可编辑"},
+        )
+    )
+    active = _data(
+        client.post(
+            _url(project_id, f"/contracts/{contract['id']}/activate"), json={"operator": "项目经理"}
+        ),
+        200,
+    )
+    assert active["status"] == "active"
+    _error(
+        client.patch(
+            _url(project_id, f"/contracts/{contract['id']}"),
+            json={"scope": "生效后不可编辑"},
+        ),
+        422,
+    )
+    _data(
+        client.post(
+            _url(project_id, f"/contracts/{contract['id']}/archive"), json={"operator": "项目经理"}
+        ),
+        200,
+    )
+    _error(
+        client.patch(
+            _url(project_id, f"/contracts/{contract['id']}"),
+            json={"scope": "归档后不可编辑"},
+        ),
+        422,
+    )
+
+
+def test_item_patch_recalculates_amount(client: TestClient, project_id: str) -> None:
+    """清单条目 PATCH 后重算金额、有效量与剩余量。"""
+    party = _party(client, project_id)
+    contract = _contract(client, project_id, party["id"])
+    item = _item(client, project_id, contract["id"], quantity="100.000", unit_price="50.00")
+    assert item["amount"] == "5000.00"
+
+    patched = _data(
+        client.patch(
+            _url(project_id, f"/contracts/{contract['id']}/items/{item['id']}"),
+            json={"quantity": "200.000", "unit_price": "60.00"},
+        )
+    )
+    assert patched["amount"] == "12000.00"
+    assert patched["effective_quantity"] == "200.000"
+    assert patched["remaining_quantity"] == "200.000"
+    assert patched["over_contract"] is False
+
+
+def test_item_patch_blocked_for_archived_contract(client: TestClient, project_id: str) -> None:
+    """归档合同清单条目不可编辑。"""
+    party = _party(client, project_id)
+    contract = _contract(client, project_id, party["id"])
+    item = _item(client, project_id, contract["id"])
+    _data(
+        client.post(
+            _url(project_id, f"/contracts/{contract['id']}/activate"), json={"operator": "项目经理"}
+        ),
+        200,
+    )
+    _data(
+        client.post(
+            _url(project_id, f"/contracts/{contract['id']}/archive"), json={"operator": "项目经理"}
+        ),
+        200,
+    )
+    _error(
+        client.patch(
+            _url(project_id, f"/contracts/{contract['id']}/items/{item['id']}"),
+            json={"quantity": "999.000"},
+        ),
+        422,
+    )
+
+
+def test_patch_cross_project_isolation(client: TestClient, project_id: str) -> None:
+    """其他项目的单位/合同/清单不可通过本项目的 PATCH 修改。"""
+    other = _new_project(client, "P-SUB-OTHER")
+    other_party = _party(client, other)
+    # 当前项目下 PATCH 其他项目的单位 → 404
+    _error(client.patch(_url(project_id, f"/parties/{other_party['id']}"), json={"name": "x"}), 404)
+    other_contract = _contract(client, other, other_party["id"])
+    _error(
+        client.patch(_url(project_id, f"/contracts/{other_contract['id']}"), json={"scope": "x"}),
+        404,
+    )
+
+
+def test_evaluation_action_state_machine(client: TestClient, project_id: str) -> None:
+    """履约评价仅支持 submit/finalize 状态机，operator 生效。"""
+    party = _party(client, project_id)
+    contract = _contract(client, project_id, party["id"])
+    evaluation = _data(
+        client.post(
+            _url(project_id, "/evaluations"),
+            json={
+                "contract_id": contract["id"],
+                "period": _month(),
+                "quality_score": 90,
+                "schedule_score": 88,
+                "safety_score": 92,
+                "management_score": 85,
+                "comment": "表现良好",
+                "evaluator": "项目经理",
+            },
+        ),
+        201,
+    )
+    assert evaluation["status"] == "draft"
+    assert evaluation["management_score"] == 85
+    assert evaluation["overall_score"] is not None
+
+    submitted = _data(
+        client.post(
+            _url(project_id, f"/evaluations/{evaluation['id']}/actions"),
+            json={"action": "submit", "operator": "项目经理"},
+        )
+    )
+    assert submitted["status"] == "submitted"
+    finalized = _data(
+        client.post(
+            _url(project_id, f"/evaluations/{evaluation['id']}/actions"),
+            json={"action": "finalize", "operator": "项目经理"},
+        )
+    )
+    assert finalized["status"] == "finalized"
+    # 定稿后再次动作 → 422
+    _error(
+        client.post(
+            _url(project_id, f"/evaluations/{evaluation['id']}/actions"),
+            json={"action": "finalize"},
+        ),
+        422,
+    )
+
+
+def test_overview_and_statistics_include_frontend_fields(
+    client: TestClient, project_id: str
+) -> None:
+    """总览与统计输出前端所需的计数、金额与月度字段。"""
+    party = _party(client, project_id)
+    contract = _contract(client, project_id, party["id"], amount="10000.00")
+    item = _item(client, project_id, contract["id"], quantity="100.000", unit_price="50.00")
+    _on_site(client, project_id, party["id"], contract["id"])
+    measurement = _measurement(client, project_id, contract["id"], item["id"], "10.000")
+    _confirm_measurement(client, project_id, measurement["id"])
+    overview = _data(client.get(_url(project_id, "/overview")))
+    assert overview["party_count"] >= 1
+    assert overview["contract_count"] >= 1
+    assert overview["active_contract_count"] >= 0
+    assert overview["on_site_party_count"] >= 1
+    assert overview["item_count"] >= 1
+    assert overview["measurement_count"] >= 1
+    assert overview["evaluation_count"] >= 0
+    assert overview["confirmed_quantity_total"] == "10.000"
+    assert overview["paid_amount"] == "0.00"
+    assert overview["payable_amount"] == "0.00"
+
+    statistics = _data(client.get(_url(project_id, "/statistics")))
+    assert statistics["month"] is not None
+    assert "contract_count" in statistics["contract_summary"]
+    assert "confirmed_quantity" in statistics["measurement_summary"]
+    assert "paid_amount" in statistics["payment_summary"]
+    assert "count" in statistics["evaluation_summary"]

@@ -51,6 +51,8 @@ export interface ResourceSectionProps<T extends object> {
   columns: readonly ResourceColumn<T>[];
   fields?: readonly FieldConfig[];
   create?: (values: ResourceFieldValues) => Promise<unknown>;
+  update?: (id: string, values: ResourceFieldValues) => Promise<unknown>;
+  canEdit?: (record: T) => boolean;
   createLabel?: string;
   fixed?: ResourceFieldValues;
   actions?: readonly ResourceAction<T>[];
@@ -220,6 +222,8 @@ export function ResourceSection<T extends object>({
   columns,
   fields = [],
   create,
+  update,
+  canEdit,
   createLabel,
   fixed,
   actions = [],
@@ -234,20 +238,41 @@ export function ResourceSection<T extends object>({
     initialValues(fields, fixed),
   );
   const [formError, setFormError] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingAction<T> | null>(null);
 
-  const hasCreate = Boolean(create) && (fields.length > 0 || Object.keys(fixed ?? {}).length > 0);
+  const hasForm =
+    (Boolean(create) || Boolean(update)) &&
+    (fields.length > 0 || Object.keys(fixed ?? {}).length > 0);
 
-  async function handleCreate(event: FormEvent<HTMLFormElement>) {
+  function startEdit(record: T) {
+    if (!update || saving || canEdit?.(record) === false) return;
+    const values = initialValues(fields, fixed);
+    fields.forEach((field) => {
+      const value = (record as Record<string, unknown>)[field.name];
+      values[field.name] = value === null || value === undefined ? "" : String(value);
+    });
+    setEditingId(recordId(record));
+    setFormValues(values);
+    setFormError("");
+  }
+
+  function cancelEdit() {
+    setEditingId(null);
+    setFormValues(initialValues(fields, fixed));
+    setFormError("");
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!create || saving) return;
+    if (saving || (!create && !editingId)) return;
     const validationError = validate(fields, formValues);
     setFormError(validationError);
     if (validationError) return;
-    const result = await create(buildPayload(fields, fixed, formValues));
+    const payload = buildPayload(fields, fixed, formValues);
+    const result = editingId && update ? await update(editingId, payload) : await create?.(payload);
     if (result !== false) {
-      setFormValues(initialValues(fields, fixed));
-      setFormError("");
+      cancelEdit();
     }
   }
 
@@ -288,8 +313,12 @@ export function ResourceSection<T extends object>({
         </p>
       ) : null}
 
-      {hasCreate ? (
-        <form aria-label={`${title}新增表单`} className="space-y-2" onSubmit={(event) => void handleCreate(event)}>
+      {hasForm ? (
+        <form
+          aria-label={`${title}${editingId ? "编辑" : "新增"}表单`}
+          className="space-y-2"
+          onSubmit={(event) => void handleSubmit(event)}
+        >
           <Fields
             fields={fields}
             values={formValues}
@@ -304,9 +333,16 @@ export function ResourceSection<T extends object>({
               {formError}
             </p>
           ) : null}
-          <Button type="submit" size="sm" disabled={saving}>
-            {saving ? "提交中…" : createLabel ?? `新增${title}`}
-          </Button>
+          <div className="flex gap-2">
+            <Button type="submit" size="sm" disabled={saving}>
+              {saving ? "提交中…" : editingId ? "保存修改" : createLabel ?? `新增${title}`}
+            </Button>
+            {editingId ? (
+              <Button type="button" size="sm" variant="outline" disabled={saving} onClick={cancelEdit}>
+                取消编辑
+              </Button>
+            ) : null}
+          </div>
         </form>
       ) : null}
 
@@ -335,7 +371,7 @@ export function ResourceSection<T extends object>({
                     {column.header ?? column.title ?? column.key}
                   </th>
                 ))}
-                {actions.length && onAction ? <th className="p-2 font-medium">操作</th> : null}
+                {update || (actions.length && onAction) ? <th className="p-2 font-medium">操作</th> : null}
               </tr>
             </thead>
             <tbody>
@@ -348,10 +384,22 @@ export function ResourceSection<T extends object>({
                         : displayValue((record as Record<string, unknown>)[column.key])}
                     </td>
                   ))}
-                  {actions.length && onAction ? (
+                  {update || (actions.length && onAction) ? (
                     <td className="p-2">
                       <div className="flex flex-wrap gap-1">
-                        {actions.map((action) => (
+                        {update ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={saving || canEdit?.(record) === false}
+                            aria-label={`编辑-${recordId(record)}`}
+                            onClick={() => startEdit(record)}
+                          >
+                            编辑
+                          </Button>
+                        ) : null}
+                        {onAction ? actions.map((action) => (
                           <Button
                             key={action.key}
                             type="button"
@@ -364,7 +412,7 @@ export function ResourceSection<T extends object>({
                           >
                             {action.label}
                           </Button>
-                        ))}
+                        )) : null}
                       </div>
                     </td>
                   ) : null}

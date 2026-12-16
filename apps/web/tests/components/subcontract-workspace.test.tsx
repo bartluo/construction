@@ -107,11 +107,9 @@ function mockSubcontractData(projectId: string) {
       code: "SUB-P-001",
       name: partyName,
       credit_code: "91310000MA1K000001",
-      legal_representative: "张三",
+      party_type: "专业分包",
       contact: "联系人甲",
       phone: "13800000001",
-      qualification_level: "一级",
-      qualification_expiry: "2027-12-31",
       address: "地址甲",
       status: "active",
       note: "",
@@ -125,11 +123,9 @@ function mockSubcontractData(projectId: string) {
       code: "SUB-P-002",
       name: secondPartyName,
       credit_code: "91310000MA1K000002",
-      legal_representative: "李四",
+      party_type: "劳务分包",
       contact: "联系人乙",
       phone: "13800000002",
-      qualification_level: "二级",
-      qualification_expiry: "2027-11-30",
       address: "地址乙",
       status: "active",
       note: "",
@@ -146,22 +142,27 @@ function mockSubcontractData(projectId: string) {
       party_id: "party-1",
       code: "SUB-C-001",
       name: "主体施工分包合同",
+      contract_type: "专业分包",
       scope: "主体施工",
+      work_area: "一标段",
       pricing_method: "unit_price",
       status: "draft",
+      signed_date: "2026-11-01",
       tax_rate: "0.09",
       amount_ex_tax: "1000000.00",
       tax_amount: "90000.00",
       amount_incl_tax: "1090000.00",
       planned_start: "2026-12-01",
       planned_end: "2027-06-30",
-      terms: [],
+      payment_terms: [],
+      quality_requirement: "",
+      safety_requirement: "",
+      duration_requirement: "",
+      retention_ratio: "0.05",
       note: "",
-      version: 1,
       status_events: [],
       created_at: "2026-12-01 10:00:00",
       updated_at: "2026-12-01 10:00:00",
-      archived_at: null,
     },
   ];
 
@@ -171,23 +172,25 @@ function mockSubcontractData(projectId: string) {
       project_id: projectId,
       contract_id: "contract-1",
       item_id: "item-1",
+      item_code: "SUB-I-001",
+      item_name: "混凝土浇筑",
       code: "SUB-M-001",
       period: "2026-12",
       declared_quantity: "10",
       reviewed_quantity: "0",
       confirmed_quantity: "0",
+      unit: "m³",
       unit_price: "320.00",
-      declared_amount_ex_tax: "3200.00",
-      confirmed_amount_ex_tax: "0.00",
-      confirmed_tax_amount: "0.00",
-      confirmed_amount_incl_tax: "0.00",
+      declared_date: "2026-12-01",
+      reporter: "申报人甲",
+      confirmed_amount: "0.00",
       status: "submitted",
       correction_of: null,
-      over_contract_exception: false,
-      exception_reason: "",
+      over_contract: false,
       note: "",
       reviewer: "",
-      review_note: "",
+      review_comment: "",
+      reviewed_at: null,
       status_events: [],
       created_at: "2026-12-01 10:00:00",
       updated_at: "2026-12-01 10:00:00",
@@ -225,15 +228,15 @@ function mockSubcontractData(projectId: string) {
       {
         id: "warning-1",
         project_id: projectId,
-        kind: "contract_amount",
+        type: "contract_amount",
         level: "warning",
-        title: "合同金额预警",
         message: "合同金额接近上限",
-        party_id: "party-1",
-        contract_id: "contract-1",
-        related_id: "contract-1",
-        due_date: "2026-12-31",
-        created_at: "2026-12-01 10:00:00",
+        party_code: "SUB-P-001",
+        contract_code: "SUB-C-001",
+        source_type: "contract",
+        source_id: "contract-1",
+        source_code: "SUB-C-001",
+        detail: {},
       },
     ],
     events: [statusEvent("event-1")],
@@ -243,17 +246,17 @@ function mockSubcontractData(projectId: string) {
         id: "cert-1",
         project_id: projectId,
         party_id: "party-1",
+        party_name: partyName,
         code: "SUB-CERT-001",
         name: "施工资质证照",
         certificate_no: "CERT-001",
-        issued_at: "2025-01-01",
-        expires_at: "2027-12-31",
-        scope: "主体施工",
-        status: "active",
-        verify_result: "unverified",
-        verified_at: null,
-        verifier: "",
+        level: "一级",
+        valid_from: "2025-01-01",
+        valid_to: "2027-12-31",
+        verify_status: "unverified",
+        verify_events: [],
         note: "",
+        idempotency_key: null,
         status_events: [],
         created_at: "2026-12-01 10:00:00",
         updated_at: "2026-12-01 10:00:00",
@@ -262,18 +265,22 @@ function mockSubcontractData(projectId: string) {
     contracts,
     totals: {
       contract_id: "contract-1",
-      original_amount_ex_tax: "1000000.00",
-      current_amount_ex_tax: "1000000.00",
-      change_amount_ex_tax: "0.00",
-      tax_rate: "0.09",
+      amount_ex_tax: "1000000.00",
       tax_amount: "90000.00",
       amount_incl_tax: "1090000.00",
-      confirmed_amount_ex_tax: "3200.00",
-      confirmed_tax_amount: "288.00",
-      confirmed_amount_incl_tax: "3488.00",
+      approved_change_amount: "0.00",
+      effective_amount_ex_tax: "1000000.00",
+      effective_tax_amount: "90000.00",
+      effective_amount_incl_tax: "1090000.00",
+      confirmed_measurement_amount: "3200.00",
+      approved_payment_amount: "1000.00",
       paid_amount: "1000.00",
-      payable_amount: "2488.00",
-      remaining_amount: "997512.00",
+      unpaid_amount: "2200.00",
+      remaining_payable: "996800.00",
+      retention_amount: "0.00",
+      advance_amount: "0.00",
+      payment_usage_ratio: "0.00",
+      amount_usage_ratio: "0.00",
     },
     items: [
       {
@@ -282,18 +289,19 @@ function mockSubcontractData(projectId: string) {
         contract_id: "contract-1",
         code: "SUB-I-001",
         name: "混凝土浇筑",
-        specification: "C30",
         unit: "m³",
         quantity: "100",
         unit_price: "320.00",
-        amount_ex_tax: "32000.00",
-        tax_rate: "0.09",
-        tax_amount: "2880.00",
-        amount_incl_tax: "34880.00",
+        amount: "32000.00",
+        location: "一层",
+        work_area: "一标段",
+        scope_description: "结构浇筑",
         confirmed_quantity: "10",
-        confirmed_amount_ex_tax: "3200.00",
-        remaining_quantity: "90",
+        confirmed_amount: "3200.00",
+        approved_quantity_adjustment: "0",
         effective_quantity: "100",
+        remaining_quantity: "90",
+        over_contract: false,
         note: "",
         created_at: "2026-12-01 10:00:00",
         updated_at: "2026-12-01 10:00:00",
@@ -306,17 +314,14 @@ function mockSubcontractData(projectId: string) {
         contract_id: "contract-1",
         code: "SUB-CH-001",
         kind: "variation",
-        title: "增加施工范围",
         reason: "设计调整",
-        amount_delta_ex_tax: "10000.00",
-        tax_delta: "900.00",
-        amount_delta_incl_tax: "10900.00",
-        original_amount_ex_tax: "1000000.00",
-        new_amount_ex_tax: "1010000.00",
+        scope_change: "增加二层",
+        amount_delta: "10000.00",
+        amount_before_ex_tax: "1000000.00",
+        amount_after_ex_tax: "1010000.00",
         status: "submitted",
-        review_note: "",
-        reviewer: "",
-        reviewed_at: null,
+        approval_history: [],
+        idempotency_key: null,
         status_events: [],
         created_at: "2026-12-01 10:00:00",
         updated_at: "2026-12-01 10:00:00",
@@ -327,12 +332,14 @@ function mockSubcontractData(projectId: string) {
         id: "entry-1",
         project_id: projectId,
         party_id: "party-1",
+        party_name: partyName,
         contract_id: "contract-1",
         code: "SUB-E-001",
-        person_count: 10,
-        entry_date: "2026-12-01",
+        planned_date: "2026-12-01",
+        actual_date: null,
         work_area: "一标段",
         scope: "主体施工",
+        site_manager: "现场经理甲",
         status: "draft",
         note: "",
         status_events: [],
@@ -345,14 +352,13 @@ function mockSubcontractData(projectId: string) {
         id: "exit-1",
         project_id: projectId,
         party_id: "party-1",
-        contract_id: "contract-1",
+        party_name: partyName,
+        entry_id: "entry-1",
         code: "SUB-X-001",
-        person_count: 5,
-        exit_date: "2026-12-20",
-        work_area: "一标段",
+        planned_date: "2026-12-20",
+        actual_date: null,
         reason: "阶段完工",
         status: "draft",
-        note: "",
         status_events: [],
         created_at: "2026-12-01 10:00:00",
         updated_at: "2026-12-01 10:00:00",
@@ -365,25 +371,17 @@ function mockSubcontractData(projectId: string) {
         project_id: projectId,
         contract_id: "contract-1",
         code: "SUB-PAY-001",
-        term_name: "进度款",
         amount: "50000.00",
-        apply_date: "2026-12-01",
-        applicant: "申请人甲",
-        measurement_ids: ["measure-1"],
-        retention_deduction: "0.00",
-        bond_deduction: "0.00",
-        advance_deduction: "0.00",
-        other_deduction: "0.00",
-        net_amount: "50000.00",
+        requested_date: "2026-12-01",
         status: "draft",
-        reference: "",
+        payment_reference: "",
         note: "",
-        over_limit_exception: false,
-        exception_reason: "",
+        review_comment: "",
+        reviewer: "",
+        reviewed_at: null,
         status_events: [],
         created_at: "2026-12-01 10:00:00",
         updated_at: "2026-12-01 10:00:00",
-        paid_at: null,
       },
     ],
     relations: [
@@ -399,11 +397,11 @@ function mockSubcontractData(projectId: string) {
         schedule_plan_code: "PLAN-1",
         schedule_plan_name: "总进度计划",
         schedule_task_id: "task-1",
+        schedule_task_code: "TASK-1",
         schedule_task_name: "一层结构",
-        planned_percent: 20,
-        actual_percent: 10,
+        schedule_planned_percent: "20.00",
+        schedule_actual_percent: "10.00",
         description: "主体结构施工",
-        note: "",
         created_at: "2026-12-01 10:00:00",
         updated_at: "2026-12-01 10:00:00",
       },
@@ -445,20 +443,18 @@ function mockSubcontractData(projectId: string) {
       {
         id: "eval-1",
         project_id: projectId,
-        party_id: "party-1",
         contract_id: "contract-1",
+        party_name: partyName,
         code: "SUB-EV-001",
         period: "2026-12",
         quality_score: 90,
         schedule_score: 88,
         safety_score: 92,
-        cooperation_score: 86,
-        total_score: "89.00",
-        level: "优秀",
+        management_score: 86,
+        overall_score: "89.00",
+        evaluator: "项目经理甲",
         status: "draft",
-        reviewer: "",
         comment: "",
-        improvement: "",
         status_events: [],
         created_at: "2026-12-01 10:00:00",
         updated_at: "2026-12-01 10:00:00",
@@ -624,7 +620,7 @@ describe("SubcontractWorkspace", () => {
     expect(within(overview).getByText("98765.43")).toBeTruthy();
     expect(within(overview).getByText("37")).toBeTruthy();
     expect(within(overview).getByText("41")).toBeTruthy();
-    expect(within(overview).getByText("合同金额预警")).toBeTruthy();
+    expect(within(overview).getByText("合同金额接近上限")).toBeTruthy();
   });
 
   it("切换项目时清空旧数据、回到总览并重新请求所有分包接口", async () => {
@@ -736,7 +732,7 @@ describe("SubcontractWorkspace", () => {
     changeField(form, "分包单位", "party-1");
     changeField(form, "证照名称", "新增资质");
     changeField(form, "证照编号", "CERT-002");
-    changeField(form, "发证日期", "2026-01-01");
+    changeField(form, "有效期自", "2026-01-01");
     changeField(form, "有效期至", "2028-01-01");
     fireEvent.click(within(form).getByRole("button", { name: "新增资质证照" }));
 
@@ -747,8 +743,8 @@ describe("SubcontractWorkspace", () => {
           party_id: "party-1",
           name: "新增资质",
           certificate_no: "CERT-002",
-          issued_at: "2026-01-01",
-          expires_at: "2028-01-01",
+          valid_from: "2026-01-01",
+          valid_to: "2028-01-01",
         }),
       );
     });
@@ -760,8 +756,8 @@ describe("SubcontractWorkspace", () => {
 
     await waitFor(() => {
       expect(apiMocks.verifySubcontractCertificate).toHaveBeenCalledWith("p1", "cert-1", {
-        result: "verified",
-        verifier: "当前用户",
+        verify_status: "verified",
+        operator: "当前用户",
         note: "证照核验通过",
       });
     });
@@ -856,7 +852,7 @@ describe("SubcontractWorkspace", () => {
     const panel = openTab("变更与补充协议");
     const form = within(panel).getByRole("form", { name: "变更与补充协议新增表单" });
 
-    changeField(form, "变更标题", "新增变更");
+    changeField(form, "变更原因", "新增变更");
     changeField(form, "不含税金额增减", "1000");
     fireEvent.click(within(form).getByRole("button", { name: "新增变更与补充协议" }));
 
@@ -866,8 +862,8 @@ describe("SubcontractWorkspace", () => {
         "contract-1",
         expect.objectContaining({
           kind: "variation",
-          title: "新增变更",
-          amount_delta_ex_tax: "1000",
+          reason: "新增变更",
+          amount_delta: "1000",
         }),
       );
     });
@@ -881,7 +877,7 @@ describe("SubcontractWorkspace", () => {
       expect(apiMocks.reviewSubcontractChange).toHaveBeenCalledWith("p1", "change-1", {
         action: "approve",
         comment: "变更已批准",
-        reviewer: "当前用户",
+        operator: "当前用户",
       });
     });
   });
@@ -893,7 +889,7 @@ describe("SubcontractWorkspace", () => {
     const entryRegion = within(panel).getByRole("region", { name: "人员进场" });
     const entryForm = within(entryRegion).getByRole("form", { name: "人员进场新增表单" });
 
-    changeField(entryForm, "进场人数", "12");
+    changeField(entryForm, "计划进场日期", "2026-12-05");
     fireEvent.click(within(entryForm).getByRole("button", { name: "新增进场记录" }));
     await waitFor(() => {
       expect(apiMocks.createSubcontractEntry).toHaveBeenCalledWith(
@@ -901,8 +897,7 @@ describe("SubcontractWorkspace", () => {
         expect.objectContaining({
           party_id: "party-1",
           contract_id: "contract-1",
-          person_count: 12,
-          entry_date: expect.any(String),
+          planned_date: "2026-12-05",
         }),
       );
     });
@@ -941,7 +936,6 @@ describe("SubcontractWorkspace", () => {
     const relation = within(relationPanel).getByRole("region", { name: "履约范围关联" });
     const relationForm = within(relation).getByRole("form", { name: "履约范围关联新增表单" });
     changeField(relationForm, "WBS 任务 ID", "wbs-2");
-    changeField(relationForm, "计划完成率", "30");
     fireEvent.click(within(relationForm).getByRole("button", { name: "新增履约范围" }));
     await waitFor(() => {
       expect(apiMocks.createSubcontractRelation).toHaveBeenCalledWith(
@@ -949,7 +943,6 @@ describe("SubcontractWorkspace", () => {
         expect.objectContaining({
           contract_id: "contract-1",
           wbs_task_id: "wbs-2",
-          planned_percent: 30,
         }),
       );
     });
@@ -993,7 +986,7 @@ describe("SubcontractWorkspace", () => {
         expect.objectContaining({
           action: "review",
           reviewed_quantity: "9",
-          reviewer: "当前用户",
+          operator: "当前用户",
           comment: "复核完成",
         }),
       );
@@ -1084,19 +1077,18 @@ describe("SubcontractWorkspace", () => {
     changeField(form, "质量得分", "90");
     changeField(form, "进度得分", "88");
     changeField(form, "安全得分", "92");
-    changeField(form, "配合得分", "86");
+    changeField(form, "管理得分", "86");
     fireEvent.click(within(form).getByRole("button", { name: "新增履约评价" }));
 
     await waitFor(() => {
       expect(apiMocks.createSubcontractEvaluation).toHaveBeenCalledWith(
         "p1",
         expect.objectContaining({
-          party_id: "party-1",
           contract_id: "contract-1",
           quality_score: 90,
           schedule_score: 88,
           safety_score: 92,
-          cooperation_score: 86,
+          management_score: 86,
         }),
       );
     });
@@ -1104,13 +1096,13 @@ describe("SubcontractWorkspace", () => {
 
     before = callCount(apiMocks.listSubcontractEvaluations);
     panel = openTab("履约评价与档案");
-    fireEvent.click(actionButton(panel, "批准", "eval-1"));
+    fireEvent.click(actionButton(panel, "提交", "eval-1"));
     confirmDialog();
     await waitFor(() => {
       expect(apiMocks.actionSubcontractEvaluation).toHaveBeenCalledWith("p1", "eval-1", {
-        action: "approve",
-        reviewer: "当前用户",
-        comment: "批准履约评价",
+        action: "submit",
+        operator: "当前用户",
+        comment: "提交履约评价",
       });
     });
     await waitForReload(apiMocks.listSubcontractEvaluations, before);

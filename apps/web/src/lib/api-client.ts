@@ -8747,8 +8747,13 @@ export type SubcontractStatusEvent = {
   to_status: string;
   operator: string;
   note: string;
-  reference: string;
   created_at: string;
+};
+
+export type SubcontractAttachment = {
+  name: string;
+  description: string;
+  url: string;
 };
 
 export type SubcontractParty = {
@@ -8757,15 +8762,14 @@ export type SubcontractParty = {
   code: string;
   name: string;
   credit_code: string;
-  legal_representative: string;
+  party_type: string;
   contact: string;
   phone: string;
-  qualification_level: string;
-  qualification_expiry: string | null;
   address: string;
   status: string;
   note: string;
   status_events: SubcontractStatusEvent[];
+  idempotency_key: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -8774,54 +8778,61 @@ export type SubcontractCertificate = {
   id: string;
   project_id: string;
   party_id: string;
+  party_name: string;
   code: string;
   name: string;
   certificate_no: string;
-  issued_at: string;
-  expires_at: string;
-  scope: string;
-  status: string;
-  verify_result: string;
-  verified_at: string | null;
-  verifier: string;
+  level: string;
+  valid_from: string | null;
+  valid_to: string | null;
+  attachments: SubcontractAttachment[];
+  verify_status: string;
   note: string;
-  status_events: SubcontractStatusEvent[];
+  verify_events: SubcontractStatusEvent[];
+  idempotency_key: string | null;
   created_at: string;
   updated_at: string;
 };
 
 export type SubcontractPaymentTerm = {
+  name: string;
   kind: string;
-  percent: string;
-  amount_ex_tax: string;
-  amount_incl_tax: string;
-  trigger: string;
-  due_days: number;
+  ratio: string | null;
+  amount: string | null;
+  condition: string;
+  due_date: string | null;
 };
 
 export type SubcontractContractTotals = {
-  contract_id: string;
-  original_amount_ex_tax: string;
-  current_amount_ex_tax: string;
-  change_amount_ex_tax: string;
-  tax_rate: string;
+  amount_ex_tax: string;
   tax_amount: string;
   amount_incl_tax: string;
-  confirmed_amount_ex_tax: string;
-  confirmed_tax_amount: string;
-  confirmed_amount_incl_tax: string;
+  approved_change_amount: string;
+  effective_amount_ex_tax: string;
+  effective_tax_amount: string;
+  effective_amount_incl_tax: string;
+  confirmed_measurement_amount: string;
+  approved_payment_amount: string;
   paid_amount: string;
-  payable_amount: string;
-  remaining_amount: string;
+  unpaid_amount: string;
+  remaining_payable: string;
+  retention_amount: string;
+  advance_amount: string;
+  payment_usage_ratio: string;
+  amount_usage_ratio: string;
 };
 
 export type SubcontractContract = {
   id: string;
   project_id: string;
   party_id: string;
+  party_name: string;
+  contract_type: string;
   code: string;
   name: string;
   scope: string;
+  work_area: string;
+  signed_date: string | null;
   pricing_method: string;
   status: string;
   tax_rate: string;
@@ -8830,10 +8841,19 @@ export type SubcontractContract = {
   amount_incl_tax: string;
   planned_start: string | null;
   planned_end: string | null;
-  terms: SubcontractPaymentTerm[];
+  quality_requirement: string;
+  safety_requirement: string;
+  duration_requirement: string;
+  breach_summary: string;
+  retention_ratio: string;
+  performance_bond_amount: string;
+  advance_amount: string;
+  deduction_rule: string;
+  payment_terms: SubcontractPaymentTerm[];
+  attachments: SubcontractAttachment[];
   note: string;
-  version: number;
   status_events: SubcontractStatusEvent[];
+  idempotency_key: string | null;
   created_at: string;
   updated_at: string;
   archived_at: string | null;
@@ -8845,21 +8865,28 @@ export type SubcontractItem = {
   contract_id: string;
   code: string;
   name: string;
-  specification: string;
   unit: string;
   quantity: string;
   unit_price: string;
-  amount_ex_tax: string;
-  tax_rate: string;
-  tax_amount: string;
-  amount_incl_tax: string;
-  confirmed_quantity: string;
-  confirmed_amount_ex_tax: string;
-  remaining_quantity: string;
-  effective_quantity: string;
+  amount: string;
+  location: string;
+  work_area: string;
+  scope_description: string;
   note: string;
+  approved_quantity_adjustment: string;
+  effective_quantity: string;
+  confirmed_quantity: string;
+  confirmed_amount: string;
+  remaining_quantity: string;
+  over_contract: boolean;
+  idempotency_key: string | null;
   created_at: string;
   updated_at: string;
+};
+
+export type SubcontractItemAdjustment = {
+  item_id: string;
+  quantity_delta: string;
 };
 
 export type SubcontractChange = {
@@ -8868,18 +8895,18 @@ export type SubcontractChange = {
   contract_id: string;
   code: string;
   kind: string;
-  title: string;
   reason: string;
-  amount_delta_ex_tax: string;
-  tax_delta: string;
-  amount_delta_incl_tax: string;
-  original_amount_ex_tax: string;
-  new_amount_ex_tax: string;
+  scope_change: string;
+  amount_delta: string;
+  duration_delta_days: number;
+  item_adjustments: SubcontractItemAdjustment[];
+  attachments: SubcontractAttachment[];
+  note: string;
   status: string;
-  review_note: string;
-  reviewer: string;
-  reviewed_at: string | null;
-  status_events: SubcontractStatusEvent[];
+  amount_before_ex_tax: string;
+  amount_after_ex_tax: string;
+  approval_history: SubcontractStatusEvent[];
+  idempotency_key: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -8888,15 +8915,18 @@ export type SubcontractEntry = {
   id: string;
   project_id: string;
   party_id: string;
-  contract_id: string;
+  party_name: string;
+  contract_id: string | null;
   code: string;
-  person_count: number;
-  entry_date: string;
+  planned_date: string | null;
+  actual_date: string | null;
   work_area: string;
   scope: string;
+  site_manager: string;
   status: string;
   note: string;
   status_events: SubcontractStatusEvent[];
+  idempotency_key: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -8905,15 +8935,15 @@ export type SubcontractExit = {
   id: string;
   project_id: string;
   party_id: string;
-  contract_id: string;
+  party_name: string;
+  entry_id: string | null;
   code: string;
-  person_count: number;
-  exit_date: string;
-  work_area: string;
+  planned_date: string | null;
+  actual_date: string | null;
   reason: string;
   status: string;
-  note: string;
   status_events: SubcontractStatusEvent[];
+  idempotency_key: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -8923,24 +8953,31 @@ export type SubcontractMeasurement = {
   project_id: string;
   contract_id: string;
   item_id: string;
+  item_code: string;
+  item_name: string;
+  unit: string;
+  unit_price: string;
   code: string;
   period: string;
+  declared_date: string;
+  reporter: string;
+  location: string;
   declared_quantity: string;
   reviewed_quantity: string;
   confirmed_quantity: string;
-  unit_price: string;
-  declared_amount_ex_tax: string;
-  confirmed_amount_ex_tax: string;
-  confirmed_tax_amount: string;
-  confirmed_amount_incl_tax: string;
-  status: string;
-  correction_of: string | null;
+  confirmed_amount: string;
+  over_contract: boolean;
   over_contract_exception: boolean;
   exception_reason: string;
+  attachments: SubcontractAttachment[];
   note: string;
+  review_comment: string;
   reviewer: string;
-  review_note: string;
+  reviewed_at: string | null;
+  status: string;
+  correction_of: string | null;
   status_events: SubcontractStatusEvent[];
+  idempotency_key: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -8961,14 +8998,18 @@ export type SubcontractPayment = {
   other_deduction: string;
   net_amount: string;
   status: string;
-  reference: string;
+  review_comment: string;
+  reviewer: string;
+  reviewed_at: string | null;
+  paid_at: string | null;
+  payment_reference: string;
   note: string;
   over_limit_exception: boolean;
   exception_reason: string;
   status_events: SubcontractStatusEvent[];
+  idempotency_key: string | null;
   created_at: string;
   updated_at: string;
-  paid_at: string | null;
 };
 
 export type SubcontractRelation = {
@@ -8976,18 +9017,20 @@ export type SubcontractRelation = {
   project_id: string;
   contract_id: string;
   code: string;
-  wbs_task_id: string;
+  wbs_task_id: string | null;
   wbs_task_code: string;
   wbs_task_name: string;
-  schedule_plan_id: string;
-  schedule_plan_code: string;
-  schedule_plan_name: string;
-  schedule_task_id: string;
+  schedule_plan_id: string | null;
+  schedule_task_id: string | null;
+  schedule_task_code: string;
   schedule_task_name: string;
+  schedule_planned_percent: number;
+  schedule_actual_percent: number;
   planned_percent: number;
   actual_percent: number;
   description: string;
   note: string;
+  idempotency_key: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -9003,8 +9046,10 @@ export type SubcontractIssueLink = {
   issue_title: string;
   issue_status: string;
   issue_severity: string;
+  issue_location: string;
   description: string;
   note: string;
+  idempotency_key: string | null;
   created_at: string;
 };
 
@@ -9013,9 +9058,9 @@ export type SubcontractLaborLink = {
   project_id: string;
   contract_id: string;
   code: string;
-  labor_team_id: string;
+  labor_team_id: string | null;
   labor_team_name: string;
-  labor_person_id: string;
+  labor_person_id: string | null;
   labor_person_name: string;
   description: string;
   note: string;
@@ -9026,69 +9071,83 @@ export type SubcontractLaborLink = {
 export type SubcontractEvaluation = {
   id: string;
   project_id: string;
-  party_id: string;
   contract_id: string;
+  party_id: string;
+  party_name: string;
   code: string;
   period: string;
   quality_score: number;
-  schedule_score: number;
   safety_score: number;
-  cooperation_score: number;
-  total_score: string;
-  level: string;
-  status: string;
-  reviewer: string;
+  schedule_score: number;
+  management_score: number;
+  overall_score: number;
   comment: string;
-  improvement: string;
+  evaluator: string;
+  status: string;
   status_events: SubcontractStatusEvent[];
+  idempotency_key: string | null;
   created_at: string;
   updated_at: string;
 };
 
 export type SubcontractWarning = {
   id: string;
-  project_id: string;
-  kind: string;
+  type: string;
   level: string;
-  title: string;
   message: string;
   party_id: string | null;
+  party_code: string;
   contract_id: string | null;
-  related_id: string | null;
-  due_date: string | null;
-  created_at: string;
+  contract_code: string;
+  source_type: string;
+  source_id: string;
+  source_code: string;
+  detail: string;
 };
 
 export type SubcontractOverview = {
-  project_id: string;
   party_count: number;
+  active_party_count: number;
   contract_count: number;
   active_contract_count: number;
   item_count: number;
-  on_site_party_count: number;
   measurement_count: number;
-  confirmed_quantity_total: string;
-  payment_count: number;
-  paid_amount: string;
-  payable_amount: string;
-  warning_count: number;
   evaluation_count: number;
+  on_site_party_count: number;
+  entry_count: number;
+  exited_party_count: number;
+  pending_measurement_count: number;
+  pending_payment_count: number;
+  warning_count: number;
+  certificate_expiring_count: number;
+  quality_issue_count: number;
+  safety_issue_count: number;
+  contract_original_amount: string;
+  approved_change_amount: string;
+  effective_amount: string;
+  confirmed_measurement_amount: string;
+  approved_payment_amount: string;
+  paid_amount: string;
+  unpaid_amount: string;
+  payable_amount: string;
+  confirmed_quantity_total: string;
 };
 
 export type SubcontractContractPerformance = {
   contract_id: string;
   contract_code: string;
-  contract_name: string;
-  status: string;
-  amount_ex_tax: string;
-  amount_incl_tax: string;
-  confirmed_amount_ex_tax: string;
+  party_name: string;
+  effective_amount: string;
+  confirmed_measurement_amount: string;
+  approved_payment_amount: string;
   paid_amount: string;
-  payable_amount: string;
-  progress_percent: string;
-  change_count: number;
-  measurement_count: number;
-  payment_count: number;
+  quantity_completion_ratio: string;
+  amount_execution_ratio: string;
+  performance_ratio: string;
+  quality_issue_count: number;
+  safety_issue_count: number;
+  latest_evaluation_score: number;
+  warning_count: number;
 };
 
 export type SubcontractPartyPerformance = {
@@ -9096,19 +9155,17 @@ export type SubcontractPartyPerformance = {
   party_code: string;
   party_name: string;
   contract_count: number;
-  active_contract_count: number;
-  contract_amount_ex_tax: string;
-  confirmed_amount_ex_tax: string;
+  effective_amount: string;
+  confirmed_measurement_amount: string;
   paid_amount: string;
+  average_evaluation_score: string;
   evaluation_count: number;
-  average_score: string;
   warning_count: number;
+  current_status: string;
 };
 
 export type SubcontractStatistics = {
-  project_id: string;
   month: string | null;
-  party_count: number;
   contract_summary: Record<string, number | string>;
   measurement_summary: Record<string, number | string>;
   payment_summary: Record<string, number | string>;
@@ -9145,14 +9202,11 @@ export type SubcontractFilters = {
 export type SubcontractPartyInput = {
   name: string;
   credit_code?: string | null;
-  legal_representative?: string | null;
+  party_type?: string | null;
   contact?: string | null;
   phone?: string | null;
-  qualification_level?: string | null;
-  qualification_expiry?: string | null;
   address?: string | null;
   note?: string | null;
-  operator?: string | null;
   idempotency_key?: string | null;
 };
 
@@ -9160,58 +9214,74 @@ export type SubcontractCertificateInput = {
   party_id: string;
   name: string;
   certificate_no: string;
-  issued_at: string;
-  expires_at: string;
-  scope?: string | null;
+  level?: string | null;
+  valid_from?: string | null;
+  valid_to?: string | null;
+  attachments?: SubcontractAttachment[];
   note?: string | null;
-  operator?: string | null;
   idempotency_key?: string | null;
 };
 
 export type SubcontractContractInput = {
   party_id: string;
   name: string;
+  contract_type?: string | null;
   scope?: string | null;
+  work_area?: string | null;
+  signed_date?: string | null;
   pricing_method?: string | null;
-  tax_rate: string;
   amount_ex_tax: string;
+  tax_rate?: string | null;
   planned_start?: string | null;
   planned_end?: string | null;
-  terms?: SubcontractPaymentTerm[];
+  quality_requirement?: string | null;
+  safety_requirement?: string | null;
+  duration_requirement?: string | null;
+  breach_summary?: string | null;
+  retention_ratio?: string | null;
+  performance_bond_amount?: string | null;
+  advance_amount?: string | null;
+  deduction_rule?: string | null;
+  payment_terms?: SubcontractPaymentTerm[];
+  attachments?: SubcontractAttachment[];
   note?: string | null;
   operator?: string | null;
   idempotency_key?: string | null;
 };
 
 export type SubcontractItemInput = {
+  code?: string | null;
   name: string;
-  specification?: string | null;
   unit: string;
   quantity: string;
   unit_price: string;
-  tax_rate?: string | null;
+  location?: string | null;
+  work_area?: string | null;
+  scope_description?: string | null;
   note?: string | null;
-  operator?: string | null;
   idempotency_key?: string | null;
 };
 
 export type SubcontractChangeInput = {
   kind: string;
-  title: string;
-  reason?: string | null;
-  amount_delta_ex_tax: string;
-  effective_date?: string | null;
+  reason: string;
+  scope_change?: string | null;
+  amount_delta: string;
+  duration_delta_days?: number | null;
+  item_adjustments?: SubcontractItemAdjustment[];
+  attachments?: SubcontractAttachment[];
+  note?: string | null;
   operator?: string | null;
   idempotency_key?: string | null;
 };
 
 export type SubcontractEntryInput = {
   party_id: string;
-  contract_id: string;
-  person_count?: number;
-  entry_date: string;
+  contract_id: string | null;
+  planned_date?: string | null;
   work_area?: string | null;
   scope?: string | null;
+  site_manager?: string | null;
   note?: string | null;
   operator?: string | null;
   idempotency_key?: string | null;
@@ -9219,12 +9289,9 @@ export type SubcontractEntryInput = {
 
 export type SubcontractExitInput = {
   party_id: string;
-  contract_id: string;
-  person_count?: number;
-  exit_date: string;
-  work_area?: string | null;
-  reason?: string | null;
-  note?: string | null;
+  entry_id: string | null;
+  planned_date?: string | null;
+  reason: string;
   operator?: string | null;
   idempotency_key?: string | null;
 };
@@ -9233,8 +9300,14 @@ export type SubcontractMeasurementInput = {
   contract_id: string;
   item_id: string;
   period: string;
+  declared_date?: string | null;
   declared_quantity: string;
+  location?: string | null;
+  reporter?: string | null;
+  attachments?: SubcontractAttachment[];
   note?: string | null;
+  over_contract_exception?: boolean;
+  exception_reason?: string | null;
   operator?: string | null;
   idempotency_key?: string | null;
 };
@@ -9258,15 +9331,14 @@ export type SubcontractPaymentInput = {
 };
 
 export type SubcontractEvaluationInput = {
-  party_id: string;
   contract_id: string;
   period: string;
   quality_score: number;
   schedule_score: number;
   safety_score: number;
-  cooperation_score: number;
+  management_score: number;
   comment?: string | null;
-  improvement?: string | null;
+  evaluator?: string | null;
   operator?: string | null;
   idempotency_key?: string | null;
 };
@@ -9390,7 +9462,7 @@ export function updateSubcontractCertificate(
 export function verifySubcontractCertificate(
   projectId: string,
   certificateId: string,
-  input: { result: string; verifier?: string; note?: string; idempotency_key?: string },
+  input: { verify_status: string; operator?: string; note?: string; idempotency_key?: string },
 ) {
   return writeSubcontract<SubcontractCertificate>(
     `${subcontractPath(projectId)}/certificates/${encodeURIComponent(certificateId)}/verify`,
@@ -9524,7 +9596,7 @@ export function createSubcontractChange(
 export function reviewSubcontractChange(
   projectId: string,
   changeId: string,
-  input: { action: string; comment?: string; reviewer?: string; idempotency_key?: string },
+  input: { action: string; comment?: string; operator?: string; idempotency_key?: string },
 ) {
   return writeSubcontract<SubcontractChange>(
     `${subcontractPath(projectId)}/changes/${encodeURIComponent(changeId)}/review`,
@@ -9600,10 +9672,8 @@ export function reviewSubcontractMeasurement(
   input: {
     action: string;
     reviewed_quantity?: string;
-    reviewer?: string;
+    operator?: string;
     comment?: string;
-    over_contract_exception?: boolean;
-    exception_reason?: string;
     idempotency_key?: string;
   },
 ) {
@@ -9759,7 +9829,7 @@ export function createSubcontractEvaluation(
 export function actionSubcontractEvaluation(
   projectId: string,
   evaluationId: string,
-  input: { action: string; comment?: string; reviewer?: string; idempotency_key?: string },
+  input: { action: string; comment?: string; operator?: string; idempotency_key?: string },
 ) {
   return writeSubcontract<SubcontractEvaluation>(
     `${subcontractPath(projectId)}/evaluations/${encodeURIComponent(evaluationId)}/actions`,

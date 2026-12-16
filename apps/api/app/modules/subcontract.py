@@ -28,7 +28,7 @@ from threading import RLock
 from typing import Any, Literal, Protocol, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, field_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
 from app.core.exceptions import BusinessRuleError, ConflictError, NotFoundError
 
@@ -216,6 +216,7 @@ class _MoneyModel(BaseModel):
 
 
 class StatusEvent(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
     action: str
     from_status: str | None = None
     to_status: str
@@ -225,6 +226,8 @@ class StatusEvent(BaseModel):
 
 
 class OperationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     operator: str = Field(default="", max_length=100)
     note: str = Field(default="", max_length=1000)
     reason: str = Field(default="", max_length=1000)
@@ -232,6 +235,8 @@ class OperationInput(BaseModel):
 
 
 class Attachment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(default="", max_length=500)
     url: str = Field(default="", max_length=1000)
@@ -241,6 +246,10 @@ class Attachment(BaseModel):
 
 
 class PartyInput(BaseModel):
+    """分包单位创建输入：严格校验，误传字段直接 422，不静默忽略。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=200)
     credit_code: str = Field(default="", max_length=18)
     party_type: str = Field(default="professional", max_length=50)
@@ -252,6 +261,10 @@ class PartyInput(BaseModel):
 
 
 class PartyPatch(BaseModel):
+    """分包单位局部更新：exclude_unset 保留未提交字段，误传字段报 422。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str | None = Field(default=None, min_length=1, max_length=200)
     credit_code: str | None = Field(default=None, max_length=18)
     party_type: str | None = Field(default=None, max_length=50)
@@ -280,6 +293,10 @@ class SubcontractParty(BaseModel):
 
 
 class CertificateInput(BaseModel):
+    """资质证照创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     party_id: str = Field(min_length=1)
     name: str = Field(min_length=1, max_length=200)
     certificate_no: str = Field(min_length=1, max_length=100)
@@ -298,6 +315,10 @@ class CertificateInput(BaseModel):
 
 
 class CertificatePatch(BaseModel):
+    """资质证照局部更新：exclude_unset 保留未提交字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str | None = Field(default=None, min_length=1, max_length=200)
     certificate_no: str | None = Field(default=None, min_length=1, max_length=100)
     level: str | None = Field(default=None, max_length=50)
@@ -308,6 +329,10 @@ class CertificatePatch(BaseModel):
 
 
 class CertificateVerifyInput(BaseModel):
+    """证照核验：只接受系统内部登记状态，不代表官方核验。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     verify_status: VerifyStatus
     operator: str = Field(default="", max_length=100)
     note: str = Field(default="", max_length=1000)
@@ -338,6 +363,8 @@ class SubcontractCertificate(BaseModel):
 
 
 class PaymentTermInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=100)
     kind: PaymentTermKind = "progress"
     ratio: Decimal | None = Field(default=None, ge=0, le=1)
@@ -351,6 +378,10 @@ class PaymentTerm(PaymentTermInput):
 
 
 class ContractInput(_MoneyModel):
+    """分包合同创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=200)
     party_id: str = Field(min_length=1)
     contract_type: str = Field(default="professional", max_length=50)
@@ -390,6 +421,10 @@ class ContractInput(_MoneyModel):
 
 
 class ContractPatch(BaseModel):
+    """分包合同局部更新：exclude_unset 保留未提交字段；归档合同由业务层阻断。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str | None = Field(default=None, min_length=1, max_length=200)
     contract_type: str | None = Field(default=None, max_length=50)
     scope: str | None = Field(default=None, max_length=2000)
@@ -489,6 +524,10 @@ class SubcontractContract(BaseModel):
 
 
 class ItemInput(_MoneyModel):
+    """合同清单创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     code: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=200)
     unit: str = Field(default="", max_length=20)
@@ -508,6 +547,10 @@ class ItemInput(_MoneyModel):
 
 
 class ItemPatch(BaseModel):
+    """合同清单局部更新：exclude_unset 保留未提交字段，工程量/单价重算。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str | None = Field(default=None, min_length=1, max_length=200)
     unit: str | None = Field(default=None, max_length=20)
     quantity: Decimal | None = Field(default=None, ge=0)
@@ -562,11 +605,17 @@ class SubcontractItem(BaseModel):
 
 
 class ItemQuantityAdjustment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     item_id: str = Field(min_length=1)
     quantity_delta: Decimal
 
 
 class ChangeInput(_MoneyModel):
+    """合同变更创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     kind: ChangeKind = "variation"
     reason: str = Field(min_length=1, max_length=2000)
     scope_change: str = Field(default="", max_length=2000)
@@ -585,6 +634,10 @@ class ChangeInput(_MoneyModel):
 
 
 class ChangeReviewInput(BaseModel):
+    """合同变更审批动作输入。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     action: Literal["submit", "approve", "reject"]
     operator: str = Field(default="", max_length=100)
     comment: str = Field(default="", max_length=1000)
@@ -623,6 +676,10 @@ class SubcontractChange(BaseModel):
 
 
 class EntryInput(BaseModel):
+    """人员进场创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     party_id: str = Field(min_length=1)
     contract_id: str | None = None
     planned_date: date | None = None
@@ -635,13 +692,18 @@ class EntryInput(BaseModel):
 
 
 class EntryAcceptInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     actual_date: date | None = None
     operator: str = Field(default="", max_length=100)
     note: str = Field(default="", max_length=1000)
     idempotency_key: str | None = Field(default=None, max_length=100)
 
-
 class EntryActionInput(BaseModel):
+    """进场状态动作输入。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     action: Literal["submit", "approve", "confirm", "reject"]
     operator: str = Field(default="", max_length=100)
     note: str = Field(default="", max_length=1000)
@@ -671,6 +733,10 @@ class SubcontractEntry(BaseModel):
 
 
 class ExitInput(BaseModel):
+    """人员退场创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     party_id: str = Field(min_length=1)
     entry_id: str | None = None
     planned_date: date | None = None
@@ -700,6 +766,10 @@ class SubcontractExit(BaseModel):
 
 
 class MeasurementInput(_MoneyModel):
+    """工程量申报创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     contract_id: str = Field(min_length=1)
     item_id: str = Field(min_length=1)
     period: str = Field(min_length=7, max_length=7)
@@ -723,6 +793,10 @@ class MeasurementInput(_MoneyModel):
 
 
 class MeasurementReviewInput(BaseModel):
+    """工程量申报审核动作输入。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     action: Literal["review", "approve", "confirm", "return", "reject"]
     reviewed_quantity: Decimal | None = None
     operator: str = Field(default="", max_length=100)
@@ -731,6 +805,10 @@ class MeasurementReviewInput(BaseModel):
 
 
 class MeasurementCorrectionInput(_MoneyModel):
+    """工程量更正输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     correction_quantity: Decimal
     reason: str = Field(min_length=1, max_length=1000)
     operator: str = Field(default="", max_length=100)
@@ -795,6 +873,10 @@ class SubcontractMeasurement(BaseModel):
 
 
 class PaymentInput(_MoneyModel):
+    """付款申请创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     contract_id: str = Field(min_length=1)
     term_name: str = Field(default="", max_length=100)
     amount: Decimal = Field(gt=0)
@@ -825,6 +907,10 @@ class PaymentInput(_MoneyModel):
 
 
 class PaymentReviewInput(BaseModel):
+    """付款审批/确认支付动作输入。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     action: Literal["submit", "approve", "reject", "confirm_payment"]
     operator: str = Field(default="", max_length=100)
     comment: str = Field(default="", max_length=1000)
@@ -878,6 +964,10 @@ class SubcontractPayment(BaseModel):
 
 
 class RelationInput(BaseModel):
+    """履约范围关联创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     contract_id: str = Field(min_length=1)
     wbs_task_id: str | None = None
     schedule_plan_id: str | None = None
@@ -890,6 +980,10 @@ class RelationInput(BaseModel):
 
 
 class RelationPatch(BaseModel):
+    """履约范围关联局部更新。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     description: str | None = Field(default=None, max_length=2000)
     planned_percent: float | None = Field(default=None, ge=0, le=100)
     actual_percent: float | None = Field(default=None, ge=0, le=100)
@@ -921,6 +1015,10 @@ class SubcontractRelation(BaseModel):
 
 
 class IssueLinkInput(BaseModel):
+    """质量问题/安全问题关联创建输入。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     contract_id: str = Field(min_length=1)
     issue_kind: IssueKind
     issue_id: str = Field(min_length=1)
@@ -950,6 +1048,10 @@ class SubcontractIssueLink(BaseModel):
 
 
 class LaborLinkInput(BaseModel):
+    """劳务班组/人员关联创建输入。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     contract_id: str = Field(min_length=1)
     labor_team_id: str | None = None
     labor_person_id: str | None = None
@@ -985,6 +1087,10 @@ class SubcontractLaborLink(BaseModel):
 
 
 class EvaluationInput(BaseModel):
+    """履约评价创建输入：严格校验误传字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     contract_id: str = Field(min_length=1)
     period: str = Field(default="", max_length=20)
     quality_score: int = Field(default=80, ge=0, le=100)
@@ -998,6 +1104,10 @@ class EvaluationInput(BaseModel):
 
 
 class EvaluationActionInput(BaseModel):
+    """履约评价状态动作输入。"""
+
+    model_config = ConfigDict(extra="forbid")
+
     action: Literal["submit", "finalize"]
     operator: str = Field(default="", max_length=100)
     comment: str = Field(default="", max_length=1000)
@@ -1049,6 +1159,18 @@ class SubcontractOverview(BaseModel):
     active_party_count: int = 0
     contract_count: int = 0
     active_contract_count: int = 0
+    item_count: int = 0
+    measurement_count: int = 0
+    evaluation_count: int = 0
+    on_site_party_count: int = 0
+    entry_count: int = 0
+    exited_party_count: int = 0
+    pending_measurement_count: int = 0
+    pending_payment_count: int = 0
+    warning_count: int = 0
+    certificate_expiring_count: int = 0
+    quality_issue_count: int = 0
+    safety_issue_count: int = 0
     contract_original_amount: Decimal = Decimal("0")
     approved_change_amount: Decimal = Decimal("0")
     effective_amount: Decimal = Decimal("0")
@@ -1056,14 +1178,8 @@ class SubcontractOverview(BaseModel):
     approved_payment_amount: Decimal = Decimal("0")
     paid_amount: Decimal = Decimal("0")
     unpaid_amount: Decimal = Decimal("0")
-    pending_measurement_count: int = 0
-    pending_payment_count: int = 0
-    warning_count: int = 0
-    certificate_expiring_count: int = 0
-    quality_issue_count: int = 0
-    safety_issue_count: int = 0
-    entry_count: int = 0
-    exited_party_count: int = 0
+    payable_amount: Decimal = Decimal("0")
+    confirmed_quantity_total: Decimal = Decimal("0")
 
     @field_serializer(
         "contract_original_amount",
@@ -1073,10 +1189,15 @@ class SubcontractOverview(BaseModel):
         "approved_payment_amount",
         "paid_amount",
         "unpaid_amount",
+        "payable_amount",
         when_used="json",
     )
     def _ser(self, value: Decimal) -> str:
         return str(_round_money(value))
+
+    @field_serializer("confirmed_quantity_total", when_used="json")
+    def _ser_qty(self, value: Decimal) -> str:
+        return str(_round_qty(value))
 
 
 class ContractPerformance(BaseModel):
@@ -1134,13 +1255,23 @@ class PartyPerformance(BaseModel):
 
 
 class SubcontractStatistics(BaseModel):
+    month: str | None = None
+    contract_summary: dict[str, str] = Field(default_factory=dict)
+    measurement_summary: dict[str, str] = Field(default_factory=dict)
+    payment_summary: dict[str, str] = Field(default_factory=dict)
     contract_performance: list[ContractPerformance] = Field(default_factory=list)
     party_performance: list[PartyPerformance] = Field(default_factory=list)
-    evaluation_summary: dict[str, Decimal] = Field(default_factory=dict)
+    evaluation_summary: dict[str, str] = Field(default_factory=dict)
 
     @field_serializer("evaluation_summary", when_used="json")
-    def _ser(self, value: dict[str, Decimal]) -> dict[str, str]:
-        return {key: str(_round_money(item)) for key, item in value.items()}
+    def _ser(self, value: dict[str, str]) -> dict[str, str]:
+        return {key: str(_round_money(Decimal(value[key]))) if value[key] else "" for key in value}
+
+    @field_serializer(
+        "contract_summary", "measurement_summary", "payment_summary", when_used="json"
+    )
+    def _ser_summary(self, value: dict[str, str]) -> dict[str, str]:
+        return {key: str(_round_money(Decimal(v))) if v else "" for key, v in value.items()}
 
 
 class PartyArchive(BaseModel):
@@ -1833,8 +1964,10 @@ class InMemorySubcontractRepository:
         with self._lock:
             pd = self._pd(project_id)
             record = self._contract_or_404(pd, contract_id)
-            if record.status == "archived":
-                raise BusinessRuleError("合同已归档，不能再编辑")
+            if record.status != "draft":
+                raise BusinessRuleError(
+                    f"分包合同状态为 {record.status}，仅草稿合同可以编辑"
+                )
             patch = data.model_dump(exclude_unset=True)
             if "planned_start" in patch or "planned_end" in patch:
                 start = patch.get("planned_start", record.planned_start)
@@ -3328,22 +3461,92 @@ class InMemorySubcontractRepository:
                 )
 
             finalized = [e for e in pd.evaluations.values() if e.status == "finalized"]
-            summary = {
-                "count": Decimal(len(finalized)),
+            eval_summary: dict[str, str] = {
+                "count": str(len(finalized)),
                 "average_score": (
-                    _round_money(
-                        Decimal(sum(e.overall_score for e in finalized)) / Decimal(len(finalized))
+                    str(
+                        _round_money(
+                            Decimal(sum(e.overall_score for e in finalized))
+                            / Decimal(len(finalized))
+                        )
                     )
                     if finalized
-                    else Decimal("0")
+                    else "0"
                 ),
-                "max_score": Decimal(max((e.overall_score for e in finalized), default=0)),
-                "min_score": Decimal(min((e.overall_score for e in finalized), default=0)),
+                "max_score": str(max((e.overall_score for e in finalized), default=0)),
+                "min_score": str(min((e.overall_score for e in finalized), default=0)),
             }
+            total_items = len(pd.items)
+            confirmed_items = sum(
+                1 for i in pd.items.values() if i.confirmed_quantity > 0
+            )
+            contract_original = sum(
+                (c.amount_ex_tax for c in pd.contracts.values()), Decimal("0")
+            )
+            approved_change = sum(
+                (self._build_totals(pd, c).approved_change_amount for c in pd.contracts.values()),
+                Decimal("0"),
+            )
+            contract_effective = sum(
+                (
+                    self._build_totals(pd, c).effective_amount_incl_tax
+                    for c in pd.contracts.values()
+                ),
+                Decimal("0"),
+            )
+            confirmed_meas_amount = sum(
+                (
+                    self._build_totals(pd, c).confirmed_measurement_amount
+                    for c in pd.contracts.values()
+                ),
+                Decimal("0"),
+            )
+            approved_payment = sum(
+                (self._build_totals(pd, c).approved_payment_amount for c in pd.contracts.values()),
+                Decimal("0"),
+            )
+            paid_total = sum(
+                (self._build_totals(pd, c).paid_amount for c in pd.contracts.values()),
+                Decimal("0"),
+            )
+            pending_meas = sum(
+                1
+                for m in pd.measurements.values()
+                if m.status in ("submitted", "reviewed", "approved")
+            )
+            month_label = _today().strftime("%Y-%m")
             return SubcontractStatistics(
+                month=month_label,
+                contract_summary={
+                    "contract_count": str(len(pd.contracts)),
+                    "active_contract_count": str(
+                        sum(1 for c in pd.contracts.values() if c.status == "active")
+                    ),
+                    "original_amount": str(_round_money(contract_original)),
+                    "approved_change_amount": str(_round_money(approved_change)),
+                    "effective_amount": str(_round_money(contract_effective)),
+                },
+                measurement_summary={
+                    "measurement_count": str(len(pd.measurements)),
+                    "confirmed_quantity": str(
+                        _round_qty(
+                            sum((i.confirmed_quantity for i in pd.items.values()), Decimal("0"))
+                        )
+                    ),
+                    "confirmed_amount": str(_round_money(confirmed_meas_amount)),
+                    "pending_count": str(pending_meas),
+                    "item_count": str(total_items),
+                    "confirmed_item_count": str(confirmed_items),
+                },
+                payment_summary={
+                    "payment_count": str(len(pd.payments)),
+                    "approved_amount": str(_round_money(approved_payment)),
+                    "paid_amount": str(_round_money(paid_total)),
+                    "unpaid_amount": str(_round_money(approved_payment - paid_total)),
+                },
                 contract_performance=sorted(contract_perf, key=lambda c: c.contract_code),
                 party_performance=sorted(party_perf, key=lambda p: p.party_code),
-                evaluation_summary=summary,
+                evaluation_summary=eval_summary,
             )
 
     def overview(self, project_id: str) -> SubcontractOverview:
@@ -3351,11 +3554,32 @@ class InMemorySubcontractRepository:
             pd = self._pd(project_id)
             warns = self.warnings(project_id)
             cert_expiring = sum(1 for w in warns if w.type.startswith("certificate_expir"))
+            confirmed_qty_total = sum(
+                (i.confirmed_quantity for i in pd.items.values()), Decimal("0")
+            )
+            paid_total = sum(
+                (p.amount for p in pd.payments.values() if p.status == "paid"), Decimal("0")
+            )
+            unpaid_total = sum(
+                (p.amount for p in pd.payments.values() if p.status in ("approved", "paid")),
+                Decimal("0"),
+            ) - paid_total
             return SubcontractOverview(
                 party_count=len(pd.parties),
                 active_party_count=sum(1 for p in pd.parties.values() if p.status == "active"),
                 contract_count=len(pd.contracts),
                 active_contract_count=sum(1 for c in pd.contracts.values() if c.status == "active"),
+                item_count=len(pd.items),
+                measurement_count=len(pd.measurements),
+                evaluation_count=len(pd.evaluations),
+                on_site_party_count=sum(
+                    1 for pid in pd.parties if self._party_is_on_site(pd, pid)
+                ),
+                entry_count=len(pd.entries),
+                exited_party_count=sum(
+                    1 for pid in pd.parties if not self._party_is_on_site(pd, pid)
+                ),
+                confirmed_quantity_total=_round_qty(confirmed_qty_total),
                 contract_original_amount=_round_money(
                     sum((c.amount_ex_tax for c in pd.contracts.values()), Decimal("0"))
                 ),
@@ -3392,24 +3616,9 @@ class InMemorySubcontractRepository:
                         Decimal("0"),
                     )
                 ),
-                paid_amount=_round_money(
-                    sum(
-                        (p.amount for p in pd.payments.values() if p.status == "paid"), Decimal("0")
-                    )
-                ),
-                unpaid_amount=_round_money(
-                    sum(
-                        (
-                            p.amount
-                            for p in pd.payments.values()
-                            if p.status in ("approved", "paid")
-                        ),
-                        Decimal("0"),
-                    )
-                    - sum(
-                        (p.amount for p in pd.payments.values() if p.status == "paid"), Decimal("0")
-                    )
-                ),
+                paid_amount=_round_money(paid_total),
+                unpaid_amount=_round_money(unpaid_total),
+                payable_amount=_round_money(unpaid_total),
                 pending_measurement_count=sum(
                     1 for m in pd.measurements.values() if m.status in ("submitted", "reviewed")
                 ),
@@ -3423,10 +3632,6 @@ class InMemorySubcontractRepository:
                 ),
                 safety_issue_count=sum(
                     1 for link in pd.issue_links.values() if link.issue_kind == "safety"
-                ),
-                entry_count=len(pd.entries),
-                exited_party_count=sum(
-                    1 for pid in pd.parties if not self._party_is_on_site(pd, pid)
                 ),
             )
 

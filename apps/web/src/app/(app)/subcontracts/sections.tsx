@@ -30,6 +30,10 @@ import {
   reviewSubcontractChange,
   reviewSubcontractMeasurement,
   reviewSubcontractPayment,
+  updateSubcontractCertificate,
+  updateSubcontractContract,
+  updateSubcontractItem,
+  updateSubcontractParty,
   verifySubcontractCertificate,
 } from "@/lib/api-client";
 
@@ -110,6 +114,32 @@ function StatCard({ label, value, hint }: { label: string; value: string; hint?:
   );
 }
 
+const SUMMARY_LABELS: Record<string, string> = {
+  contract_count: "合同数",
+  active_contract_count: "生效合同",
+  original_amount: "合同金额",
+  approved_change_amount: "变更金额",
+  effective_amount: "有效金额",
+  measurement_count: "申报数",
+  confirmed_quantity: "确认量",
+  confirmed_amount: "确认金额",
+  pending_count: "待处理",
+  item_count: "清单条目",
+  confirmed_item_count: "已确认条目",
+  payment_count: "申请数",
+  approved_amount: "已批金额",
+  paid_amount: "已付金额",
+  unpaid_amount: "未付金额",
+  count: "数量",
+  average_score: "平均分",
+  max_score: "最高分",
+  min_score: "最低分",
+};
+
+function summaryLabel(key: string): string {
+  return SUMMARY_LABELS[key] ?? labelOf(key);
+}
+
 function SummaryRows({ values }: { values: Record<string, number | string> | undefined }) {
   const rows = Object.entries(values ?? {});
   if (!rows.length) return <p className="text-sm text-muted-foreground">暂无统计数据</p>;
@@ -117,7 +147,7 @@ function SummaryRows({ values }: { values: Record<string, number | string> | und
     <dl className="grid gap-1 text-sm sm:grid-cols-2">
       {rows.map(([key, value]) => (
         <div key={key} className="flex justify-between gap-2 rounded border px-2 py-1">
-          <dt className="text-muted-foreground">{labelOf(key)}</dt>
+          <dt className="text-muted-foreground">{summaryLabel(key)}</dt>
           <dd className="font-medium">{String(value)}</dd>
         </div>
       ))}
@@ -175,9 +205,8 @@ export function SubcontractOverviewSection({ data }: DataSectionProps) {
             <ul className="space-y-1 text-sm">
               {data.warnings.slice(0, 8).map((warning) => (
                 <li key={warning.id} className="rounded border px-2 py-1">
-                  <span className="font-medium">{warning.title}</span>
+                  <span className="font-medium">{warning.message}</span>
                   <span className="ml-2 text-muted-foreground">{labelOf(warning.level)}</span>
-                  <p className="text-muted-foreground">{warning.message}</p>
                 </li>
               ))}
             </ul>
@@ -206,11 +235,9 @@ export function SubcontractOverviewSection({ data }: DataSectionProps) {
 const partyFields: FieldConfig[] = [
   field("name", "单位名称", { required: true }),
   field("credit_code", "统一社会信用代码"),
-  field("legal_representative", "法定代表人"),
+  field("party_type", "单位类型"),
   field("contact", "联系人"),
   field("phone", "联系电话"),
-  field("qualification_level", "资质等级"),
-  field("qualification_expiry", "资质有效期", { type: "date" }),
   field("address", "地址"),
   field("note", "备注"),
 ];
@@ -220,11 +247,10 @@ export function SubcontractPartySection(props: DataSectionProps) {
     { key: "code", header: "编码" },
     { key: "name", header: "单位名称" },
     { key: "credit_code", header: "信用代码" },
-    { key: "legal_representative", header: "法定代表人" },
+    { key: "party_type", header: "单位类型" },
     { key: "contact", header: "联系人" },
     { key: "phone", header: "电话" },
-    { key: "qualification_level", header: "资质等级" },
-    { key: "qualification_expiry", header: "资质有效期" },
+    { key: "address", header: "地址" },
     { key: "status", header: "状态", render: (record) => labelOf(record.status) },
   ];
   return (
@@ -244,15 +270,28 @@ export function SubcontractPartySection(props: DataSectionProps) {
             createSubcontractParty(props.projectId, {
               name: str(values.name),
               credit_code: str(values.credit_code),
-              legal_representative: str(values.legal_representative),
+              party_type: str(values.party_type),
               contact: str(values.contact),
               phone: str(values.phone),
-              qualification_level: str(values.qualification_level),
-              qualification_expiry: str(values.qualification_expiry),
               address: str(values.address),
               note: str(values.note),
             }),
           "单位档案已创建",
+        )
+      }
+      update={(id, values) =>
+        props.run(
+          () =>
+            updateSubcontractParty(props.projectId, id, {
+              name: str(values.name),
+              credit_code: str(values.credit_code),
+              party_type: str(values.party_type),
+              contact: str(values.contact),
+              phone: str(values.phone),
+              address: str(values.address),
+              note: str(values.note),
+            }),
+          "单位档案已更新",
         )
       }
       actions={[
@@ -261,7 +300,7 @@ export function SubcontractPartySection(props: DataSectionProps) {
           label: "停用",
           destructive: true,
           confirmText: "停用后该单位不能再用于新合同，确认继续吗？",
-          disabled: (record) => record.status === "disabled" || record.status === "inactive",
+          disabled: (record) => record.status === "inactive",
         },
       ]}
       onAction={(_, party) =>
@@ -278,9 +317,9 @@ const certificateFields: FieldConfig[] = [
   field("party_id", "分包单位", { type: "select", required: true }),
   field("name", "证照名称", { required: true }),
   field("certificate_no", "证照编号", { required: true }),
-  field("issued_at", "发证日期", { type: "date", required: true }),
-  field("expires_at", "有效期至", { type: "date", required: true }),
-  field("scope", "业务范围"),
+  field("level", "资质等级"),
+  field("valid_from", "有效期自", { type: "date" }),
+  field("valid_to", "有效期至", { type: "date" }),
   field("note", "备注"),
 ];
 
@@ -304,11 +343,10 @@ export function SubcontractCertificateSection(props: DataSectionProps) {
     },
     { key: "name", header: "证照名称" },
     { key: "certificate_no", header: "证照编号" },
-    { key: "issued_at", header: "发证日期" },
-    { key: "expires_at", header: "有效期至" },
-    { key: "scope", header: "范围" },
-    { key: "status", header: "状态", render: (record) => labelOf(record.status) },
-    { key: "verify_result", header: "核验结果", render: (record) => labelOf(record.verify_result) },
+    { key: "level", header: "等级" },
+    { key: "valid_from", header: "有效期自" },
+    { key: "valid_to", header: "有效期至" },
+    { key: "verify_status", header: "核验状态", render: (record) => labelOf(record.verify_status) },
   ];
   return (
     <ResourceSection
@@ -329,12 +367,26 @@ export function SubcontractCertificateSection(props: DataSectionProps) {
               party_id: str(values.party_id),
               name: str(values.name),
               certificate_no: str(values.certificate_no),
-              issued_at: str(values.issued_at),
-              expires_at: str(values.expires_at),
-              scope: str(values.scope),
+              level: str(values.level),
+              valid_from: str(values.valid_from),
+              valid_to: str(values.valid_to),
               note: str(values.note),
             }),
           "资质证照已登记",
+        )
+      }
+      update={(id, values) =>
+        props.run(
+          () =>
+            updateSubcontractCertificate(props.projectId, id, {
+              name: str(values.name),
+              certificate_no: str(values.certificate_no),
+              level: str(values.level),
+              valid_from: str(values.valid_from),
+              valid_to: str(values.valid_to),
+              note: str(values.note),
+            }),
+          "资质证照已更新",
         )
       }
       actions={[
@@ -342,15 +394,15 @@ export function SubcontractCertificateSection(props: DataSectionProps) {
           key: "verify",
           label: "核验通过",
           confirmText: "登记为已核验状态，确认继续吗？",
-          disabled: (record) => record.verify_result === "verified",
+          disabled: (record) => record.verify_status === "verified",
         },
       ]}
       onAction={(_, certificate) =>
         props.run(
           () =>
             verifySubcontractCertificate(props.projectId, certificate.id, {
-              result: "verified",
-              verifier: "当前用户",
+              verify_status: "verified",
+              operator: "当前用户",
               note: "证照核验通过",
             }),
           "证照核验结果已登记",
@@ -363,12 +415,15 @@ export function SubcontractCertificateSection(props: DataSectionProps) {
 const contractFields: FieldConfig[] = [
   field("party_id", "分包单位", { type: "select", required: true }),
   field("name", "合同名称", { required: true }),
+  field("contract_type", "合同类型"),
   field("scope", "承包范围"),
+  field("work_area", "施工区域"),
   field("pricing_method", "计价方式", {
     type: "select",
     options: Object.entries(PRICING_METHOD_LABELS).map(([value, label]) => ({ value, label })),
     defaultValue: "unit_price",
   }),
+  field("signed_date", "签订日期", { type: "date" }),
   field("tax_rate", "税率", { required: true, placeholder: "如 0.09" }),
   field("amount_ex_tax", "不含税金额", { type: "number", required: true }),
   field("planned_start", "计划开始", { type: "date" }),
@@ -401,6 +456,8 @@ export function SubcontractContractSection(props: DataSectionProps) {
       render: (record) => PRICING_METHOD_LABELS[record.pricing_method] ?? record.pricing_method,
     },
     { key: "amount_ex_tax", header: "合同金额（不含税）", render: (record) => moneyOrZero(record.amount_ex_tax) },
+    { key: "planned_start", header: "计划开始" },
+    { key: "planned_end", header: "计划结束" },
     { key: "status", header: "状态", render: (record) => labelOf(record.status) },
     {
       key: "totals",
@@ -408,7 +465,7 @@ export function SubcontractContractSection(props: DataSectionProps) {
       render: () => {
         const totals = props.data.contractTotals;
         return totals
-          ? `${moneyOrZero(totals.confirmed_amount_ex_tax)} / ${moneyOrZero(totals.paid_amount)} / ${moneyOrZero(totals.payable_amount)}`
+          ? `${moneyOrZero(totals.confirmed_measurement_amount)} / ${moneyOrZero(totals.paid_amount)} / ${moneyOrZero(totals.unpaid_amount)}`
           : "—";
       },
     },
@@ -430,8 +487,11 @@ export function SubcontractContractSection(props: DataSectionProps) {
             createSubcontractContract(props.projectId, {
               party_id: str(values.party_id),
               name: str(values.name),
+              contract_type: str(values.contract_type),
               scope: str(values.scope),
+              work_area: str(values.work_area),
               pricing_method: str(values.pricing_method),
+              signed_date: str(values.signed_date),
               tax_rate: str(values.tax_rate),
               amount_ex_tax: str(values.amount_ex_tax),
               planned_start: str(values.planned_start),
@@ -441,6 +501,26 @@ export function SubcontractContractSection(props: DataSectionProps) {
           "分包合同已创建",
         )
       }
+      update={(id, values) =>
+        props.run(
+          () =>
+            updateSubcontractContract(props.projectId, id, {
+              name: str(values.name),
+              contract_type: str(values.contract_type),
+              scope: str(values.scope),
+              work_area: str(values.work_area),
+              pricing_method: str(values.pricing_method),
+              signed_date: str(values.signed_date),
+              tax_rate: str(values.tax_rate),
+              amount_ex_tax: str(values.amount_ex_tax),
+              planned_start: str(values.planned_start),
+              planned_end: str(values.planned_end),
+              note: str(values.note),
+            }),
+          "分包合同已更新",
+        )
+      }
+      canEdit={(record) => record.status === "draft"}
       actions={[
         {
           key: "activate",
@@ -471,11 +551,12 @@ export function SubcontractContractSection(props: DataSectionProps) {
 
 const itemFields: FieldConfig[] = [
   field("name", "清单名称", { required: true }),
-  field("specification", "规格型号"),
   field("unit", "单位", { required: true }),
   field("quantity", "清单数量", { type: "number", required: true }),
   field("unit_price", "综合单价", { type: "number", required: true }),
-  field("tax_rate", "税率"),
+  field("location", "部位"),
+  field("work_area", "施工区域"),
+  field("scope_description", "工作内容"),
   field("note", "备注"),
 ];
 
@@ -484,11 +565,10 @@ export function SubcontractItemSection(props: DataSectionProps) {
   const columns: ResourceColumn<(typeof props.data.items)[number]>[] = [
     { key: "code", header: "编码" },
     { key: "name", header: "清单名称" },
-    { key: "specification", header: "规格" },
     { key: "unit", header: "单位" },
     { key: "quantity", header: "清单量" },
     { key: "unit_price", header: "单价", render: (record) => moneyOrZero(record.unit_price) },
-    { key: "amount_ex_tax", header: "不含税金额", render: (record) => moneyOrZero(record.amount_ex_tax) },
+    { key: "amount", header: "金额", render: (record) => moneyOrZero(record.amount) },
     { key: "confirmed_quantity", header: "已确认量" },
     { key: "remaining_quantity", header: "剩余量" },
   ];
@@ -511,14 +591,32 @@ export function SubcontractItemSection(props: DataSectionProps) {
           () =>
             createSubcontractItem(props.projectId, contractId, {
               name: str(values.name),
-              specification: str(values.specification),
               unit: str(values.unit),
               quantity: str(values.quantity),
               unit_price: str(values.unit_price),
-              tax_rate: str(values.tax_rate),
+              location: str(values.location),
+              work_area: str(values.work_area),
+              scope_description: str(values.scope_description),
               note: str(values.note),
             }),
           "清单条目已创建",
+        );
+      }}
+      update={(id, values) => {
+        const contractId = str(values.contract_id);
+        return props.run(
+          () =>
+            updateSubcontractItem(props.projectId, contractId, id, {
+              name: str(values.name),
+              unit: str(values.unit),
+              quantity: str(values.quantity),
+              unit_price: str(values.unit_price),
+              location: str(values.location),
+              work_area: str(values.work_area),
+              scope_description: str(values.scope_description),
+              note: str(values.note),
+            }),
+          "清单条目已更新",
         );
       }}
       actions={[
@@ -546,9 +644,9 @@ const changeFields: FieldConfig[] = [
     options: Object.entries(CHANGE_KIND_LABELS).map(([value, label]) => ({ value, label })),
     defaultValue: "variation",
   }),
-  field("title", "变更标题", { required: true }),
-  field("reason", "变更原因"),
-  field("amount_delta_ex_tax", "不含税金额增减", { type: "number", required: true }),
+  field("reason", "变更原因", { required: true }),
+  field("amount_delta", "不含税金额增减", { type: "number", required: true }),
+  field("scope_change", "范围变化"),
 ];
 
 export function SubcontractChangeSection(props: DataSectionProps) {
@@ -562,10 +660,9 @@ export function SubcontractChangeSection(props: DataSectionProps) {
         props.data.contracts.find((item) => item.id === record.contract_id)?.name ?? record.contract_id,
     },
     { key: "kind", header: "类型", render: (record) => CHANGE_KIND_LABELS[record.kind] ?? record.kind },
-    { key: "title", header: "标题" },
     { key: "reason", header: "原因" },
-    { key: "amount_delta_ex_tax", header: "金额增减", render: (record) => moneyOrZero(record.amount_delta_ex_tax) },
-    { key: "new_amount_ex_tax", header: "变更后金额", render: (record) => moneyOrZero(record.new_amount_ex_tax) },
+    { key: "amount_delta", header: "金额增减", render: (record) => moneyOrZero(record.amount_delta) },
+    { key: "amount_after_ex_tax", header: "变更后金额", render: (record) => moneyOrZero(record.amount_after_ex_tax) },
     { key: "status", header: "状态", render: (record) => labelOf(record.status) },
   ];
   return (
@@ -586,9 +683,9 @@ export function SubcontractChangeSection(props: DataSectionProps) {
           () =>
             createSubcontractChange(props.projectId, contractId, {
               kind: str(values.kind),
-              title: str(values.title),
               reason: str(values.reason),
-              amount_delta_ex_tax: str(values.amount_delta_ex_tax),
+              amount_delta: str(values.amount_delta),
+              scope_change: str(values.scope_change),
             }),
           "变更申请已创建",
         );
@@ -614,7 +711,7 @@ export function SubcontractChangeSection(props: DataSectionProps) {
             reviewSubcontractChange(props.projectId, change.id, {
               action: action.key,
               comment: action.key === "reject" ? "变更被驳回" : "变更已批准",
-              reviewer: "当前用户",
+              operator: "当前用户",
             }),
           action.key === "approve" ? "变更已批准" : "变更已驳回",
         )
@@ -639,59 +736,61 @@ const partyAndContractFields = (data: SubcontractData): FieldConfig[] => [
 ];
 
 const entryFields: FieldConfig[] = [
-  field("person_count", "进场人数", { type: "number" }),
-  field("entry_date", "进场日期", { type: "date", required: true, defaultValue: today() }),
+  field("planned_date", "计划进场日期", { type: "date", defaultValue: today() }),
   field("work_area", "作业区域"),
   field("scope", "履约范围"),
+  field("site_manager", "现场负责人"),
   field("note", "备注"),
 ];
 
 const exitFields: FieldConfig[] = [
-  field("person_count", "退场人数", { type: "number" }),
-  field("exit_date", "退场日期", { type: "date", required: true, defaultValue: today() }),
-  field("work_area", "作业区域"),
-  field("reason", "退场原因"),
-  field("note", "备注"),
+  field("entry_id", "进场记录", { type: "select" }),
+  field("planned_date", "计划退场日期", { type: "date", defaultValue: today() }),
+  field("reason", "退场原因", { required: true }),
 ];
 
 const relationFields: FieldConfig[] = [
   field("wbs_task_id", "WBS 任务 ID"),
   field("schedule_plan_id", "进度计划 ID"),
   field("schedule_task_id", "进度任务 ID"),
-  field("planned_percent", "计划完成率", { type: "number" }),
   field("description", "履约范围说明"),
 ];
 
 export function SubcontractEntryExitSection(props: DataSectionProps) {
   const commonFields = partyAndContractFields(props.data);
   const relationContract = contractControl(props.data);
+  const exitFieldsWithOptions = exitFields.map((item) =>
+    item.name === "entry_id"
+      ? {
+          ...item,
+          options: optionsOf(props.data.entries.map((e) => ({ id: e.id, name: e.code ?? e.id }))),
+        }
+      : item,
+  );
   const entryColumns: ResourceColumn<(typeof props.data.entries)[number]>[] = [
     { key: "code", header: "编号" },
-    { key: "party_id", header: "分包单位 ID" },
+    { key: "party_name", header: "分包单位" },
     { key: "contract_id", header: "合同 ID" },
-    { key: "person_count", header: "人数" },
-    { key: "entry_date", header: "进场日期" },
+    { key: "planned_date", header: "计划进场" },
+    { key: "actual_date", header: "实际进场" },
+    { key: "site_manager", header: "现场负责人" },
     { key: "work_area", header: "作业区域" },
-    { key: "scope", header: "履约范围" },
     { key: "status", header: "状态", render: (record) => labelOf(record.status) },
   ];
   const exitColumns: ResourceColumn<(typeof props.data.exits)[number]>[] = [
     { key: "code", header: "编号" },
-    { key: "party_id", header: "分包单位 ID" },
-    { key: "contract_id", header: "合同 ID" },
-    { key: "person_count", header: "人数" },
-    { key: "exit_date", header: "退场日期" },
-    { key: "work_area", header: "作业区域" },
+    { key: "party_name", header: "分包单位" },
+    { key: "planned_date", header: "计划退场" },
+    { key: "actual_date", header: "实际退场" },
     { key: "reason", header: "原因" },
     { key: "status", header: "状态", render: (record) => labelOf(record.status) },
   ];
   const relationColumns: ResourceColumn<(typeof props.data.relations)[number]>[] = [
     { key: "code", header: "编号" },
     { key: "wbs_task_name", header: "WBS 任务" },
-    { key: "schedule_plan_name", header: "进度计划" },
     { key: "schedule_task_name", header: "进度任务" },
-    { key: "planned_percent", header: "计划完成率" },
-    { key: "actual_percent", header: "实际完成率" },
+    { key: "schedule_planned_percent", header: "计划完成率" },
+    { key: "schedule_actual_percent", header: "实际完成率" },
     { key: "description", header: "履约范围" },
   ];
   return (
@@ -713,10 +812,10 @@ export function SubcontractEntryExitSection(props: DataSectionProps) {
               createSubcontractEntry(props.projectId, {
                 party_id: str(values.party_id),
                 contract_id: str(values.contract_id),
-                person_count: num(values.person_count),
-                entry_date: str(values.entry_date),
+                planned_date: str(values.planned_date),
                 work_area: str(values.work_area),
                 scope: str(values.scope),
+                site_manager: str(values.site_manager),
                 note: str(values.note),
               }),
             "进场记录已创建",
@@ -743,7 +842,7 @@ export function SubcontractEntryExitSection(props: DataSectionProps) {
         title="人员退场"
         records={props.data.exits}
         columns={exitColumns}
-        fields={[...commonFields, ...exitFields]}
+        fields={[...commonFields, ...exitFieldsWithOptions]}
         loading={props.loading}
         saving={props.saving}
         error={props.error}
@@ -754,12 +853,9 @@ export function SubcontractEntryExitSection(props: DataSectionProps) {
             () =>
               createSubcontractExit(props.projectId, {
                 party_id: str(values.party_id),
-                contract_id: str(values.contract_id),
-                person_count: num(values.person_count),
-                exit_date: str(values.exit_date),
-                work_area: str(values.work_area),
+                entry_id: str(values.entry_id),
+                planned_date: str(values.planned_date),
                 reason: str(values.reason),
-                note: str(values.note),
               }),
             "退场记录已创建",
           )
@@ -801,7 +897,6 @@ export function SubcontractEntryExitSection(props: DataSectionProps) {
                 wbs_task_id: str(values.wbs_task_id),
                 schedule_plan_id: str(values.schedule_plan_id),
                 schedule_task_id: str(values.schedule_task_id),
-                planned_percent: num(values.planned_percent),
                 description: str(values.description),
               }),
             "履约范围关联已创建",
@@ -816,6 +911,9 @@ const measurementFields: FieldConfig[] = [
   field("period", "申报月份", { type: "month", required: true, defaultValue: today().slice(0, 7) }),
   field("item_id", "清单条目", { type: "select", required: true }),
   field("declared_quantity", "申报工程量", { type: "number", required: true }),
+  field("declared_date", "申报日期", { type: "date", defaultValue: today() }),
+  field("reporter", "申报人"),
+  field("location", "部位"),
   field("note", "备注"),
 ];
 
@@ -833,11 +931,12 @@ export function SubcontractMeasurementDeclareSection(props: DataSectionProps) {
   const columns: ResourceColumn<(typeof props.data.measurements)[number]>[] = [
     { key: "code", header: "申报编号" },
     { key: "period", header: "申报期间" },
-    { key: "item_id", header: "清单条目 ID" },
+    { key: "item_code", header: "清单编码" },
+    { key: "item_name", header: "清单名称" },
     { key: "declared_quantity", header: "申报量" },
-    { key: "reviewed_quantity", header: "审核量" },
-    { key: "confirmed_quantity", header: "确认量" },
-    { key: "declared_amount_ex_tax", header: "申报金额", render: (record) => moneyOrZero(record.declared_amount_ex_tax) },
+    { key: "unit", header: "单位" },
+    { key: "declared_date", header: "申报日期" },
+    { key: "reporter", header: "申报人" },
     { key: "status", header: "状态", render: (record) => labelOf(record.status) },
   ];
   return (
@@ -861,6 +960,9 @@ export function SubcontractMeasurementDeclareSection(props: DataSectionProps) {
               item_id: str(values.item_id),
               period: str(values.period),
               declared_quantity: str(values.declared_quantity),
+              declared_date: str(values.declared_date),
+              reporter: str(values.reporter),
+              location: str(values.location),
               note: str(values.note),
             }),
           "工程量申报已提交",
@@ -874,7 +976,9 @@ export function SubcontractMeasurementReviewSection(props: DataSectionProps) {
   const columns: ResourceColumn<(typeof props.data.measurements)[number]>[] = [
     { key: "code", header: "申报编号" },
     { key: "period", header: "期间" },
+    { key: "item_name", header: "清单名称" },
     { key: "declared_quantity", header: "申报量" },
+    { key: "unit", header: "单位" },
     { key: "reviewed_quantity", header: "审核量" },
     {
       key: "confirmed_quantity",
@@ -882,17 +986,12 @@ export function SubcontractMeasurementReviewSection(props: DataSectionProps) {
       render: (record) => record.confirmed_quantity || "0",
     },
     {
-      key: "confirmed_amount_ex_tax",
-      header: "已确认金额（不含税）",
-      render: (record) => moneyOrZero(record.confirmed_amount_ex_tax),
-    },
-    {
-      key: "confirmed_amount_incl_tax",
-      header: "已确认金额（含税）",
-      render: (record) => moneyOrZero(record.confirmed_amount_incl_tax),
+      key: "confirmed_amount",
+      header: "已确认金额",
+      render: (record) => moneyOrZero(record.confirmed_amount),
     },
     { key: "status", header: "状态", render: (record) => labelOf(record.status) },
-    { key: "review_note", header: "审核意见" },
+    { key: "review_comment", header: "审核意见" },
   ];
   return (
     <ResourceSection
@@ -952,7 +1051,7 @@ export function SubcontractMeasurementReviewSection(props: DataSectionProps) {
             reviewSubcontractMeasurement(props.projectId, measurement.id, {
               action: action.key,
               reviewed_quantity: str(values?.reviewed_quantity),
-              reviewer: "当前用户",
+              operator: "当前用户",
               comment: str(values?.comment),
             }),
           `工程量申报已${action.label}`,
@@ -1053,12 +1152,11 @@ export function SubcontractPaymentSection(props: DataSectionProps) {
 
 export function SubcontractWarningSection(props: DataSectionProps) {
   const warningColumns: ResourceColumn<(typeof props.data.warnings)[number]>[] = [
-    { key: "kind", header: "类型" },
+    { key: "type", header: "类型" },
     { key: "level", header: "级别", render: (record) => WARNING_LEVEL_LABELS[record.level] ?? record.level },
-    { key: "title", header: "标题" },
-    { key: "message", header: "说明" },
-    { key: "due_date", header: "处理期限" },
-    { key: "created_at", header: "产生时间" },
+    { key: "message", header: "预警内容" },
+    { key: "party_code", header: "分包单位编码" },
+    { key: "contract_code", header: "合同编码" },
   ];
   const issueContract = contractControl(props.data);
   const issueFields: FieldConfig[] = [
@@ -1159,15 +1257,14 @@ export function SubcontractWarningSection(props: DataSectionProps) {
 }
 
 const evaluationFields: FieldConfig[] = [
-  field("party_id", "分包单位", { type: "select", required: true }),
   field("contract_id", "合同", { type: "select", required: true }),
   field("period", "评价期间", { type: "month", required: true, defaultValue: today().slice(0, 7) }),
   field("quality_score", "质量得分", { type: "number", required: true }),
   field("schedule_score", "进度得分", { type: "number", required: true }),
   field("safety_score", "安全得分", { type: "number", required: true }),
-  field("cooperation_score", "配合得分", { type: "number", required: true }),
+  field("management_score", "管理得分", { type: "number", required: true }),
   field("comment", "评价意见"),
-  field("improvement", "改进要求"),
+  field("evaluator", "评价人"),
 ];
 
 function ArchiveTimeline({ archive }: { archive: SubcontractArchive }) {
@@ -1183,7 +1280,7 @@ function ArchiveTimeline({ archive }: { archive: SubcontractArchive }) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-medium">{archive.party.name}履约档案</h3>
         <span className="text-sm text-muted-foreground">
-          {`平均分 ${archive.performance.average_score || "0.00"} · 预警 ${archive.performance.warning_count}`}
+          {`平均分 ${archive.performance.average_evaluation_score || "0.00"} · 预警 ${archive.performance.warning_count}`}
         </span>
       </div>
       <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-5">
@@ -1214,9 +1311,6 @@ function ArchiveTimeline({ archive }: { archive: SubcontractArchive }) {
 
 export function SubcontractEvaluationArchiveSection(props: DataSectionProps) {
   const fields = evaluationFields.map((item) => {
-    if (item.name === "party_id") {
-      return { ...item, options: optionsOf(props.data.parties), defaultValue: props.data.parties[0]?.id ?? "" };
-    }
     if (item.name === "contract_id") {
       return { ...item, options: optionsOf(props.data.contracts), defaultValue: props.data.contracts[0]?.id ?? "" };
     }
@@ -1255,18 +1349,18 @@ export function SubcontractEvaluationArchiveSection(props: DataSectionProps) {
   const columns: ResourceColumn<(typeof props.data.evaluations)[number]>[] = [
     { key: "code", header: "编号" },
     {
-      key: "party_id",
-      header: "分包单位",
+      key: "contract_id",
+      header: "合同",
       render: (record) =>
-        props.data.parties.find((party) => party.id === record.party_id)?.name ?? record.party_id,
+        props.data.contracts.find((item) => item.id === record.contract_id)?.name ?? record.contract_id,
     },
     { key: "period", header: "评价期间" },
     { key: "quality_score", header: "质量" },
     { key: "schedule_score", header: "进度" },
     { key: "safety_score", header: "安全" },
-    { key: "cooperation_score", header: "配合" },
-    { key: "total_score", header: "总分" },
-    { key: "level", header: "等级" },
+    { key: "management_score", header: "管理" },
+    { key: "overall_score", header: "综合得分" },
+    { key: "evaluator", header: "评价人" },
     { key: "status", header: "状态", render: (record) => labelOf(record.status) },
   ];
   return (
@@ -1287,35 +1381,28 @@ export function SubcontractEvaluationArchiveSection(props: DataSectionProps) {
           props.run(
             () =>
               createSubcontractEvaluation(props.projectId, {
-                party_id: str(values.party_id),
                 contract_id: str(values.contract_id),
                 period: str(values.period),
                 quality_score: num(values.quality_score),
                 schedule_score: num(values.schedule_score),
                 safety_score: num(values.safety_score),
-                cooperation_score: num(values.cooperation_score),
+                management_score: num(values.management_score),
                 comment: str(values.comment),
-                improvement: str(values.improvement),
+                evaluator: str(values.evaluator),
               }),
             "履约评价已创建",
           )
         }
         actions={[
           { key: "submit", label: "提交", confirmText: "确认提交履约评价？" },
-          { key: "approve", label: "批准", confirmText: "确认批准履约评价？" },
-          {
-            key: "archive",
-            label: "归档",
-            destructive: true,
-            confirmText: "归档后评价不再修改，确认继续吗？",
-          },
+          { key: "finalize", label: "定稿", confirmText: "定稿后评价计入履约档案，确认继续吗？" },
         ]}
         onAction={(action, evaluation) =>
           props.run(
             () =>
               actionSubcontractEvaluation(props.projectId, evaluation.id, {
                 action: action.key,
-                reviewer: "当前用户",
+                operator: "当前用户",
                 comment: `${action.label}履约评价`,
               }),
             `履约评价已${action.label}`,
