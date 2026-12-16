@@ -212,3 +212,54 @@ CI 的 API 测试按既定边界跳过未授权数据库实现测试；本地未
 ## 10. 验收结论
 
 P1-SCHEDULE-001 后端、前端、专项测试与既有回归均已完成并推送 `main`。功能提交对应的前端 CI 与后端 CI 全部成功，数据库治理红线与 InMemory/只读关联边界未被突破。施工计划与关键线路模块按 12 个前端分区交付。
+
+## 11. P1-SCHEDULE-001-FIX-01：计划列表状态筛选修复
+
+### 11.1 缺陷与修复
+
+- 缺陷：前端计划列表已传递 `status`，但 `/plans` 接口未接收该参数，`InMemoryScheduleRepository.list_plans()` 也只实现 `search`，导致页面状态筛选结果不变。
+- 修复提交：`1d4afbced4e1718dc6381161d90a2a160292dc75`
+- 修复范围仅涉及状态筛选贯通，未重构其它模块，未改变前端现有请求方式与交互。
+
+| 文件 | 变更 |
+| --- | --- |
+| `apps/api/app/modules/schedule.py` | `ScheduleRepository.list_plans()` 增加关键字参数 `status: str | None = None`；`InMemoryScheduleRepository.list_plans()` 在搜索、项目隔离与排序保持不变的前提下按状态过滤 |
+| `apps/api/app/api/schedule.py` | `GET /plans` 新增查询参数 `status`，使用 `Literal` 限定六个合法计划状态，传递给 Repository；非法值由 FastAPI 返回 422 |
+| `apps/api/tests/test_schedule.py` | 新增 2 个真实 API/TestClient 测试，覆盖多状态、无筛选、draft/published 筛选、status+search、status+分页、422、跨项目隔离 |
+| `apps/web/tests/components/schedule-workspace.test.tsx` | 新增状态切换触发请求与列表结果断言；新增真实 API Client 请求 URL 契约测试，验证 `status=published` 正确进入 query string |
+
+计划状态合法值：`draft`、`pending_review`、`approved`、`rejected`、`published`、`archived`。未传 `status` 时返回全部状态；传入合法状态时仅返回对应状态计划。
+
+### 11.2 本地验证
+
+```powershell
+$env:PATH = "D:\construction\apps\api\.venv\Scripts;$env:PATH"
+pytest -q tests/test_schedule.py                      # 46 passed
+ruff check app tests/test_schedule.py                  # All checks passed!
+mypy app tests/test_schedule.py                       # Success: no issues found in 44 source files
+pytest -q                                             # 367 个测试点全部通过，退出码 0
+
+$env:PATH = "C:\Users\Administrator\.trae-cn\binaries\node\versions\26.14.0;$env:PATH"
+npm test -- tests/components/schedule-workspace.test.tsx  # 19 passed
+npm test                                                  # Test Files 19 passed, Tests 195 passed
+npm run lint                                              # No ESLint warnings or errors
+npm run typecheck                                         # exit 0
+npm run build                                             # exit 0，/schedule 静态生成成功
+```
+
+前端本地构建前清理了陈旧 `.next` 生成目录；未在 ESLint、TypeScript 或生产构建阶段发现源码错误。
+
+### 11.3 CI 核验
+
+| Workflow | Run ID | Commit | Job | 结论 |
+| --- | --- | --- | --- | --- |
+| frontend-ci | `49738481483` | `1d4afbced4e1718dc6381161d90a2a160292dc75` | `web-check` (`153221217615`) | success（19 files / 195 tests；ESLint、TypeScript、Next build 通过） |
+| backend-ci | `49738481526` | `1d4afbced4e1718dc6381161d90a2a160292dc75` | `api-test` (`153221218576`) | success（353 passed, 1 warning；Ruff/Mypy 通过） |
+| backend-ci | `49738481526` | `1d4afbced4e1718dc6381161d90a2a160292dc75` | `worker-test` (`153221218387`) | success |
+| backend-ci | `49738481526` | `1d4afbced4e1718dc6381161d90a2a160292dc75` | `compose-validate` (`153221218035`) | success |
+
+CI 的 API 测试继续按既定边界跳过未授权数据库实现测试；本地未跳过时共 367 个测试点通过。前后端 CI 均由修复提交 `1d4afbced...` 触发并成功。
+
+### 11.4 边界复核
+
+本次修复继续使用 `InMemoryScheduleRepository`，未引入 ORM、Alembic、DDL、DML 或 PostgreSQL 连接；未修改 WBS Repository；未改变 GD-06=DEFER、GD-07=HOLD、G0/Design Gate=HOLD、B1/B2/B3=NOT AUTHORIZED 等治理状态；未删除或回滚已有提交。状态筛选已通过 API 层 TestClient 测试与前端真实 API Client 契约测试验证，服务重启后数据丢失的限制保持不变。
