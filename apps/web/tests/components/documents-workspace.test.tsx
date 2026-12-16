@@ -4,19 +4,32 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { DocumentWorkspace } from "@/app/(app)/documents/documents-workspace";
 
 const apiMocks = vi.hoisted(() => ({
+  acknowledgeOutgoingRecord: vi.fn(),
   addDocumentVersion: vi.fn(),
+  approveBorrowRecord: vi.fn(),
+  createBorrowRecord: vi.fn(),
   createDocumentCategory: vi.fn(),
   createDocumentDirectory: vi.fn(),
   createDocumentRecord: vi.fn(),
+  createIncomingRecord: vi.fn(),
+  createOutgoingRecord: vi.fn(),
   deleteDocumentDirectory: vi.fn(),
   disableDocumentCategory: vi.fn(),
   disableDocumentDirectory: vi.fn(),
+  issueOutgoingRecord: vi.fn(),
+  lendBorrowRecord: vi.fn(),
+  listBorrowRecords: vi.fn(),
   listDocumentCategories: vi.fn(),
   listDocumentDirectories: vi.fn(),
   listDocumentEvents: vi.fn(),
   listDocumentRecords: vi.fn(),
   listDocumentVersions: vi.fn(),
+  listIncomingRecords: vi.fn(),
+  listOutgoingRecords: vi.fn(),
   listProjects: vi.fn(),
+  receiveIncomingRecord: vi.fn(),
+  rejectBorrowRecord: vi.fn(),
+  returnBorrowRecord: vi.fn(),
   runDocumentAction: vi.fn(),
   updateDocumentCategory: vi.fn(),
   updateDocumentDirectory: vi.fn(),
@@ -150,6 +163,81 @@ function mockDocumentData(projectId: string, status = "draft") {
   );
 
   apiMocks.listDocumentEvents.mockResolvedValue(envelope([statusEvent("create", "draft")]));
+
+  apiMocks.listIncomingRecords.mockResolvedValue(
+    envelope([
+      {
+        id: "in-1",
+        project_id: projectId,
+        code: "DIN-0001",
+        title: "监理来文",
+        sender: "监理单位",
+        received_date: "2026-12-01",
+        doc_date: null,
+        document_id: null,
+        urgent: false,
+        status: "registered",
+        received_by: "",
+        received_at: null,
+        note: "",
+        status_events: [],
+        created_at: "2026-12-01 10:00:00",
+        updated_at: "2026-12-01 10:00:00",
+      },
+    ]),
+  );
+
+  apiMocks.listOutgoingRecords.mockResolvedValue(
+    envelope([
+      {
+        id: "out-1",
+        project_id: projectId,
+        code: "DOU-0001",
+        title: "报验申请",
+        recipient: "建设单位",
+        issue_date: "2026-12-01",
+        document_id: null,
+        urgent: false,
+        status: "draft",
+        issued_at: null,
+        acknowledged_at: null,
+        acknowledge_note: "",
+        note: "",
+        status_events: [],
+        created_at: "2026-12-01 10:00:00",
+        updated_at: "2026-12-01 10:00:00",
+      },
+    ]),
+  );
+
+  apiMocks.listBorrowRecords.mockResolvedValue(
+    envelope([
+      {
+        id: "brw-1",
+        project_id: projectId,
+        code: "DBR-0001",
+        document_id: "doc-1",
+        document_code: docNumber,
+        document_name: docName,
+        borrower: "王五",
+        department: "技术部",
+        purpose: "查阅图纸",
+        planned_return_date: "2026-12-20",
+        status: "requested",
+        approver: "",
+        approved_at: null,
+        approval_comment: "",
+        lent_at: null,
+        returned_at: null,
+        return_note: "",
+        overdue: false,
+        note: "",
+        status_events: [],
+        created_at: "2026-12-01 10:00:00",
+        updated_at: "2026-12-01 10:00:00",
+      },
+    ]),
+  );
 }
 
 function setDefaults() {
@@ -174,6 +262,16 @@ function setDefaults() {
     apiMocks.updateDocumentCategory,
     apiMocks.updateDocumentDirectory,
     apiMocks.updateDocumentRecord,
+    apiMocks.createIncomingRecord,
+    apiMocks.createOutgoingRecord,
+    apiMocks.createBorrowRecord,
+    apiMocks.receiveIncomingRecord,
+    apiMocks.issueOutgoingRecord,
+    apiMocks.acknowledgeOutgoingRecord,
+    apiMocks.approveBorrowRecord,
+    apiMocks.rejectBorrowRecord,
+    apiMocks.lendBorrowRecord,
+    apiMocks.returnBorrowRecord,
   ];
   for (const mock of writeMocks) {
     mock.mockResolvedValue({ id: "created-1" });
@@ -507,5 +605,127 @@ describe("DocumentWorkspace", () => {
     // 事件历史按“编号 名称”关联回具体资料
     const history = within(panel).getByRole("region", { name: "审批事件历史" });
     expect(await within(history).findByText("ZL-P1-001 桩基施工方案")).toBeTruthy();
+  });
+
+  it("收文管理：登记收文携带必填参数，未签收时可签收", async () => {
+    await renderLoaded();
+    const panel = openTab("收文管理");
+    const form = within(panel).getByRole("form", { name: "收文登记新增表单" });
+    changeField(form, "来文标题", "安全监督通知");
+    changeField(form, "来文单位", "安监站");
+    changeField(form, "收文日期", "2026-12-10");
+
+    const previous = apiMocks.listIncomingRecords.mock.calls.length;
+    fireEvent.click(within(form).getByRole("button", { name: "登记收文" }));
+
+    await waitForReload(apiMocks.listIncomingRecords, previous);
+    expect(apiMocks.createIncomingRecord).toHaveBeenCalledWith(
+      "p1",
+      expect.objectContaining({
+        title: "安全监督通知",
+        sender: "安监站",
+        received_date: "2026-12-10",
+        urgent: false,
+      }),
+    );
+
+    fireEvent.click(within(panel).getByRole("button", { name: "签收-in-1" }));
+    confirmDialog("确认");
+    await waitFor(() =>
+      expect(apiMocks.receiveIncomingRecord).toHaveBeenCalledWith("p1", "in-1", {
+        operator: "",
+        note: "",
+      }),
+    );
+  });
+
+  it("发文管理：拟稿只能发出，发出后签收确认可用", async () => {
+    await renderLoaded();
+    const panel = openTab("发文管理");
+    // 拟稿状态下签收确认不可用，与后端状态机一致
+    expect(
+      within(panel).getByRole("button", { name: "签收确认-out-1" }).hasAttribute("disabled"),
+    ).toBe(true);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "发出-out-1" }));
+    confirmDialog("确认");
+    await waitFor(() =>
+      expect(apiMocks.issueOutgoingRecord).toHaveBeenCalledWith("p1", "out-1", {
+        operator: "",
+        note: "",
+      }),
+    );
+    expect(apiMocks.acknowledgeOutgoingRecord).not.toHaveBeenCalled();
+  });
+
+  it("资料借阅：未审批不可借出，借出后归还需二次确认", async () => {
+    await renderLoaded();
+    const panel = openTab("资料借阅");
+    expect(
+      within(panel).getByRole("button", { name: "借出-brw-1" }).hasAttribute("disabled"),
+    ).toBe(true);
+    expect(
+      within(panel).getByRole("button", { name: "归还-brw-1" }).hasAttribute("disabled"),
+    ).toBe(true);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "审批通过-brw-1" }));
+    confirmDialog("确认");
+    await waitFor(() =>
+      expect(apiMocks.approveBorrowRecord).toHaveBeenCalledWith("p1", "brw-1", {
+        operator: "",
+        note: "",
+      }),
+    );
+  });
+
+  it("资料借阅：已借出资料归还前可取消，确认后调用归还接口", async () => {
+    apiMocks.listBorrowRecords.mockResolvedValue(
+      envelope([
+        {
+          id: "brw-2",
+          project_id: "p1",
+          code: "DBR-0002",
+          document_id: "doc-1",
+          document_code: "ZL-P1-001",
+          document_name: "桩基施工方案",
+          borrower: "王五",
+          department: "技术部",
+          purpose: "查阅图纸",
+          planned_return_date: "2026-12-01",
+          status: "lent",
+          approver: "李四",
+          approved_at: "2026-12-01 10:00:00",
+          approval_comment: "",
+          lent_at: "2026-12-01 11:00:00",
+          returned_at: null,
+          return_note: "",
+          overdue: true,
+          note: "",
+          status_events: [],
+          created_at: "2026-12-01 10:00:00",
+          updated_at: "2026-12-01 10:00:00",
+        },
+      ]),
+    );
+
+    render(<DocumentWorkspace />);
+    await screen.findByRole("tabpanel");
+    const panel = openTab("资料借阅");
+    expect(within(panel).getByText("逾期")).toBeTruthy();
+
+    const returnButton = within(panel).getByRole("button", { name: "归还-brw-2" });
+    expect(returnButton.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(returnButton);
+    confirmDialog("取消");
+    expect(apiMocks.returnBorrowRecord).not.toHaveBeenCalled();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "归还-brw-2" }));
+    confirmDialog("确认");
+    await waitFor(() =>
+      expect(apiMocks.returnBorrowRecord).toHaveBeenCalledWith("p1", "brw-2", {
+        operator: "",
+        note: "",
+      }),
+    );
   });
 });

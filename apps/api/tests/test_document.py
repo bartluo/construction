@@ -571,3 +571,180 @@ def test_version_idempotent(storage_project: tuple[TestClient, str, str]) -> Non
     assert first["id"] == second["id"]
     versions = _data(client.get(_url(pid, f"/{doc_id}/versions")))
     assert len(versions) == 1
+
+
+# ---------------- 收发文 ----------------
+
+
+def _archived_document(client: TestClient, pid: str) -> dict[str, Any]:
+    cat = _category(client, pid)
+    doc = _document(client, pid, cat["id"])
+    for action in ("submit", "review", "approve", "archive"):
+        _op(client, pid, doc["id"], action)
+    return doc
+
+
+def test_incoming_register_and_receive(client: TestClient, project_id: str) -> None:
+    created = _data(
+        client.post(
+            _url(project_id, "/incoming"),
+            json={
+                "title": "监理通知单",
+                "sender": "监理单位",
+                "received_date": "2026-12-01",
+                "urgent": True,
+            },
+        ),
+        201,
+    )
+    assert created["code"].startswith("DIN-")
+    assert created["status"] == "registered"
+
+    received = _data(
+        client.post(
+            _url(project_id, f"/incoming/{created['id']}/receive"),
+            json={"operator": "资料员甲", "note": "已签收"},
+        )
+    )
+    assert received["status"] == "received"
+    assert received["received_by"] == "资料员甲"
+    assert received["received_at"] is not None
+
+    # 不可重复签收
+    again = client.post(_url(project_id, f"/incoming/{created['id']}/receive"), json={})
+    assert "不允许从 received 流转到 received" in _error(again, 422)
+
+
+def test_incoming_lists_scoped_by_project(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    _data(
+        client.post(
+            _url(project_id, "/incoming"),
+            json={"title": "设计变更单", "sender": "设计院", "received_date": "2026-12-02"},
+        ),
+        201,
+    )
+    mine = _data(client.get(_url(project_id, "/incoming")))
+    assert [item["title"] for item in mine] == ["设计变更单"]
+    assert _data(client.get(_url(other_project_id, "/incoming"))) == []
+
+
+def test_outgoing_issue_and_acknowledge(client: TestClient, project_id: str) -> None:
+    created = _data(
+        client.post(
+            _url(project_id, "/outgoing"),
+            json={"title": "工作联系单", "recipient": "建设单位", "issue_date": "2026-12-03"},
+        ),
+        201,
+    )
+    assert created["code"].startswith("DOU-")
+    assert created["status"] == "draft"
+
+    issued = _data(client.post(_url(project_id, f"/outgoing/{created['id']}/issue"), json={}))
+    assert issued["status"] == "issued"
+    assert issued["issued_at"] is not None
+
+    acked = _data(
+        client.post(
+            _url(project_id, f"/outgoing/{created['id']}/acknowledge"),
+            json={"note": "对方已签收"},
+        )
+    )
+    assert acked["status"] == "acknowledged"
+    assert acked["acknowledge_note"] == "对方已签收"
+
+
+# ---------------- 借阅 ----------------
+
+
+def test_borrow_requires_archived_document(client: TestClient, project_id: str) -> None:
+    cat = _category(client, project_id)
+    draft = _document(client, project_id, cat["id"])
+    response = client.post(
+        _url(project_id, "/borrows"),
+        json={"document_id": draft["id"], "borrower": "借阅人甲"},
+    )
+    assert "仅已归档资料可申请借阅" in _error(response, 422)
+
+
+def test_borrow_full_flow(client: TestClient, project_id: str) -> None:
+    doc = _archived_document(client, project_id)
+    borrow = _data(
+        client.post(
+            _url(project_id, "/borrows"),
+            json={
+                "document_id": doc["id"],
+                "borrower": "借阅人甲",
+                "department": "工程部",
+                "purpose": "查阅",
+                "planned_return_date": "2099-01-01",
+            },
+        ),
+        201,
+    )
+    assert borrow["status"] == "requested"
+    assert borrow["code"].startswith("DBR-")
+    assert borrow["document_code"] == doc["doc_number"]
+
+    # 未审批不可借出
+    early = client.post(_url(project_id, f"/borrows/{borrow['id']}/lend"), json={})
+    assert "不允许从 requested 流转到 lent" in _error(early, 422)
+
+    approved = _data(
+        client.post(
+            _url(project_id, f"/borrows/{borrow['id']}/approve"),
+            json={"operator": "档案员", "note": "同意"},
+        )
+    )
+    assert approved["status"] == "approved"
+
+    lent = _data(client.post(_url(project_id, f"/borrows/{borrow['id']}/lend"), json={}))
+    assert lent["status"] == "lent"
+
+    returned = _data(
+        client.post(
+            _url(project_id, f"/borrows/{borrow['id']}/return"),
+            json={"note": "完整归还"},
+        )
+    )
+    assert returned["status"] == "returned"
+
+    # 不可重复归还
+    again = client.post(_url(project_id, f"/borrows/{borrow['id']}/return"), json={})
+    assert "不允许从 returned 流转到 returned" in _error(again, 422)
+
+
+def test_borrow_overdue_flag(client: TestClient, project_id: str) -> None:
+    doc = _archived_document(client, project_id)
+    borrow = _data(
+        client.post(
+            _url(project_id, "/borrows"),
+            json={
+                "document_id": doc["id"],
+                "borrower": "借阅人乙",
+                "planned_return_date": "2026-12-31",
+            },
+        ),
+        201,
+    )
+    _data(client.post(_url(project_id, f"/borrows/{borrow['id']}/approve"), json={}))
+    _data(client.post(_url(project_id, f"/borrows/{borrow['id']}/lend"), json={}))
+    items = _data(client.get(_url(project_id, "/borrows")))
+    assert items[0]["overdue"] is False
+
+
+def test_borrow_project_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    doc = _archived_document(client, project_id)
+    borrow = _data(
+        client.post(
+            _url(project_id, "/borrows"),
+            json={"document_id": doc["id"], "borrower": "借阅人丙"},
+        ),
+        201,
+    )
+    assert _data(client.get(_url(other_project_id, "/borrows"))) == []
+    response = client.post(_url(other_project_id, f"/borrows/{borrow['id']}/approve"), json={})
+    assert _error(response, 404) == "借阅记录不存在"

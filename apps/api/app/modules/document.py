@@ -87,6 +87,31 @@ _DOC_TRANSITIONS: dict[str, tuple[str, ...]] = {
 _CATEGORY_TRANSITIONS: dict[str, tuple[str, ...]] = {"active": ("inactive",), "inactive": ()}
 _DIRECTORY_TRANSITIONS: dict[str, tuple[str, ...]] = {"active": ("inactive",), "inactive": ()}
 
+# 收文：登记 → 签收；未签收前不可归档。
+_INCOMING_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "registered": ("received", "returned"),
+    "received": (),
+    "returned": (),
+}
+
+# 发文：拟稿 → 发出 → 对方签收确认。
+_OUTGOING_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "draft": ("issued", "voided"),
+    "issued": ("acknowledged", "voided"),
+    "acknowledged": (),
+    "voided": (),
+}
+
+# 借阅：申请 → 审批 → 借出 → 归还；未审批不可借出，已归还不能重复归还。
+_BORROW_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "requested": ("approved", "rejected", "cancelled"),
+    "approved": ("lent", "cancelled"),
+    "lent": ("returned",),
+    "returned": (),
+    "rejected": (),
+    "cancelled": (),
+}
+
 
 # ---------------- 通用辅助 ----------------
 
@@ -196,6 +221,120 @@ class DocumentVersion(BaseModel):
     attachments: list[DocumentAttachment] = Field(default_factory=list)
     idempotency_key: str | None = None
     created_at: datetime
+
+
+# ---------------- 收发文 ----------------
+
+
+class IncomingInput(BaseModel):
+    """收文登记：外部来文信息。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=200)
+    sender: str = Field(default="", max_length=200)
+    received_date: date
+    doc_date: date | None = None
+    document_id: str | None = Field(default=None, max_length=100)
+    urgent: bool = False
+    note: str = Field(default="", max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+
+class IncomingRecord(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    project_id: str
+    code: str
+    title: str
+    sender: str = ""
+    received_date: date
+    doc_date: date | None = None
+    document_id: str | None = None
+    urgent: bool = False
+    status: Literal["registered", "received", "returned"] = "registered"
+    received_by: str = ""
+    received_at: datetime | None = None
+    note: str = ""
+    status_events: list[StatusEvent] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class OutgoingInput(BaseModel):
+    """发文登记：拟稿并登记发出对象。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=200)
+    recipient: str = Field(default="", max_length=200)
+    issue_date: date
+    document_id: str | None = Field(default=None, max_length=100)
+    urgent: bool = False
+    note: str = Field(default="", max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+
+class OutgoingRecord(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    project_id: str
+    code: str
+    title: str
+    recipient: str = ""
+    issue_date: date
+    document_id: str | None = None
+    urgent: bool = False
+    status: Literal["draft", "issued", "acknowledged", "voided"] = "draft"
+    issued_at: datetime | None = None
+    acknowledged_at: datetime | None = None
+    acknowledge_note: str = ""
+    note: str = ""
+    status_events: list[StatusEvent] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------- 借阅 ----------------
+
+
+class BorrowInput(BaseModel):
+    """借阅申请：必须指向本项目资料档案。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str = Field(min_length=1, max_length=100)
+    borrower: str = Field(min_length=1, max_length=100)
+    department: str = Field(default="", max_length=100)
+    purpose: str = Field(default="", max_length=500)
+    planned_return_date: date | None = None
+    note: str = Field(default="", max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+
+class BorrowRecord(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    project_id: str
+    code: str
+    document_id: str
+    document_code: str = ""
+    document_name: str = ""
+    borrower: str
+    department: str = ""
+    purpose: str = ""
+    planned_return_date: date | None = None
+    status: Literal[
+        "requested", "approved", "lent", "returned", "rejected", "cancelled"
+    ] = "requested"
+    approver: str = ""
+    approved_at: datetime | None = None
+    approval_comment: str = ""
+    lent_at: datetime | None = None
+    returned_at: datetime | None = None
+    return_note: str = ""
+    overdue: bool = False
+    note: str = ""
+    status_events: list[StatusEvent] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
 
 
 # ---------------- 资料分类 ----------------
@@ -450,6 +589,37 @@ class DocumentRepository(Protocol):
         self, project_id: str, document_id: str, data: VersionInput
     ) -> DocumentVersion: ...
 
+    # ---- 收发文 ----
+    def list_incoming(self, project_id: str) -> list[IncomingRecord]: ...
+    def create_incoming(self, project_id: str, data: IncomingInput) -> IncomingRecord: ...
+    def receive_incoming(
+        self, project_id: str, incoming_id: str, data: OperationInput
+    ) -> IncomingRecord: ...
+    def list_outgoing(self, project_id: str) -> list[OutgoingRecord]: ...
+    def create_outgoing(self, project_id: str, data: OutgoingInput) -> OutgoingRecord: ...
+    def issue_outgoing(
+        self, project_id: str, outgoing_id: str, data: OperationInput
+    ) -> OutgoingRecord: ...
+    def acknowledge_outgoing(
+        self, project_id: str, outgoing_id: str, data: OperationInput
+    ) -> OutgoingRecord: ...
+
+    # ---- 借阅 ----
+    def list_borrows(self, project_id: str) -> list[BorrowRecord]: ...
+    def create_borrow(self, project_id: str, data: BorrowInput) -> BorrowRecord: ...
+    def approve_borrow(
+        self, project_id: str, borrow_id: str, data: OperationInput
+    ) -> BorrowRecord: ...
+    def reject_borrow(
+        self, project_id: str, borrow_id: str, data: OperationInput
+    ) -> BorrowRecord: ...
+    def lend_borrow(
+        self, project_id: str, borrow_id: str, data: OperationInput
+    ) -> BorrowRecord: ...
+    def return_borrow(
+        self, project_id: str, borrow_id: str, data: OperationInput
+    ) -> BorrowRecord: ...
+
 
 # ---------------- 进程内存实现 ----------------
 
@@ -466,6 +636,9 @@ class ProjectDocumentData:
         self.documents: dict[str, DocumentRecord] = {}
         # 文档 ID -> 版本列表；版本只追加，不覆盖历史版本。
         self.versions: dict[str, list[DocumentVersion]] = {}
+        self.incoming: dict[str, IncomingRecord] = {}
+        self.outgoing: dict[str, OutgoingRecord] = {}
+        self.borrows: dict[str, BorrowRecord] = {}
         self.events: list[StatusEvent] = []
         self.sequences: dict[str, int] = {}
         self.idempotency: dict[str, tuple[str, Any]] = {}
@@ -1127,3 +1300,283 @@ class InMemoryDocumentRepository:
             self._append_event(pd, event, document_id)
             self._remember(pd, f"version:add:{document_id}", data.idempotency_key, version)
             return self._copy(version)
+
+    # ---- 收发文 ----
+
+    def list_incoming(self, project_id: str) -> list[IncomingRecord]:
+        with self._lock:
+            items = list(self._pd(project_id).incoming.values())
+        return [self._copy(item) for item in sorted(items, key=lambda x: x.created_at)]
+
+    def create_incoming(self, project_id: str, data: IncomingInput) -> IncomingRecord:
+        with self._lock:
+            pd = self._pd(project_id)
+            cached = self._check_idem(pd, "incoming:create", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            if data.document_id:
+                # 关联资料必须属于本项目，防止跨项目引用
+                self._document_or_404(pd, data.document_id)
+            now = self._now()
+            record = IncomingRecord(
+                project_id=project_id,
+                code=self._next_code(pd, "incoming"),
+                title=data.title.strip(),
+                sender=data.sender.strip(),
+                received_date=data.received_date,
+                doc_date=data.doc_date,
+                document_id=data.document_id,
+                urgent=data.urgent,
+                note=data.note,
+                status_events=[
+                    self._event("register", "registered", note="登记收文", at=now)
+                ],
+                created_at=now,
+                updated_at=now,
+            )
+            pd.incoming[record.id] = record
+            self._append_event(pd, record.status_events[0])
+            self._remember(pd, "incoming:create", data.idempotency_key, record)
+            return self._copy(record)
+
+    def receive_incoming(
+        self, project_id: str, incoming_id: str, data: OperationInput
+    ) -> IncomingRecord:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = pd.incoming.get(incoming_id)
+            if record is None:
+                raise NotFoundError("收文记录不存在")
+            cached = self._check_idem(pd, f"incoming:receive:{incoming_id}", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            self._require_transition("收文", record.status, "received", _INCOMING_TRANSITIONS)
+            now = self._now()
+            from_status = record.status
+            record.status = "received"
+            record.received_by = data.operator
+            record.received_at = now
+            record.updated_at = now
+            event = self._event(
+                "receive",
+                "received",
+                from_status=from_status,
+                operator=data.operator,
+                note=data.note,
+                at=now,
+            )
+            record.status_events.append(event)
+            self._append_event(pd, event)
+            self._remember(pd, f"incoming:receive:{incoming_id}", data.idempotency_key, record)
+            return self._copy(record)
+
+    def list_outgoing(self, project_id: str) -> list[OutgoingRecord]:
+        with self._lock:
+            items = list(self._pd(project_id).outgoing.values())
+        return [self._copy(item) for item in sorted(items, key=lambda x: x.created_at)]
+
+    def create_outgoing(self, project_id: str, data: OutgoingInput) -> OutgoingRecord:
+        with self._lock:
+            pd = self._pd(project_id)
+            cached = self._check_idem(pd, "outgoing:create", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            if data.document_id:
+                self._document_or_404(pd, data.document_id)
+            now = self._now()
+            record = OutgoingRecord(
+                project_id=project_id,
+                code=self._next_code(pd, "outgoing"),
+                title=data.title.strip(),
+                recipient=data.recipient.strip(),
+                issue_date=data.issue_date,
+                document_id=data.document_id,
+                urgent=data.urgent,
+                note=data.note,
+                status_events=[self._event("register", "draft", note="登记发文", at=now)],
+                created_at=now,
+                updated_at=now,
+            )
+            pd.outgoing[record.id] = record
+            self._append_event(pd, record.status_events[0])
+            self._remember(pd, "outgoing:create", data.idempotency_key, record)
+            return self._copy(record)
+
+    def _outgoing_transition(
+        self,
+        project_id: str,
+        outgoing_id: str,
+        action: str,
+        target: Literal["issued", "acknowledged", "voided"],
+        data: OperationInput,
+    ) -> OutgoingRecord:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = pd.outgoing.get(outgoing_id)
+            if record is None:
+                raise NotFoundError("发文记录不存在")
+            cached = self._check_idem(pd, f"outgoing:{action}:{outgoing_id}", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            self._require_transition("发文", record.status, target, _OUTGOING_TRANSITIONS)
+            if target == "voided" and not data.reason.strip():
+                raise BusinessRuleError("作废必须填写原因")
+            now = self._now()
+            from_status = record.status
+            record.status = target
+            if target == "issued":
+                record.issued_at = now
+            elif target == "acknowledged":
+                record.acknowledged_at = now
+                record.acknowledge_note = data.note
+            record.updated_at = now
+            event = self._event(
+                action,
+                target,
+                from_status=from_status,
+                operator=data.operator,
+                note=data.reason or data.note,
+                at=now,
+            )
+            record.status_events.append(event)
+            self._append_event(pd, event)
+            self._remember(pd, f"outgoing:{action}:{outgoing_id}", data.idempotency_key, record)
+            return self._copy(record)
+
+    def issue_outgoing(
+        self, project_id: str, outgoing_id: str, data: OperationInput
+    ) -> OutgoingRecord:
+        return self._outgoing_transition(project_id, outgoing_id, "issue", "issued", data)
+
+    def acknowledge_outgoing(
+        self, project_id: str, outgoing_id: str, data: OperationInput
+    ) -> OutgoingRecord:
+        return self._outgoing_transition(
+            project_id, outgoing_id, "acknowledge", "acknowledged", data
+        )
+
+    # ---- 借阅 ----
+
+    def _mark_overdue(self, record: BorrowRecord, today: date) -> None:
+        # 逾期为派生标记：已借出且超过计划归还日期
+        record.overdue = (
+            record.status == "lent"
+            and record.planned_return_date is not None
+            and today > record.planned_return_date
+        )
+
+    def list_borrows(self, project_id: str) -> list[BorrowRecord]:
+        today = self._today()
+        with self._lock:
+            items = list(self._pd(project_id).borrows.values())
+            for item in items:
+                self._mark_overdue(item, today)
+        return [self._copy(item) for item in sorted(items, key=lambda x: x.created_at)]
+
+    def create_borrow(self, project_id: str, data: BorrowInput) -> BorrowRecord:
+        with self._lock:
+            pd = self._pd(project_id)
+            cached = self._check_idem(pd, "borrow:create", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            document = self._document_or_404(pd, data.document_id)
+            if document.status == "voided":
+                raise BusinessRuleError("已作废资料不可借阅")
+            if document.status != "archived":
+                raise BusinessRuleError("仅已归档资料可申请借阅")
+            today = self._today()
+            if data.planned_return_date is not None and data.planned_return_date < today:
+                raise BusinessRuleError("计划归还日期不能早于今天")
+            now = self._now()
+            record = BorrowRecord(
+                project_id=project_id,
+                code=self._next_code(pd, "borrow"),
+                document_id=document.id,
+                document_code=document.doc_number,
+                document_name=document.name,
+                borrower=data.borrower.strip(),
+                department=data.department.strip(),
+                purpose=data.purpose,
+                planned_return_date=data.planned_return_date,
+                note=data.note,
+                status_events=[
+                    self._event("request", "requested", operator=data.borrower, at=now)
+                ],
+                created_at=now,
+                updated_at=now,
+            )
+            pd.borrows[record.id] = record
+            self._append_event(pd, record.status_events[0])
+            self._remember(pd, "borrow:create", data.idempotency_key, record)
+            return self._copy(record)
+
+    def _borrow_or_404(self, pd: ProjectDocumentData, borrow_id: str) -> BorrowRecord:
+        record = pd.borrows.get(borrow_id)
+        if record is None:
+            raise NotFoundError("借阅记录不存在")
+        return record
+
+    def _borrow_transition(
+        self,
+        project_id: str,
+        borrow_id: str,
+        action: str,
+        target: Literal["approved", "rejected", "lent", "returned", "cancelled"],
+        data: OperationInput,
+    ) -> BorrowRecord:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = self._borrow_or_404(pd, borrow_id)
+            cached = self._check_idem(pd, f"borrow:{action}:{borrow_id}", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            self._require_transition("借阅", record.status, target, _BORROW_TRANSITIONS)
+            now = self._now()
+            from_status = record.status
+            record.status = target
+            if target == "approved":
+                record.approver = data.operator
+                record.approved_at = now
+                record.approval_comment = data.note
+            elif target == "rejected":
+                record.approver = data.operator
+                record.approved_at = now
+                record.approval_comment = data.note
+            elif target == "lent":
+                record.lent_at = now
+            elif target == "returned":
+                record.returned_at = now
+                record.return_note = data.note
+                record.overdue = False
+            record.updated_at = now
+            self._mark_overdue(record, now.date())
+            event = self._event(
+                action,
+                target,
+                from_status=from_status,
+                operator=data.operator,
+                note=data.reason or data.note,
+                at=now,
+            )
+            record.status_events.append(event)
+            self._append_event(pd, event)
+            self._remember(pd, f"borrow:{action}:{borrow_id}", data.idempotency_key, record)
+            return self._copy(record)
+
+    def approve_borrow(
+        self, project_id: str, borrow_id: str, data: OperationInput
+    ) -> BorrowRecord:
+        return self._borrow_transition(project_id, borrow_id, "approve", "approved", data)
+
+    def reject_borrow(
+        self, project_id: str, borrow_id: str, data: OperationInput
+    ) -> BorrowRecord:
+        return self._borrow_transition(project_id, borrow_id, "reject", "rejected", data)
+
+    def lend_borrow(self, project_id: str, borrow_id: str, data: OperationInput) -> BorrowRecord:
+        return self._borrow_transition(project_id, borrow_id, "lend", "lent", data)
+
+    def return_borrow(
+        self, project_id: str, borrow_id: str, data: OperationInput
+    ) -> BorrowRecord:
+        return self._borrow_transition(project_id, borrow_id, "return", "returned", data)

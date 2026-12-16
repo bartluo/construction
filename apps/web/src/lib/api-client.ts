@@ -10180,4 +10180,214 @@ export function addDocumentVersion(
   );
 }
 
+// 收发文
+export type IncomingStatus = "registered" | "received" | "returned";
+
+export type IncomingRecord = {
+  id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  sender: string;
+  received_date: string;
+  doc_date: string | null;
+  document_id: string | null;
+  urgent: boolean;
+  status: IncomingStatus;
+  received_by: string;
+  received_at: string | null;
+  note: string;
+  status_events: DocumentStatusEvent[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type IncomingInput = {
+  title: string;
+  sender?: string;
+  received_date: string;
+  doc_date?: string | null;
+  document_id?: string | null;
+  urgent?: boolean;
+  note?: string;
+  idempotency_key?: string | null;
+};
+
+export type OutgoingStatus = "draft" | "issued" | "acknowledged" | "voided";
+
+export type OutgoingRecord = {
+  id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  recipient: string;
+  issue_date: string;
+  document_id: string | null;
+  urgent: boolean;
+  status: OutgoingStatus;
+  issued_at: string | null;
+  acknowledged_at: string | null;
+  acknowledge_note: string;
+  note: string;
+  status_events: DocumentStatusEvent[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type OutgoingInput = {
+  title: string;
+  recipient?: string;
+  issue_date: string;
+  document_id?: string | null;
+  urgent?: boolean;
+  note?: string;
+  idempotency_key?: string | null;
+};
+
+export function listIncomingRecords(projectId: string) {
+  return apiGetEnvelope<IncomingRecord[]>(`${documentPath(projectId)}/incoming`);
+}
+
+export function createIncomingRecord(projectId: string, input: IncomingInput) {
+  return writeDocument<IncomingRecord>(`${documentPath(projectId)}/incoming`, "POST", input);
+}
+
+export function receiveIncomingRecord(
+  projectId: string,
+  incomingId: string,
+  input: DocumentOperationInput,
+) {
+  return writeDocument<IncomingRecord>(
+    `${documentPath(projectId)}/incoming/${encodeURIComponent(incomingId)}/receive`,
+    "POST",
+    input,
+  );
+}
+
+export function listOutgoingRecords(projectId: string) {
+  return apiGetEnvelope<OutgoingRecord[]>(`${documentPath(projectId)}/outgoing`);
+}
+
+export function createOutgoingRecord(projectId: string, input: OutgoingInput) {
+  return writeDocument<OutgoingRecord>(`${documentPath(projectId)}/outgoing`, "POST", input);
+}
+
+export function issueOutgoingRecord(
+  projectId: string,
+  outgoingId: string,
+  input: DocumentOperationInput,
+) {
+  return writeDocument<OutgoingRecord>(
+    `${documentPath(projectId)}/outgoing/${encodeURIComponent(outgoingId)}/issue`,
+    "POST",
+    input,
+  );
+}
+
+export function acknowledgeOutgoingRecord(
+  projectId: string,
+  outgoingId: string,
+  input: DocumentOperationInput,
+) {
+  return writeDocument<OutgoingRecord>(
+    `${documentPath(projectId)}/outgoing/${encodeURIComponent(outgoingId)}/acknowledge`,
+    "POST",
+    input,
+  );
+}
+
+// 借阅
+export type BorrowStatus = "requested" | "approved" | "lent" | "returned" | "rejected" | "cancelled";
+
+export type BorrowRecord = {
+  id: string;
+  project_id: string;
+  code: string;
+  document_id: string;
+  document_code: string;
+  document_name: string;
+  borrower: string;
+  department: string;
+  purpose: string;
+  planned_return_date: string | null;
+  status: BorrowStatus;
+  approver: string;
+  approved_at: string | null;
+  approval_comment: string;
+  lent_at: string | null;
+  returned_at: string | null;
+  return_note: string;
+  overdue: boolean;
+  note: string;
+  status_events: DocumentStatusEvent[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type BorrowInput = {
+  document_id: string;
+  borrower: string;
+  department?: string;
+  purpose?: string;
+  planned_return_date?: string | null;
+  note?: string;
+  idempotency_key?: string | null;
+};
+
+export function listBorrowRecords(projectId: string) {
+  return apiGetEnvelope<BorrowRecord[]>(`${documentPath(projectId)}/borrows`);
+}
+
+export function createBorrowRecord(projectId: string, input: BorrowInput) {
+  return writeDocument<BorrowRecord>(`${documentPath(projectId)}/borrows`, "POST", input);
+}
+
+export function approveBorrowRecord(
+  projectId: string,
+  borrowId: string,
+  input: DocumentOperationInput,
+) {
+  return writeDocument<BorrowRecord>(
+    `${documentPath(projectId)}/borrows/${encodeURIComponent(borrowId)}/approve`,
+    "POST",
+    input,
+  );
+}
+
+export function rejectBorrowRecord(
+  projectId: string,
+  borrowId: string,
+  input: DocumentOperationInput,
+) {
+  return writeDocument<BorrowRecord>(
+    `${documentPath(projectId)}/borrows/${encodeURIComponent(borrowId)}/reject`,
+    "POST",
+    input,
+  );
+}
+
+export function lendBorrowRecord(
+  projectId: string,
+  borrowId: string,
+  input: DocumentOperationInput,
+) {
+  return writeDocument<BorrowRecord>(
+    `${documentPath(projectId)}/borrows/${encodeURIComponent(borrowId)}/lend`,
+    "POST",
+    input,
+  );
+}
+
+export function returnBorrowRecord(
+  projectId: string,
+  borrowId: string,
+  input: DocumentOperationInput,
+) {
+  return writeDocument<BorrowRecord>(
+    `${documentPath(projectId)}/borrows/${encodeURIComponent(borrowId)}/return`,
+    "POST",
+    input,
+  );
+}
+
 

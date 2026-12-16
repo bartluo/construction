@@ -1,8 +1,11 @@
 import type {
+  BorrowRecord,
   DocumentCategory,
   DocumentDirectory,
   DocumentRecord,
   DocumentStatusEvent,
+  IncomingRecord,
+  OutgoingRecord,
   Project,
 } from "@/lib/api-client";
 
@@ -28,6 +31,9 @@ export interface DocumentData {
   directories: DocumentDirectory[];
   documents: DocumentRecord[];
   events: DocumentStatusEvent[];
+  incoming: IncomingRecord[];
+  outgoing: OutgoingRecord[];
+  borrows: BorrowRecord[];
 }
 
 export const emptyDocumentData: DocumentData = {
@@ -35,6 +41,9 @@ export const emptyDocumentData: DocumentData = {
   directories: [],
   documents: [],
   events: [],
+  incoming: [],
+  outgoing: [],
+  borrows: [],
 };
 
 /** 工作区统一执行写操作：同一时刻只允许一个写请求，成功后触发重新加载。 */
@@ -60,6 +69,12 @@ export const DOCUMENT_STATUS_LABELS: Record<string, string> = {
   voided: "已作废",
   active: "启用",
   inactive: "停用",
+  registered: "已登记",
+  received: "已签收",
+  issued: "已发出",
+  acknowledged: "已签收确认",
+  requested: "待审批",
+  lent: "已借出",
 };
 
 export const CONFIDENTIALITY_LABELS: Record<string, string> = {

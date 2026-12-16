@@ -21,6 +21,7 @@ from app.api.projects import paginate, result
 from app.api.projects import repository as projects_repository
 from app.core.exceptions import BusinessRuleError, NotFoundError
 from app.modules.document import (
+    BorrowInput,
     CategoryInput,
     CategoryPatch,
     DirectoryInput,
@@ -28,7 +29,9 @@ from app.modules.document import (
     DocumentInput,
     DocumentPatch,
     DocumentRepository,
+    IncomingInput,
     OperationInput,
+    OutgoingInput,
     UploadInput,
     VersionInput,
 )
@@ -174,6 +177,125 @@ def delete_directory(
 ) -> dict[str, Any]:
     _ensure_project(request, project_id)
     return result(repo.delete_directory(project_id, directory_id))
+
+
+# ---------------- 收文 ----------------
+
+
+@router.get("/incoming", description=NOTICE)
+def list_incoming(project_id: str, request: Request, repo: RepositoryDep) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.list_incoming(project_id))
+
+
+@router.post("/incoming", status_code=status.HTTP_201_CREATED, description=NOTICE)
+def create_incoming(
+    project_id: str, request: Request, repo: RepositoryDep, data: IncomingInput
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.create_incoming(project_id, data))
+
+
+@router.post("/incoming/{incoming_id}/receive", description=NOTICE)
+def receive_incoming(
+    project_id: str,
+    incoming_id: str,
+    request: Request,
+    repo: RepositoryDep,
+    data: OperationInput,
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.receive_incoming(project_id, incoming_id, data))
+
+
+# ---------------- 发文 ----------------
+
+
+@router.get("/outgoing", description=NOTICE)
+def list_outgoing(project_id: str, request: Request, repo: RepositoryDep) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.list_outgoing(project_id))
+
+
+@router.post("/outgoing", status_code=status.HTTP_201_CREATED, description=NOTICE)
+def create_outgoing(
+    project_id: str, request: Request, repo: RepositoryDep, data: OutgoingInput
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.create_outgoing(project_id, data))
+
+
+@router.post("/outgoing/{outgoing_id}/issue", description=NOTICE)
+def issue_outgoing(
+    project_id: str,
+    outgoing_id: str,
+    request: Request,
+    repo: RepositoryDep,
+    data: OperationInput,
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.issue_outgoing(project_id, outgoing_id, data))
+
+
+@router.post("/outgoing/{outgoing_id}/acknowledge", description=NOTICE)
+def acknowledge_outgoing(
+    project_id: str,
+    outgoing_id: str,
+    request: Request,
+    repo: RepositoryDep,
+    data: OperationInput,
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.acknowledge_outgoing(project_id, outgoing_id, data))
+
+
+# ---------------- 借阅 ----------------
+
+
+@router.get("/borrows", description=NOTICE)
+def list_borrows(project_id: str, request: Request, repo: RepositoryDep) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.list_borrows(project_id))
+
+
+@router.post("/borrows", status_code=status.HTTP_201_CREATED, description=NOTICE)
+def create_borrow(
+    project_id: str, request: Request, repo: RepositoryDep, data: BorrowInput
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.create_borrow(project_id, data))
+
+
+@router.post("/borrows/{borrow_id}/approve", description=NOTICE)
+def approve_borrow(
+    project_id: str, borrow_id: str, request: Request, repo: RepositoryDep, data: OperationInput
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.approve_borrow(project_id, borrow_id, data))
+
+
+@router.post("/borrows/{borrow_id}/reject", description=NOTICE)
+def reject_borrow(
+    project_id: str, borrow_id: str, request: Request, repo: RepositoryDep, data: OperationInput
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.reject_borrow(project_id, borrow_id, data))
+
+
+@router.post("/borrows/{borrow_id}/lend", description=NOTICE)
+def lend_borrow(
+    project_id: str, borrow_id: str, request: Request, repo: RepositoryDep, data: OperationInput
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.lend_borrow(project_id, borrow_id, data))
+
+
+@router.post("/borrows/{borrow_id}/return", description=NOTICE)
+def return_borrow(
+    project_id: str, borrow_id: str, request: Request, repo: RepositoryDep, data: OperationInput
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.return_borrow(project_id, borrow_id, data))
 
 
 # ---------------- 资料档案 ----------------

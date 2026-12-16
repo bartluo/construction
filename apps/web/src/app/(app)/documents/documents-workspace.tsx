@@ -8,14 +8,22 @@ import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/ui/page-header";
 import {
   describeApiError,
+  listBorrowRecords,
   listDocumentCategories,
   listDocumentDirectories,
   listDocumentEvents,
   listDocumentRecords,
+  listIncomingRecords,
+  listOutgoingRecords,
   listProjects,
   type Project,
 } from "@/lib/api-client";
 
+import {
+  DocumentBorrowSection,
+  DocumentIncomingSection,
+  DocumentOutgoingSection,
+} from "./circulation-section";
 import {
   DocumentApprovalSection,
   DocumentCategoryDirectorySection,
@@ -99,14 +107,20 @@ export function DocumentWorkspace() {
       listDocumentDirectories(projectId),
       listDocumentRecords(projectId),
       listDocumentEvents(projectId),
+      listIncomingRecords(projectId),
+      listOutgoingRecords(projectId),
+      listBorrowRecords(projectId),
     ])
-      .then(([categories, directories, documents, events]) => {
+      .then(([categories, directories, documents, events, incoming, outgoing, borrows]) => {
         if (!current) return;
         setData({
           categories: categories.data,
           directories: directories.data,
           documents: documents.data,
           events: events.data,
+          incoming: incoming.data,
+          outgoing: outgoing.data,
+          borrows: borrows.data,
         });
       })
       .catch((cause: unknown) => {
@@ -169,6 +183,12 @@ export function DocumentWorkspace() {
         return <DocumentVersionSection {...common} />;
       case "资料审批":
         return <DocumentApprovalSection {...common} />;
+      case "收文管理":
+        return <DocumentIncomingSection {...common} />;
+      case "发文管理":
+        return <DocumentOutgoingSection {...common} />;
+      case "资料借阅":
+        return <DocumentBorrowSection {...common} />;
       default:
         return (
           <p role="status" className="text-sm text-muted-foreground">
