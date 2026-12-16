@@ -92,6 +92,8 @@ draft → submitted → reviewing → approved → archived
 | CI（backend） | GitHub Actions Run `49830283848` | 成功：api-test、worker-test、compose-validate |
 | CI（frontend） | GitHub Actions Run `49830283779` | 成功 |
 
+上述 CI 运行对应代码提交 `25115ec`。报告提交 `3c60d5d` 仅修改 `docs/reports/**`，不在两个工作流的 `paths` 过滤范围内（仅 `apps/api/**`、`apps/worker/**`、`apps/web/**` 触发），因此不会产生新的运行。
+
 ## 4. 已知限制
 
 1. 数据保存在进程内存，服务重启即丢失；未接入数据库，符合当前治理状态（ORM/Alembic/DDL/DML = NOT AUTHORIZED）。
