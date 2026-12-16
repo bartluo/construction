@@ -7,17 +7,21 @@ const apiMocks = vi.hoisted(() => ({
   acknowledgeOutgoingRecord: vi.fn(),
   addDocumentVersion: vi.fn(),
   approveBorrowRecord: vi.fn(),
+  checkDocumentArchive: vi.fn(),
   createBorrowRecord: vi.fn(),
   createDocumentCategory: vi.fn(),
   createDocumentDirectory: vi.fn(),
   createDocumentRecord: vi.fn(),
   createIncomingRecord: vi.fn(),
   createOutgoingRecord: vi.fn(),
+  createTransferRecord: vi.fn(),
   deleteDocumentDirectory: vi.fn(),
   disableDocumentCategory: vi.fn(),
   disableDocumentDirectory: vi.fn(),
+  handOverTransferRecord: vi.fn(),
   issueOutgoingRecord: vi.fn(),
   lendBorrowRecord: vi.fn(),
+  listArchiveRecords: vi.fn(),
   listBorrowRecords: vi.fn(),
   listDocumentCategories: vi.fn(),
   listDocumentDirectories: vi.fn(),
@@ -27,7 +31,9 @@ const apiMocks = vi.hoisted(() => ({
   listIncomingRecords: vi.fn(),
   listOutgoingRecords: vi.fn(),
   listProjects: vi.fn(),
+  listTransferRecords: vi.fn(),
   receiveIncomingRecord: vi.fn(),
+  receiveTransferRecord: vi.fn(),
   rejectBorrowRecord: vi.fn(),
   returnBorrowRecord: vi.fn(),
   runDocumentAction: vi.fn(),
@@ -238,6 +244,68 @@ function mockDocumentData(projectId: string, status = "draft") {
       },
     ]),
   );
+
+  apiMocks.listArchiveRecords.mockResolvedValue(
+    envelope([
+      {
+        id: "arc-1",
+        project_id: projectId,
+        code: "DAR-0001",
+        document_id: "doc-1",
+        document_code: docNumber,
+        document_name: docName,
+        category_name: "专项施工方案",
+        check_status: "failed",
+        items: [
+          { key: "version", label: "存在文件版本", passed: false, detail: "尚未登记任何文件版本" },
+        ],
+        missing_keys: ["version"],
+        completeness_rate: 0.75,
+        locked: false,
+        checked_by: "资料员",
+        checked_at: "2026-12-02 09:00:00",
+        archived_at: null,
+        note: "",
+        status_events: [],
+        created_at: "2026-12-02 09:00:00",
+        updated_at: "2026-12-02 09:00:00",
+      },
+    ]),
+  );
+
+  apiMocks.listTransferRecords.mockResolvedValue(
+    envelope([
+      {
+        id: "tr-1",
+        project_id: projectId,
+        code: "DTR-0001",
+        title: "竣工资料移交",
+        recipient: "建设单位",
+        transfer_date: "2026-12-20",
+        items: [
+          {
+            document_id: "doc-1",
+            document_code: docNumber,
+            document_name: docName,
+            category_name: "专项施工方案",
+            version_no: 2,
+            file_count: 1,
+            archive_code: "DAR-0001",
+            note: "",
+          },
+        ],
+        status: "draft",
+        handover_by: "资料员",
+        handed_over_at: null,
+        receiver: "",
+        received_at: null,
+        note: "",
+        status_events: [],
+        created_at: "2026-12-02 10:00:00",
+        updated_at: "2026-12-02 10:00:00",
+      },
+    ]),
+  );
 }
 
 function setDefaults() {
@@ -272,6 +340,10 @@ function setDefaults() {
     apiMocks.rejectBorrowRecord,
     apiMocks.lendBorrowRecord,
     apiMocks.returnBorrowRecord,
+    apiMocks.checkDocumentArchive,
+    apiMocks.createTransferRecord,
+    apiMocks.handOverTransferRecord,
+    apiMocks.receiveTransferRecord,
   ];
   for (const mock of writeMocks) {
     mock.mockResolvedValue({ id: "created-1" });
@@ -727,5 +799,59 @@ describe("DocumentWorkspace", () => {
         note: "",
       }),
     );
+  });
+
+  it("资料归档：展示缺失项与内部完整率，重新检查携带资料 ID", async () => {
+    await renderLoaded();
+    const panel = openTab("资料归档");
+    expect(within(panel).getByText("检查未通过")).toBeTruthy();
+    expect(within(panel).getByText("存在文件版本")).toBeTruthy();
+    expect(within(panel).getByText("75%")).toBeTruthy();
+    expect(within(panel).getByText("未锁定")).toBeTruthy();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "重新检查-arc-1" }));
+    confirmDialog("确认");
+    await waitFor(() =>
+      expect(apiMocks.checkDocumentArchive).toHaveBeenCalledWith("p1", "doc-1", {
+        operator: "",
+      }),
+    );
+  });
+
+  it("资料归档：执行检查使用选中的资料", async () => {
+    // 归档下拉仅列出已审批资料，这里以 approved 状态渲染
+    mockDocumentData("p1", "approved");
+    await renderLoaded();
+    const panel = openTab("资料归档");
+    const form = within(panel).getByRole("form", { name: "资料归档新增表单" });
+    fireEvent.change(within(form).getByLabelText("归档资料"), { target: { value: "doc-1" } });
+    fireEvent.change(within(form).getByLabelText("归档说明"), { target: { value: "竣工归档" } });
+
+    fireEvent.click(within(form).getByRole("button", { name: "执行归档检查" }));
+    await waitFor(() =>
+      expect(apiMocks.checkDocumentArchive).toHaveBeenCalledWith("p1", "doc-1", {
+        operator: "",
+        note: "竣工归档",
+      }),
+    );
+  });
+
+  it("资料移交：待移交只能移交，接收签收禁用", async () => {
+    await renderLoaded();
+    const panel = openTab("资料移交");
+    expect(within(panel).getByText("待移交")).toBeTruthy();
+    expect(
+      within(panel).getByRole("button", { name: "接收签收-tr-1" }).hasAttribute("disabled"),
+    ).toBe(true);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "移交-tr-1" }));
+    confirmDialog("确认");
+    await waitFor(() =>
+      expect(apiMocks.handOverTransferRecord).toHaveBeenCalledWith("p1", "tr-1", {
+        operator: "",
+        note: "",
+      }),
+    );
+    expect(apiMocks.receiveTransferRecord).not.toHaveBeenCalled();
   });
 });

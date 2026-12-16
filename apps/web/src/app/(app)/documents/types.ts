@@ -1,4 +1,5 @@
 import type {
+  ArchiveRecord,
   BorrowRecord,
   DocumentCategory,
   DocumentDirectory,
@@ -7,6 +8,7 @@ import type {
   IncomingRecord,
   OutgoingRecord,
   Project,
+  TransferRecord,
 } from "@/lib/api-client";
 
 export const DOCUMENT_SECTIONS = [
@@ -34,6 +36,8 @@ export interface DocumentData {
   incoming: IncomingRecord[];
   outgoing: OutgoingRecord[];
   borrows: BorrowRecord[];
+  archives: ArchiveRecord[];
+  transfers: TransferRecord[];
 }
 
 export const emptyDocumentData: DocumentData = {
@@ -44,6 +48,8 @@ export const emptyDocumentData: DocumentData = {
   incoming: [],
   outgoing: [],
   borrows: [],
+  archives: [],
+  transfers: [],
 };
 
 /** 工作区统一执行写操作：同一时刻只允许一个写请求，成功后触发重新加载。 */

@@ -10390,4 +10390,147 @@ export function returnBorrowRecord(
   );
 }
 
+/** 归档完整性检查结果：内部管理指标，不代表法定档案验收。 */
+export interface ArchiveCheckItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export type ArchiveCheckStatus = "pending" | "passed" | "failed";
+
+export interface ArchiveRecord {
+  id: string;
+  project_id: string;
+  code: string;
+  document_id: string;
+  document_code: string;
+  document_name: string;
+  category_name: string;
+  check_status: ArchiveCheckStatus;
+  items: ArchiveCheckItem[];
+  missing_keys: string[];
+  completeness_rate: number;
+  locked: boolean;
+  checked_by: string;
+  checked_at: string | null;
+  archived_at: string | null;
+  note: string;
+  status_events: DocumentStatusEvent[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArchiveInput {
+  required_keys?: string[];
+  operator?: string;
+  note?: string;
+  idempotency_key?: string;
+}
+
+export interface ArchiveCompleteness {
+  total_documents: number;
+  archived_documents: number;
+  failed_checks: number;
+  completeness_rate: number;
+}
+
+export type DocumentTransferStatus = "draft" | "handed_over" | "received" | "voided";
+
+export interface TransferItem {
+  document_id: string;
+  document_code: string;
+  document_name: string;
+  category_name: string;
+  version_no: number;
+  file_count: number;
+  archive_code: string;
+  note: string;
+}
+
+export interface TransferRecord {
+  id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  recipient: string;
+  transfer_date: string;
+  items: TransferItem[];
+  status: DocumentTransferStatus;
+  handover_by: string;
+  handed_over_at: string | null;
+  receiver: string;
+  received_at: string | null;
+  note: string;
+  status_events: DocumentStatusEvent[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TransferInput {
+  title: string;
+  recipient: string;
+  transfer_date: string;
+  document_ids: string[];
+  operator?: string;
+  note?: string;
+  idempotency_key?: string;
+}
+
+export function listArchiveRecords(projectId: string) {
+  return apiGetEnvelope<ArchiveRecord[]>(`${documentPath(projectId)}/archives`);
+}
+
+export function getArchiveRecord(projectId: string, archiveId: string) {
+  return apiGetEnvelope<ArchiveRecord>(
+    `${documentPath(projectId)}/archives/${encodeURIComponent(archiveId)}`,
+  );
+}
+
+export function getArchiveCompleteness(projectId: string) {
+  return apiGetEnvelope<ArchiveCompleteness>(`${documentPath(projectId)}/archives/completeness`);
+}
+
+/** 执行完整性检查；全部通过时后端在同一操作内归档并锁定资料。 */
+export function checkDocumentArchive(projectId: string, documentId: string, input: ArchiveInput) {
+  return writeDocument<ArchiveRecord>(
+    `${documentPath(projectId)}/${encodeURIComponent(documentId)}/archive-check`,
+    "POST",
+    input,
+  );
+}
+
+export function listTransferRecords(projectId: string) {
+  return apiGetEnvelope<TransferRecord[]>(`${documentPath(projectId)}/transfers`);
+}
+
+export function createTransferRecord(projectId: string, input: TransferInput) {
+  return writeDocument<TransferRecord>(`${documentPath(projectId)}/transfers`, "POST", input);
+}
+
+export function handOverTransferRecord(
+  projectId: string,
+  transferId: string,
+  input: DocumentOperationInput,
+) {
+  return writeDocument<TransferRecord>(
+    `${documentPath(projectId)}/transfers/${encodeURIComponent(transferId)}/hand-over`,
+    "POST",
+    input,
+  );
+}
+
+export function receiveTransferRecord(
+  projectId: string,
+  transferId: string,
+  input: DocumentOperationInput,
+) {
+  return writeDocument<TransferRecord>(
+    `${documentPath(projectId)}/transfers/${encodeURIComponent(transferId)}/receive`,
+    "POST",
+    input,
+  );
+}
+
 

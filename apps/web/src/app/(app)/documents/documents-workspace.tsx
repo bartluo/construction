@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/ui/page-header";
 import {
   describeApiError,
+  listArchiveRecords,
   listBorrowRecords,
   listDocumentCategories,
   listDocumentDirectories,
@@ -16,9 +17,14 @@ import {
   listIncomingRecords,
   listOutgoingRecords,
   listProjects,
+  listTransferRecords,
   type Project,
 } from "@/lib/api-client";
 
+import {
+  DocumentArchiveSection,
+  DocumentTransferSection,
+} from "./archive-section";
 import {
   DocumentBorrowSection,
   DocumentIncomingSection,
@@ -110,19 +116,35 @@ export function DocumentWorkspace() {
       listIncomingRecords(projectId),
       listOutgoingRecords(projectId),
       listBorrowRecords(projectId),
+      listArchiveRecords(projectId),
+      listTransferRecords(projectId),
     ])
-      .then(([categories, directories, documents, events, incoming, outgoing, borrows]) => {
-        if (!current) return;
-        setData({
-          categories: categories.data,
-          directories: directories.data,
-          documents: documents.data,
-          events: events.data,
-          incoming: incoming.data,
-          outgoing: outgoing.data,
-          borrows: borrows.data,
-        });
-      })
+      .then(
+        ([
+          categories,
+          directories,
+          documents,
+          events,
+          incoming,
+          outgoing,
+          borrows,
+          archives,
+          transfers,
+        ]) => {
+          if (!current) return;
+          setData({
+            categories: categories.data,
+            directories: directories.data,
+            documents: documents.data,
+            events: events.data,
+            incoming: incoming.data,
+            outgoing: outgoing.data,
+            borrows: borrows.data,
+            archives: archives.data,
+            transfers: transfers.data,
+          });
+        },
+      )
       .catch((cause: unknown) => {
         if (current) setLoadError(cause);
       })
@@ -189,6 +211,10 @@ export function DocumentWorkspace() {
         return <DocumentOutgoingSection {...common} />;
       case "资料借阅":
         return <DocumentBorrowSection {...common} />;
+      case "资料归档":
+        return <DocumentArchiveSection {...common} />;
+      case "资料移交":
+        return <DocumentTransferSection {...common} />;
       default:
         return (
           <p role="status" className="text-sm text-muted-foreground">

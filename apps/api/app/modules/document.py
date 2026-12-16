@@ -337,6 +337,124 @@ class BorrowRecord(BaseModel):
     updated_at: datetime
 
 
+# ---------------- 归档与移交 ----------------
+
+ArchiveCheckStatus = Literal["pending", "passed", "failed"]
+TransferStatus = Literal["draft", "handed_over", "received", "voided"]
+
+_TRANSFER_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "draft": ("handed_over", "voided"),
+    "handed_over": ("received",),
+    "received": (),
+    "voided": (),
+}
+
+
+class ArchiveCheckItem(BaseModel):
+    """归档完整性检查单项：缺失项逐条列出，便于补齐后再检查。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    label: str
+    passed: bool
+    detail: str = ""
+
+
+class ArchiveInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # 检查项可配置，未提供时使用内置检查规则
+    required_keys: list[str] = Field(default_factory=list, max_length=20)
+    operator: str = Field(default="", max_length=100)
+    note: str = Field(default="", max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+
+class ArchiveRecord(BaseModel):
+    """归档记录：完整性检查结果与归档锁定状态。
+
+    完整率为内部管理指标，不代表法定档案验收结论。
+    """
+
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    project_id: str
+    code: str
+    document_id: str
+    document_code: str = ""
+    document_name: str = ""
+    category_name: str = ""
+    check_status: ArchiveCheckStatus = "pending"
+    items: list[ArchiveCheckItem] = Field(default_factory=list)
+    missing_keys: list[str] = Field(default_factory=list)
+    completeness_rate: float = 0.0
+    locked: bool = False
+    checked_by: str = ""
+    checked_at: datetime | None = None
+    archived_at: datetime | None = None
+    note: str = ""
+    status_events: list[StatusEvent] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class ArchiveCompleteness(BaseModel):
+    """项目级归档完整率：内部管理指标，不宣称通过法定档案验收。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_documents: int = 0
+    archived_documents: int = 0
+    failed_checks: int = 0
+    completeness_rate: float = 0.0
+
+
+class TransferItem(BaseModel):
+    """移交清单条目：登记时的资料快照，后续资料变更不影响清单内容。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    document_code: str
+    document_name: str
+    category_name: str = ""
+    version_no: int = 1
+    file_count: int = 0
+    archive_code: str = ""
+    note: str = ""
+
+
+class TransferInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=200)
+    recipient: str = Field(min_length=1, max_length=200)
+    transfer_date: date
+    document_ids: list[str] = Field(min_length=1, max_length=200)
+    operator: str = Field(default="", max_length=100)
+    note: str = Field(default="", max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+
+class TransferRecord(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    project_id: str
+    code: str
+    title: str
+    recipient: str
+    transfer_date: date
+    items: list[TransferItem] = Field(default_factory=list)
+    status: TransferStatus = "draft"
+    handover_by: str = ""
+    handed_over_at: datetime | None = None
+    receiver: str = ""
+    received_at: datetime | None = None
+    note: str = ""
+    status_events: list[StatusEvent] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
 # ---------------- 资料分类 ----------------
 
 
@@ -620,11 +738,29 @@ class DocumentRepository(Protocol):
         self, project_id: str, borrow_id: str, data: OperationInput
     ) -> BorrowRecord: ...
 
+    # ---- 归档 ----
+    def list_archives(self, project_id: str) -> list[ArchiveRecord]: ...
+    def get_archive(self, project_id: str, archive_id: str) -> ArchiveRecord: ...
+    def check_archive(
+        self, project_id: str, document_id: str, data: ArchiveInput
+    ) -> ArchiveRecord: ...
+    def archive_completeness(self, project_id: str) -> ArchiveCompleteness: ...
+
+    # ---- 移交 ----
+    def list_transfers(self, project_id: str) -> list[TransferRecord]: ...
+    def create_transfer(self, project_id: str, data: TransferInput) -> TransferRecord: ...
+    def hand_over_transfer(
+        self, project_id: str, transfer_id: str, data: OperationInput
+    ) -> TransferRecord: ...
+    def receive_transfer(
+        self, project_id: str, transfer_id: str, data: OperationInput
+    ) -> TransferRecord: ...
+
 
 # ---------------- 进程内存实现 ----------------
 
-# 审批通过后不允许再新增文件版本，避免与已审批内容不一致。
-_VERSION_FROZEN_STATUSES: tuple[str, ...] = ("approved", "archived", "voided")
+# 归档或作废后不允许再新增文件版本，避免与已归档内容不一致；审批通过后仍可补齐归档所需文件。
+_VERSION_FROZEN_STATUSES: tuple[str, ...] = ("archived", "voided")
 
 
 class ProjectDocumentData:
@@ -639,6 +775,8 @@ class ProjectDocumentData:
         self.incoming: dict[str, IncomingRecord] = {}
         self.outgoing: dict[str, OutgoingRecord] = {}
         self.borrows: dict[str, BorrowRecord] = {}
+        self.archives: dict[str, ArchiveRecord] = {}
+        self.transfers: dict[str, TransferRecord] = {}
         self.events: list[StatusEvent] = []
         self.sequences: dict[str, int] = {}
         self.idempotency: dict[str, tuple[str, Any]] = {}
@@ -1580,3 +1718,280 @@ class InMemoryDocumentRepository:
         self, project_id: str, borrow_id: str, data: OperationInput
     ) -> BorrowRecord:
         return self._borrow_transition(project_id, borrow_id, "return", "returned", data)
+
+    # ---- 归档 ----
+
+    def _archive_or_404(self, pd: ProjectDocumentData, archive_id: str) -> ArchiveRecord:
+        record = pd.archives.get(archive_id)
+        if record is None:
+            raise NotFoundError("归档记录不存在")
+        return record
+
+    def _transfer_or_404(self, pd: ProjectDocumentData, transfer_id: str) -> TransferRecord:
+        record = pd.transfers.get(transfer_id)
+        if record is None:
+            raise NotFoundError("移交记录不存在")
+        return record
+
+    @staticmethod
+    def _build_check_items(
+        record: DocumentRecord,
+        versions: list[DocumentVersion],
+    ) -> list[ArchiveCheckItem]:
+        """内置归档完整性检查：全部为内部管理指标，不构成法定验收结论。"""
+        latest = max(versions, key=lambda v: v.version_no) if versions else None
+        files = sum(len(v.attachments) for v in versions)
+        stored = sum(
+            1
+            for v in versions
+            for a in v.attachments
+            if a.file.storage_key and a.file.status == "stored"
+        )
+        approved = record.status in ("approved", "archived")
+        items = [
+            ArchiveCheckItem(
+                key="approved",
+                label="资料已审批通过",
+                passed=approved,
+                detail="" if approved else f"当前状态 {record.status}",
+            ),
+            ArchiveCheckItem(
+                key="version",
+                label="存在文件版本",
+                passed=latest is not None,
+                detail="" if latest is not None else "尚未登记任何文件版本",
+            ),
+            ArchiveCheckItem(
+                key="files",
+                label="文件已实际存储",
+                passed=files > 0 and stored == files,
+                detail=f"共 {files} 个文件，已存储 {stored} 个",
+            ),
+            ArchiveCheckItem(
+                key="category",
+                label="已归属资料分类",
+                passed=bool(record.category_id),
+                detail="" if record.category_id else "未归属资料分类",
+            ),
+        ]
+        return items
+
+    def list_archives(self, project_id: str) -> list[ArchiveRecord]:
+        with self._lock:
+            items = list(self._pd(project_id).archives.values())
+        return [self._copy(item) for item in sorted(items, key=lambda x: x.created_at)]
+
+    def get_archive(self, project_id: str, archive_id: str) -> ArchiveRecord:
+        with self._lock:
+            return self._copy(self._archive_or_404(self._pd(project_id), archive_id))
+
+    def check_archive(
+        self, project_id: str, document_id: str, data: ArchiveInput
+    ) -> ArchiveRecord:
+        """执行完整性检查；全部通过时同一原子操作内完成归档并锁定。"""
+        with self._lock:
+            pd = self._pd(project_id)
+            record = self._document_or_404(pd, document_id)
+            if record.status == "voided":
+                raise BusinessRuleError("已作废资料不可归档")
+            cached = self._check_idem(
+                pd, f"archive:check:{document_id}", data.idempotency_key
+            )
+            if cached is not None:
+                return self._copy(cached[1])
+            if record.status not in ("approved", "archived"):
+                raise BusinessRuleError(f"当前状态 {record.status} 不允许归档，需先审批通过")
+
+            versions = pd.versions.get(document_id, [])
+            items = self._build_check_items(record, versions)
+            if data.required_keys:
+                known = {item.key for item in items}
+                unknown = [key for key in data.required_keys if key not in known]
+                if unknown:
+                    raise BusinessRuleError(f"未知的归档检查项：{', '.join(unknown)}")
+                items = [item for item in items if item.key in data.required_keys]
+
+            missing = [item.key for item in items if not item.passed]
+            passed_count = sum(1 for item in items if item.passed)
+            rate = round(passed_count / len(items), 4) if items else 0.0
+            now = self._now()
+            archive = next(
+                (a for a in pd.archives.values() if a.document_id == document_id), None
+            )
+            if archive is None:
+                archive = ArchiveRecord(
+                    project_id=project_id,
+                    code=self._next_code(pd, "archive"),
+                    document_id=document_id,
+                    document_code=record.doc_number,
+                    document_name=record.name,
+                    created_at=now,
+                    updated_at=now,
+                )
+                pd.archives[archive.id] = archive
+            from_status = archive.check_status
+            archive.document_code = record.doc_number
+            archive.document_name = record.name
+            archive.category_name = record.category_name
+            archive.items = items
+            archive.missing_keys = missing
+            archive.completeness_rate = rate
+            archive.checked_by = data.operator
+            archive.checked_at = now
+            archive.note = data.note
+            archive.updated_at = now
+            archive.check_status = "failed" if missing else "passed"
+            check_event = self._event(
+                "archive-check",
+                archive.check_status,
+                from_status=from_status,
+                operator=data.operator,
+                note=(
+                    f"缺失项：{', '.join(missing)}" if missing else "完整性检查全部通过"
+                ),
+                at=now,
+            )
+            archive.status_events.append(check_event)
+            self._append_event(pd, check_event, document_id)
+
+            if not missing:
+                # 归档与锁定在同一把锁内完成：检查通过即锁定，后续不可再覆盖
+                archive.locked = True
+                archive.archived_at = now
+                if record.status == "approved":
+                    doc_event = self._event(
+                        "archive",
+                        "archived",
+                        from_status=record.status,
+                        operator=data.operator,
+                        note=data.note,
+                        at=now,
+                    )
+                    record.status = "archived"
+                    record.archived_date = now.date()
+                    record.updated_at = now
+                    record.status_events.append(doc_event)
+                    self._append_event(pd, doc_event, document_id)
+            self._remember(pd, f"archive:check:{document_id}", data.idempotency_key, archive)
+            return self._copy(archive)
+
+    def archive_completeness(self, project_id: str) -> ArchiveCompleteness:
+        with self._lock:
+            pd = self._pd(project_id)
+            documents = [
+                d for d in pd.documents.values() if d.status != "voided"
+            ]
+            archived = sum(1 for d in documents if d.status == "archived")
+            failed = sum(1 for a in pd.archives.values() if a.check_status == "failed")
+        rate = round(archived / len(documents), 4) if documents else 0.0
+        return ArchiveCompleteness(
+            total_documents=len(documents),
+            archived_documents=archived,
+            failed_checks=failed,
+            completeness_rate=rate,
+        )
+
+    # ---- 移交 ----
+
+    def list_transfers(self, project_id: str) -> list[TransferRecord]:
+        with self._lock:
+            items = list(self._pd(project_id).transfers.values())
+        return [self._copy(item) for item in sorted(items, key=lambda x: x.created_at)]
+
+    def create_transfer(self, project_id: str, data: TransferInput) -> TransferRecord:
+        """登记移交清单：条目为登记时刻的快照，后续资料变更不影响清单。"""
+        with self._lock:
+            pd = self._pd(project_id)
+            cached = self._check_idem(pd, "transfer:create", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            ids = list(dict.fromkeys(data.document_ids))
+            items: list[TransferItem] = []
+            for document_id in ids:
+                doc = self._document_or_404(pd, document_id)
+                if doc.status != "archived":
+                    raise BusinessRuleError(
+                        f"资料 {doc.doc_number} 尚未归档，不能纳入移交清单"
+                    )
+                versions = pd.versions.get(document_id, [])
+                archive = next(
+                    (a for a in pd.archives.values() if a.document_id == document_id), None
+                )
+                items.append(
+                    TransferItem(
+                        document_id=document_id,
+                        document_code=doc.doc_number,
+                        document_name=doc.name,
+                        category_name=doc.category_name,
+                        version_no=max((v.version_no for v in versions), default=0),
+                        file_count=sum(len(v.attachments) for v in versions),
+                        archive_code=archive.code if archive else "",
+                    )
+                )
+            now = self._now()
+            record = TransferRecord(
+                project_id=project_id,
+                code=self._next_code(pd, "transfer"),
+                title=data.title.strip(),
+                recipient=data.recipient.strip(),
+                transfer_date=data.transfer_date,
+                items=items,
+                handover_by=data.operator,
+                note=data.note,
+                status_events=[self._event("create", "draft", note="登记移交清单", at=now)],
+                created_at=now,
+                updated_at=now,
+            )
+            pd.transfers[record.id] = record
+            self._append_event(pd, record.status_events[0])
+            self._remember(pd, "transfer:create", data.idempotency_key, record)
+            return self._copy(record)
+
+    def _transfer_transition(
+        self,
+        project_id: str,
+        transfer_id: str,
+        action: str,
+        target: Literal["handed_over", "received"],
+        data: OperationInput,
+    ) -> TransferRecord:
+        with self._lock:
+            pd = self._pd(project_id)
+            record = self._transfer_or_404(pd, transfer_id)
+            cached = self._check_idem(pd, f"transfer:{action}:{transfer_id}", data.idempotency_key)
+            if cached is not None:
+                return self._copy(cached[1])
+            self._require_transition("移交", record.status, target, _TRANSFER_TRANSITIONS)
+            now = self._now()
+            from_status = record.status
+            record.status = target
+            if target == "handed_over":
+                record.handed_over_at = now
+                if data.operator:
+                    record.handover_by = data.operator
+            else:
+                record.received_at = now
+                record.receiver = data.operator
+            record.updated_at = now
+            event = self._event(
+                action,
+                target,
+                from_status=from_status,
+                operator=data.operator,
+                note=data.note,
+                at=now,
+            )
+            record.status_events.append(event)
+            self._append_event(pd, event)
+            self._remember(pd, f"transfer:{action}:{transfer_id}", data.idempotency_key, record)
+            return self._copy(record)
+
+    def hand_over_transfer(
+        self, project_id: str, transfer_id: str, data: OperationInput
+    ) -> TransferRecord:
+        return self._transfer_transition(project_id, transfer_id, "hand-over", "handed_over", data)
+
+    def receive_transfer(
+        self, project_id: str, transfer_id: str, data: OperationInput
+    ) -> TransferRecord:
+        return self._transfer_transition(project_id, transfer_id, "receive", "received", data)

@@ -748,3 +748,226 @@ def test_borrow_project_isolation(
     assert _data(client.get(_url(other_project_id, "/borrows"))) == []
     response = client.post(_url(other_project_id, f"/borrows/{borrow['id']}/approve"), json={})
     assert _error(response, 404) == "借阅记录不存在"
+
+
+# ---------------- 归档 ----------------
+
+
+def test_archive_requires_approval(client: TestClient, project_id: str) -> None:
+    cat = _category(client, project_id)
+    doc = _document(client, project_id, cat["id"])
+    response = client.post(_url(project_id, f"/{doc['id']}/archive-check"), json={})
+    assert "不允许归档" in _error(response, 422)
+
+
+def test_archive_check_lists_missing_items(
+    storage_client: TestClient, storage_project: tuple[TestClient, str, str]
+) -> None:
+    client, pid, doc_id = storage_project
+    for action in ("submit", "review", "approve"):
+        _op(client, pid, doc_id, action)
+
+    # 未上传任何文件版本：检查失败，逐条列出缺失项，且不锁定
+    failed = _data(client.post(_url(pid, f"/{doc_id}/archive-check"), json={"operator": "资料员"}))
+    assert failed["check_status"] == "failed"
+    assert "version" in failed["missing_keys"]
+    assert "files" in failed["missing_keys"]
+    assert failed["locked"] is False
+    assert failed["completeness_rate"] < 1
+    assert _data(client.get(_url(pid, f"/{doc_id}")))["status"] == "approved"
+
+    # 补齐真实文件后检查通过：同一操作内完成归档与锁定
+    uploaded = _upload(client, pid)
+    _data(
+        client.post(
+            _url(pid, f"/{doc_id}/versions"),
+            json={"attachments": [uploaded], "change_note": "归档版本"},
+        ),
+        201,
+    )
+    passed = _data(client.post(_url(pid, f"/{doc_id}/archive-check"), json={"operator": "资料员"}))
+    assert passed["check_status"] == "passed"
+    assert passed["missing_keys"] == []
+    assert passed["completeness_rate"] == 1
+    assert passed["locked"] is True
+    assert passed["archived_at"] is not None
+    assert _data(client.get(_url(pid, f"/{doc_id}")))["status"] == "archived"
+
+    # 归档锁定后不可再新增文件版本
+    blocked = client.post(
+        _url(pid, f"/{doc_id}/versions"),
+        json={"attachments": [uploaded], "change_note": "归档后覆盖"},
+    )
+    assert "不允许新增文件版本" in _error(blocked, 422)
+
+
+def test_archive_locks_borrow_and_void(
+    storage_client: TestClient, storage_project: tuple[TestClient, str, str]
+) -> None:
+    client, pid, doc_id = storage_project
+    for action in ("submit", "review", "approve"):
+        _op(client, pid, doc_id, action)
+    uploaded = _upload(client, pid)
+    _data(
+        client.post(
+            _url(pid, f"/{doc_id}/versions"),
+            json={"attachments": [uploaded], "change_note": "首版"},
+        ),
+        201,
+    )
+    archived = _data(client.post(_url(pid, f"/{doc_id}/archive-check"), json={}))
+    assert archived["check_status"] == "passed" and archived["locked"] is True
+
+    # 归档后允许借阅，但已归档资料不可再作废
+    borrow = _data(
+        client.post(_url(pid, "/borrows"), json={"document_id": doc_id, "borrower": "甲"}),
+        201,
+    )
+    _data(client.post(_url(pid, f"/borrows/{borrow['id']}/approve"), json={}))
+    _data(client.post(_url(pid, f"/borrows/{borrow['id']}/lend"), json={}))
+    assert _data(client.get(_url(pid, f"/{doc_id}")))["status"] == "archived"
+    void = client.post(_url(pid, f"/{doc_id}/void"), json={"reason": "重复归档"})
+    assert "不允许从 archived" in _error(void, 422)
+
+
+def test_archive_completeness_metric(
+    storage_client: TestClient, storage_project: tuple[TestClient, str, str]
+) -> None:
+    client, pid, doc_id = storage_project
+    assert _data(client.get(_url(pid, "/archives/completeness"))) == {
+        "total_documents": 1,
+        "archived_documents": 0,
+        "failed_checks": 0,
+        "completeness_rate": 0.0,
+    }
+    for action in ("submit", "review", "approve"):
+        _op(client, pid, doc_id, action)
+    client.post(_url(pid, f"/{doc_id}/archive-check"), json={})
+    metric = _data(client.get(_url(pid, "/archives/completeness")))
+    assert metric["failed_checks"] == 1
+    assert metric["archived_documents"] == 0
+
+
+def test_archive_unknown_required_key_rejected(client: TestClient, project_id: str) -> None:
+    cat = _category(client, project_id)
+    doc = _document(client, project_id, cat["id"])
+    for action in ("submit", "review", "approve"):
+        _op(client, project_id, doc["id"], action)
+    response = client.post(
+        _url(project_id, f"/{doc['id']}/archive-check"),
+        json={"required_keys": ["not-exists"]},
+    )
+    assert "未知的归档检查项" in _error(response, 422)
+
+
+def test_archive_project_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    cat = _category(client, project_id)
+    doc = _document(client, project_id, cat["id"])
+    assert _data(client.get(_url(other_project_id, "/archives"))) == []
+    response = client.post(_url(other_project_id, f"/{doc['id']}/archive-check"), json={})
+    assert _error(response, 404) == "资料档案不存在"
+
+
+# ---------------- 移交 ----------------
+
+
+def test_transfer_snapshot_and_flow(
+    storage_client: TestClient, storage_project: tuple[TestClient, str, str]
+) -> None:
+    client, pid, _ = storage_project
+    # 复用 storage_project 已创建的目录，避免同项目内重复登记分类
+    cat = _data(client.get(_url(pid, "/categories")))[0]
+    doc_id = _document(client, pid, cat["id"], doc_number="ZL-TR-001")["id"]
+    for action in ("submit", "review", "approve"):
+        _op(client, pid, doc_id, action)
+    uploaded = _upload(client, pid)
+    _data(
+        client.post(
+            _url(pid, f"/{doc_id}/versions"),
+            json={"attachments": [uploaded], "change_note": "移交版本"},
+        ),
+        201,
+    )
+    archive = _data(client.post(_url(pid, f"/{doc_id}/archive-check"), json={}))
+    assert archive["check_status"] == "passed"
+
+    transfer = _data(
+        client.post(
+            _url(pid, "/transfers"),
+            json={
+                "title": "竣工资料移交",
+                "recipient": "建设单位",
+                "transfer_date": "2026-12-20",
+                "document_ids": [doc_id],
+                "operator": "资料员",
+            },
+        ),
+        201,
+    )
+    assert transfer["code"].startswith("DTR-")
+    assert transfer["status"] == "draft"
+    item = transfer["items"][0]
+    assert item["document_id"] == doc_id
+    # 资料创建即占用版本 1，首个登记版本为 2
+    assert item["version_no"] == 2
+    assert item["file_count"] == 1
+    assert item["archive_code"] == archive["code"]
+
+    handed = _data(
+        client.post(
+            _url(pid, f"/transfers/{transfer['id']}/hand-over"),
+            json={"operator": "移交人", "note": "现场交接"},
+        )
+    )
+    assert handed["status"] == "handed_over"
+    assert handed["handed_over_at"] is not None
+    received = _data(
+        client.post(_url(pid, f"/transfers/{transfer['id']}/receive"), json={"operator": "接收人"})
+    )
+    assert received["status"] == "received"
+    assert received["receiver"] == "接收人"
+
+    # 已接收不可重复签收
+    again = client.post(_url(pid, f"/transfers/{transfer['id']}/receive"), json={})
+    assert "不允许从 received" in _error(again, 422)
+
+
+def test_transfer_requires_archived_documents(client: TestClient, project_id: str) -> None:
+    cat = _category(client, project_id)
+    doc = _document(client, project_id, cat["id"])
+    response = client.post(
+        _url(project_id, "/transfers"),
+        json={
+            "title": "未归档移交",
+            "recipient": "建设单位",
+            "transfer_date": "2026-12-20",
+            "document_ids": [doc["id"]],
+        },
+    )
+    assert "尚未归档" in _error(response, 422)
+
+
+def test_transfer_list_and_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    doc = _archived_document(client, project_id)
+    transfer = _data(
+        client.post(
+            _url(project_id, "/transfers"),
+            json={
+                "title": "内部移交",
+                "recipient": "档案室",
+                "transfer_date": "2026-12-21",
+                "document_ids": [doc["id"]],
+            },
+        ),
+        201,
+    )
+    assert len(_data(client.get(_url(project_id, "/transfers")))) == 1
+    assert _data(client.get(_url(other_project_id, "/transfers"))) == []
+    response = client.post(
+        _url(other_project_id, f"/transfers/{transfer['id']}/hand-over"), json={}
+    )
+    assert _error(response, 404) == "移交记录不存在"

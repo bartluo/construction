@@ -21,6 +21,7 @@ from app.api.projects import paginate, result
 from app.api.projects import repository as projects_repository
 from app.core.exceptions import BusinessRuleError, NotFoundError
 from app.modules.document import (
+    ArchiveInput,
     BorrowInput,
     CategoryInput,
     CategoryPatch,
@@ -32,6 +33,7 @@ from app.modules.document import (
     IncomingInput,
     OperationInput,
     OutgoingInput,
+    TransferInput,
     UploadInput,
     VersionInput,
 )
@@ -296,6 +298,82 @@ def return_borrow(
 ) -> dict[str, Any]:
     _ensure_project(request, project_id)
     return result(repo.return_borrow(project_id, borrow_id, data))
+
+
+# ---------------- 归档 ----------------
+
+
+@router.get("/archives", description=NOTICE)
+def list_archives(project_id: str, request: Request, repo: RepositoryDep) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.list_archives(project_id))
+
+
+@router.get("/archives/completeness", description=NOTICE)
+def archive_completeness(
+    project_id: str, request: Request, repo: RepositoryDep
+) -> dict[str, Any]:
+    """归档完整率：仅内部管理指标，不代表法定档案验收。"""
+    _ensure_project(request, project_id)
+    return result(repo.archive_completeness(project_id))
+
+
+@router.get("/archives/{archive_id}", description=NOTICE)
+def get_archive(
+    project_id: str, archive_id: str, request: Request, repo: RepositoryDep
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.get_archive(project_id, archive_id))
+
+
+@router.post("/{document_id}/archive-check", description=NOTICE)
+def check_archive(
+    project_id: str, document_id: str, request: Request, repo: RepositoryDep, data: ArchiveInput
+) -> dict[str, Any]:
+    """完整性检查；全部通过时同一原子操作内完成归档与锁定。"""
+    _ensure_project(request, project_id)
+    return result(repo.check_archive(project_id, document_id, data))
+
+
+# ---------------- 移交 ----------------
+
+
+@router.get("/transfers", description=NOTICE)
+def list_transfers(project_id: str, request: Request, repo: RepositoryDep) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.list_transfers(project_id))
+
+
+@router.post("/transfers", status_code=status.HTTP_201_CREATED, description=NOTICE)
+def create_transfer(
+    project_id: str, request: Request, repo: RepositoryDep, data: TransferInput
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.create_transfer(project_id, data))
+
+
+@router.post("/transfers/{transfer_id}/hand-over", description=NOTICE)
+def hand_over_transfer(
+    project_id: str,
+    transfer_id: str,
+    request: Request,
+    repo: RepositoryDep,
+    data: OperationInput,
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.hand_over_transfer(project_id, transfer_id, data))
+
+
+@router.post("/transfers/{transfer_id}/receive", description=NOTICE)
+def receive_transfer(
+    project_id: str,
+    transfer_id: str,
+    request: Request,
+    repo: RepositoryDep,
+    data: OperationInput,
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.receive_transfer(project_id, transfer_id, data))
 
 
 # ---------------- 资料档案 ----------------

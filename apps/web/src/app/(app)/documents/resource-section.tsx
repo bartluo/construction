@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { describeApiError } from "@/lib/api-client";
 
-export type ResourceFieldValue = string | number;
+export type ResourceFieldValue = string | number | string[];
 export type ResourceFieldValues = Record<string, ResourceFieldValue>;
 
 export interface FieldOption {
@@ -17,7 +17,7 @@ export interface FieldOption {
 export interface FieldConfig {
   name: string;
   label: string;
-  type?: "text" | "date" | "month" | "number" | "select";
+  type?: "text" | "date" | "month" | "number" | "select" | "multiselect";
   required?: boolean;
   options?: readonly (FieldOption | string)[];
   placeholder?: string;
@@ -85,18 +85,25 @@ function initialValues(fields: readonly FieldConfig[], fixed?: ResourceFieldValu
   const values: ResourceFieldValues = { ...(fixed ?? {}) };
   fields.forEach((field) => {
     if (field.defaultValue !== undefined) values[field.name] = field.defaultValue;
-    else if (values[field.name] === undefined) values[field.name] = "";
+    else if (values[field.name] === undefined) {
+      values[field.name] = field.type === "multiselect" ? [] : "";
+    }
   });
   return values;
 }
 
-/** 必填校验；number 额外检查是否为合法数字，其余字段统一按字符串处理。 */
+/** 必填校验；number 额外检查是否为合法数字，multiselect 检查至少选择一项。 */
 function validate(
   fields: readonly FieldConfig[],
   values: ResourceFieldValues,
 ): string {
   for (const field of fields) {
     const raw = values[field.name];
+    if (field.type === "multiselect") {
+      const selected = Array.isArray(raw) ? raw : [];
+      if (field.required && selected.length === 0) return `请选择${field.label}`;
+      continue;
+    }
     const text = raw === undefined || raw === null ? "" : String(raw);
     if (field.required && text.trim() === "") return `请填写${field.label}`;
     if (field.type === "number" && text.trim() !== "" && !Number.isFinite(Number(text))) {
@@ -106,7 +113,7 @@ function validate(
   return "";
 }
 
-/** 固定字段与表单字段合并；number 转为数字，其他字段保持字符串。 */
+/** 固定字段与表单字段合并；number 转为数字，multiselect 保持数组，其他字段保持字符串。 */
 function buildPayload(
   fields: readonly FieldConfig[],
   fixed: ResourceFieldValues | undefined,
@@ -115,7 +122,9 @@ function buildPayload(
   const payload: ResourceFieldValues = { ...(fixed ?? {}) };
   fields.forEach((field) => {
     const raw = values[field.name];
-    if (field.type === "number") {
+    if (field.type === "multiselect") {
+      payload[field.name] = Array.isArray(raw) ? [...raw] : [];
+    } else if (field.type === "number") {
       payload[field.name] = raw === undefined || raw === "" ? 0 : Number(raw);
     } else {
       payload[field.name] = raw === undefined || raw === null ? "" : String(raw);
@@ -146,7 +155,7 @@ function FieldInput({
   field: FieldConfig;
   value: ResourceFieldValue;
   disabled: boolean;
-  onChange: (value: string) => void;
+  onChange: (value: ResourceFieldValue) => void;
 }) {
   const common = {
     "aria-label": field.label,
@@ -155,6 +164,29 @@ function FieldInput({
     required: field.required,
     value: String(value ?? ""),
   };
+
+  if (field.type === "multiselect") {
+    const selected = Array.isArray(value) ? value : [];
+    return (
+      <select
+        aria-label={field.label}
+        className="rounded border bg-background px-2 py-1 text-sm"
+        disabled={disabled || field.disabled}
+        multiple
+        required={field.required}
+        value={selected}
+        onChange={(event) =>
+          onChange(Array.from(event.target.selectedOptions, (option) => option.value))
+        }
+      >
+        {normalizeOptions(field.options).map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+    );
+  }
 
   if (field.type === "select") {
     return (
@@ -189,7 +221,7 @@ function Fields({
   fields: readonly FieldConfig[];
   values: ResourceFieldValues;
   disabled: boolean;
-  onChange: (name: string, value: string) => void;
+  onChange: (name: string, value: ResourceFieldValue) => void;
 }) {
   return (
     <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
