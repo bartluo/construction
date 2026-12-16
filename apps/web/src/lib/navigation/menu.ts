@@ -119,6 +119,12 @@ export const NAV_SECTIONS: readonly NavSection[] = [
         permission: "equipment:asset:read",
         description: "设备档案、进退场、检查保养与维修",
       },
+      {
+        href: "/subcontracts",
+        label: "分包管理",
+        permission: "cost:sub_contract:read",
+        description: "分包合同、清单、变更、计量、付款、预警与评价",
+      },
     ],
   },
   {

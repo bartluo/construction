@@ -8732,4 +8732,1040 @@ export function getScheduleChangeImpact(
   );
 }
 
+// ---------- 分包合同与履约管理 ----------
+export type SubcontractOperationInput = {
+  operator?: string | null;
+  note?: string | null;
+  reason?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type SubcontractStatusEvent = {
+  id: string;
+  action: string;
+  from_status: string | null;
+  to_status: string;
+  operator: string;
+  note: string;
+  reference: string;
+  created_at: string;
+};
+
+export type SubcontractParty = {
+  id: string;
+  project_id: string;
+  code: string;
+  name: string;
+  credit_code: string;
+  legal_representative: string;
+  contact: string;
+  phone: string;
+  qualification_level: string;
+  qualification_expiry: string | null;
+  address: string;
+  status: string;
+  note: string;
+  status_events: SubcontractStatusEvent[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type SubcontractCertificate = {
+  id: string;
+  project_id: string;
+  party_id: string;
+  code: string;
+  name: string;
+  certificate_no: string;
+  issued_at: string;
+  expires_at: string;
+  scope: string;
+  status: string;
+  verify_result: string;
+  verified_at: string | null;
+  verifier: string;
+  note: string;
+  status_events: SubcontractStatusEvent[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type SubcontractPaymentTerm = {
+  kind: string;
+  percent: string;
+  amount_ex_tax: string;
+  amount_incl_tax: string;
+  trigger: string;
+  due_days: number;
+};
+
+export type SubcontractContractTotals = {
+  contract_id: string;
+  original_amount_ex_tax: string;
+  current_amount_ex_tax: string;
+  change_amount_ex_tax: string;
+  tax_rate: string;
+  tax_amount: string;
+  amount_incl_tax: string;
+  confirmed_amount_ex_tax: string;
+  confirmed_tax_amount: string;
+  confirmed_amount_incl_tax: string;
+  paid_amount: string;
+  payable_amount: string;
+  remaining_amount: string;
+};
+
+export type SubcontractContract = {
+  id: string;
+  project_id: string;
+  party_id: string;
+  code: string;
+  name: string;
+  scope: string;
+  pricing_method: string;
+  status: string;
+  tax_rate: string;
+  amount_ex_tax: string;
+  tax_amount: string;
+  amount_incl_tax: string;
+  planned_start: string | null;
+  planned_end: string | null;
+  terms: SubcontractPaymentTerm[];
+  note: string;
+  version: number;
+  status_events: SubcontractStatusEvent[];
+  created_at: string;
+  updated_at: string;
+  archived_at: string | null;
+};
+
+export type SubcontractItem = {
+  id: string;
+  project_id: string;
+  contract_id: string;
+  code: string;
+  name: string;
+  specification: string;
+  unit: string;
+  quantity: string;
+  unit_price: string;
+  amount_ex_tax: string;
+  tax_rate: string;
+  tax_amount: string;
+  amount_incl_tax: string;
+  confirmed_quantity: string;
+  confirmed_amount_ex_tax: string;
+  remaining_quantity: string;
+  effective_quantity: string;
+  note: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type SubcontractChange = {
+  id: string;
+  project_id: string;
+  contract_id: string;
+  code: string;
+  kind: string;
+  title: string;
+  reason: string;
+  amount_delta_ex_tax: string;
+  tax_delta: string;
+  amount_delta_incl_tax: string;
+  original_amount_ex_tax: string;
+  new_amount_ex_tax: string;
+  status: string;
+  review_note: string;
+  reviewer: string;
+  reviewed_at: string | null;
+  status_events: SubcontractStatusEvent[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type SubcontractEntry = {
+  id: string;
+  project_id: string;
+  party_id: string;
+  contract_id: string;
+  code: string;
+  person_count: number;
+  entry_date: string;
+  work_area: string;
+  scope: string;
+  status: string;
+  note: string;
+  status_events: SubcontractStatusEvent[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type SubcontractExit = {
+  id: string;
+  project_id: string;
+  party_id: string;
+  contract_id: string;
+  code: string;
+  person_count: number;
+  exit_date: string;
+  work_area: string;
+  reason: string;
+  status: string;
+  note: string;
+  status_events: SubcontractStatusEvent[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type SubcontractMeasurement = {
+  id: string;
+  project_id: string;
+  contract_id: string;
+  item_id: string;
+  code: string;
+  period: string;
+  declared_quantity: string;
+  reviewed_quantity: string;
+  confirmed_quantity: string;
+  unit_price: string;
+  declared_amount_ex_tax: string;
+  confirmed_amount_ex_tax: string;
+  confirmed_tax_amount: string;
+  confirmed_amount_incl_tax: string;
+  status: string;
+  correction_of: string | null;
+  over_contract_exception: boolean;
+  exception_reason: string;
+  note: string;
+  reviewer: string;
+  review_note: string;
+  status_events: SubcontractStatusEvent[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type SubcontractPayment = {
+  id: string;
+  project_id: string;
+  contract_id: string;
+  code: string;
+  term_name: string;
+  amount: string;
+  apply_date: string;
+  applicant: string;
+  measurement_ids: string[];
+  retention_deduction: string;
+  bond_deduction: string;
+  advance_deduction: string;
+  other_deduction: string;
+  net_amount: string;
+  status: string;
+  reference: string;
+  note: string;
+  over_limit_exception: boolean;
+  exception_reason: string;
+  status_events: SubcontractStatusEvent[];
+  created_at: string;
+  updated_at: string;
+  paid_at: string | null;
+};
+
+export type SubcontractRelation = {
+  id: string;
+  project_id: string;
+  contract_id: string;
+  code: string;
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  schedule_plan_id: string;
+  schedule_plan_code: string;
+  schedule_plan_name: string;
+  schedule_task_id: string;
+  schedule_task_name: string;
+  planned_percent: number;
+  actual_percent: number;
+  description: string;
+  note: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type SubcontractIssueLink = {
+  id: string;
+  project_id: string;
+  contract_id: string;
+  code: string;
+  issue_kind: string;
+  issue_id: string;
+  issue_code: string;
+  issue_title: string;
+  issue_status: string;
+  issue_severity: string;
+  description: string;
+  note: string;
+  created_at: string;
+};
+
+export type SubcontractLaborLink = {
+  id: string;
+  project_id: string;
+  contract_id: string;
+  code: string;
+  labor_team_id: string;
+  labor_team_name: string;
+  labor_person_id: string;
+  labor_person_name: string;
+  description: string;
+  note: string;
+  idempotency_key: string | null;
+  created_at: string;
+};
+
+export type SubcontractEvaluation = {
+  id: string;
+  project_id: string;
+  party_id: string;
+  contract_id: string;
+  code: string;
+  period: string;
+  quality_score: number;
+  schedule_score: number;
+  safety_score: number;
+  cooperation_score: number;
+  total_score: string;
+  level: string;
+  status: string;
+  reviewer: string;
+  comment: string;
+  improvement: string;
+  status_events: SubcontractStatusEvent[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type SubcontractWarning = {
+  id: string;
+  project_id: string;
+  kind: string;
+  level: string;
+  title: string;
+  message: string;
+  party_id: string | null;
+  contract_id: string | null;
+  related_id: string | null;
+  due_date: string | null;
+  created_at: string;
+};
+
+export type SubcontractOverview = {
+  project_id: string;
+  party_count: number;
+  contract_count: number;
+  active_contract_count: number;
+  item_count: number;
+  on_site_party_count: number;
+  measurement_count: number;
+  confirmed_quantity_total: string;
+  payment_count: number;
+  paid_amount: string;
+  payable_amount: string;
+  warning_count: number;
+  evaluation_count: number;
+};
+
+export type SubcontractContractPerformance = {
+  contract_id: string;
+  contract_code: string;
+  contract_name: string;
+  status: string;
+  amount_ex_tax: string;
+  amount_incl_tax: string;
+  confirmed_amount_ex_tax: string;
+  paid_amount: string;
+  payable_amount: string;
+  progress_percent: string;
+  change_count: number;
+  measurement_count: number;
+  payment_count: number;
+};
+
+export type SubcontractPartyPerformance = {
+  party_id: string;
+  party_code: string;
+  party_name: string;
+  contract_count: number;
+  active_contract_count: number;
+  contract_amount_ex_tax: string;
+  confirmed_amount_ex_tax: string;
+  paid_amount: string;
+  evaluation_count: number;
+  average_score: string;
+  warning_count: number;
+};
+
+export type SubcontractStatistics = {
+  project_id: string;
+  month: string | null;
+  party_count: number;
+  contract_summary: Record<string, number | string>;
+  measurement_summary: Record<string, number | string>;
+  payment_summary: Record<string, number | string>;
+  evaluation_summary: Record<string, number | string>;
+  party_performance: SubcontractPartyPerformance[];
+  contract_performance: SubcontractContractPerformance[];
+};
+
+export type SubcontractArchive = {
+  party: SubcontractParty;
+  contracts: SubcontractContract[];
+  certificates: SubcontractCertificate[];
+  measurements: SubcontractMeasurement[];
+  payments: SubcontractPayment[];
+  evaluations: SubcontractEvaluation[];
+  events: SubcontractStatusEvent[];
+  performance: SubcontractPartyPerformance;
+};
+
+export type SubcontractFilters = {
+  status?: string;
+  keyword?: string;
+  party_id?: string;
+  contract_id?: string;
+  item_id?: string;
+  period?: string;
+  month?: string;
+  issue_kind?: string;
+  limit?: number;
+  page?: number;
+  cursor?: string;
+};
+
+export type SubcontractPartyInput = {
+  name: string;
+  credit_code?: string | null;
+  legal_representative?: string | null;
+  contact?: string | null;
+  phone?: string | null;
+  qualification_level?: string | null;
+  qualification_expiry?: string | null;
+  address?: string | null;
+  note?: string | null;
+  operator?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type SubcontractCertificateInput = {
+  party_id: string;
+  name: string;
+  certificate_no: string;
+  issued_at: string;
+  expires_at: string;
+  scope?: string | null;
+  note?: string | null;
+  operator?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type SubcontractContractInput = {
+  party_id: string;
+  name: string;
+  scope?: string | null;
+  pricing_method?: string | null;
+  tax_rate: string;
+  amount_ex_tax: string;
+  planned_start?: string | null;
+  planned_end?: string | null;
+  terms?: SubcontractPaymentTerm[];
+  note?: string | null;
+  operator?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type SubcontractItemInput = {
+  name: string;
+  specification?: string | null;
+  unit: string;
+  quantity: string;
+  unit_price: string;
+  tax_rate?: string | null;
+  note?: string | null;
+  operator?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type SubcontractChangeInput = {
+  kind: string;
+  title: string;
+  reason?: string | null;
+  amount_delta_ex_tax: string;
+  effective_date?: string | null;
+  operator?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type SubcontractEntryInput = {
+  party_id: string;
+  contract_id: string;
+  person_count?: number;
+  entry_date: string;
+  work_area?: string | null;
+  scope?: string | null;
+  note?: string | null;
+  operator?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type SubcontractExitInput = {
+  party_id: string;
+  contract_id: string;
+  person_count?: number;
+  exit_date: string;
+  work_area?: string | null;
+  reason?: string | null;
+  note?: string | null;
+  operator?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type SubcontractMeasurementInput = {
+  contract_id: string;
+  item_id: string;
+  period: string;
+  declared_quantity: string;
+  note?: string | null;
+  operator?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type SubcontractPaymentInput = {
+  contract_id: string;
+  term_name?: string | null;
+  amount: string;
+  apply_date?: string | null;
+  applicant?: string | null;
+  measurement_ids?: string[];
+  retention_deduction?: string | null;
+  bond_deduction?: string | null;
+  advance_deduction?: string | null;
+  other_deduction?: string | null;
+  note?: string | null;
+  over_limit_exception?: boolean;
+  exception_reason?: string | null;
+  operator?: string | null;
+  idempotency_key?: string | null;
+};
+
+export type SubcontractEvaluationInput = {
+  party_id: string;
+  contract_id: string;
+  period: string;
+  quality_score: number;
+  schedule_score: number;
+  safety_score: number;
+  cooperation_score: number;
+  comment?: string | null;
+  improvement?: string | null;
+  operator?: string | null;
+  idempotency_key?: string | null;
+};
+
+function subcontractPath(projectId: string): string {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/subcontracts`;
+}
+
+function subcontractQuery(filters: SubcontractFilters): string {
+  const search = new URLSearchParams();
+  Object.entries(filters).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== "") search.set(key, String(value));
+  });
+  return search.size ? `?${search}` : "";
+}
+
+async function writeSubcontract<T>(path: string, method: ApiMethod, body?: unknown): Promise<T> {
+  const response = await apiRequest<ApiEnvelope<T>>(path, { method, body });
+  return response.data;
+}
+
+export function getSubcontractOverview(projectId: string) {
+  return apiGetEnvelope<SubcontractOverview>(`${subcontractPath(projectId)}/overview`);
+}
+
+export function getSubcontractStatistics(projectId: string, month?: string) {
+  return apiGetEnvelope<SubcontractStatistics>(
+    `${subcontractPath(projectId)}/statistics${subcontractQuery({ month })}`,
+  );
+}
+
+export function listSubcontractWarnings(projectId: string) {
+  return apiGetEnvelope<SubcontractWarning[]>(`${subcontractPath(projectId)}/warnings`);
+}
+
+export function listSubcontractEvents(projectId: string, contractId?: string) {
+  return apiGetEnvelope<SubcontractStatusEvent[]>(
+    `${subcontractPath(projectId)}/events${subcontractQuery({ contract_id: contractId })}`,
+  );
+}
+
+export function getSubcontractArchive(projectId: string, partyId: string) {
+  return apiGetEnvelope<SubcontractArchive>(
+    `${subcontractPath(projectId)}/archive/${encodeURIComponent(partyId)}`,
+  );
+}
+
+export function listSubcontractParties(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractParty[]>(
+    `${subcontractPath(projectId)}/parties${subcontractQuery(filters)}`,
+  );
+}
+
+export function getSubcontractParty(projectId: string, partyId: string) {
+  return apiGetEnvelope<SubcontractParty>(
+    `${subcontractPath(projectId)}/parties/${encodeURIComponent(partyId)}`,
+  );
+}
+
+export function createSubcontractParty(projectId: string, input: SubcontractPartyInput) {
+  return writeSubcontract<SubcontractParty>(
+    `${subcontractPath(projectId)}/parties`,
+    "POST",
+    input,
+  );
+}
+
+export function updateSubcontractParty(
+  projectId: string,
+  partyId: string,
+  input: Partial<SubcontractPartyInput>,
+) {
+  return writeSubcontract<SubcontractParty>(
+    `${subcontractPath(projectId)}/parties/${encodeURIComponent(partyId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function disableSubcontractParty(
+  projectId: string,
+  partyId: string,
+  input: SubcontractOperationInput = {},
+) {
+  return writeSubcontract<SubcontractParty>(
+    `${subcontractPath(projectId)}/parties/${encodeURIComponent(partyId)}/disable`,
+    "POST",
+    input,
+  );
+}
+
+export function listSubcontractCertificates(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractCertificate[]>(
+    `${subcontractPath(projectId)}/certificates${subcontractQuery(filters)}`,
+  );
+}
+
+export function createSubcontractCertificate(
+  projectId: string,
+  input: SubcontractCertificateInput,
+) {
+  return writeSubcontract<SubcontractCertificate>(
+    `${subcontractPath(projectId)}/certificates`,
+    "POST",
+    input,
+  );
+}
+
+export function updateSubcontractCertificate(
+  projectId: string,
+  certificateId: string,
+  input: Partial<SubcontractCertificateInput>,
+) {
+  return writeSubcontract<SubcontractCertificate>(
+    `${subcontractPath(projectId)}/certificates/${encodeURIComponent(certificateId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function verifySubcontractCertificate(
+  projectId: string,
+  certificateId: string,
+  input: { result: string; verifier?: string; note?: string; idempotency_key?: string },
+) {
+  return writeSubcontract<SubcontractCertificate>(
+    `${subcontractPath(projectId)}/certificates/${encodeURIComponent(certificateId)}/verify`,
+    "POST",
+    input,
+  );
+}
+
+export function listSubcontractContracts(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractContract[]>(
+    `${subcontractPath(projectId)}/contracts${subcontractQuery(filters)}`,
+  );
+}
+
+export function getSubcontractContract(projectId: string, contractId: string) {
+  return apiGetEnvelope<SubcontractContract>(
+    `${subcontractPath(projectId)}/contracts/${encodeURIComponent(contractId)}`,
+  );
+}
+
+export function createSubcontractContract(projectId: string, input: SubcontractContractInput) {
+  return writeSubcontract<SubcontractContract>(
+    `${subcontractPath(projectId)}/contracts`,
+    "POST",
+    input,
+  );
+}
+
+export function updateSubcontractContract(
+  projectId: string,
+  contractId: string,
+  input: Partial<SubcontractContractInput>,
+) {
+  return writeSubcontract<SubcontractContract>(
+    `${subcontractPath(projectId)}/contracts/${encodeURIComponent(contractId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function activateSubcontractContract(
+  projectId: string,
+  contractId: string,
+  input: SubcontractOperationInput = {},
+) {
+  return writeSubcontract<SubcontractContract>(
+    `${subcontractPath(projectId)}/contracts/${encodeURIComponent(contractId)}/activate`,
+    "POST",
+    input,
+  );
+}
+
+export function archiveSubcontractContract(
+  projectId: string,
+  contractId: string,
+  input: SubcontractOperationInput = {},
+) {
+  return writeSubcontract<SubcontractContract>(
+    `${subcontractPath(projectId)}/contracts/${encodeURIComponent(contractId)}/archive`,
+    "POST",
+    input,
+  );
+}
+
+export function getSubcontractContractTotals(projectId: string, contractId: string) {
+  return apiGetEnvelope<SubcontractContractTotals>(
+    `${subcontractPath(projectId)}/contracts/${encodeURIComponent(contractId)}/totals`,
+  );
+}
+
+export function listSubcontractItems(
+  projectId: string,
+  contractId: string,
+  filters: SubcontractFilters = {},
+) {
+  return apiGetEnvelope<SubcontractItem[]>(
+    `${subcontractPath(projectId)}/contracts/${encodeURIComponent(contractId)}/items${subcontractQuery(filters)}`,
+  );
+}
+
+export function createSubcontractItem(
+  projectId: string,
+  contractId: string,
+  input: SubcontractItemInput,
+) {
+  return writeSubcontract<SubcontractItem>(
+    `${subcontractPath(projectId)}/contracts/${encodeURIComponent(contractId)}/items`,
+    "POST",
+    input,
+  );
+}
+
+export function updateSubcontractItem(
+  projectId: string,
+  contractId: string,
+  itemId: string,
+  input: Partial<SubcontractItemInput>,
+) {
+  return writeSubcontract<SubcontractItem>(
+    `${subcontractPath(projectId)}/contracts/${encodeURIComponent(contractId)}/items/${encodeURIComponent(itemId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function deleteSubcontractItem(projectId: string, contractId: string, itemId: string) {
+  return writeSubcontract<{ deleted: boolean }>(
+    `${subcontractPath(projectId)}/contracts/${encodeURIComponent(contractId)}/items/${encodeURIComponent(itemId)}`,
+    "DELETE",
+  );
+}
+
+export function listSubcontractChanges(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractChange[]>(
+    `${subcontractPath(projectId)}/changes${subcontractQuery(filters)}`,
+  );
+}
+
+export function createSubcontractChange(
+  projectId: string,
+  contractId: string,
+  input: SubcontractChangeInput,
+) {
+  return writeSubcontract<SubcontractChange>(
+    `${subcontractPath(projectId)}/contracts/${encodeURIComponent(contractId)}/changes`,
+    "POST",
+    input,
+  );
+}
+
+export function reviewSubcontractChange(
+  projectId: string,
+  changeId: string,
+  input: { action: string; comment?: string; reviewer?: string; idempotency_key?: string },
+) {
+  return writeSubcontract<SubcontractChange>(
+    `${subcontractPath(projectId)}/changes/${encodeURIComponent(changeId)}/review`,
+    "POST",
+    input,
+  );
+}
+
+export function listSubcontractEntries(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractEntry[]>(
+    `${subcontractPath(projectId)}/entries${subcontractQuery(filters)}`,
+  );
+}
+
+export function createSubcontractEntry(projectId: string, input: SubcontractEntryInput) {
+  return writeSubcontract<SubcontractEntry>(`${subcontractPath(projectId)}/entries`, "POST", input);
+}
+
+export function actionSubcontractEntry(
+  projectId: string,
+  entryId: string,
+  input: { action: string; actual_date?: string; note?: string; operator?: string },
+) {
+  return writeSubcontract<SubcontractEntry>(
+    `${subcontractPath(projectId)}/entries/${encodeURIComponent(entryId)}/actions`,
+    "POST",
+    input,
+  );
+}
+
+export function listSubcontractExits(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractExit[]>(
+    `${subcontractPath(projectId)}/exits${subcontractQuery(filters)}`,
+  );
+}
+
+export function createSubcontractExit(projectId: string, input: SubcontractExitInput) {
+  return writeSubcontract<SubcontractExit>(`${subcontractPath(projectId)}/exits`, "POST", input);
+}
+
+export function actionSubcontractExit(
+  projectId: string,
+  exitId: string,
+  input: { action: string; actual_date?: string; note?: string; operator?: string },
+) {
+  return writeSubcontract<SubcontractExit>(
+    `${subcontractPath(projectId)}/exits/${encodeURIComponent(exitId)}/actions`,
+    "POST",
+    input,
+  );
+}
+
+export function listSubcontractMeasurements(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractMeasurement[]>(
+    `${subcontractPath(projectId)}/measurements${subcontractQuery(filters)}`,
+  );
+}
+
+export function createSubcontractMeasurement(
+  projectId: string,
+  input: SubcontractMeasurementInput,
+) {
+  return writeSubcontract<SubcontractMeasurement>(
+    `${subcontractPath(projectId)}/measurements`,
+    "POST",
+    input,
+  );
+}
+
+export function reviewSubcontractMeasurement(
+  projectId: string,
+  measurementId: string,
+  input: {
+    action: string;
+    reviewed_quantity?: string;
+    reviewer?: string;
+    comment?: string;
+    over_contract_exception?: boolean;
+    exception_reason?: string;
+    idempotency_key?: string;
+  },
+) {
+  return writeSubcontract<SubcontractMeasurement>(
+    `${subcontractPath(projectId)}/measurements/${encodeURIComponent(measurementId)}/review`,
+    "POST",
+    input,
+  );
+}
+
+export function correctSubcontractMeasurement(
+  projectId: string,
+  measurementId: string,
+  input: { correction_quantity: string; reason: string; operator?: string; idempotency_key?: string },
+) {
+  return writeSubcontract<SubcontractMeasurement>(
+    `${subcontractPath(projectId)}/measurements/${encodeURIComponent(measurementId)}/correction`,
+    "POST",
+    input,
+  );
+}
+
+export function listSubcontractPayments(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractPayment[]>(
+    `${subcontractPath(projectId)}/payments${subcontractQuery(filters)}`,
+  );
+}
+
+export function createSubcontractPayment(projectId: string, input: SubcontractPaymentInput) {
+  return writeSubcontract<SubcontractPayment>(`${subcontractPath(projectId)}/payments`, "POST", input);
+}
+
+export function reviewSubcontractPayment(
+  projectId: string,
+  paymentId: string,
+  input: { action: string; comment?: string; reference?: string; operator?: string; idempotency_key?: string },
+) {
+  return writeSubcontract<SubcontractPayment>(
+    `${subcontractPath(projectId)}/payments/${encodeURIComponent(paymentId)}/review`,
+    "POST",
+    input,
+  );
+}
+
+export function listSubcontractRelations(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractRelation[]>(
+    `${subcontractPath(projectId)}/relations${subcontractQuery(filters)}`,
+  );
+}
+
+export function createSubcontractRelation(
+  projectId: string,
+  input: {
+    contract_id: string;
+    wbs_task_id?: string;
+    schedule_plan_id?: string;
+    schedule_task_id?: string;
+    planned_percent?: number;
+    description?: string;
+    operator?: string;
+    idempotency_key?: string;
+  },
+) {
+  return writeSubcontract<SubcontractRelation>(
+    `${subcontractPath(projectId)}/relations`,
+    "POST",
+    input,
+  );
+}
+
+export function updateSubcontractRelation(
+  projectId: string,
+  relationId: string,
+  input: {
+    planned_percent?: number;
+    actual_percent?: number;
+    description?: string;
+    operator?: string;
+  },
+) {
+  return writeSubcontract<SubcontractRelation>(
+    `${subcontractPath(projectId)}/relations/${encodeURIComponent(relationId)}`,
+    "PATCH",
+    input,
+  );
+}
+
+export function listSubcontractIssueLinks(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractIssueLink[]>(
+    `${subcontractPath(projectId)}/issue-links${subcontractQuery(filters)}`,
+  );
+}
+
+export function createSubcontractIssueLink(
+  projectId: string,
+  input: {
+    contract_id: string;
+    issue_kind: string;
+    issue_id: string;
+    description?: string;
+    operator?: string;
+    idempotency_key?: string;
+  },
+) {
+  return writeSubcontract<SubcontractIssueLink>(
+    `${subcontractPath(projectId)}/issue-links`,
+    "POST",
+    input,
+  );
+}
+
+export function listSubcontractLaborLinks(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractLaborLink[]>(
+    `${subcontractPath(projectId)}/labor-links${subcontractQuery(filters)}`,
+  );
+}
+
+export function createSubcontractLaborLink(
+  projectId: string,
+  input: {
+    contract_id: string;
+    labor_team_id?: string;
+    labor_person_id?: string;
+    description?: string;
+    operator?: string;
+    idempotency_key?: string;
+  },
+) {
+  return writeSubcontract<SubcontractLaborLink>(
+    `${subcontractPath(projectId)}/labor-links`,
+    "POST",
+    input,
+  );
+}
+
+export function listSubcontractEvaluations(projectId: string, filters: SubcontractFilters = {}) {
+  return apiGetEnvelope<SubcontractEvaluation[]>(
+    `${subcontractPath(projectId)}/evaluations${subcontractQuery(filters)}`,
+  );
+}
+
+export function createSubcontractEvaluation(
+  projectId: string,
+  input: SubcontractEvaluationInput,
+) {
+  return writeSubcontract<SubcontractEvaluation>(
+    `${subcontractPath(projectId)}/evaluations`,
+    "POST",
+    input,
+  );
+}
+
+export function actionSubcontractEvaluation(
+  projectId: string,
+  evaluationId: string,
+  input: { action: string; comment?: string; reviewer?: string; idempotency_key?: string },
+) {
+  return writeSubcontract<SubcontractEvaluation>(
+    `${subcontractPath(projectId)}/evaluations/${encodeURIComponent(evaluationId)}/actions`,
+    "POST",
+    input,
+  );
+}
+
 

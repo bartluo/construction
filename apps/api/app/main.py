@@ -6,6 +6,7 @@ import logging
 import re
 import time
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,9 +23,10 @@ from app.api.projects import router as projects_router
 from app.api.quality import router as quality_router
 from app.api.safety import router as safety_router
 from app.api.schedule import router as schedule_router
+from app.api.subcontract import router as subcontract_router
 from app.api.wbs import router as wbs_router
 from app.core.config import Settings, get_settings
-from app.core.exceptions import register_exception_handlers
+from app.core.exceptions import NotFoundError, register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.request_context import new_request_id, set_request_id
 from app.core.state import AppState, state_holder
@@ -41,6 +43,7 @@ from app.modules.projects import InMemoryProjectRepository
 from app.modules.quality import InMemoryQualityRepository
 from app.modules.safety import InMemorySafetyRepository
 from app.modules.schedule import InMemoryScheduleRepository
+from app.modules.subcontract import InMemorySubcontractRepository
 from app.modules.wbs import InMemoryTaskRepository
 
 # 客户端可透传的 request id 白名单：防止换行/控制字符注入日志
@@ -138,6 +141,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
     )
 
+    # 分包模块只通过只读查询关联 WBS、施工计划、质量、安全、劳务数据，不修改其它模块存储
+    def _schedule_task_lookup(project_id: str, plan_id: str, task_id: str) -> Any:
+        for task in app.state.schedule_repository.list_tasks(project_id, plan_id):
+            if task.id == task_id:
+                return task
+        raise NotFoundError("施工计划任务不存在")
+
+    app.state.subcontract_repository = InMemorySubcontractRepository(
+        wbs_task_lookup=lambda project_id, task_id: app.state.task_repository.get(
+            project_id, task_id
+        ),
+        schedule_plan_lookup=lambda project_id, plan_id: app.state.schedule_repository.get_plan(
+            project_id, plan_id
+        ),
+        schedule_task_lookup=_schedule_task_lookup,
+        quality_issue_lookup=lambda project_id, issue_id: app.state.quality_repository.get_issue(
+            project_id, issue_id
+        ),
+        safety_issue_lookup=lambda project_id, issue_id: app.state.safety_repository.get_issue(
+            project_id, issue_id
+        ),
+        labor_team_lookup=lambda project_id, team_id: app.state.labor_repository.get_team(
+            project_id, team_id
+        ),
+        labor_person_lookup=lambda project_id, person_id: app.state.labor_repository.get_person(
+            project_id, person_id
+        ),
+    )
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=effective_settings.cors_allowed_origins,
@@ -177,6 +209,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(equipment_router, prefix="/api/v1")
     app.include_router(labor_router, prefix="/api/v1")
     app.include_router(schedule_router, prefix="/api/v1")
+    app.include_router(subcontract_router, prefix="/api/v1")
     return app
 
 
