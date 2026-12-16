@@ -101,6 +101,36 @@ def _plan(
     return _data(client.post(_url(project_id, "/plans"), json=payload), 201)
 
 
+def _plan_in_status(
+    client: TestClient,
+    project_id: str,
+    code: str,
+    target: str,
+    **extra: Any,
+) -> dict[str, Any]:
+    plan = _plan(client, project_id, code, **extra)
+    plan_id = plan["id"]
+    if target == "draft":
+        return plan
+    submitted = _data(client.post(_url(project_id, f"/plans/{plan_id}/submit"), json={}))
+    if target == "pending_review":
+        return submitted
+    decision = "rejected" if target == "rejected" else "approved"
+    reviewed = _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/review"),
+            json={"result": decision},
+        )
+    )
+    if target in {"approved", "rejected"}:
+        return reviewed
+    if target == "published":
+        return _data(client.post(_url(project_id, f"/plans/{plan_id}/publish"), json={}))
+    if target == "archived":
+        return _data(client.post(_url(project_id, f"/plans/{plan_id}/archive"), json={}))
+    raise AssertionError(f"unsupported plan status: {target}")
+
+
 def _wbs(client: TestClient, project_id: str, code: str) -> dict[str, Any]:
     return _data(
         client.post(
@@ -215,6 +245,85 @@ def test_plan_crud(client: TestClient, project_id: str) -> None:
     assert updated["name"] == "总控计划（修订）"
     items, page = _page(client.get(_url(project_id, "/plans?search=PLAN")))
     assert len(items) == 1 and page["total"] == 1
+
+
+def test_plan_status_filter_via_api(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    draft = _plan_in_status(client, project_id, "PLAN-D", "draft", name="核心草稿计划")
+    pending = _plan_in_status(
+        client, project_id, "PLAN-P", "pending_review", name="核心待审计划"
+    )
+    approved = _plan_in_status(
+        client, project_id, "PLAN-A", "approved", name="核心批准计划"
+    )
+    published = _plan_in_status(
+        client, project_id, "PLAN-S", "published", name="核心发布计划"
+    )
+    _plan_in_status(
+        client, other_project_id, "PLAN-FOREIGN", "published", name="核心发布计划"
+    )
+
+    items, page = _page(client.get(_url(project_id, "/plans")))
+    assert {item["id"] for item in items} == {
+        draft["id"],
+        pending["id"],
+        approved["id"],
+        published["id"],
+    }
+    assert page["total"] == 4
+
+    items, page = _page(client.get(_url(project_id, "/plans?status=draft")))
+    assert [item["id"] for item in items] == [draft["id"]]
+    assert page["total"] == 1
+
+    items, page = _page(client.get(_url(project_id, "/plans?status=published")))
+    assert [item["id"] for item in items] == [published["id"]]
+    assert page["total"] == 1
+
+    items, page = _page(
+        client.get(_url(project_id, "/plans?status=published&search=发布"))
+    )
+    assert [item["id"] for item in items] == [published["id"]]
+    assert page["total"] == 1
+
+    items, page = _page(
+        client.get(_url(project_id, "/plans?status=published&search=不存在"))
+    )
+    assert items == [] and page["total"] == 0
+
+    invalid = client.get(_url(project_id, "/plans?status=unknown"))
+    assert invalid.status_code == 422
+    invalid_body = invalid.json()
+    assert invalid_body["error"]["code"] == "VALIDATION_ERROR"
+    assert invalid_body["error"]["details"][0]["field"] == "query.status"
+    assert "draft" in invalid_body["error"]["details"][0]["message"]
+
+    items, page = _page(client.get(_url(project_id, "/plans?status=approved")))
+    assert [item["id"] for item in items] == [approved["id"]]
+    assert page["total"] == 1
+
+
+def test_plan_status_filter_with_pagination_via_api(
+    client: TestClient, project_id: str
+) -> None:
+    for index in range(1, 4):
+        _plan_in_status(client, project_id, f"PLAN-D{index}", "draft")
+    _plan_in_status(client, project_id, "PLAN-S", "published")
+
+    first_items, first_page = _page(
+        client.get(_url(project_id, "/plans?status=draft&limit=2&page=1"))
+    )
+    assert [item["code"] for item in first_items] == ["PLAN-D1", "PLAN-D2"]
+    assert first_page["total"] == 3 and first_page["total_pages"] == 2
+    assert first_page["page"] == 1 and first_page["has_more"] is True
+
+    second_items, second_page = _page(
+        client.get(_url(project_id, "/plans?status=draft&limit=2&page=2"))
+    )
+    assert [item["code"] for item in second_items] == ["PLAN-D3"]
+    assert second_page["total"] == 3 and second_page["total_pages"] == 2
+    assert second_page["page"] == 2 and second_page["has_more"] is False
 
 
 def test_plan_state_machine(client: TestClient, project_id: str) -> None:

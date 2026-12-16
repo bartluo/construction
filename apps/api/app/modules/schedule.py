@@ -706,7 +706,13 @@ def calculate_cpm(
 class ScheduleRepository(Protocol):
     def create_plan(self, project_id: str, data: SchedulePlanInput) -> SchedulePlan: ...
     def overview(self, project_id: str) -> dict[str, Any]: ...
-    def list_plans(self, project_id: str, *, search: str | None = None) -> list[SchedulePlan]: ...
+    def list_plans(
+        self,
+        project_id: str,
+        *,
+        search: str | None = None,
+        status: str | None = None,
+    ) -> list[SchedulePlan]: ...
     def get_plan(self, project_id: str, plan_id: str) -> SchedulePlan: ...
     def update_plan(
         self, project_id: str, plan_id: str, data: SchedulePlanPatch
@@ -1058,16 +1064,25 @@ class InMemoryScheduleRepository:
                 self._remember(project_id, key, plan)
                 return plan
 
-    def list_plans(self, project_id: str, *, search: str | None = None) -> list[SchedulePlan]:
+    def list_plans(
+        self,
+        project_id: str,
+        *,
+        search: str | None = None,
+        status: str | None = None,
+    ) -> list[SchedulePlan]:
         with self._lock:
             term = search.casefold() if search else None
             plans = [
                 plan.model_copy(deep=True)
                 for plan in self._plans_for(project_id).values()
-                if not term
-                or term in plan.code.casefold()
-                or term in plan.name.casefold()
-                or term in plan.plan_type.casefold()
+                if (
+                    not term
+                    or term in plan.code.casefold()
+                    or term in plan.name.casefold()
+                    or term in plan.plan_type.casefold()
+                )
+                and (status is None or plan.status == status)
             ]
             return sorted(plans, key=lambda plan: (plan.code, plan.version))
 

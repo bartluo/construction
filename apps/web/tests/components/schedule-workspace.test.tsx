@@ -97,6 +97,14 @@ const plan2 = {
   status: "archived",
 };
 
+const draftPlan = {
+  ...plan1,
+  id: "plan-draft",
+  code: "PLAN-D",
+  name: "草稿施工计划",
+  status: "draft",
+};
+
 const statistics = {
   project_id: "p1",
   plan_count: 1,
@@ -470,6 +478,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("施工计划与关键线路工作台", () => {
@@ -567,6 +576,29 @@ describe("施工计划与关键线路工作台", () => {
         expect.objectContaining({ page: 2 }),
       ),
     );
+  });
+
+  it("选择计划状态后按 status 请求并更新列表", async () => {
+    apiMocks.listSchedulePlans.mockImplementation(
+      async (_projectId: string, filters: { status?: string } = {}) =>
+        listed(filters.status === "draft" ? [draftPlan] : [plan1]),
+    );
+    await renderWorkspace();
+    const panel = openTab("计划列表");
+    expect(within(panel).getByText("主体施工计划")).toBeInTheDocument();
+
+    fireEvent.change(within(panel).getByLabelText("筛选计划状态"), {
+      target: { value: "draft" },
+    });
+
+    await waitFor(() =>
+      expect(apiMocks.listSchedulePlans).toHaveBeenCalledWith(
+        "p1",
+        expect.objectContaining({ status: "draft" }),
+      ),
+    );
+    expect(await within(panel).findByText("草稿施工计划")).toBeInTheDocument();
+    expect(within(panel).queryByText("主体施工计划")).not.toBeInTheDocument();
   });
 
   it("创建计划时防重复提交，归档前需要确认", async () => {
@@ -756,5 +788,33 @@ describe("施工计划与关键线路工作台", () => {
         expect.objectContaining({ code: "PLAN-COPY" }),
       ),
     );
+  });
+});
+
+describe("施工计划 API Client 状态筛选契约", () => {
+  it("listSchedulePlans 在真实请求 URL 中携带 status 参数", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => listed([plan1]),
+    } as unknown as Response);
+    vi.stubGlobal("fetch", fetchMock);
+    const { listSchedulePlans } = await vi.importActual<
+      typeof import("@/lib/api-client")
+    >("@/lib/api-client");
+
+    const response = await listSchedulePlans("p1", {
+      search: "主体",
+      status: "published",
+      page: 1,
+      limit: 20,
+    });
+
+    const requestUrl = new URL(String(fetchMock.mock.calls[0][0]), "http://localhost");
+    expect(requestUrl.pathname).toBe("/api/v1/projects/p1/schedule/plans");
+    expect(requestUrl.searchParams.get("status")).toBe("published");
+    expect(requestUrl.searchParams.get("search")).toBe("主体");
+    expect(requestUrl.searchParams.get("page")).toBe("1");
+    expect(response.data).toEqual([plan1]);
   });
 });

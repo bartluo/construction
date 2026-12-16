@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, status
 
@@ -44,6 +44,10 @@ def repository(request: Request) -> ScheduleRepository:
 
 RepositoryDep = Annotated[ScheduleRepository, Depends(repository)]
 ProjectRepositoryDep = Annotated[ProjectRepository, Depends(project_repository)]
+
+PlanStatusFilter = Literal[
+    "draft", "pending_review", "approved", "rejected", "published", "archived"
+]
 
 
 def result(data: Any, page: PageInfo | None = None) -> dict[str, Any]:
@@ -123,12 +127,15 @@ def list_plans(
     repo: RepositoryDep,
     projects: ProjectRepositoryDep,
     search: str | None = None,
+    plan_status: Annotated[PlanStatusFilter | None, Query(alias="status")] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     page: Annotated[int, Query(ge=1)] = 1,
     cursor: str | None = None,
 ) -> dict[str, Any]:
     _ensure_project(project_id, projects)
-    return _page(repo.list_plans(project_id, search=search), limit, page, cursor)
+    return _page(
+        repo.list_plans(project_id, search=search, status=plan_status), limit, page, cursor
+    )
 
 
 @router.post("/plans", status_code=status.HTTP_201_CREATED, description=NOTICE)
