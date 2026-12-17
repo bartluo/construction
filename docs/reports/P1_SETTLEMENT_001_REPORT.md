@@ -287,7 +287,9 @@ CI 仅有 Node.js 20 actions 弃用提示，不影响作业结论。
 
 正常流程保持 `draft → submitted → verifying → reviewed → confirmed`；驳回、撤回等既有状态流转未改变。
 
-### 11.3 本地验证证据
+### 11.3 本地验证证据（当前验收依据）
+
+在 GitHub Actions 不可用的前提下，本节本地验证结果作为当前阶段的验收证据；未启动的 CI Job 不视为通过，CI 阻塞状态见 11.4。
 
 - 结算专项：`python -m pytest apps/api/tests/test_settlement.py -q`，20 passed。
 - 后端全量（排除本地未启动的 PostgreSQL/Redis 依赖用例）：`480 passed`。
@@ -296,12 +298,13 @@ CI 仅有 Node.js 20 actions 弃用提示，不影响作业结论。
 - `mypy app`：`Success: no issues found in 52 source files`
 - 前端文件未修改，未重新运行前端 CI；本次修复不需要前端回归。
 
-### 11.4 CI 结果
+### 11.4 CI 结果（阻塞）
 
-- backend-ci Run ID：`50008242018`（提交 `7f826387a024a7ffd73585b48055e186f9540107`）。
-- 首次运行与失败重跑均被 GitHub Actions 账户侧阻止，作业未实际启动；标注为 `The job was not started because recent account payments have failed or your spending limit needs to be increased`。
-- `api-test`、`worker-test`、`compose-validate` 均因此未完成，不能虚报为成功。
-- 解除 GitHub Actions 计费/额度限制后，需要重新运行该 workflow 才能取得可验收的 Backend CI Job 结果。
+- GitHub Actions 当前不可用，不能作为本次 FIX-01 的验收依据；当前验收以 11.3 的本地测试、Ruff、Mypy 结果为准。
+- backend-ci Run ID：`50008242018`（提交 `7f826387a024a7ffd73585b48055e186f9540107`）；用户确认计费处理后再次重跑，attempt 3 仍为 failure。
+- 首次运行及两次失败重跑均被 GitHub Actions 账户侧阻止，作业未实际启动；标注为 `The job was not started because recent account payments have failed or your spending limit needs to be increased`。
+- attempt 3 中 `api-test`（Job ID `154153395007`）、`worker-test`（Job ID `154153395405`）、`compose-validate`（Job ID `154153395418`）均为 failure，且失败原因是 Job 未启动，不是测试或校验失败，不能虚报为成功。
+- 后续 GitHub Actions 恢复可用后，需要重新运行该 workflow 才能取得可验收的 Backend CI Job 结果；在此之前不将 Backend CI 标记为成功。
 
 ### 11.5 治理边界确认
 
