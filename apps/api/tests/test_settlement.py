@@ -1049,3 +1049,146 @@ def test_confirm_rechecks_verification_coverage(env: dict[str, Any]) -> None:
     assert after["items"][first["id"]]["cumulative_confirmed_quantity"] == "0.000"
     assert after["items"][second["id"]]["cumulative_confirmed_quantity"] == "0.000"
     assert "confirm" not in _actions(after)
+
+
+def _duplicate_verification_line(env: dict[str, Any], measurement_id: str) -> None:
+    measurement = env["repository"]._pd(env["project_id"]).measurements[measurement_id]
+    assert measurement.verification is not None
+    assert measurement.verification.lines
+    measurement.verification.lines.append(measurement.verification.lines[0])
+
+
+def _replace_verification_line_id(env: dict[str, Any], measurement_id: str) -> None:
+    measurement = env["repository"]._pd(env["project_id"]).measurements[measurement_id]
+    assert measurement.verification is not None
+    assert measurement.verification.lines
+    measurement.verification.lines[0].id = "unknown-record-line"
+
+
+def _create_priced_item(
+    env: dict[str, Any], *, item_id: str, code: str, unit_price: str
+) -> dict[str, Any]:
+    env["repository"]._subcontract_item_lookup = lambda _pid, passed_id: UpstreamItem(
+        id=passed_id,
+        code=code,
+        name="舍入测试清单项",
+        unit="m3",
+        quantity="100.000",
+        unit_price=unit_price,
+        contract_id=CONTRACT_ID,
+        contract_code="SC-HT-001",
+    )
+    return _data(
+        env["client"].post(
+            _url(env, "/items"),
+            json={
+                "code": code,
+                "name": "舍入测试清单项",
+                "unit": "m3",
+                "subcontract_contract_id": CONTRACT_ID,
+                "subcontract_item_id": item_id,
+                "contract_quantity": "100.000",
+                "contract_unit_price": unit_price,
+            },
+        ),
+        201,
+    )
+
+
+def test_verify_negative_quantity_rejected_and_state_unchanged(env: dict[str, Any]) -> None:
+    client = env["client"]
+    item = _create_item(env, code="MSI-NEGATIVE-VERIFY")
+    measurement = _new_measurement(env, [item], ["10.000"])
+    _start_verifying(env, measurement)
+    before = _snapshot(env, measurement["id"], [item["id"]])
+    line_id = _measurement_line_id(measurement, item["id"])
+
+    response = client.post(
+        _url(env, f"/measurements/{measurement['id']}/verify"),
+        json={
+            "verifier": "核实人",
+            "opinion": "现场核实完成",
+            "lines": [{"line_id": line_id, "verified_quantity": "-0.001"}],
+        },
+    )
+    assert response.status_code == 422, response.text
+
+    after = _snapshot(env, measurement["id"], [item["id"]])
+    assert after == before
+    assert after["measurement"]["verification"] is None
+    assert after["measurement"]["lines"][0]["verified_quantity"] == "0.000"
+    assert after["items"][item["id"]]["cumulative_confirmed_quantity"] == "0.000"
+    assert "verify" not in _actions(after)
+
+
+def test_review_rejects_duplicate_verification_record_line(env: dict[str, Any]) -> None:
+    client = env["client"]
+    item = _create_item(env, code="MSI-DUP-RECORD")
+    measurement = _new_measurement(env, [item], ["10.000"])
+    _start_verifying(env, measurement)
+    line_id = _measurement_line_id(measurement, item["id"])
+    _verify_lines(env, measurement, [(line_id, "10.000")])
+    _duplicate_verification_line(env, measurement["id"])
+    before = _snapshot(env, measurement["id"], [item["id"]])
+
+    response = client.post(
+        _url(env, f"/measurements/{measurement['id']}/review"),
+        json={"reviewer": "审核人", "opinion": "复核通过"},
+    )
+    assert "重复" in _error(response, 422)
+
+    after = _snapshot(env, measurement["id"], [item["id"]])
+    assert after == before
+    assert after["measurement"]["status"] == "verifying"
+    assert after["measurement"]["review"] is None
+    assert len(after["measurement"]["verification"]["lines"]) == 2
+    assert "review" not in _actions(after)
+
+
+def test_confirm_rejects_unknown_verification_record_line(env: dict[str, Any]) -> None:
+    client = env["client"]
+    item = _create_item(env, code="MSI-UNKNOWN-RECORD")
+    measurement = _new_measurement(env, [item], ["10.000"])
+    _start_verifying(env, measurement)
+    line_id = _measurement_line_id(measurement, item["id"])
+    _verify_lines(env, measurement, [(line_id, "10.000")])
+    _force_status(env, measurement["id"], "reviewed")
+    _replace_verification_line_id(env, measurement["id"])
+    before = _snapshot(env, measurement["id"], [item["id"]])
+
+    response = client.post(
+        _url(env, f"/measurements/{measurement['id']}/confirm"),
+        json={"reviewer": "确认人", "opinion": "确认工程量"},
+    )
+    assert "不属于当前计量申报" in _error(response, 422)
+
+    after = _snapshot(env, measurement["id"], [item["id"]])
+    assert after == before
+    assert after["measurement"]["status"] == "reviewed"
+    assert after["measurement"]["total_confirmed_quantity"] == "0.000"
+    assert after["items"][item["id"]]["cumulative_confirmed_quantity"] == "0.000"
+    assert "confirm" not in _actions(after)
+
+
+def test_verification_and_confirmation_amounts_use_round_half_up(env: dict[str, Any]) -> None:
+    item = _create_priced_item(
+        env, item_id="round-half-up-item", code="MSI-ROUND-HALF-UP", unit_price="0.10"
+    )
+    assert item["contract_unit_price"] == "0.10"
+    measurement = _new_measurement(env, [item], ["1.250"])
+    _start_verifying(env, measurement)
+    line_id = _measurement_line_id(measurement, item["id"])
+
+    verified = _verify_lines(env, measurement, [(line_id, "1.250")])
+    assert verified["lines"][0]["verified_amount"] == "0.13"
+    assert verified["verification"]["lines"][0]["verified_amount"] == "0.13"
+    assert verified["verification"]["total_verified_amount"] == "0.13"
+
+    _review(env, measurement)
+    confirmed = _confirm(env, measurement)
+    assert confirmed["lines"][0]["confirmed_amount"] == "0.13"
+    assert confirmed["total_confirmed_amount"] == "0.13"
+
+    snapshot = _snapshot(env, measurement["id"], [item["id"]])
+    assert snapshot["items"][item["id"]]["cumulative_confirmed_quantity"] == "1.250"
+    assert snapshot["items"][item["id"]]["cumulative_confirmed_amount"] == "0.13"

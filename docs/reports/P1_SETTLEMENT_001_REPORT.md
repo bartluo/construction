@@ -283,7 +283,7 @@ CI 仅有 Node.js 20 actions 弃用提示，不影响作业结论。
   - `review_measurement()` 在状态流转前要求完整有效的现场核实记录。
   - `confirm_measurement()` 在状态流转后要求完整有效的现场核实记录，确认数量取自核实记录，确认金额由核实数量乘合同单价在后端计算；重复确认仍由状态机拒绝，不重复累计。
 - `apps/api/tests/test_settlement.py`
-  - 新增 12 项真实 FastAPI `TestClient` 测试，覆盖无记录复核、无记录确认、遗漏行、重复行、未知行、零数量明确登记、完整流程、核实数量与确认数量一致、失败无副作用、重复确认、复核/确认阶段重新校核覆盖性。
+  - 新增 16 项真实 FastAPI `TestClient` 测试，覆盖无记录复核、无记录确认、遗漏行、重复行、未知行、零数量明确登记、负数核实数量、完整流程、核实数量与确认数量一致、失败无副作用、重复确认、复核/确认阶段重新校核覆盖性与重复/未知记录行、金额 `ROUND_HALF_UP`。
 
 正常流程保持 `draft → submitted → verifying → reviewed → confirmed`；驳回、撤回等既有状态流转未改变。
 
@@ -291,8 +291,8 @@ CI 仅有 Node.js 20 actions 弃用提示，不影响作业结论。
 
 在 GitHub Actions 不可用的前提下，本节本地验证结果作为当前阶段的验收证据；未启动的 CI Job 不视为通过，CI 阻塞状态见 11.4。
 
-- 结算专项：`python -m pytest apps/api/tests/test_settlement.py -q`，20 passed。
-- 后端全量（排除本地未启动的 PostgreSQL/Redis 依赖用例）：`480 passed`。
+- 结算专项：`python -m pytest apps/api/tests/test_settlement.py -q`，24 passed（原 8 项 + 新增 16 项）。
+- 后端全量（排除本地未启动的 PostgreSQL/Redis 依赖用例）：`484 passed`（JUnit XML 统计 `tests=484 failures=0 errors=0 skipped=0`）。
 - 本地执行完整命令时，`test_health.py::test_readiness_checks_real_dependencies`、`test_infra_connections.py` 两项因本机未启动测试用 PostgreSQL/Redis 服务失败；该失败与本次代码修复无关，未连接业务 PostgreSQL。
 - `ruff check app tests`：`All checks passed!`
 - `mypy app`：`Success: no issues found in 52 source files`
