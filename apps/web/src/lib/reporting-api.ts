@@ -89,6 +89,7 @@ export interface ReportingSectionMeta {
 export interface ReportQuery {
   date_from?: string;
   date_to?: string;
+  signal?: AbortSignal;
 }
 
 const reportsPath = (projectId: string) =>
@@ -113,6 +114,7 @@ export function getReportingSection(projectId: string, section: string, opts: Re
       date_from: opts.date_from,
       date_to: opts.date_to,
     })}`,
+    { signal: opts.signal },
   );
 }
 

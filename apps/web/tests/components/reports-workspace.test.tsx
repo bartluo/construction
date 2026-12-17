@@ -41,6 +41,35 @@ function envelope<T>(data: T) {
   return { data };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function metricReport(key: string, title: string, metricKey: string, metricValue: string) {
+  return sectionReport(key, title, {
+    metrics: [
+      {
+        key: metricKey,
+        name: metricKey,
+        value: metricValue,
+        unit: "%",
+        status: "available",
+        scope: "测试模块",
+        source: "test.source",
+        updated_at: "2026-12-17 10:00:00",
+        note: null,
+        detail_url: null,
+      },
+    ],
+  });
+}
+
 function project(id: string, code: string, name: string) {
   return { id, code, name, status: "active", start_date: "2026-01-01", end_date: "2026-12-31" };
 }
@@ -78,7 +107,7 @@ function sectionReport(key: string, title: string, overrides: Record<string, unk
 
 describe("ReportsWorkspace", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     apiMocks.listProjects.mockResolvedValue(
       envelope([
         project("p1", "PRJ-001", "项目一"),
@@ -209,6 +238,96 @@ describe("ReportsWorkspace", () => {
     const levelSelect = screen.getByLabelText("风险等级筛选");
     expect(moduleSelect).toBeInTheDocument();
     expect(levelSelect).toBeInTheDocument();
+  });
+
+  // ---------------- FIX-01-C：请求竞争 ----------------
+  it("日期快速连续修改，旧请求晚返回时不能覆盖新结果", async () => {
+    const first = deferred<ReturnType<typeof envelope<unknown>>>();
+    const second = deferred<ReturnType<typeof envelope<unknown>>>();
+    reportingMocks.getReportingSection
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    render(<ReportsWorkspace />);
+    await waitFor(() => expect(reportingMocks.getReportingSection).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByLabelText("起始日期"), { target: { value: "2026-02-01" } });
+    await waitFor(() => expect(reportingMocks.getReportingSection).toHaveBeenCalledTimes(2));
+    // 新请求先返回，展示最新筛选结果
+    second.resolve(envelope(metricReport("dashboard", "项目经营驾驶舱", "planned_percent", "80.00")));
+    await waitFor(() => expect(screen.getByText("80.00")).toBeInTheDocument());
+    // 旧请求晚返回，不得覆盖新结果
+    first.resolve(envelope(metricReport("dashboard", "项目经营驾驶舱", "planned_percent", "60.00")));
+    await waitFor(() => expect(screen.getByText("80.00")).toBeInTheDocument());
+    expect(screen.queryByText("60.00")).not.toBeInTheDocument();
+  });
+
+  it("项目快速切换，旧项目结果不能显示在新项目", async () => {
+    const projectOne = deferred<ReturnType<typeof envelope<unknown>>>();
+    const projectTwo = deferred<ReturnType<typeof envelope<unknown>>>();
+    reportingMocks.getReportingSection
+      .mockImplementationOnce(() => projectOne.promise)
+      .mockImplementationOnce(() => projectTwo.promise);
+    render(<ReportsWorkspace />);
+    await waitFor(() => expect(reportingMocks.getReportingSection).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByLabelText("选择项目"), { target: { value: "p2" } });
+    await waitFor(() => expect(reportingMocks.getReportingSection).toHaveBeenCalledTimes(2));
+    expect(reportingMocks.getReportingSection).toHaveBeenLastCalledWith(
+      "p2",
+      "dashboard",
+      expect.anything(),
+    );
+    // 新项目请求先返回，展示新项目数据
+    projectTwo.resolve(envelope(metricReport("dashboard", "项目经营驾驶舱", "planned_percent", "75.00")));
+    await waitFor(() => expect(screen.getByText("75.00")).toBeInTheDocument());
+    // 旧项目请求晚返回，不得显示在新项目
+    projectOne.resolve(envelope(metricReport("dashboard", "项目经营驾驶舱", "planned_percent", "50.00")));
+    await waitFor(() => expect(screen.getByText("75.00")).toBeInTheDocument());
+    expect(screen.queryByText("50.00")).not.toBeInTheDocument();
+  });
+
+  it("刷新期间再次刷新，最终显示最新请求结果", async () => {
+    const first = deferred<ReturnType<typeof envelope<unknown>>>();
+    const second = deferred<ReturnType<typeof envelope<unknown>>>();
+    const third = deferred<ReturnType<typeof envelope<unknown>>>();
+    reportingMocks.getReportingSection
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise)
+      .mockImplementationOnce(() => third.promise);
+    render(<ReportsWorkspace />);
+    // 初次加载完成
+    first.resolve(envelope(metricReport("dashboard", "项目经营驾驶舱", "planned_percent", "10.00")));
+    const refresh = await screen.findByRole("button", { name: "刷新报表" });
+    // 第一次刷新
+    fireEvent.click(refresh);
+    await waitFor(() => expect(reportingMocks.getReportingSection).toHaveBeenCalledTimes(2));
+    // 刷新期间再次刷新（此时第二次请求尚未返回，仍在 loading）
+    fireEvent.click(screen.getByRole("button", { name: "刷新中…" }));
+    await waitFor(() => expect(reportingMocks.getReportingSection).toHaveBeenCalledTimes(3));
+    // 最新请求（第三次）先返回，展示最新结果
+    third.resolve(envelope(metricReport("dashboard", "项目经营驾驶舱", "planned_percent", "90.00")));
+    await waitFor(() => expect(screen.getByText("90.00")).toBeInTheDocument());
+    // 旧的第二次请求晚返回，不得覆盖新结果
+    second.resolve(envelope(metricReport("dashboard", "项目经营驾驶舱", "planned_percent", "20.00")));
+    await waitFor(() => expect(screen.getByText("90.00")).toBeInTheDocument());
+    expect(screen.queryByText("20.00")).not.toBeInTheDocument();
+  });
+
+  it("请求失败后重试能够正常恢复", async () => {
+    const failed = deferred<ReturnType<typeof envelope<unknown>>>();
+    const recovered = deferred<ReturnType<typeof envelope<unknown>>>();
+    reportingMocks.getReportingSection
+      .mockImplementationOnce(() => failed.promise)
+      .mockImplementationOnce(() => recovered.promise);
+    render(<ReportsWorkspace />);
+    await waitFor(() => expect(reportingMocks.getReportingSection).toHaveBeenCalledTimes(1));
+    // 首次请求失败，显示错误与重试
+    failed.reject(new Error("网络错误"));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(reportingMocks.getReportingSection).toHaveBeenCalledTimes(2));
+    // 重试成功，恢复正常展示
+    recovered.resolve(envelope(metricReport("dashboard", "项目经营驾驶舱", "planned_percent", "95.00")));
+    await waitFor(() => expect(screen.getByText("95.00")).toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });
 

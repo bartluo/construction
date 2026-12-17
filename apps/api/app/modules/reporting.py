@@ -355,7 +355,8 @@ def _add_metric(
 ) -> None:
     if value is None:
         value = "暂无数据"
-        status = "no_data"
+        if status == "available":
+            status = "no_data"
     report.metrics.append(
         Metric(
             key=key,
@@ -509,6 +510,23 @@ class ReportingService:
     def _finalize(report: SectionReport) -> SectionReport:
         report.status = "partial" if report.degraded_modules else "ok"
         return report
+
+    @staticmethod
+    def _degraded(report: SectionReport, module: str) -> bool:
+        """判断模块查询是否已失败（已登记为降级模块），用于区分未知与真实零值。"""
+        return module in report.degraded_modules
+
+    @staticmethod
+    def _metric_failed(
+        report: SectionReport, module: str, value: Any
+    ) -> tuple[Any, str]:
+        """查询失败时返回 (None, 'degraded')，查询成功时返回 (value, 'available')。
+
+        避免查询失败被当作真实零值：值统一交给 _add_metric 以"暂无数据"+degraded 呈现。
+        """
+        if report.degraded_modules and module in report.degraded_modules:
+            return None, "degraded"
+        return value, "available"
 
     @staticmethod
     def _link(project_id: str, path: str) -> str:
@@ -752,14 +770,18 @@ class ReportingService:
                 note=rule if key != "unconfirmed_expense_total" else "草稿支出，不属于实际成本。",
                 detail_url=url,
             )
+        cost_failed = self._degraded(report, "cost")
         subjects = _payload(data.get("by_subject") or [])
         contracts = _payload(data.get("by_contract") or [])
-        over_subjects = sum(
-            1 for item in subjects if isinstance(item, dict) and item.get("over_budget")
-        )
-        over_contracts = sum(
-            1 for item in contracts if isinstance(item, dict) and item.get("over_contract")
-        )
+        if cost_failed:
+            over_subjects = over_contracts = None
+        else:
+            over_subjects = sum(
+                1 for item in subjects if isinstance(item, dict) and item.get("over_budget")
+            )
+            over_contracts = sum(
+                1 for item in contracts if isinstance(item, dict) and item.get("over_contract")
+            )
         _add_metric(
             report,
             "over_budget_subject_count",
@@ -768,8 +790,9 @@ class ReportingService:
             scope="成本科目超预算判定",
             source="cost.analysis.by_subject",
             unit="项",
-            note=rule,
+            note="成本分析查询失败，超预算科目数未知。" if cost_failed else rule,
             detail_url=self._link(project_id, "cost/analysis"),
+            status="degraded" if cost_failed else "available",
         )
         _add_metric(
             report,
@@ -779,8 +802,9 @@ class ReportingService:
             scope="合同已确认成本与合同当前金额比较",
             source="cost.analysis.by_contract",
             unit="项",
-            note=rule,
+            note="成本分析查询失败，合同超支数未知。" if cost_failed else rule,
             detail_url=self._link(project_id, "cost/analysis"),
+            status="degraded" if cost_failed else "available",
         )
         _add_breakdown(
             report,
@@ -841,8 +865,10 @@ class ReportingService:
         )
         data = _as_dict(ledger)
         totals = _as_dict(data.get("totals"))
+        raw_totals = getattr(ledger, "totals", None) if ledger is not None else None
         url = self._link(project_id, "procurement/orders")
         rule = "到货验收数量只取采购台账确认数量，不与验收单据重复累计；金额均为采购模块登记口径。"
+        failed = self._degraded(report, "procurement")
         for key, name, field in (
             ("request_count", "采购申请数", "request_count"),
             ("inquiry_count", "询价数", "inquiry_count"),
@@ -852,69 +878,98 @@ class ReportingService:
             ("pending_quantity", "待验收数量", "pending_quantity"),
             ("rejected_quantity", "拒收数量", "rejected_quantity"),
         ):
+            value, metric_status = (
+                (None, "degraded") if failed else (totals.get(field), "available")
+            )
             _add_metric(
                 report,
                 key,
                 name,
-                data.get(field),
+                value,
                 scope="采购台账按所选期间筛选",
                 source="procurement.ledger",
                 unit="项" if "quantity" not in key else "",
-                note=rule,
+                note="采购台账查询失败，数量未知，不显示为零。" if failed else rule,
                 detail_url=url,
+                status=metric_status,
             )
         for key, name, field in (
-            ("order_amount", "采购订单金额", "order_amount"),
-            ("received_amount", "已到货金额", "received_amount"),
-            ("unreceived_amount", "未到货金额", "unreceived_amount"),
+            ("order_amount", "采购订单金额", "order_total"),
+            ("received_amount", "已到货金额", "received_order_total"),
         ):
-            amount_value = totals.get(field)
-            if amount_value is None:
-                amount_value = data.get(f"total_{field}", ZERO)
+            amount_value = None if failed else totals.get(field)
             _add_metric(
                 report,
                 key,
                 name,
-                _money(amount_value),
+                _money(amount_value) if amount_value is not None else None,
                 scope="采购台账金额",
                 source="procurement.ledger.totals",
-                note=rule,
+                note="采购台账查询失败，金额未知，不显示为零。" if failed else rule,
                 detail_url=url,
+                status="degraded" if failed else "available",
             )
+        # 未到货金额 = 订单总额 - 已到货金额（上游口径）
+        if failed or raw_totals is None:
+            unreceived: Any = None
+        else:
+            order_total = getattr(raw_totals, "order_total", None)
+            received_total = getattr(raw_totals, "received_order_total", None)
+            unreceived = (
+                order_total - received_total
+                if order_total is not None and received_total is not None
+                else None
+            )
+        _add_metric(
+            report,
+            "unreceived_amount",
+            "未到货金额",
+            _money(unreceived) if unreceived is not None else None,
+            scope="采购台账金额（订单总额减已到货）",
+            source="procurement.ledger.totals",
+            note="采购台账查询失败，金额未知，不显示为零。" if failed else rule,
+            detail_url=url,
+            status="degraded" if failed else "available",
+        )
         today = period.date_to or date.today()
         terminal = {"received", "completed", "closed", "cancelled", "canceled", "rejected"}
-        orders = _payload(data.get("by_order") or [])
+        orders = _payload(data.get("orders") or [])
         overdue = []
-        for order in orders:
-            if not isinstance(order, dict):
-                continue
-            expected = _parse_date(order.get("expected_delivery_date") or order.get("expected_on"))
-            status = str(order.get("status", "")).lower()
-            if expected is not None and expected < today and status not in terminal:
-                overdue.append(order)
+        if not failed:
+            for order in orders:
+                if not isinstance(order, dict):
+                    continue
+                expected = _parse_date(
+                    order.get("expected_delivery_date") or order.get("expected_on")
+                )
+                status = str(order.get("status", "")).lower()
+                if expected is not None and expected < today and status not in terminal:
+                    overdue.append(order)
         _add_metric(
             report,
             "overdue_order_count",
             "逾期订单数",
-            len(overdue),
+            None if failed else len(overdue),
             scope=f"预计交付日期早于 {today.isoformat()} 且未处于完结状态",
-            source="procurement.ledger.by_order",
+            source="procurement.ledger.orders",
             unit="项",
+            note="采购台账查询失败，逾期订单数未知。" if failed else rule,
             detail_url=url,
+            status="degraded" if failed else "available",
         )
         _add_breakdown(
             report,
             "按供应商采购金额",
-            data.get("by_supplier"),
-            source="procurement.ledger.by_supplier",
+            data.get("suppliers"),
+            source="procurement.ledger.suppliers",
             scope=rule,
             period=period,
         )
         _add_breakdown(
             report,
             "按订单到货情况",
-            data.get("by_order"),
-            source="procurement.ledger.by_order",
+            data.get("orders"),
+            source="procurement.ledger.orders",
             scope=rule,
             period=period,
         )
@@ -981,21 +1036,24 @@ class ReportingService:
             detail_url=url,
             status="no_data",
         )
-        for key, name, count in (
-            ("receipt_count", "入库单数", len(receipts or [])),
-            ("issue_count", "出库单数", len(issues or [])),
-            ("transfer_count", "调拨单数", len(transfers or [])),
-            ("stocktake_count", "盘点单数", len(stocktakes or [])),
+        material_failed = self._degraded(report, "materials")
+        for key, name, value in (
+            ("receipt_count", "入库单数", receipts),
+            ("issue_count", "出库单数", issues),
+            ("transfer_count", "调拨单数", transfers),
+            ("stocktake_count", "盘点单数", stocktakes),
         ):
             _add_metric(
                 report,
                 key,
                 name,
-                count,
+                None if material_failed else len(value or []),
                 scope="物料模块当前单据快照",
                 source="materials.list_documents",
                 unit="项",
+                note="物料台账查询失败，单据数未知，不显示为零。" if material_failed else None,
                 detail_url=url,
+                status="degraded" if material_failed else "available",
             )
         for key, name, field in (
             ("requisition_total", "领料申请数", "total_requests"),
@@ -1012,9 +1070,18 @@ class ReportingService:
                 unit="项",
                 detail_url=url,
             )
-        alert_items = _filter_records(alerts, period.date_from, period.date_to)
-        overstock = sum(1 for item in alert_items if "超储" in str(item.get("message", "")))
-        shortage = sum(1 for item in alert_items if "超储" not in str(item.get("message", "")))
+        alert_items = (
+            _filter_records(alerts, period.date_from, period.date_to)
+            if alerts is not None
+            else []
+        )
+        overstock: int | None = 0
+        shortage: int | None = 0
+        if not material_failed:
+            overstock = sum(1 for item in alert_items if "超储" in str(item.get("message", "")))
+            shortage = sum(1 for item in alert_items if "超储" not in str(item.get("message", "")))
+        else:
+            overstock = shortage = None
         _add_metric(
             report,
             "shortage_alert_count",
@@ -1023,7 +1090,9 @@ class ReportingService:
             scope="物料模块预警按消息分类",
             source="materials.list_alerts",
             unit="项",
+            note="物料预警查询失败，数量未知。" if material_failed else None,
             detail_url=url,
+            status="degraded" if material_failed else "available",
         )
         _add_metric(
             report,
@@ -1033,7 +1102,9 @@ class ReportingService:
             scope="物料模块预警按消息分类",
             source="materials.list_alerts",
             unit="项",
+            note="物料预警查询失败，数量未知。" if material_failed else None,
             detail_url=url,
+            status="degraded" if material_failed else "available",
         )
         _add_breakdown(
             report,
@@ -1265,7 +1336,7 @@ class ReportingService:
             report,
             "total_cost",
             "设备总成本",
-            _money(o.get("total_cost")),
+            _money(o.get("total_cost")) if o.get("total_cost") is not None else None,
             scope="设备成本登记口径",
             source="equipment.overview",
             unit="元",
@@ -1349,7 +1420,7 @@ class ReportingService:
             report,
             "wage_total",
             "工资总额",
-            _money(o.get("wage_total_amount")),
+            _money(o.get("wage_total_amount")) if o.get("wage_total_amount") is not None else None,
             scope="劳务模块工资登记口径",
             source="labor.overview",
             unit="元",
@@ -1447,7 +1518,11 @@ class ReportingService:
             report,
             "contract_amount",
             "分包合同金额",
-            _money(contract_summary.get("effective_amount")),
+            (
+                _money(contract_summary.get("effective_amount"))
+                if contract_summary.get("effective_amount") is not None
+                else None
+            ),
             scope="分包合同有效金额口径",
             source="subcontract.statistics.contract_summary",
             unit="元",
@@ -1458,7 +1533,11 @@ class ReportingService:
             report,
             "paid_amount",
             "已支付金额",
-            _money(payment_summary.get("paid_amount")),
+            (
+                _money(payment_summary.get("paid_amount"))
+                if payment_summary.get("paid_amount") is not None
+                else None
+            ),
             scope="内部登记支付口径",
             source="subcontract.statistics.payment_summary",
             unit="元",
@@ -1532,7 +1611,11 @@ class ReportingService:
             report,
             "approved_net_amount",
             "已批准变更净额",
-            _money(s.get("approved_net_amount")),
+            (
+                _money(s.get("approved_net_amount"))
+                if s.get("approved_net_amount") is not None
+                else None
+            ),
             scope="批准变更口径",
             source="change.statistics",
             unit="元",
@@ -1543,7 +1626,11 @@ class ReportingService:
             report,
             "confirmed_visit_amount",
             "已确认现场签证金额",
-            _money(s.get("confirmed_visit_amount")),
+            (
+                _money(s.get("confirmed_visit_amount"))
+                if s.get("confirmed_visit_amount") is not None
+                else None
+            ),
             scope="签证确认口径",
             source="change.statistics.visits",
             unit="元",
@@ -1645,7 +1732,7 @@ class ReportingService:
                 report,
                 key,
                 name,
-                _money(value),
+                _money(value) if value is not None else None,
                 scope="计量结算模块当前统计快照",
                 source="settlement.statistics",
                 unit="元",

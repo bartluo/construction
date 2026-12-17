@@ -15,6 +15,20 @@ from fastapi.testclient import TestClient
 BASE = "/api/v1/projects"
 
 
+class _BoomRepository:
+    """任何属性方法调用都抛出异常，模拟上游模块查询故障。
+
+    通过替换 app.state 上对应 repository 属性注入故障，必须通过真实 API 验证
+    降级行为，而不是直接调用私有辅助函数。
+    """
+
+    def __getattr__(self, name: str):
+        def _raise(*args: object, **kwargs: object) -> object:
+            raise RuntimeError(f"simulated upstream failure: {name}")
+
+        return _raise
+
+
 def _project(client: TestClient, code: str | None = None) -> str:
     payload = {"code": code or f"RP-{uuid4().hex[:10]}", "name": "报表项目"}
     response = client.post(BASE, json=payload)
@@ -75,14 +89,7 @@ def test_dashboard_basic(client: TestClient) -> None:
 
 
 # ---------------- 项目隔离 ----------------
-def test_project_isolation(client: TestClient) -> None:
-    a = _project(client, code=f"ISO-A-{uuid4().hex[:6]}")
-    b = _project(client, code=f"ISO-B-{uuid4().hex[:6]}")
-    _get(client, a, "cost/budgets")  # 确保存在
-    # 项目 B 的报表不应出现项目 A 的统计
-    data_b = _get(client, b, "reports/dashboard")
-    project_names = {item["value"] for item in data_b["metrics"] if item["key"] == "project_name"}
-    assert project_names
+# test_project_isolation 使用真实业务 API 造数验证，见文件末尾 FIX-01-D 强化版本。
 
 
 def test_missing_project(client: TestClient) -> None:
@@ -350,3 +357,201 @@ def test_dashboard_contains_sections(client: TestClient) -> None:
     assert "changes.total" in keys
     assert "settlements.contract_amount" in keys
     assert "documents.total_documents" in keys
+
+
+# ---------------- FIX-01-B：模块降级专项测试 ----------------
+# 通过真实 TestClient 调用验证：查询失败/未接入不得冒充真实零值。
+
+
+def _metrics(data: dict) -> dict[str, dict]:
+    return {item["key"]: item for item in data["metrics"]}
+
+
+def test_procurement_not_connected_not_zero(client: TestClient) -> None:
+    """采购 Repository 未接入时，采购金额不能显示为 0.00。"""
+    project_id = _project(client)
+    original = client.app.state.procurement_repository
+    try:
+        client.app.state.procurement_repository = None
+        data = _get(client, project_id, "reports/procurement")
+    finally:
+        client.app.state.procurement_repository = original
+    assert data["status"] == "partial"
+    assert "procurement" in data["degraded_modules"]
+    metrics = _metrics(data)
+    for key in ("order_amount", "received_amount", "unreceived_amount"):
+        metric = metrics[key]
+        assert metric["value"] != "0.00", f"{key} 不应冒充真实零值"
+        assert metric["status"] == "degraded"
+        assert metric["note"], f"{key} 应有缺失说明"
+
+
+def test_procurement_query_error_not_zero(client: TestClient) -> None:
+    """采购 Repository 查询异常时，金额和数量不能冒充真实零值。"""
+    project_id = _project(client)
+    original = client.app.state.procurement_repository
+    try:
+        client.app.state.procurement_repository = _BoomRepository()
+        data = _get(client, project_id, "reports/procurement")
+    finally:
+        client.app.state.procurement_repository = original
+    assert data["status"] == "partial"
+    assert "procurement" in data["degraded_modules"]
+    metrics = _metrics(data)
+    for key in ("order_amount", "received_amount", "unreceived_amount"):
+        metric = metrics[key]
+        assert metric["value"] != "0.00"
+        assert metric["status"] == "degraded"
+    for key in ("order_count", "receipt_count", "request_count", "overdue_order_count"):
+        metric = metrics[key]
+        assert metric["value"] != 0, f"{key} 不应冒充真实零条"
+        assert metric["status"] == "degraded"
+
+
+def test_materials_failure_not_zero(client: TestClient) -> None:
+    """物料 Repository 查询失败时，单据数量不能直接显示为真实零值。"""
+    project_id = _project(client)
+    original = client.app.state.materials_repository
+    try:
+        client.app.state.materials_repository = _BoomRepository()
+        data = _get(client, project_id, "reports/materials")
+    finally:
+        client.app.state.materials_repository = original
+    assert data["status"] == "partial"
+    assert "materials" in data["degraded_modules"]
+    metrics = _metrics(data)
+    for key in ("receipt_count", "issue_count", "transfer_count", "stocktake_count"):
+        metric = metrics[key]
+        assert metric["value"] != 0, f"{key} 不应冒充真实零条"
+        assert metric["status"] == "degraded"
+
+
+def test_module_failure_isolated(client: TestClient) -> None:
+    """一个模块查询失败时，其他正常模块仍能返回真实数据。"""
+    project_id = _project(client)
+    # 成本模块造真实数据
+    budget = client.post(
+        f"{BASE}/{project_id}/cost/budgets",
+        json={
+            "name": "总预算",
+            "code": f"B-{uuid4().hex[:6]}",
+            "total_amount": "1000000.00",
+            "compiled_on": "2026-01-01",
+        },
+    ).json()["data"]
+    client.post(f"{BASE}/{project_id}/cost/budgets/{budget['id']}", json={"status": "approved"})
+    subject = client.post(
+        f"{BASE}/{project_id}/cost/subjects",
+        json={"code": "01", "name": "人工费", "subject_type": "labor"},
+    ).json()["data"]
+    expense = client.post(
+        f"{BASE}/{project_id}/cost/expenses",
+        json={
+            "subject_id": subject["id"],
+            "name": "支出",
+            "amount": "50000.00",
+            "spent_on": "2026-02-10",
+        },
+    ).json()["data"]
+    client.post(f"{BASE}/{project_id}/cost/expenses/{expense['id']}/confirm")
+
+    # 采购模块异常，成本模块正常
+    original = client.app.state.procurement_repository
+    try:
+        client.app.state.procurement_repository = _BoomRepository()
+        cost_data = _get(client, project_id, "reports/cost")
+        proc_data = _get(client, project_id, "reports/procurement")
+    finally:
+        client.app.state.procurement_repository = original
+    # 成本报表不受影响，仍是真实数据
+    cost_metrics = _metrics(cost_data)
+    assert cost_data["status"] == "ok"
+    assert cost_data["degraded_modules"] == []
+    assert cost_metrics["confirmed_expense_total"]["value"] == "50000.00"
+    assert cost_metrics["budget_total"]["value"] == "1000000.00"
+    # 采购报表降级，不显示真实零值
+    assert proc_data["status"] == "partial"
+    assert "procurement" in proc_data["degraded_modules"]
+
+
+def test_section_status_and_degraded_consistent(client: TestClient) -> None:
+    """SectionReport.status 与 degraded_modules 与实际故障一致。"""
+    project_id = _project(client)
+    original = client.app.state.procurement_repository
+    try:
+        client.app.state.procurement_repository = None
+        data = _get(client, project_id, "reports/procurement")
+    finally:
+        client.app.state.procurement_repository = original
+    assert bool(data["degraded_modules"]) == (data["status"] == "partial")
+    assert "procurement" in data["degraded_modules"]
+
+
+def test_missing_metric_status_value_note_consistent(client: TestClient) -> None:
+    """缺失指标的 status、value、note 相互一致，且不冒充真实零值。"""
+    project_id = _project(client)
+    original = client.app.state.procurement_repository
+    try:
+        client.app.state.procurement_repository = _BoomRepository()
+        data = _get(client, project_id, "reports/procurement")
+    finally:
+        client.app.state.procurement_repository = original
+    for metric in data["metrics"]:
+        if metric["status"] in {"no_data", "degraded"}:
+            # 缺失/降级值只能是明确的未知标记，绝不能是 0.00 / 0
+            assert metric["value"] in {"暂无数据", "无法计算"}, (
+                f"{metric['key']} 缺失状态却返回 {metric['value']!r}"
+            )
+            assert metric["note"], f"{metric['key']} 缺失状态应有说明"
+        else:
+            assert metric["value"] not in {"暂无数据", "无法计算"}
+
+
+# ---------------- FIX-01-D：强化项目隔离测试 ----------------
+def test_project_isolation(client: TestClient) -> None:
+    """用真实业务 API 在项目 A、B 创建不同成本数据，验证各自报表只含自己数据。"""
+    a = _project(client, code=f"ISO-A-{uuid4().hex[:6]}")
+    b = _project(client, code=f"ISO-B-{uuid4().hex[:6]}")
+
+    def _seed_cost(project_id: str, budget_amount: str, expense_amount: str, code: str) -> None:
+        budget = client.post(
+            f"{BASE}/{project_id}/cost/budgets",
+            json={
+                "name": "总预算",
+                "code": code,
+                "total_amount": budget_amount,
+                "compiled_on": "2026-01-01",
+            },
+        ).json()["data"]
+        client.post(f"{BASE}/{project_id}/cost/budgets/{budget['id']}", json={"status": "approved"})
+        subject = client.post(
+            f"{BASE}/{project_id}/cost/subjects",
+            json={"code": "01", "name": "人工费", "subject_type": "labor"},
+        ).json()["data"]
+        expense = client.post(
+            f"{BASE}/{project_id}/cost/expenses",
+            json={
+                "subject_id": subject["id"],
+                "name": "支出",
+                "amount": expense_amount,
+                "spent_on": "2026-02-10",
+            },
+        ).json()["data"]
+        client.post(f"{BASE}/{project_id}/cost/expenses/{expense['id']}/confirm")
+
+    _seed_cost(a, "1000000.00", "50000.00", f"B-A-{uuid4().hex[:6]}")
+    _seed_cost(b, "2000000.00", "80000.00", f"B-B-{uuid4().hex[:6]}")
+
+    data_a = _get(client, a, "reports/cost")
+    data_b = _get(client, b, "reports/cost")
+    metrics_a = _metrics(data_a)
+    metrics_b = _metrics(data_b)
+    # A 的数据只出现在 A 的报表
+    assert metrics_a["confirmed_expense_total"]["value"] == "50000.00"
+    assert metrics_a["budget_total"]["value"] == "1000000.00"
+    # B 的数据只出现在 B 的报表
+    assert metrics_b["confirmed_expense_total"]["value"] == "80000.00"
+    assert metrics_b["budget_total"]["value"] == "2000000.00"
+    # 互不串扰：A 不含 B 的 80000，B 不含 A 的 50000
+    assert metrics_a["confirmed_expense_total"]["value"] != "80000.00"
+    assert metrics_b["confirmed_expense_total"]["value"] != "50000.00"

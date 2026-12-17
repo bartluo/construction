@@ -45,7 +45,8 @@ export function ReportsWorkspace() {
   const [moduleFilter, setModuleFilter] = useState("");
   const [levelFilter, setLevelFilter] = useState("");
 
-  const inflight = useRef<Set<string>>(new Set());
+  const requestSeq = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     let current = true;
@@ -87,8 +88,11 @@ export function ReportsWorkspace() {
     };
   }, [projectId]);
 
-  // 切换项目时重置筛选与已缓存报表。
+  // 切换项目时重置筛选与已缓存报表，并使旧项目的在途请求立即失效。
   useEffect(() => {
+    requestSeq.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
     setActiveSection("dashboard");
     setReports({});
     setDateFrom("");
@@ -96,27 +100,39 @@ export function ReportsWorkspace() {
     setModuleFilter("");
     setLevelFilter("");
     setLoadError(null);
+    setLoading(false);
   }, [projectId]);
 
   const loadSection = useCallback(
     (key: ReportSectionKey) => {
-      if (!projectId || inflight.current.has(key)) return;
-      inflight.current.add(key);
+      if (!projectId) return;
+      // 请求序号保证最终展示结果对应最新筛选条件；旧请求结果一律丢弃。
+      const seq = ++requestSeq.current;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
       setLoading(true);
       setLoadError(null);
       getReportingSection(projectId, key, {
         date_from: dateFrom || undefined,
         date_to: dateTo || undefined,
+        signal: controller.signal,
       })
         .then((envelope) => {
+          if (seq !== requestSeq.current) return;
           setReports((prev) => ({ ...prev, [key]: envelope.data }));
         })
         .catch((cause: unknown) => {
+          if (seq !== requestSeq.current) return;
+          if (controller.signal.aborted) return;
           setLoadError(cause);
         })
         .finally(() => {
-          inflight.current.delete(key);
-          setLoading(false);
+          // 仅最新请求才允许清除 loading，避免旧请求误清新请求的加载态。
+          if (seq === requestSeq.current) {
+            setLoading(false);
+            abortRef.current = null;
+          }
         });
     },
     [projectId, dateFrom, dateTo],
@@ -179,7 +195,7 @@ export function ReportsWorkspace() {
           刷新项目
         </Button>
         {projectId ? (
-          <Button type="button" variant="outline" disabled={loading} onClick={reload}>
+          <Button type="button" variant="outline" onClick={reload}>
             {loading ? "刷新中…" : "刷新报表"}
           </Button>
         ) : null}
