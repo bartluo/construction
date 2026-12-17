@@ -155,3 +155,96 @@ CI 有 Node.js 20 被运行时强制升级到 Node.js 24 的弃用注释，属�
 ## 9. 结论
 
 P1-SITELOG-001 的后端领域模型、17 个 API、状态流转、统计、前端 `/site-logs` 工作台 12 分区、前后端测试与全部门禁均已完成并通过本地与 GitHub Actions 真实验证。功能提交已快进推送至 `main`；数据库持久化与正式身份/档案审批仍按既有治理状态保留，不作为本次实施范围。
+
+## 10. FIX-01：施工日志 Repository 并发安全修复（追加记录）
+
+本节为 FIX-01 追加证据，不覆盖第 1–9 节的原始交付记录。
+
+### 10.1 修复基线与提交
+
+| 项目 | 内容 |
+| --- | --- |
+| 修复前 HEAD | `2f86ab6a2cbe67cc569c84b3567ba0402606679e` |
+| 基线核对 | 提交前再次 `git fetch origin --prune`，本地 HEAD 与 `origin/main` 一致，未发现他人推进 |
+| 修复提交 SHA | `3261aaa684e8ec556bf3aa72c82873259057eb2f` |
+| 修复提交短 SHA | `3261aaa` |
+| 修复提交信息 | `fix(site-logs): make in-memory repository concurrency safe` |
+| 推送结果 | `2f86ab6..3261aaa  main -> main` 快进更新 |
+| 本报告 | 在修复提交后单独追加并提交，不计入修复提交的文件变更统计 |
+
+### 10.2 修改文件及行数
+
+修复提交共 **2 个文件**，**566 行新增、267 行删除**。
+
+| 文件 | 新增 | 删除 | 说明 |
+| --- | ---: | ---: | --- |
+| `apps/api/app/modules/site_log.py` | 293 | 267 | Repository 实例级 `RLock`、UUID4 ID、锁内读写与深拷贝、状态流转原子化 |
+| `apps/api/tests/test_site_log.py` | 273 | 0 | 新增 8 个测试：7 类真实并发场景 + 1 个 UUID4 校验 |
+
+### 10.3 并发锁设计
+
+- `InMemorySiteLogRepository.__init__` 持有实例级 `threading.RLock`；并发安全由 Repository 自身保证，不在 API 路由层加锁。
+- `list_logs`、`get_log`、`create_log`、`update_log`、`remove_log`、`statistics`、`add_work_item`、`remove_work_item`、`set_labor_records`、`set_equipment_records`、`set_material_records`、`set_quality_safety`、`set_coordination`、`add_attachment`、`remove_attachment`、`submit_log`、`return_log`、`archive_log` 等读写方法均在锁内完成一致性操作。
+- 日志编号生成与日志写入位于同一临界区；不同项目继续使用独立 bucket，编号格式保持 `LOG-NNNN` 不变。
+- 状态检查、状态更新、事件追加位于同一临界区；事件只追加不覆盖。重复提交仍返回 409，非法流转仍返回 422，归档日志继续禁止普通编辑，操作人继续标注“未建立身份”。
+- 对外返回继续使用 Pydantic 深拷贝，不暴露内部可变对象；方法内部嵌套调用使用 `RLock` 避免自锁死锁。
+
+### 10.4 ID 唯一性实现
+
+新增 `_new_id(prefix: str) -> str`，统一返回 `f"{prefix}-{uuid4()}"`。SiteLog、WorkItem、LaborRecord、EquipmentRecord、MaterialUseRecord、QualitySafetyRecord、CoordinationRecord、SiteLogAttachment、StatusEvent 均改用该机制；原有时间戳加内容哈希生成 ID 的方式已全部移除。专项测试逐项断言所有记录 ID 唯一且 UUID version 为 4。
+
+### 10.5 新增并发测试与结果
+
+新增 **8 个测试**，均使用真实 `InMemorySiteLogRepository`，通过 `ThreadPoolExecutor` 与 `Barrier` 制造真实并发，不使用 `sleep`，并断言最终持久化于 Repository 的实际数据：
+
+1. 同项目并发创建 50 条日志：ID 与日志编号全部唯一，最终数量为 50。
+2. 两个不同项目并发创建日志：项目数据隔离，ID 全局唯一。
+3. 同一日志并发提交：最终仅 1 个有效提交事件，状态为 submitted，操作人为“未建立身份”。
+4. 并发提交与退回：最终状态等于最后事件 `to_status`，事件链无非法状态跳变。
+5. 并发更新不同日志：无跨日志覆盖。
+6. 并发追加施工内容：全部成功写入条目均保留，ID 与内容集合完整。
+7. 并发附件新增：30 个附件 ID 唯一，文件名、storage key 与记录内容完整。
+8. 全部九类记录 ID 唯一且为 UUID4。
+
+后端专项 `pytest tests/test_site_log.py`：**33 passed**；JUnit `tests=33, failures=0, errors=0, skipped=0`。
+
+### 10.6 后端全量回归与门禁
+
+| 检查 | 结果 |
+| --- | --- |
+| 后端专项 pytest：`tests/test_site_log.py` | **33 passed**；JUnit `tests=33, failures=0, errors=0, skipped=0` |
+| 后端全量 pytest（忽略 `tests/test_b1_database.py`） | **542 passed**；JUnit `tests=542, failures=0, errors=0, skipped=0` |
+| Ruff：`python -m ruff check app tests` | `All checks passed!` |
+| Mypy：`python -m mypy app` | `Success: no issues found in 56 source files` |
+
+继续遵守当前 CI 对未授权 B1 数据库测试的排除口径；本次未新增数据库实现，也未改变该排除范围。
+
+### 10.7 前端回归（本次未修改前端业务代码）
+
+| 检查 | 结果 |
+| --- | --- |
+| 前端全量 Vitest | **25 test files passed，279 tests passed** |
+| ESLint：`pnpm lint` | `No ESLint warnings or errors` |
+| TypeScript：`pnpm typecheck` | 无错误 |
+| Next.js production build | 编译成功；生成 26 个静态页面；`/site-logs` 路由正常 |
+
+前端全量测试中的 `materials` / `quality` 既有 `act(...)` 警告仍为非失败提示。本地一次 TypeScript 与构建并发执行时曾因同一 `.next` 缓存目录竞争出现 `TS6053` / `EPERM`；清理被忽略的构建缓存后顺序执行，TypeScript 与生产构建均通过。该现象属于本地构建缓存竞争，不是本次修复引入的源码错误。
+
+### 10.8 GitHub Actions 真实验证
+
+本次修复提交实际触发并完成了 `backend-ci`；`frontend-ci` 未由该提交触发，状态如实标记为 **NOT TRIGGERED**，不声称 PASS。前端门禁以本地实际执行结果为准。
+
+| Workflow | Run ID | 触发提交 | 结论 | Job 结果 | URL |
+| --- | ---: | --- | --- | --- | --- |
+| `backend-ci` | `50074748982` | `3261aaa684e8ec556bf3aa72c82873259057eb2f` | **success** | `api-test` success（ID `154379315067`）；`compose-validate` success（ID `154379315605`）；`worker-test` success（ID `154379315660`） | https://github.com/bartluo/construction/actions/runs/50074748982 |
+| `frontend-ci` | — | `3261aaa684e8ec556bf3aa72c82873259057eb2f` | **NOT TRIGGERED** | 未启动，无 Job 结果 | — |
+
+`backend-ci` 的 `api-test` 中 Ruff、Mypy、Pytest（未授权数据库实现）均成功；`worker-test` 与 `compose-validate` 均成功。Run 中存在 Node.js 20 被运行时强制升级到 Node.js 24 的既有弃用注释，不影响结论。未出现付款或额度不足导致的 `CI BLOCKED`。
+
+### 10.9 治理边界声明
+
+FIX-01 未改变任何既有治理状态：GD-06=`DEFER`，GD-07=`HOLD`，G0=`HOLD`，B1/B2/B3=`NOT AUTHORIZED`，ORM/Alembic=`NOT AUTHORIZED`，DDL/DML=`NOT AUTHORIZED`。未新增 ORM 模型、Alembic migration 或业务数据库表；未连接业务 PostgreSQL 执行写操作；未将 InMemory Repository 改为数据库 Repository；未修改其他已验收模块的业务规则。
+
+### 10.10 FIX-01 结论
+
+Repository 所有写操作均具备线程安全保护，日志编号与记录 ID 并发唯一，状态流转与事件追加原子一致，8 个新增测试全部通过，后端专项与全量测试、Ruff、Mypy、前端全量门禁及 GitHub Actions 后端 CI 均通过。数据库治理授权边界未变化，FIX-01 完成，等待负责人复核。
