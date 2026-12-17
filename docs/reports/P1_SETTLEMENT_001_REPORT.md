@@ -262,3 +262,47 @@ CI 仅有 Node.js 20 actions 弃用提示，不影响作业结论。
 | 生产数据 / 真实付款 | `NOT AUTHORIZED` |
 
 本阶段严格保持上述治理边界，未越权实施数据库、生产数据或真实支付能力。
+
+## 11. FIX-01：计量核实与工程量确认流程缺口修复
+
+### 11.1 缺陷原因
+
+原实现存在三处互相放大的缺口：
+
+- `InMemorySettlementRepository.verify_measurement()` 对未提交的计量行回退使用申报数量和申报金额，导致遗漏行被当作已核实。
+- `review_measurement()` 只检查状态机流转，不检查是否存在完整有效的 `VerificationRecord`，因此现场核实未完成仍可进入复核。
+- `confirm_measurement()` 在核实记录缺失时回退到申报数量，且缺少完整核实记录复用校核，可能把未核实数量确认为工程量。
+
+### 11.2 修改内容
+
+修复提交：`7f826387a024a7ffd73585b48055e186f9540107`
+
+- `apps/api/app/modules/settlement.py`
+  - 新增 `_require_complete_verification()`：统一校验核实记录存在、覆盖全部计量行、无重复行、无未知行、数量非负、金额按合同单价重新计算、合计一致；校验过程不修改实体。
+  - `verify_measurement()` 要求在写入前显式收到全部计量行的核实数量，禁止缺失、重复、未知行和负数；校验全部通过后才写入计量行、核实记录和事件。
+  - `review_measurement()` 在状态流转前要求完整有效的现场核实记录。
+  - `confirm_measurement()` 在状态流转后要求完整有效的现场核实记录，确认数量取自核实记录，确认金额由核实数量乘合同单价在后端计算；重复确认仍由状态机拒绝，不重复累计。
+- `apps/api/tests/test_settlement.py`
+  - 新增 12 项真实 FastAPI `TestClient` 测试，覆盖无记录复核、无记录确认、遗漏行、重复行、未知行、零数量明确登记、完整流程、核实数量与确认数量一致、失败无副作用、重复确认、复核/确认阶段重新校核覆盖性。
+
+正常流程保持 `draft → submitted → verifying → reviewed → confirmed`；驳回、撤回等既有状态流转未改变。
+
+### 11.3 本地验证证据
+
+- 结算专项：`python -m pytest apps/api/tests/test_settlement.py -q`，20 passed。
+- 后端全量（排除本地未启动的 PostgreSQL/Redis 依赖用例）：`480 passed`。
+- 本地执行完整命令时，`test_health.py::test_readiness_checks_real_dependencies`、`test_infra_connections.py` 两项因本机未启动测试用 PostgreSQL/Redis 服务失败；该失败与本次代码修复无关，未连接业务 PostgreSQL。
+- `ruff check app tests`：`All checks passed!`
+- `mypy app`：`Success: no issues found in 52 source files`
+- 前端文件未修改，未重新运行前端 CI；本次修复不需要前端回归。
+
+### 11.4 CI 结果
+
+- backend-ci Run ID：`50008242018`（提交 `7f826387a024a7ffd73585b48055e186f9540107`）。
+- 首次运行与失败重跑均被 GitHub Actions 账户侧阻止，作业未实际启动；标注为 `The job was not started because recent account payments have failed or your spending limit needs to be increased`。
+- `api-test`、`worker-test`、`compose-validate` 均因此未完成，不能虚报为成功。
+- 解除 GitHub Actions 计费/额度限制后，需要重新运行该 workflow 才能取得可验收的 Backend CI Job 结果。
+
+### 11.5 治理边界确认
+
+GD-06、GD-07、G0 / Design Gate、B1 / B2 / B3、ORM / Alembic、DDL / DML、生产数据与真实支付授权状态均未改变；本次继续使用 `InMemorySettlementRepository`，未新增数据库持久化代码、未连接业务 PostgreSQL、未执行支付或银行操作。
