@@ -28,6 +28,7 @@ from app.api.reporting import router as reporting_router
 from app.api.safety import router as safety_router
 from app.api.schedule import router as schedule_router
 from app.api.settlement import router as settlement_router
+from app.api.site_log import router as site_log_router
 from app.api.subcontract import router as subcontract_router
 from app.api.wbs import router as wbs_router
 from app.core.config import Settings, get_settings
@@ -56,6 +57,7 @@ from app.modules.settlement import (
     UpstreamItem,
     UpstreamRecord,
 )
+from app.modules.site_log import InMemorySiteLogRepository, SiteLogService
 from app.modules.subcontract import InMemorySubcontractRepository
 from app.modules.wbs import InMemoryTaskRepository
 
@@ -389,6 +391,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         project_exists=lambda project_id: app.state.project_repository.get(project_id) is not None,
     )
 
+    # 施工日志：关联上游数据仅只读校验项目归属，不修改任何上游台账
+    app.state.site_log_repository = InMemorySiteLogRepository(
+        project_exists=lambda project_id: app.state.project_repository.get(project_id) is not None,
+        wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
+        labor_lookup=lambda project_id, person_id: app.state.labor_repository.get_person(
+            project_id, person_id
+        ),
+        equipment_lookup=lambda project_id, equipment_id: (
+            app.state.equipment_repository.get_equipment(project_id, equipment_id)
+        ),
+        material_lookup=lambda project_id, material_id: app.state.materials_repository.get_material(
+            project_id, material_id
+        ),
+        quality_issue_lookup=lambda project_id, issue_id: app.state.quality_repository.get_issue(
+            project_id, issue_id
+        ),
+        safety_issue_lookup=lambda project_id, issue_id: app.state.safety_repository.get_issue(
+            project_id, issue_id
+        ),
+    )
+    app.state.site_log_service = SiteLogService(app.state.site_log_repository)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=effective_settings.cors_allowed_origins,
@@ -433,6 +457,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(change_router, prefix="/api/v1")
     app.include_router(settlement_router, prefix="/api/v1")
     app.include_router(reporting_router, prefix="/api/v1")
+    app.include_router(site_log_router, prefix="/api/v1")
     return app
 
 

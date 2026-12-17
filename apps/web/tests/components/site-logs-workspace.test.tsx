@@ -1,0 +1,371 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+
+import { SiteLogsWorkspace } from "@/app/(app)/site-logs/site-logs-workspace";
+
+const siteLogMocks = vi.hoisted(() => ({
+  addAttachment: vi.fn(),
+  addWorkItem: vi.fn(),
+  archiveSiteLog: vi.fn(),
+  createSiteLog: vi.fn(),
+  getSiteLog: vi.fn(),
+  getSiteLogStatistics: vi.fn(),
+  listSiteLogs: vi.fn(),
+  removeAttachment: vi.fn(),
+  removeWorkItem: vi.fn(),
+  returnSiteLog: vi.fn(),
+  setCoordination: vi.fn(),
+  setEquipmentRecords: vi.fn(),
+  setLaborRecords: vi.fn(),
+  setMaterialRecords: vi.fn(),
+  setQualitySafety: vi.fn(),
+  submitSiteLog: vi.fn(),
+  updateSiteLog: vi.fn(),
+}));
+
+const apiMocks = vi.hoisted(() => ({ listProjects: vi.fn() }));
+
+vi.mock("@/lib/site-log-api", () => siteLogMocks);
+
+vi.mock("@/lib/api-client", () => ({
+  ...apiMocks,
+  describeApiError: (error: unknown) => ({
+    title: "请求失败",
+    description: error instanceof Error ? error.message : "未知错误",
+  }),
+}));
+
+const SECTION_NAMES = [
+  "总览",
+  "日志列表",
+  "新建施工日志",
+  "当日施工内容",
+  "人员投入",
+  "机械设备投入",
+  "材料使用记录",
+  "质量与安全情况",
+  "现场协调事项",
+  "附件与现场照片",
+  "日志提交与归档",
+  "日志统计分析",
+] as const;
+
+function envelope<T>(data: T) {
+  return { data };
+}
+
+function siteLog(projectId: string, overrides: Record<string, unknown> = {}) {
+  const second = projectId === "p2";
+  return {
+    id: second ? "log-2" : "log-1",
+    project_id: projectId,
+    log_no: second ? "SL-20261218-002" : "SL-20261217-001",
+    log_date: "2026-12-17",
+    weather: "晴",
+    temperature: "12℃",
+    construction_location: "A 区基坑",
+    construction_team: "钢筋一班",
+    title: "基坑开挖与支护施工",
+    overview: "完成基坑东侧开挖 120m³。",
+    supervisor_note: "",
+    status: "draft",
+    work_items: [],
+    labor_records: [],
+    equipment_records: [],
+    material_records: [],
+    quality_safety: [],
+    coordination: [],
+    attachments: [],
+    events: [],
+    created_at: "2026-12-17 08:00:00",
+    updated_at: "2026-12-17 08:00:00",
+    ...overrides,
+  };
+}
+
+function statistics() {
+  return {
+    total: 3,
+    draft: 2,
+    submitted: 1,
+    returned: 0,
+    archived: 0,
+    by_date: [
+      { log_date: "2026-12-17", count: 2 },
+      { log_date: "2026-12-16", count: 1 },
+    ],
+    by_team: [{ team: "钢筋一班", count: 2 }],
+    by_location: [{ location: "A 区基坑", count: 2 }],
+    labor_trend: [{ log_date: "2026-12-17", value: 12 }],
+    equipment_trend: [{ log_date: "2026-12-17", value: 3 }],
+    material_summary: [
+      { material_name: "商品混凝土", unit: "m3", total_quantity: "120.00", count: 1 },
+    ],
+    stop_count: 0,
+    abnormal_count: 0,
+  };
+}
+
+function mockProjectData(projectId: string, log: Record<string, unknown> = {}) {
+  const item = siteLog(projectId, log);
+  siteLogMocks.listSiteLogs.mockResolvedValue(envelope({ items: [item] }));
+  siteLogMocks.getSiteLog.mockResolvedValue(envelope(item));
+  siteLogMocks.getSiteLogStatistics.mockResolvedValue(envelope(statistics()));
+}
+
+async function renderWorkspace() {
+  render(<SiteLogsWorkspace />);
+  await screen.findByRole("tablist", { name: "施工日志与现场日报分区" });
+  await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+  expect(await screen.findByRole("tabpanel")).toHaveAttribute("id", "site-log-panel");
+}
+
+async function openSection(name: string) {
+  fireEvent.click(screen.getByRole("tab", { name }));
+  await waitFor(() =>
+    expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true"),
+  );
+}
+
+beforeEach(() => {
+  Object.values(siteLogMocks).forEach((mock) => mock.mockReset());
+  apiMocks.listProjects.mockReset();
+  apiMocks.listProjects.mockResolvedValue(
+    envelope([
+      { id: "p1", name: "一号项目", code: "P1" },
+      { id: "p2", name: "二号项目", code: "P2" },
+    ]),
+  );
+  mockProjectData("p1");
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+describe("施工日志工作台", () => {
+  it("渲染 12 个分区并默认展示总览", async () => {
+    await renderWorkspace();
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([...SECTION_NAMES]);
+    expect(screen.getByRole("tab", { name: "总览" })).toHaveAttribute("aria-selected", "true");
+    const panel = screen.getByRole("tabpanel");
+    expect(within(panel).getByText("SL-20261217-001")).toBeTruthy();
+    expect(within(panel).getByText("3")).toBeTruthy();
+  });
+
+  it("切换项目后重新加载对应项目数据", async () => {
+    await renderWorkspace();
+    mockProjectData("p2");
+    fireEvent.change(screen.getByLabelText("选择项目"), { target: { value: "p2" } });
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    expect(siteLogMocks.listSiteLogs).toHaveBeenCalledWith(
+      "p2",
+      expect.objectContaining({ page: 1 }),
+    );
+    await waitFor(() => expect(siteLogMocks.getSiteLog).toHaveBeenCalledWith("p2", "log-2"));
+    expect(await screen.findByText("SL-20261218-002")).toBeTruthy();
+  });
+
+  it("新建施工日志表单提交调用 createSiteLog", async () => {
+    await renderWorkspace();
+    await openSection("新建施工日志");
+
+    siteLogMocks.createSiteLog.mockResolvedValue(envelope(siteLog("p1")));
+    fireEvent.change(screen.getByLabelText(/^施工日期/), { target: { value: "2026-12-18" } });
+    fireEvent.change(screen.getByLabelText(/^天气/), { target: { value: "多云" } });
+    fireEvent.change(screen.getByLabelText("温度"), { target: { value: "10℃" } });
+    fireEvent.change(screen.getByLabelText(/^施工部位/), { target: { value: "B 区主体" } });
+    fireEvent.change(screen.getByLabelText("施工班组"), { target: { value: "木工班" } });
+    fireEvent.change(screen.getByLabelText(/^日志标题/), { target: { value: "主体模板支设" } });
+    fireEvent.change(screen.getByLabelText("总体情况摘要"), {
+      target: { value: "完成三层模板支设。" },
+    });
+    fireEvent.submit(screen.getByRole("form", { name: "新建施工日志表单" }));
+
+    await waitFor(() =>
+      expect(siteLogMocks.createSiteLog).toHaveBeenCalledWith(
+        "p1",
+        expect.objectContaining({
+          log_date: "2026-12-18",
+          weather: "多云",
+          title: "主体模板支设",
+          construction_location: "B 区主体",
+        }),
+      ),
+    );
+    await waitFor(() => expect(siteLogMocks.listSiteLogs.mock.calls.length).toBeGreaterThan(1));
+  });
+
+  it("施工内容新增调用 addWorkItem、删除调用 removeWorkItem", async () => {
+    await renderWorkspace();
+    await openSection("当日施工内容");
+
+    siteLogMocks.addWorkItem.mockResolvedValue(
+      envelope({ id: "wi-9", wbs_task_id: null, content: "绑扎基础钢筋" }),
+    );
+    fireEvent.change(screen.getByLabelText("施工内容"), { target: { value: "绑扎基础钢筋" } });
+    fireEvent.change(screen.getByLabelText("计划工程量"), { target: { value: "10.00" } });
+    fireEvent.submit(screen.getByRole("form", { name: "新增施工内容表单" }));
+    await waitFor(() =>
+      expect(siteLogMocks.addWorkItem).toHaveBeenCalledWith(
+        "p1",
+        "log-1",
+        expect.objectContaining({ content: "绑扎基础钢筋", planned_quantity: "10.00" }),
+      ),
+    );
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+
+    mockProjectData("p1", {
+      work_items: [
+        {
+          id: "wi-1",
+          wbs_task_id: null,
+          construction_location: "A 区基坑",
+          process: "钢筋",
+          content: "绑扎基础钢筋",
+          planned_quantity: "10.00",
+          actual_quantity: "9.50",
+          unit: "t",
+          completion: "95%",
+          construction_team: "钢筋一班",
+          remark: "",
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    await waitFor(() => expect(screen.getByText("绑扎基础钢筋")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /删除施工内容/ }));
+    await waitFor(() =>
+      expect(siteLogMocks.removeWorkItem).toHaveBeenCalledWith("p1", "log-1", "wi-1"),
+    );
+  });
+
+  it("草稿日志可提交并调用 submitSiteLog", async () => {
+    await renderWorkspace();
+    await openSection("日志提交与归档");
+
+    siteLogMocks.submitSiteLog.mockResolvedValue(envelope(siteLog("p1", { status: "submitted" })));
+    fireEvent.change(screen.getByLabelText("流转意见"), { target: { value: "同意提交" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交" }));
+    await waitFor(() =>
+      expect(siteLogMocks.submitSiteLog).toHaveBeenCalledWith("p1", "log-1", "同意提交"),
+    );
+  });
+
+  it("已提交日志展示退回与归档按钮，归档调用 archiveSiteLog", async () => {
+    await renderWorkspace();
+    mockProjectData("p1", {
+      status: "submitted",
+      events: [
+        {
+          id: "e1",
+          action: "submit",
+          from_status: "draft",
+          to_status: "submitted",
+          comment: "",
+          operator: "张三",
+          created_at: "2026-12-17 09:00:00",
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    await openSection("日志提交与归档");
+
+    expect(screen.getByRole("button", { name: "退回" })).toBeTruthy();
+    siteLogMocks.archiveSiteLog.mockResolvedValue(envelope(siteLog("p1", { status: "archived" })));
+    fireEvent.click(screen.getByRole("button", { name: "归档" }));
+    await waitFor(() =>
+      expect(siteLogMocks.archiveSiteLog).toHaveBeenCalledWith("p1", "log-1", ""),
+    );
+  });
+
+  it("已归档日志展示禁止编辑提示", async () => {
+    await renderWorkspace();
+    mockProjectData("p1", { status: "archived" });
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    await openSection("日志提交与归档");
+
+    expect(screen.getByText(/已归档，禁止编辑/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "提交" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "归档" })).toBeNull();
+  });
+
+  it("日志列表筛选条件传递给 listSiteLogs", async () => {
+    await renderWorkspace();
+    await openSection("日志列表");
+
+    fireEvent.change(screen.getByLabelText("按日期筛选"), { target: { value: "2026-12-17" } });
+    fireEvent.change(screen.getByLabelText("按状态筛选"), { target: { value: "submitted" } });
+    fireEvent.change(screen.getByLabelText("按关键词搜索"), { target: { value: "基坑" } });
+    fireEvent.click(screen.getByRole("button", { name: "查询" }));
+
+    await waitFor(() =>
+      expect(siteLogMocks.listSiteLogs).toHaveBeenLastCalledWith(
+        "p1",
+        expect.objectContaining({
+          log_date: "2026-12-17",
+          status: "submitted",
+          search: "基坑",
+          page: 1,
+        }),
+      ),
+    );
+  });
+
+  it("加载失败时展示错误并可重试恢复", async () => {
+    siteLogMocks.listSiteLogs.mockRejectedValueOnce(new Error("网络中断"));
+    render(<SiteLogsWorkspace />);
+    const alert = await screen.findByText(/施工日志数据加载失败/);
+    expect(alert.textContent).toContain("网络中断");
+    mockProjectData("p1");
+    fireEvent.click(within(alert).getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    expect(screen.getByText("SL-20261217-001")).toBeTruthy();
+  });
+
+  it("人员投入整表保存调用 setLaborRecords", async () => {
+    await renderWorkspace();
+    mockProjectData("p1", {
+      labor_records: [
+        {
+          id: "lr-1",
+          labor_company: "劳务一队",
+          team: "钢筋一班",
+          trade: "钢筋工",
+          attendance_count: 10,
+          working_count: 10,
+          absence_count: 0,
+          work_content: "绑扎钢筋",
+          remark: "",
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    await openSection("人员投入");
+
+    const row = await screen.findByRole("group", { name: "人员记录 1" });
+    fireEvent.change(within(row).getByLabelText("出勤人数"), { target: { value: "12" } });
+    siteLogMocks.setLaborRecords.mockResolvedValue(envelope([]));
+    fireEvent.click(screen.getByRole("button", { name: "保存人员投入" }));
+    await waitFor(() =>
+      expect(siteLogMocks.setLaborRecords).toHaveBeenCalledWith(
+        "p1",
+        "log-1",
+        expect.arrayContaining([
+          expect.objectContaining({ attendance_count: 12, labor_company: "劳务一队" }),
+        ]),
+      ),
+    );
+  });
+
+  it("无数据分区展示空状态", async () => {
+    await renderWorkspace();
+    await openSection("人员投入");
+    expect(screen.getByText("暂无记录")).toBeTruthy();
+  });
+});

@@ -436,6 +436,13 @@ export const PERMISSION_CODES = [
   "settlement:payment:withdraw",
   "settlement:statistics:read",
   "settlement:warning:read",
+  // site-logs: 施工日志与现场日报
+  "site_log:log:create",
+  "site_log:log:read",
+  "site_log:log:update",
+  "site_log:log:submit",
+  "site_log:log:archive",
+  "site_log:statistics:read",
 ] as const;
 
 export type PermissionCode = (typeof PERMISSION_CODES)[number];
@@ -468,6 +475,7 @@ export const PERMISSIONS = {
   SETTLEMENT_REVIEW: "settlement:settlement:review",
   SETTLEMENT_PAYMENT_VIEW: "settlement:payment:read",
   SETTLEMENT_PAYMENT_RECORD: "settlement:payment:paid",
+  SITE_LOG_VIEW: "site_log:log:read",
 } as const satisfies Record<string, PermissionCode>;
 
 export const PERMISSION_GROUPS = {

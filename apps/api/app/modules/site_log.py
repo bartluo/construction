@@ -1,0 +1,1065 @@
+"""施工日志与现场日报管理模块（运行时内存数据，不构成持久化或正式授权能力）。
+
+业务口径：
+- 施工日志是每日现场活动的**记录快照**，不是正式出库单、考勤表、设备费用单或工期计划。
+- 关联 WBS / 劳务 / 设备 / 物料 / 质量 / 安全数据仅**只读校验项目归属**，不修改上游模块。
+- 材料使用、人员投入、设备投入、工期影响均**不自动**写入对应上游正式台账。
+- 日志编号在项目范围内唯一；状态机 draft / submitted / returned / archived。
+- 系统当前没有正式身份授权，操作人统一标注「未建立身份」，不虚构人员身份。
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel, Field, model_validator
+
+from app.core.exceptions import BusinessRuleError, ConflictError, NotFoundError
+
+# ---------------------------------------------------------------------------
+# 数值与校验辅助
+# ---------------------------------------------------------------------------
+
+MONEY_PLACES = 2
+QUANTITY_PLACES = 2
+
+WEEKDAYS = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+
+
+def _decimal(value: Any, *, places: int = QUANTITY_PLACES, field: str = "") -> Decimal:
+    """把输入规范化为非负 Decimal，统一四舍五入，禁止浮点直算。"""
+    if isinstance(value, Decimal):
+        raw = value
+    elif isinstance(value, bool):
+        raise BusinessRuleError(f"{field}不能为布尔值")
+    elif isinstance(value, (int, float, str)):
+        raw = Decimal(str(value))
+    else:
+        raise BusinessRuleError(f"{field}必须为数值")
+    quantized = raw.quantize(Decimal(f"1e-{places}"), rounding=ROUND_HALF_UP)
+    if quantized < 0:
+        raise BusinessRuleError(f"{field}不得为负数")
+    return quantized
+
+
+def _money(value: Any, *, field: str = "") -> Decimal:
+    return _decimal(value, places=MONEY_PLACES, field=field)
+
+
+def _quantity(value: Any, *, field: str = "") -> Decimal:
+    return _decimal(value, places=QUANTITY_PLACES, field=field)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _operator_label() -> str:
+    """当前无正式身份上下文，明确标注未建立身份，不虚构人员身份。"""
+    return "未建立身份"
+
+
+def _weekday(day: date) -> str:
+    return WEEKDAYS[day.weekday()]
+
+
+# ---------------------------------------------------------------------------
+# 输入模型
+# ---------------------------------------------------------------------------
+
+
+class _NormalizedInput(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize(cls, data: Any) -> Any:
+        if isinstance(data, BaseModel):
+            return data.model_dump()
+        return data
+
+
+class SiteLogInput(_NormalizedInput):
+    """施工日志基本信息。"""
+
+    log_date: date
+    weather: str = Field(min_length=1, max_length=50)
+    temperature: str | None = Field(default=None, max_length=30)
+    construction_location: str = Field(min_length=1, max_length=200)
+    construction_team: str = Field(default="", max_length=200)
+    title: str = Field(min_length=1, max_length=200)
+    overview: str = Field(default="", max_length=4000)
+    supervisor_note: str = Field(default="", max_length=2000)
+
+    @model_validator(mode="after")
+    def _valid_date(self) -> SiteLogInput:
+        # 施工日期必须有效（不早于项目起始是上层项目约束，这里保证日期可解析）
+        if self.log_date is None:
+            raise BusinessRuleError("施工日期必须有效")
+        return self
+
+
+class SiteLogPatch(_NormalizedInput):
+    log_date: date | None = None
+    weather: str | None = Field(default=None, min_length=1, max_length=50)
+    temperature: str | None = Field(default=None, max_length=30)
+    construction_location: str | None = Field(default=None, min_length=1, max_length=200)
+    construction_team: str | None = Field(default=None, max_length=200)
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    overview: str | None = Field(default=None, max_length=4000)
+    supervisor_note: str | None = Field(default=None, max_length=2000)
+
+
+class WorkItemInput(_NormalizedInput):
+    """当日施工内容。"""
+
+    wbs_task_id: str | None = Field(default=None, max_length=64)
+    construction_location: str = Field(default="", max_length=200)
+    process: str = Field(default="", max_length=200)
+    content: str = Field(default="", max_length=2000)
+    planned_quantity: Decimal | None = None
+    actual_quantity: Decimal | None = None
+    unit: str = Field(default="", max_length=20)
+    completion: str = Field(default="", max_length=200)
+    construction_team: str = Field(default="", max_length=200)
+    remark: str = Field(default="", max_length=2000)
+
+    @model_validator(mode="after")
+    def _quantities(self) -> WorkItemInput:
+        self.planned_quantity = (
+            _quantity(self.planned_quantity, field="计划完成量")
+            if self.planned_quantity is not None
+            else None
+        )
+        self.actual_quantity = (
+            _quantity(self.actual_quantity, field="实际完成量")
+            if self.actual_quantity is not None
+            else None
+        )
+        return self
+
+
+class LaborInput(_NormalizedInput):
+    """人员投入记录（当日现场快照，不修改劳务考勤）。"""
+
+    labor_company: str = Field(default="", max_length=200)
+    team: str = Field(default="", max_length=200)
+    trade: str = Field(default="", max_length=100)
+    attendance_count: int = Field(default=0, ge=0)
+    working_count: int = Field(default=0, ge=0)
+    absence_count: int = Field(default=0, ge=0)
+    work_content: str = Field(default="", max_length=1000)
+    remark: str = Field(default="", max_length=1000)
+
+
+class EquipmentInput(_NormalizedInput):
+    """机械设备投入记录（只读关联设备，不改变设备状态/费用）。"""
+
+    equipment_id: str | None = Field(default=None, max_length=64)
+    equipment_name: str = Field(default="", max_length=200)
+    equipment_no: str = Field(default="", max_length=100)
+    usage_location: str = Field(default="", max_length=200)
+    machine_shift: Decimal | None = None
+    usage_hours: Decimal | None = None
+    work_status: str = Field(default="", max_length=200)
+    fault_status: str = Field(default="", max_length=200)
+    remark: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def _quantities(self) -> EquipmentInput:
+        self.machine_shift = (
+            _quantity(self.machine_shift, field="使用台班")
+            if self.machine_shift is not None
+            else None
+        )
+        self.usage_hours = (
+            _quantity(self.usage_hours, field="使用时长") if self.usage_hours is not None else None
+        )
+        return self
+
+
+class MaterialUseInput(_NormalizedInput):
+    """材料使用记录（现场消耗记录，不自动扣减库存、不重复计入出库台账）。"""
+
+    material_id: str | None = Field(default=None, max_length=64)
+    material_name: str = Field(default="", max_length=200)
+    specification: str = Field(default="", max_length=100)
+    used_quantity: Decimal | None = None
+    unit: str = Field(default="", max_length=20)
+    usage_location: str = Field(default="", max_length=200)
+    remark: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def _quantity(self) -> MaterialUseInput:
+        self.used_quantity = (
+            _quantity(self.used_quantity, field="使用数量")
+            if self.used_quantity is not None
+            else None
+        )
+        return self
+
+
+class QualitySafetyInput(_NormalizedInput):
+    """质量与安全情况。"""
+
+    quality_check: str = Field(default="", max_length=2000)
+    quality_issue_desc: str = Field(default="", max_length=2000)
+    quality_rectify: str = Field(default="", max_length=2000)
+    quality_issue_id: str | None = Field(default=None, max_length=64)
+    safety_check: str = Field(default="", max_length=2000)
+    safety_hazard_desc: str = Field(default="", max_length=2000)
+    safety_rectify: str = Field(default="", max_length=2000)
+    safety_issue_id: str | None = Field(default=None, max_length=64)
+    emergency_events: str = Field(default="", max_length=2000)
+
+
+class CoordinationInput(_NormalizedInput):
+    """现场协调与异常事项。"""
+
+    coordination_items: str = Field(default="", max_length=2000)
+    design_issue: str = Field(default="", max_length=2000)
+    construction_obstacle: str = Field(default="", max_length=2000)
+    weather_impact: str = Field(default="", max_length=2000)
+    work_stop: bool = False
+    stop_reason: str = Field(default="", max_length=2000)
+    days_affected: Decimal | None = None
+    hours_affected: Decimal | None = None
+    responsible_unit: str = Field(default="", max_length=200)
+    handling_suggestion: str = Field(default="", max_length=2000)
+    follow_up_status: str = Field(default="", max_length=100)
+
+    @model_validator(mode="after")
+    def _quantities(self) -> CoordinationInput:
+        self.days_affected = (
+            _quantity(self.days_affected, field="影响工期(天)")
+            if self.days_affected is not None
+            else None
+        )
+        self.hours_affected = (
+            _quantity(self.hours_affected, field="影响工期(小时)")
+            if self.hours_affected is not None
+            else None
+        )
+        return self
+
+
+class AttachmentInput(_NormalizedInput):
+    """附件元数据（文件内容存 storage，不放进业务记录）。"""
+
+    category: Literal["photo", "record", "inspection", "other"] = "other"
+    file_name: str = Field(default="", max_length=255)
+    content_type: str = Field(default="", max_length=100)
+    storage_key: str = Field(default="", max_length=500)
+    size: int = Field(default=0, ge=0)
+    note: str = Field(default="", max_length=500)
+
+
+class FileMeta(BaseModel):
+    name: str = ""
+    content_type: str = ""
+    storage_key: str = ""
+    size: int = 0
+
+
+class SiteLogAttachment(BaseModel):
+    id: str
+    category: Literal["photo", "record", "inspection", "other"]
+    file: FileMeta
+    note: str = ""
+    status: Literal["stored", "missing"] = "stored"
+    created_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# 持久化模型
+# ---------------------------------------------------------------------------
+
+LogStatus = Literal["draft", "submitted", "returned", "archived"]
+
+
+class WorkItem(BaseModel):
+    id: str
+    wbs_task_id: str | None = None
+    construction_location: str = ""
+    process: str = ""
+    content: str = ""
+    planned_quantity: Decimal | None = None
+    actual_quantity: Decimal | None = None
+    unit: str = ""
+    completion: str = ""
+    construction_team: str = ""
+    remark: str = ""
+
+
+class LaborRecord(BaseModel):
+    id: str
+    labor_company: str = ""
+    team: str = ""
+    trade: str = ""
+    attendance_count: int = 0
+    working_count: int = 0
+    absence_count: int = 0
+    work_content: str = ""
+    remark: str = ""
+
+
+class EquipmentRecord(BaseModel):
+    id: str
+    equipment_id: str | None = None
+    equipment_name: str = ""
+    equipment_no: str = ""
+    usage_location: str = ""
+    machine_shift: Decimal | None = None
+    usage_hours: Decimal | None = None
+    work_status: str = ""
+    fault_status: str = ""
+    remark: str = ""
+
+
+class MaterialUseRecord(BaseModel):
+    id: str
+    material_id: str | None = None
+    material_name: str = ""
+    specification: str = ""
+    used_quantity: Decimal | None = None
+    unit: str = ""
+    usage_location: str = ""
+    remark: str = ""
+
+
+class QualitySafetyRecord(BaseModel):
+    id: str
+    quality_check: str = ""
+    quality_issue_desc: str = ""
+    quality_rectify: str = ""
+    quality_issue_id: str | None = None
+    safety_check: str = ""
+    safety_hazard_desc: str = ""
+    safety_rectify: str = ""
+    safety_issue_id: str | None = None
+    emergency_events: str = ""
+
+
+class CoordinationRecord(BaseModel):
+    id: str
+    coordination_items: str = ""
+    design_issue: str = ""
+    construction_obstacle: str = ""
+    weather_impact: str = ""
+    work_stop: bool = False
+    stop_reason: str = ""
+    days_affected: Decimal | None = None
+    hours_affected: Decimal | None = None
+    responsible_unit: str = ""
+    handling_suggestion: str = ""
+    follow_up_status: str = ""
+
+
+class StatusEvent(BaseModel):
+    id: str
+    action: str
+    from_status: LogStatus
+    to_status: LogStatus
+    comment: str = ""
+    operator: str
+    created_at: datetime
+
+
+class SiteLog(BaseModel):
+    id: str
+    project_id: str
+    log_no: str
+    log_date: date
+    weekday: str = ""
+    weather: str
+    temperature: str | None = None
+    construction_location: str
+    construction_team: str = ""
+    title: str
+    overview: str = ""
+    supervisor_note: str = ""
+    status: LogStatus = "draft"
+    work_items: list[WorkItem] = Field(default_factory=list)
+    labor_records: list[LaborRecord] = Field(default_factory=list)
+    equipment_records: list[EquipmentRecord] = Field(default_factory=list)
+    material_records: list[MaterialUseRecord] = Field(default_factory=list)
+    quality_safety: list[QualitySafetyRecord] = Field(default_factory=list)
+    coordination: list[CoordinationRecord] = Field(default_factory=list)
+    attachments: list[SiteLogAttachment] = Field(default_factory=list)
+    events: list[StatusEvent] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class SiteLogDetail(SiteLog):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# 统计模型
+# ---------------------------------------------------------------------------
+
+
+class DateCount(BaseModel):
+    log_date: date
+    count: int
+
+
+class TeamCount(BaseModel):
+    team: str
+    count: int
+
+
+class LocationCount(BaseModel):
+    location: str
+    count: int
+
+
+class TrendPoint(BaseModel):
+    log_date: date
+    value: int
+
+
+class MaterialSummary(BaseModel):
+    material_name: str
+    unit: str
+    total_quantity: Decimal
+    count: int
+
+
+class SiteLogStatistics(BaseModel):
+    total: int
+    draft: int
+    submitted: int
+    returned: int
+    archived: int
+    by_date: list[DateCount]
+    by_team: list[TeamCount]
+    by_location: list[LocationCount]
+    labor_trend: list[TrendPoint]
+    equipment_trend: list[TrendPoint]
+    material_summary: list[MaterialSummary]
+    stop_count: int
+    abnormal_count: int
+
+
+# ---------------------------------------------------------------------------
+# 关联 Lookup（只读，用于校验项目归属）
+# ---------------------------------------------------------------------------
+
+
+class WbsLookup(Protocol):
+    def __call__(self, project_id: str, task_id: str) -> Any: ...
+
+
+class LaborLookup(Protocol):
+    def __call__(self, project_id: str, person_id: str) -> Any: ...
+
+
+class EquipmentLookup(Protocol):
+    def __call__(self, project_id: str, equipment_id: str) -> Any: ...
+
+
+class MaterialLookup(Protocol):
+    def __call__(self, project_id: str, material_id: str) -> Any: ...
+
+
+class QualityIssueLookup(Protocol):
+    def __call__(self, project_id: str, issue_id: str) -> Any: ...
+
+
+class SafetyIssueLookup(Protocol):
+    def __call__(self, project_id: str, issue_id: str) -> Any: ...
+
+
+class ProjectExists(Protocol):
+    def __call__(self, project_id: str) -> bool: ...
+
+
+class SiteLogRepository(Protocol):
+    def list_logs(
+        self,
+        project_id: str,
+        *,
+        log_date: date | None = None,
+        status: LogStatus | None = None,
+        search: str | None = None,
+    ) -> list[SiteLog]: ...
+    def get_log(self, project_id: str, log_id: str) -> SiteLogDetail: ...
+    def create_log(self, project_id: str, data: SiteLogInput) -> SiteLogDetail: ...
+    def update_log(self, project_id: str, log_id: str, data: SiteLogPatch) -> SiteLogDetail: ...
+    def submit_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail: ...
+    def return_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail: ...
+    def archive_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail: ...
+    def add_work_item(self, project_id: str, log_id: str, data: WorkItemInput) -> SiteLogDetail: ...
+    def remove_work_item(self, project_id: str, log_id: str, item_id: str) -> SiteLogDetail: ...
+    def set_labor_records(
+        self, project_id: str, log_id: str, items: list[LaborInput]
+    ) -> SiteLogDetail: ...
+    def set_equipment_records(
+        self, project_id: str, log_id: str, items: list[EquipmentInput]
+    ) -> SiteLogDetail: ...
+    def set_material_records(
+        self, project_id: str, log_id: str, items: list[MaterialUseInput]
+    ) -> SiteLogDetail: ...
+    def set_quality_safety(
+        self, project_id: str, log_id: str, data: QualitySafetyInput
+    ) -> SiteLogDetail: ...
+    def set_coordination(
+        self, project_id: str, log_id: str, data: CoordinationInput
+    ) -> SiteLogDetail: ...
+    def add_attachment(
+        self, project_id: str, log_id: str, data: AttachmentInput
+    ) -> SiteLogDetail: ...
+    def remove_attachment(
+        self, project_id: str, log_id: str, attachment_id: str
+    ) -> SiteLogDetail: ...
+    def statistics(self, project_id: str) -> SiteLogStatistics: ...
+
+
+# ---------------------------------------------------------------------------
+# 工具
+# ---------------------------------------------------------------------------
+
+
+def _event(action: str, from_status: LogStatus, to_status: LogStatus, comment: str) -> StatusEvent:
+    return StatusEvent(
+        id=f"evt-{_now().timestamp()}-{abs(hash(action + to_status + comment)) % 100000}",
+        action=action,
+        from_status=from_status,
+        to_status=to_status,
+        comment=comment,
+        operator=_operator_label(),
+        created_at=_now(),
+    )
+
+
+def _next_code(existing: list[str], width: int = 4) -> str:
+    """从已有编号中提取尾部数字并递增，保证项目内编号唯一。"""
+    nums: list[int] = []
+    for code in existing:
+        digits = "".join(ch for ch in code if ch.isdigit())
+        if digits:
+            nums.append(int(digits))
+    return str(max(nums, default=0) + 1).zfill(width)
+
+
+# ---------------------------------------------------------------------------
+# InMemory Repository
+# ---------------------------------------------------------------------------
+
+
+class InMemorySiteLogRepository:
+    """施工日志内存仓库。
+
+    - 每个项目一个 bucket，严格 project_id 隔离。
+    - 关联数据仅通过只读 lookup 校验项目归属，不修改上游。
+    """
+
+    def __init__(
+        self,
+        *,
+        project_exists: ProjectExists,
+        wbs_lookup: WbsLookup | None = None,
+        labor_lookup: LaborLookup | None = None,
+        equipment_lookup: EquipmentLookup | None = None,
+        material_lookup: MaterialLookup | None = None,
+        quality_issue_lookup: QualityIssueLookup | None = None,
+        safety_issue_lookup: SafetyIssueLookup | None = None,
+    ) -> None:
+        self._logs: dict[str, dict[str, SiteLog]] = {}
+        self._project_exists = project_exists
+        self._wbs_lookup = wbs_lookup
+        self._labor_lookup = labor_lookup
+        self._equipment_lookup = equipment_lookup
+        self._material_lookup = material_lookup
+        self._quality_issue_lookup = quality_issue_lookup
+        self._safety_issue_lookup = safety_issue_lookup
+
+    # ---- bucket helpers ----
+    def _bucket(self, project_id: str) -> dict[str, SiteLog]:
+        return self._logs.setdefault(project_id, {})
+
+    def _require_project(self, project_id: str) -> None:
+        if not self._project_exists(project_id):
+            raise NotFoundError("项目不存在")
+
+    def _require_log(self, project_id: str, log_id: str) -> SiteLog:
+        bucket = self._bucket(project_id)
+        log = bucket.get(log_id)
+        if log is None:
+            raise NotFoundError("施工日志不存在或不属于当前项目")
+        return log
+
+    def _writable(self, log: SiteLog) -> None:
+        if log.status == "archived":
+            raise BusinessRuleError("已归档日志禁止普通编辑，需先通过正规流程处理")
+        if log.status == "submitted":
+            raise BusinessRuleError("已提交日志禁止直接编辑，请先退回草稿修改")
+
+    # ---- 关联项目归属校验（只读） ----
+    def _check_wbs(self, project_id: str, task_id: str | None) -> None:
+        if task_id and self._wbs_lookup:
+            try:
+                self._wbs_lookup(project_id, task_id)
+            except NotFoundError as exc:
+                raise BusinessRuleError("关联 WBS 任务不存在或不属于当前项目") from exc
+
+    def _check_equipment(self, project_id: str, equipment_id: str | None) -> None:
+        if equipment_id and self._equipment_lookup:
+            try:
+                self._equipment_lookup(project_id, equipment_id)
+            except NotFoundError as exc:
+                raise BusinessRuleError("关联设备不存在或不属于当前项目") from exc
+
+    def _check_material(self, project_id: str, material_id: str | None) -> None:
+        if material_id and self._material_lookup:
+            try:
+                self._material_lookup(project_id, material_id)
+            except NotFoundError as exc:
+                raise BusinessRuleError("关联物料不存在或不属于当前项目") from exc
+
+    def _check_quality(self, project_id: str, issue_id: str | None) -> None:
+        if issue_id and self._quality_issue_lookup:
+            try:
+                self._quality_issue_lookup(project_id, issue_id)
+            except NotFoundError as exc:
+                raise BusinessRuleError("关联质量问题不存在或不属于当前项目") from exc
+
+    def _check_safety(self, project_id: str, issue_id: str | None) -> None:
+        if issue_id and self._safety_issue_lookup:
+            try:
+                self._safety_issue_lookup(project_id, issue_id)
+            except NotFoundError as exc:
+                raise BusinessRuleError("关联安全隐患不存在或不属于当前项目") from exc
+
+    # ---- CRUD ----
+    def list_logs(
+        self,
+        project_id: str,
+        *,
+        log_date: date | None = None,
+        status: LogStatus | None = None,
+        search: str | None = None,
+    ) -> list[SiteLog]:
+        self._require_project(project_id)
+        items = list(self._bucket(project_id).values())
+        if log_date is not None:
+            items = [item for item in items if item.log_date == log_date]
+        if status is not None:
+            items = [item for item in items if item.status == status]
+        if search:
+            needle = search.lower()
+            items = [
+                item
+                for item in items
+                if needle in item.log_no.lower()
+                or needle in item.title.lower()
+                or needle in item.construction_location.lower()
+                or needle in item.construction_team.lower()
+            ]
+        return sorted(items, key=lambda item: (item.log_date, item.log_no), reverse=True)
+
+    def get_log(self, project_id: str, log_id: str) -> SiteLogDetail:
+        self._require_project(project_id)
+        return SiteLogDetail.model_validate(self._require_log(project_id, log_id).model_dump())
+
+    def create_log(self, project_id: str, data: SiteLogInput) -> SiteLogDetail:
+        self._require_project(project_id)
+        bucket = self._bucket(project_id)
+        existing_nos = [log.log_no for log in bucket.values()]
+        log_no = "LOG-" + _next_code(existing_nos)
+        now = _now()
+        log = SiteLog(
+            id=f"sl-{now.timestamp()}-{abs(hash(log_no)) % 100000}",
+            project_id=project_id,
+            log_no=log_no,
+            log_date=data.log_date,
+            weekday=_weekday(data.log_date),
+            weather=data.weather,
+            temperature=data.temperature,
+            construction_location=data.construction_location,
+            construction_team=data.construction_team,
+            title=data.title,
+            overview=data.overview,
+            supervisor_note=data.supervisor_note,
+            status="draft",
+            events=[
+                StatusEvent(
+                    id=f"evt-{now.timestamp()}-create",
+                    action="create",
+                    from_status="draft",
+                    to_status="draft",
+                    comment="创建草稿",
+                    operator=_operator_label(),
+                    created_at=now,
+                )
+            ],
+            created_at=now,
+            updated_at=now,
+        )
+        bucket[log.id] = log
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    def update_log(self, project_id: str, log_id: str, data: SiteLogPatch) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        self._writable(log)
+        patch = data.model_dump(exclude_unset=True)
+        for field, value in patch.items():
+            setattr(log, field, value)
+        if "log_date" in patch:
+            log.weekday = _weekday(log.log_date)
+        log.updated_at = _now()
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    # ---- 状态流转 ----
+    def submit_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        if log.status == "submitted":
+            raise ConflictError("日志已提交，禁止重复提交")
+        if log.status == "archived":
+            raise BusinessRuleError("已归档日志不能提交")
+        if log.status not in ("draft", "returned"):
+            raise BusinessRuleError("当前状态不允许提交")
+        from_status = log.status
+        log.status = "submitted"
+        log.events.append(_event("submit", from_status, "submitted", comment))
+        log.updated_at = _now()
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    def return_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        if log.status != "submitted":
+            raise BusinessRuleError("仅已提交日志可退回")
+        log.status = "returned"
+        log.events.append(_event("return", "submitted", "returned", comment))
+        log.updated_at = _now()
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    def archive_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        if log.status != "submitted":
+            raise BusinessRuleError("仅已提交日志可归档")
+        if log.status == "archived":
+            raise ConflictError("日志已归档")
+        log.status = "archived"
+        log.events.append(_event("archive", "submitted", "archived", comment))
+        log.updated_at = _now()
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    # ---- 施工内容 ----
+    def add_work_item(self, project_id: str, log_id: str, data: WorkItemInput) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        self._writable(log)
+        self._check_wbs(project_id, data.wbs_task_id)
+        item = WorkItem(
+            id=f"wi-{_now().timestamp()}-{abs(hash(data.content)) % 100000}", **data.model_dump()
+        )
+        log.work_items.append(item)
+        log.updated_at = _now()
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    def remove_work_item(self, project_id: str, log_id: str, item_id: str) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        self._writable(log)
+        log.work_items = [item for item in log.work_items if item.id != item_id]
+        log.updated_at = _now()
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    # ---- 人员投入 ----
+    def set_labor_records(
+        self, project_id: str, log_id: str, items: list[LaborInput]
+    ) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        self._writable(log)
+        now = _now()
+        log.labor_records = [
+            LaborRecord(id=f"lb-{now.timestamp()}-{index}", **item.model_dump())
+            for index, item in enumerate(items)
+        ]
+        log.updated_at = now
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    # ---- 设备投入 ----
+    def set_equipment_records(
+        self, project_id: str, log_id: str, items: list[EquipmentInput]
+    ) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        self._writable(log)
+        for item in items:
+            self._check_equipment(project_id, item.equipment_id)
+        now = _now()
+        log.equipment_records = [
+            EquipmentRecord(id=f"eq-{now.timestamp()}-{index}", **item.model_dump())
+            for index, item in enumerate(items)
+        ]
+        log.updated_at = now
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    # ---- 材料使用 ----
+    def set_material_records(
+        self, project_id: str, log_id: str, items: list[MaterialUseInput]
+    ) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        self._writable(log)
+        for item in items:
+            self._check_material(project_id, item.material_id)
+        now = _now()
+        log.material_records = [
+            MaterialUseRecord(id=f"mt-{now.timestamp()}-{index}", **item.model_dump())
+            for index, item in enumerate(items)
+        ]
+        log.updated_at = now
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    # ---- 质量与安全 ----
+    def set_quality_safety(
+        self, project_id: str, log_id: str, data: QualitySafetyInput
+    ) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        self._writable(log)
+        self._check_quality(project_id, data.quality_issue_id)
+        self._check_safety(project_id, data.safety_issue_id)
+        record = QualitySafetyRecord(id=f"qs-{_now().timestamp()}", **data.model_dump())
+        log.quality_safety = [record]
+        log.updated_at = _now()
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    # ---- 现场协调 ----
+    def set_coordination(
+        self, project_id: str, log_id: str, data: CoordinationInput
+    ) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        self._writable(log)
+        record = CoordinationRecord(id=f"cd-{_now().timestamp()}", **data.model_dump())
+        log.coordination = [record]
+        log.updated_at = _now()
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    # ---- 附件 ----
+    def add_attachment(self, project_id: str, log_id: str, data: AttachmentInput) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        self._writable(log)
+        attachment = SiteLogAttachment(
+            id=f"att-{_now().timestamp()}-{abs(hash(data.file_name)) % 100000}",
+            category=data.category,
+            file=FileMeta(
+                name=data.file_name,
+                content_type=data.content_type,
+                storage_key=data.storage_key,
+                size=data.size,
+            ),
+            note=data.note,
+            created_at=_now(),
+        )
+        log.attachments.append(attachment)
+        log.updated_at = _now()
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    def remove_attachment(self, project_id: str, log_id: str, attachment_id: str) -> SiteLogDetail:
+        self._require_project(project_id)
+        log = self._require_log(project_id, log_id)
+        self._writable(log)
+        log.attachments = [item for item in log.attachments if item.id != attachment_id]
+        log.updated_at = _now()
+        return SiteLogDetail.model_validate(log.model_dump())
+
+    # ---- 统计（真实日志） ----
+    def statistics(self, project_id: str) -> SiteLogStatistics:
+        self._require_project(project_id)
+        logs = list(self._bucket(project_id).values())
+        total = len(logs)
+
+        def count_status(status: LogStatus) -> int:
+            return sum(1 for log in logs if log.status == status)
+
+        by_date_map: dict[date, int] = {}
+        by_team_map: dict[str, int] = {}
+        by_location_map: dict[str, int] = {}
+        labor_trend_map: dict[date, int] = {}
+        equipment_trend_map: dict[date, int] = {}
+        material_map: dict[tuple[str, str], Decimal] = {}
+        material_count_map: dict[tuple[str, str], int] = {}
+        stop_count = 0
+        abnormal_count = 0
+
+        for log in logs:
+            by_date_map[log.log_date] = by_date_map.get(log.log_date, 0) + 1
+            by_team_map[log.construction_team] = by_team_map.get(log.construction_team, 0) + 1
+            by_location_map[log.construction_location] = (
+                by_location_map.get(log.construction_location, 0) + 1
+            )
+            labor_trend_map[log.log_date] = labor_trend_map.get(log.log_date, 0) + sum(
+                record.attendance_count for record in log.labor_records
+            )
+            equipment_trend_map[log.log_date] = equipment_trend_map.get(log.log_date, 0) + len(
+                log.equipment_records
+            )
+            for record in log.material_records:
+                key = (record.material_name, record.unit)
+                quantity = record.used_quantity or Decimal("0")
+                material_map[key] = material_map.get(key, Decimal("0")) + quantity
+                material_count_map[key] = material_count_map.get(key, 0) + 1
+            for coord in log.coordination:
+                if coord.work_stop:
+                    stop_count += 1
+                if coord.days_affected or coord.hours_affected or coord.work_stop:
+                    abnormal_count += 1
+
+        def trend(mapping: dict[date, int]) -> list[TrendPoint]:
+            return [
+                TrendPoint(log_date=key, value=value)
+                for key, value in sorted(mapping.items(), key=lambda pair: pair[0])
+            ]
+
+        material_summary = [
+            MaterialSummary(
+                material_name=key[0],
+                unit=key[1],
+                total_quantity=value,
+                count=material_count_map.get(key, 0),
+            )
+            for key, value in sorted(material_map.items(), key=lambda pair: pair[0][0])
+        ]
+
+        return SiteLogStatistics(
+            total=total,
+            draft=count_status("draft"),
+            submitted=count_status("submitted"),
+            returned=count_status("returned"),
+            archived=count_status("archived"),
+            by_date=[
+                DateCount(log_date=key, count=value)
+                for key, value in sorted(by_date_map.items(), key=lambda pair: pair[0])
+            ],
+            by_team=[
+                TeamCount(team=key, count=value)
+                for key, value in sorted(by_team_map.items(), key=lambda pair: (-pair[1], pair[0]))
+            ][:20],
+            by_location=[
+                LocationCount(location=key, count=value)
+                for key, value in sorted(
+                    by_location_map.items(), key=lambda pair: (-pair[1], pair[0])
+                )
+            ][:20],
+            labor_trend=trend(labor_trend_map),
+            equipment_trend=trend(equipment_trend_map),
+            material_summary=material_summary,
+            stop_count=stop_count,
+            abnormal_count=abnormal_count,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Service（编排 + 项目隔离）
+# ---------------------------------------------------------------------------
+
+
+class SiteLogService:
+    """施工日志业务服务：封装仓库并统一项目隔离、状态机、统计口径。"""
+
+    def __init__(self, repository: SiteLogRepository) -> None:
+        self._repo = repository
+
+    @property
+    def repository(self) -> SiteLogRepository:
+        return self._repo
+
+    def list_logs(
+        self,
+        project_id: str,
+        *,
+        log_date: date | None = None,
+        status: LogStatus | None = None,
+        search: str | None = None,
+    ) -> list[SiteLog]:
+        return self._repo.list_logs(project_id, log_date=log_date, status=status, search=search)
+
+    def get_log(self, project_id: str, log_id: str) -> SiteLogDetail:
+        return self._repo.get_log(project_id, log_id)
+
+    def create_log(self, project_id: str, data: SiteLogInput) -> SiteLogDetail:
+        return self._repo.create_log(project_id, data)
+
+    def update_log(self, project_id: str, log_id: str, data: SiteLogPatch) -> SiteLogDetail:
+        return self._repo.update_log(project_id, log_id, data)
+
+    def submit_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
+        return self._repo.submit_log(project_id, log_id, comment)
+
+    def return_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
+        return self._repo.return_log(project_id, log_id, comment)
+
+    def archive_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
+        return self._repo.archive_log(project_id, log_id, comment)
+
+    def add_work_item(self, project_id: str, log_id: str, data: WorkItemInput) -> SiteLogDetail:
+        return self._repo.add_work_item(project_id, log_id, data)
+
+    def remove_work_item(self, project_id: str, log_id: str, item_id: str) -> SiteLogDetail:
+        return self._repo.remove_work_item(project_id, log_id, item_id)
+
+    def set_labor_records(
+        self, project_id: str, log_id: str, items: list[LaborInput]
+    ) -> SiteLogDetail:
+        return self._repo.set_labor_records(project_id, log_id, items)
+
+    def set_equipment_records(
+        self, project_id: str, log_id: str, items: list[EquipmentInput]
+    ) -> SiteLogDetail:
+        return self._repo.set_equipment_records(project_id, log_id, items)
+
+    def set_material_records(
+        self, project_id: str, log_id: str, items: list[MaterialUseInput]
+    ) -> SiteLogDetail:
+        return self._repo.set_material_records(project_id, log_id, items)
+
+    def set_quality_safety(
+        self, project_id: str, log_id: str, data: QualitySafetyInput
+    ) -> SiteLogDetail:
+        return self._repo.set_quality_safety(project_id, log_id, data)
+
+    def set_coordination(
+        self, project_id: str, log_id: str, data: CoordinationInput
+    ) -> SiteLogDetail:
+        return self._repo.set_coordination(project_id, log_id, data)
+
+    def add_attachment(self, project_id: str, log_id: str, data: AttachmentInput) -> SiteLogDetail:
+        return self._repo.add_attachment(project_id, log_id, data)
+
+    def remove_attachment(self, project_id: str, log_id: str, attachment_id: str) -> SiteLogDetail:
+        return self._repo.remove_attachment(project_id, log_id, attachment_id)
+
+    def statistics(self, project_id: str) -> SiteLogStatistics:
+        return self._repo.statistics(project_id)
+
+
+# ---------------------------------------------------------------------------
+# 项目隔离适配（每个请求从 app.state 取最新仓库）
+# ---------------------------------------------------------------------------
+
+
+class AppStateSiteLogRepository:
+    """把 app.state 上的各关联 lookup 与站点日志仓库桥接为最新只读快照。"""
+
+    def __init__(self, state: Any) -> None:
+        self._state = state
+
+    @property
+    def repo(self) -> InMemorySiteLogRepository:
+        return self._state.site_log_repository
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.repo, name)

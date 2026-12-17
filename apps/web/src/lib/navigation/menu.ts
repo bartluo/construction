@@ -144,6 +144,12 @@ export const NAV_SECTIONS: readonly NavSection[] = [
         description: "计量申报、现场核实、工程量确认、进度款结算、保证金、发票与支付申请",
       },
       {
+        href: "/site-logs",
+        label: "现场日志",
+        permission: PERMISSIONS.SITE_LOG_VIEW,
+        description: "施工日志、日报与统计分析",
+      },
+      {
         href: "/reports",
         label: "统计报表",
         permission: PERMISSIONS.SETTLEMENT_VIEW,
