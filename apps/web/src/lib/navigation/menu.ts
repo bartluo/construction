@@ -150,6 +150,12 @@ export const NAV_SECTIONS: readonly NavSection[] = [
         description: "施工日志、日报与统计分析",
       },
       {
+        href: "/testing",
+        label: "试验检测",
+        permission: PERMISSIONS.TESTING_VIEW,
+        description: "试验计划、检测项目与标准、取样送检、检测报告、结果判定、不合格处理、复检闭环与统计分析",
+      },
+      {
         href: "/reports",
         label: "统计报表",
         permission: PERMISSIONS.SETTLEMENT_VIEW,

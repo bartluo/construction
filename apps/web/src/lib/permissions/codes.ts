@@ -443,6 +443,26 @@ export const PERMISSION_CODES = [
   "site_log:log:submit",
   "site_log:log:archive",
   "site_log:statistics:read",
+  // testing: 工程试验与检测管理
+  "testing:plan:create",
+  "testing:plan:read",
+  "testing:plan:update",
+  "testing:standard:create",
+  "testing:standard:read",
+  "testing:standard:update",
+  "testing:sample:create",
+  "testing:sample:read",
+  "testing:sample:update",
+  "testing:order:create",
+  "testing:order:read",
+  "testing:order:update",
+  "testing:report:create",
+  "testing:report:read",
+  "testing:report:update",
+  "testing:nonconformity:create",
+  "testing:nonconformity:read",
+  "testing:nonconformity:update",
+  "testing:statistics:read",
 ] as const;
 
 export type PermissionCode = (typeof PERMISSION_CODES)[number];
@@ -476,6 +496,9 @@ export const PERMISSIONS = {
   SETTLEMENT_PAYMENT_VIEW: "settlement:payment:read",
   SETTLEMENT_PAYMENT_RECORD: "settlement:payment:paid",
   SITE_LOG_VIEW: "site_log:log:read",
+  TESTING_VIEW: "testing:plan:read",
+  TESTING_CREATE: "testing:plan:create",
+  TESTING_UPDATE: "testing:plan:update",
 } as const satisfies Record<string, PermissionCode>;
 
 export const PERMISSION_GROUPS = {
