@@ -8,8 +8,27 @@ Decimal 精度、负数拒绝、关联校验（存在性 + 项目归属）、状
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
+from threading import Barrier
+from uuid import UUID
+
 import pytest
 from fastapi.testclient import TestClient
+
+from app.core.exceptions import BusinessRuleError, ConflictError
+from app.modules.site_log import (
+    AttachmentInput,
+    CoordinationInput,
+    EquipmentInput,
+    InMemorySiteLogRepository,
+    LaborInput,
+    MaterialUseInput,
+    QualitySafetyInput,
+    SiteLogInput,
+    SiteLogPatch,
+    WorkItemInput,
+)
 
 pytestmark = pytest.mark.usefixtures("client")
 
@@ -777,3 +796,257 @@ def test_work_stop_statistics(client: TestClient) -> None:
     ]
     assert stats["stop_count"] == 1
     assert stats["abnormal_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# FIX-01：InMemory Repository 真实并发测试
+# ---------------------------------------------------------------------------
+
+
+def _direct_repo(*project_ids: str) -> InMemorySiteLogRepository:
+    allowed = set(project_ids)
+    return InMemorySiteLogRepository(project_exists=lambda project_id: project_id in allowed)
+
+
+def _direct_input(**overrides: object) -> SiteLogInput:
+    return SiteLogInput(**_log_input(**overrides))
+
+
+def test_concurrent_create_same_project_unique_ids_and_numbers() -> None:
+    project_id = "CONC-1"
+    repo = _direct_repo(project_id)
+    barrier = Barrier(50)
+
+    def create(index: int):
+        barrier.wait()
+        return repo.create_log(project_id, _direct_input(title=f"并发日志{index}"))
+
+    with ThreadPoolExecutor(max_workers=50) as executor:
+        details = list(executor.map(create, range(50)))
+
+    assert len({detail.id for detail in details}) == 50
+    assert len({detail.log_no for detail in details}) == 50
+    stored = repo.list_logs(project_id)
+    assert len(stored) == 50
+    assert {detail.id for detail in stored} == {detail.id for detail in details}
+    assert {detail.log_no for detail in stored} == {detail.log_no for detail in details}
+    assert all(detail.project_id == project_id for detail in stored)
+    assert all(detail.log_no.startswith("LOG-") for detail in stored)
+
+
+def test_concurrent_create_two_projects_isolated() -> None:
+    repo = _direct_repo("CONC-A", "CONC-B")
+    tasks = [("CONC-A", index) for index in range(20)] + [
+        ("CONC-B", index) for index in range(20)
+    ]
+    barrier = Barrier(len(tasks))
+
+    def create(task: tuple[str, int]):
+        project_id, index = task
+        barrier.wait()
+        return repo.create_log(project_id, _direct_input(title=f"{project_id}-{index}"))
+
+    with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+        details = list(executor.map(create, tasks))
+
+    logs_a = repo.list_logs("CONC-A")
+    logs_b = repo.list_logs("CONC-B")
+    assert len(logs_a) == 20
+    assert len(logs_b) == 20
+    assert all(log.project_id == "CONC-A" for log in logs_a)
+    assert all(log.project_id == "CONC-B" for log in logs_b)
+    assert {log.id for log in logs_a}.isdisjoint({log.id for log in logs_b})
+    assert len({detail.id for detail in details}) == 40
+
+
+def test_concurrent_submit_same_log_has_one_submit_event() -> None:
+    project_id = "CONC-2"
+    repo = _direct_repo(project_id)
+    log_id = repo.create_log(project_id, _direct_input()).id
+    barrier = Barrier(16)
+
+    def submit() -> bool:
+        barrier.wait()
+        try:
+            repo.submit_log(project_id, log_id, "并发提交")
+            return True
+        except ConflictError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        results = list(executor.map(lambda _: submit(), range(16)))
+
+    assert sum(results) == 1
+    detail = repo.get_log(project_id, log_id)
+    assert detail.status == "submitted"
+    submit_events = [event for event in detail.events if event.action == "submit"]
+    assert len(submit_events) == 1
+    assert submit_events[0].operator == "未建立身份"
+    assert len({event.id for event in detail.events}) == len(detail.events)
+
+
+def test_concurrent_submit_and_return_keeps_state_history_consistent() -> None:
+    project_id = "CONC-3"
+    repo = _direct_repo(project_id)
+    log_id = repo.create_log(project_id, _direct_input()).id
+
+    def run_phase(operations: list[str]) -> None:
+        barrier = Barrier(len(operations))
+
+        def call(action: str) -> None:
+            barrier.wait()
+            try:
+                if action == "submit":
+                    repo.submit_log(project_id, log_id, "并发提交")
+                else:
+                    repo.return_log(project_id, log_id, "并发退回")
+            except (BusinessRuleError, ConflictError):
+                return
+
+        with ThreadPoolExecutor(max_workers=len(operations)) as executor:
+            list(executor.map(call, operations))
+
+    run_phase(["submit"] * 10 + ["return"] * 10)
+    run_phase(["return"] * 10 + ["submit"] * 10)
+
+    detail = repo.get_log(project_id, log_id)
+    events = detail.events
+    assert events[0].action == "create"
+    assert any(event.action == "submit" for event in events)
+    assert any(event.action == "return" for event in events)
+    for previous, current in pairwise(events):
+        assert current.from_status == previous.to_status
+        if current.action == "submit":
+            assert current.from_status in {"draft", "returned"}
+            assert current.to_status == "submitted"
+        elif current.action == "return":
+            assert current.from_status == "submitted"
+            assert current.to_status == "returned"
+        else:
+            raise AssertionError(f"意外状态事件：{current.action}")
+    assert detail.status == events[-1].to_status
+    assert len({event.id for event in events}) == len(events)
+
+
+def test_concurrent_update_different_logs_no_cross_overwrite() -> None:
+    project_id = "CONC-4"
+    repo = _direct_repo(project_id)
+    log_ids = [repo.create_log(project_id, _direct_input()).id for _ in range(10)]
+    barrier = Barrier(len(log_ids))
+
+    def update(task: tuple[int, str]):
+        index, log_id = task
+        barrier.wait()
+        return repo.update_log(
+            project_id,
+            log_id,
+            SiteLogPatch(title=f"并发标题{index}", weather="多云"),
+        )
+
+    tasks = list(enumerate(log_ids))
+    with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+        list(executor.map(update, tasks))
+
+    stored = {detail.id: detail for detail in repo.list_logs(project_id)}
+    assert len(stored) == 10
+    for index, log_id in enumerate(log_ids):
+        assert stored[log_id].title == f"并发标题{index}"
+        assert stored[log_id].weather == "多云"
+        assert stored[log_id].id == log_id
+
+
+def test_concurrent_add_work_items_keeps_all_successes() -> None:
+    project_id = "CONC-5"
+    repo = _direct_repo(project_id)
+    log_id = repo.create_log(project_id, _direct_input()).id
+    barrier = Barrier(30)
+
+    def add(index: int):
+        barrier.wait()
+        return repo.add_work_item(
+            project_id,
+            log_id,
+            WorkItemInput(content=f"并发施工内容{index}", process="模板安装"),
+        )
+
+    with ThreadPoolExecutor(max_workers=30) as executor:
+        details = list(executor.map(add, range(30)))
+
+    stored = repo.get_log(project_id, log_id)
+    assert len(stored.work_items) == 30
+    assert len({item.id for item in stored.work_items}) == 30
+    assert {item.content for item in stored.work_items} == {
+        f"并发施工内容{index}" for index in range(30)
+    }
+    returned_ids = {item.id for detail in details for item in detail.work_items}
+    assert returned_ids == {item.id for item in stored.work_items}
+
+
+def test_concurrent_add_attachments_unique_ids_and_complete_records() -> None:
+    project_id = "CONC-6"
+    repo = _direct_repo(project_id)
+    log_id = repo.create_log(project_id, _direct_input()).id
+    barrier = Barrier(30)
+
+    def add(index: int):
+        barrier.wait()
+        return repo.add_attachment(
+            project_id,
+            log_id,
+            AttachmentInput(
+                category="photo",
+                file_name=f"photo-{index}.jpg",
+                content_type="image/jpeg",
+                storage_key=f"site-logs/{index}.jpg",
+                size=index + 1,
+                note=f"现场照片{index}",
+            ),
+        )
+
+    with ThreadPoolExecutor(max_workers=30) as executor:
+        list(executor.map(add, range(30)))
+
+    stored = repo.get_log(project_id, log_id)
+    assert len(stored.attachments) == 30
+    assert len({attachment.id for attachment in stored.attachments}) == 30
+    assert {attachment.file.name for attachment in stored.attachments} == {
+        f"photo-{index}.jpg" for index in range(30)
+    }
+    assert {attachment.file.storage_key for attachment in stored.attachments} == {
+        f"site-logs/{index}.jpg" for index in range(30)
+    }
+    assert all(attachment.file.content_type == "image/jpeg" for attachment in stored.attachments)
+    assert all(attachment.status == "stored" for attachment in stored.attachments)
+
+
+def test_all_record_ids_use_uuid4() -> None:
+    project_id = "ID-1"
+    repo = _direct_repo(project_id)
+    log_id = repo.create_log(project_id, _direct_input()).id
+    repo.add_work_item(project_id, log_id, WorkItemInput(content="钢筋绑扎"))
+    repo.set_labor_records(project_id, log_id, [LaborInput(team="钢筋班")])
+    repo.set_equipment_records(project_id, log_id, [EquipmentInput(equipment_name="塔吊")])
+    repo.set_material_records(
+        project_id, log_id, [MaterialUseInput(material_name="螺纹钢", used_quantity="1.5")]
+    )
+    repo.set_quality_safety(project_id, log_id, QualitySafetyInput(quality_check="合格"))
+    repo.set_coordination(project_id, log_id, CoordinationInput(coordination_items="已协调"))
+    repo.submit_log(project_id, log_id, "提交")
+    detail = repo.get_log(project_id, log_id)
+
+    ids = (
+        [detail.id]
+        + [item.id for item in detail.work_items]
+        + [item.id for item in detail.labor_records]
+        + [item.id for item in detail.equipment_records]
+        + [item.id for item in detail.material_records]
+        + [item.id for item in detail.quality_safety]
+        + [item.id for item in detail.coordination]
+        + [item.id for item in detail.attachments]
+        + [event.id for event in detail.events]
+    )
+    assert len(ids) == len(set(ids))
+    for value in ids:
+        prefix, raw_uuid = value.split("-", 1)
+        assert prefix
+        assert UUID(raw_uuid).version == 4
