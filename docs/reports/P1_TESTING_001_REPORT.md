@@ -1,0 +1,164 @@
+# P1-TESTING-001 工程试验与检测管理模块交付报告
+
+## 1. 实施基线与提交
+
+| 项目 | 内容 |
+| --- | --- |
+| 仓库 | `bartluo/construction` |
+| 分支 | `main` |
+| 开发前远程 HEAD | `3ab5270a9707c2a700213082270a155c50df1416` |
+| 基线核对 | `git fetch origin --prune` 后本地 HEAD 与 `origin/main` 一致 |
+| 功能提交（完整 SHA） | `bea085a8aaa977499467cbdefa9262c2ae8829b3` |
+| 功能提交短 SHA | `bea085a` |
+| 功能提交信息 | `feat(testing): add construction testing and inspection management` |
+| 功能提交推送后 `origin/main` HEAD | `bea085a8aaa977499467cbdefa9262c2ae8829b3` |
+| 报告文件 | `docs/reports/P1_TESTING_001_REPORT.md`，在功能提交后单独提交 |
+
+推送为 `3ab5270..bea085a  main -> main` 快进更新；开发前、暂存前、提交前均复核远程 HEAD，没有覆盖、回退或重写任何他人提交。本报告文件不计入功能提交的文件变更统计。
+
+## 2. 文件变更
+
+功能提交共 **11 个文件**，**6411 行新增、0 行删除**。
+
+| 文件 | 变更 | 新增行 |
+| --- | --- | ---: |
+| `apps/api/app/modules/testing.py` | 新增：领域模型、DTO、Repository Protocol、InMemory Repository、Service、统计、状态机、跨模块只读 lookup | 2023 |
+| `apps/api/app/api/testing.py` | 新增：32 个 FastAPI 路由与统一响应信封 | 428 |
+| `apps/api/app/main.py` | 修改：注册路由、装配 Service 与只读 lookup | 23 |
+| `apps/api/tests/test_testing.py` | 新增：后端 20 项专项测试 | 558 |
+| `apps/web/src/lib/testing-api.ts` | 新增：前端类型与 API 客户端 | 700 |
+| `apps/web/src/app/(app)/testing/page.tsx` | 新增：`/testing` 页面与权限门禁 | 16 |
+| `apps/web/src/app/(app)/testing/sections.tsx` | 新增：12 个业务分区组件 | 1863 |
+| `apps/web/src/app/(app)/testing/testing-workspace.tsx` | 新增：工作台状态、项目切换、筛选、加载/错误/重试、防重复提交 | 316 |
+| `apps/web/src/lib/navigation/menu.ts` | 修改：新增“试验检测”菜单 | 6 |
+| `apps/web/src/lib/permissions/codes.ts` | 修改：新增试验检测权限码 | 23 |
+| `apps/web/tests/components/testing-workspace.test.tsx` | 新增：前端 Vitest 组件测试 | 455 |
+
+未新增 ORM 模型、Alembic 迁移、业务数据库表、DDL/DML，也未连接业务 PostgreSQL 执行写入。
+
+## 3. 后端 API
+
+路由前缀：`/api/v1/testing/{project_id}`。共 **32 个 API**，统一使用 `build_envelope` 返回 `{ data, page?, request_id? }`；`NotFoundError` → 404，`ConflictError` → 409，`BusinessRuleError` / 请求校验错误 → 422。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/{project_id}/statistics` | 统计分析 |
+| GET / POST | `/{project_id}/plans` | 检测计划列表 / 创建 |
+| GET / PATCH | `/{project_id}/plans/{plan_id}` | 计划详情 / 编辑 |
+| POST | `/{project_id}/plans/{plan_id}/cancel` | 取消计划 |
+| GET / POST | `/{project_id}/categories` | 检测项目分类列表 / 创建 |
+| PATCH | `/{project_id}/categories/{category_id}` | 编辑分类 |
+| GET / POST | `/{project_id}/standards` | 检测标准列表 / 创建 |
+| PATCH | `/{project_id}/standards/{standard_id}` | 编辑标准 |
+| GET / POST | `/{project_id}/samples` | 取样记录列表 / 创建 |
+| GET / PATCH | `/{project_id}/samples/{sample_id}` | 取样详情 / 编辑 |
+| POST | `/{project_id}/samples/{sample_id}/advance` | 样品状态流转（目标状态 query 参数） |
+| GET / POST | `/{project_id}/orders` | 送检委托列表 / 创建 |
+| GET / PATCH | `/{project_id}/orders/{order_id}` | 委托详情 / 编辑 |
+| POST | `/{project_id}/orders/{order_id}/advance` | 委托状态流转（目标状态 query 参数） |
+| GET / POST | `/{project_id}/reports` | 检测报告列表 / 登记 |
+| GET / PATCH | `/{project_id}/reports/{report_id}` | 报告详情 / 编辑 |
+| GET / POST | `/{project_id}/nonconformities` | 不合格记录列表 / 创建 |
+| GET / PATCH | `/{project_id}/nonconformities/{nc_id}` | 不合格详情 / 编辑 |
+| POST | `/{project_id}/nonconformities/start-recheck` | 启动复检 |
+| POST | `/{project_id}/nonconformities/close` | 闭环不合格 |
+
+## 4. 前端 12 个分区
+
+`/testing` 使用 `PermissionGate` 与 `PERMISSIONS.TESTING_VIEW` 门禁，提供项目切换、筛选、分页、加载态、空态、错误态、重试及写操作防重复提交。12 个分区全部实现并可导航：
+
+1. 试验检测总览
+2. 检测计划
+3. 检测项目与标准
+4. 取样管理
+5. 送检委托
+6. 检测过程跟踪
+7. 检测报告
+8. 检测结果登记
+9. 不合格检测处理
+10. 复检与闭环
+11. 检测档案
+12. 统计分析
+
+检测机构资质与第三方机构信息仅记录用户提供的内容，不自动声称已完成官方核验；模块作为项目内部试验检测管理工具，不替代具有资质的第三方检测机构，未编造检测结果，未录入报告不视为合格。
+
+## 5. 核心业务闭环
+
+- **检测计划**：计划项目与请求项目一致性校验；可取消；分类与检测标准独立维护。
+- **取样编号唯一**：`SMP-NNNN` 项目内唯一，并发安全（见第 7 节并发测试）。
+- **状态机**：样品 `draft → sampled → submitted → testing → reported`；委托 `draft → submitted → testing → reported`；另有 `cancelled` / `returned`，`returned → submitted` 允许。重复目标状态返回 409，非法流转返回 422。事件只追加不覆盖。
+- **送检委托**：委托创建时关联样品；跨项目样品拒绝关联；取消委托不删除历史事件。
+- **检测报告**：报告登记后与查询一致；`ReportConclusion = pass / fail / undetermined`；`undetermined` 不计入合格率（合格率仅基于 `pass + fail`）。
+- **Decimal 精度**：结果统一 `Decimal(str(value))` + `ROUND_HALF_UP`，结果 3 位、数量 2 位；负数、非法数值、布尔值拒绝；不使用浮点数计算。
+- **不合格闭环**：`open → rechecking → closed`；不合格记录可关联质量问题（只读并校验项目归属）。
+- **统计口径**：`TestStage = no_data / planned / sampled / submitted / testing / reported / failed`；统计来自真实记录，区分没有数据、未检测、检测中、检测失败；报告缺失不伪装成合格。
+- **项目隔离**：每个项目独立 bucket，Repository 先校验项目存在；跨项目样品 / 报告 / 质量问题关联返回 404 或 422。
+- **附件隔离**：附件随样品 / 委托 / 报告隔离在各自项目内。
+- **跨模块只读**：项目、WBS、物料、采购批次、施工日志、质量问题、资料档案关联均为只读 lookup 且校验项目归属；不修改上游模块，不自动扣减库存、不改物料采购验收、不自动关闭质量问题、不改 WBS 进度。
+
+## 6. 验证与质量门禁
+
+### 6.1 后端
+
+| 检查 | 结果 |
+| --- | --- |
+| 后端专项 pytest：`tests/test_testing.py` | **20 passed**；JUnit `tests=20, failures=0, errors=0, skipped=0` |
+| 后端全量 pytest（忽略 `tests/test_b1_database.py`） | **562 passed**；JUnit `tests=562, failures=0, errors=0` |
+| Ruff：`python -m ruff check app tests` | `All checks passed!` |
+| Mypy：`python -m mypy app` | `Success: no issues found in 58 source files` |
+
+本地全量测试仅有 FastAPI/Starlette 依赖弃用提示，不影响结论。`tests/test_b1_database.py` 按现有后端 CI 口径继续忽略，因为 B1 数据库实现未授权。
+
+后端专项 20 项覆盖：检测计划 CRUD；检测项目分类及筛选；取样编号唯一性；取样记录项目隔离；送检委托创建与样品关联；跨项目样品拒绝关联；合法状态流转；非法状态流转拒绝；重复提交拦截；检测报告登记与查询一致；Decimal 精度与舍入；负数 / 非法数值 / 布尔值拒绝；检测结果无法判定不得计入合格；不合格记录创建及复检闭环；报告缺失不得伪装成合格；关联质量问题项目隔离；附件项目隔离；统计数据与真实记录一致；取消委托不删除历史事件；并发生成取样编号与委托编号唯一。
+
+### 6.2 前端
+
+| 检查 | 结果 |
+| --- | --- |
+| 前端专项 Vitest：`tests/components/testing-workspace.test.tsx` | **12 passed** |
+| 前端全量 Vitest | **26 test files passed，291 tests passed** |
+| ESLint：`pnpm lint` | 无 ESLint warnings or errors |
+| TypeScript：`pnpm typecheck` | 无错误 |
+| Next.js production build | 编译成功；生成 27 个静态页面；`/testing` 路由已生成 |
+
+前端专项 12 项覆盖：12 分区导航、项目切换、创建计划、取样与送检、状态流转、报告录入、不合格处理、复检闭环、统计展示、加载失败与重试、防重复提交。前端全量测试中存在既有 `materials` / `quality` 测试的 React `act(...)` 警告，均非失败且不属于本模块。本地首次生产构建因既有 `.next/standalone` 缓存目录 `EPERM` 失败；清理被忽略的构建缓存后重新构建成功，CI 全新检出环境构建也成功。
+
+## 7. GitHub Actions 真实验证
+
+两个 workflow 均由功能提交 `bea085a8aaa977499467cbdefa9262c2ae8829b3` 触发，真实启动并完成；未出现付款或额度不足导致的 `CI BLOCKED`。
+
+| Workflow | Run ID | 结论 | 关键步骤 | URL |
+| --- | ---: | --- | --- | --- |
+| `backend-ci` | `50088787807` | **success** | Ruff、Mypy、Pytest（未授权数据库实现）、worker-test、compose-validate | https://github.com/bartluo/construction/actions/runs/50088787807 |
+| `frontend-ci` | `50088787965` | **success** | ESLint、TypeScript、Vitest、Next.js production build | https://github.com/bartluo/construction/actions/runs/50088787965 |
+
+`backend-ci` 的 `api-test` Job ID `154429062957`（Ruff、Mypy、Pytest 不含数据库实现均 success）；`compose-validate` Job ID `154429063803` success；`worker-test` Job ID `154429063819`（Ruff、Pytest worker）success。`frontend-ci` 的 `web-check` Job ID `154429064004`（ESLint、TypeScript、Vitest、Next.js production build）success。CI 有 Node.js 20 被运行时强制升级到 Node.js 24 的既有弃用注释，本次运行结论仍为 success。
+
+## 8. 治理边界与限制
+
+### 8.1 数据库治理
+
+- 继续使用 InMemory Repository；试验检测数据仅运行时有效，服务重启即丢失。
+- 未新增 ORM、Alembic migration、业务数据库表、DDL 或 DML。
+- 未连接业务 PostgreSQL，未执行写操作，未恢复数据库实施。
+- 治理状态保持不变：GD-06=`DEFER`，GD-07=`HOLD`，G0=`HOLD`，B1/B2/B3=`NOT AUTHORIZED`，ORM/Alembic=`NOT AUTHORIZED`，DDL/DML=`NOT AUTHORIZED`。
+
+### 8.2 身份与授权治理
+
+- 系统没有正式身份上下文；操作人固定标注为“未建立身份”，未伪造检测人员、审核人、审批人、授权或电子签名。
+- 检测机构资质仅记录用户提供的信息，不自动声称已完成官方核验；检测结果必须由用户录入或来自委托机构，未录入报告不得视为合格。
+- 本模块是项目内部试验检测管理工具，不替代具有资质的第三方检测机构；未编造检测结果。
+- 页面权限码只用于现有前端门禁，不构成正式授权能力。
+
+### 8.3 业务口径限制
+
+- 取样不自动扣减物料库存。
+- 检测报告不自动改变物料库存或采购验收结果。
+- 不合格处理不自动关闭质量问题，不修改 WBS 进度。
+- 不自动生成未授权的正式验收结论，不虚构第三方机构资质或法定检测报告。
+- WBS、物料、采购批次、施工日志、质量问题、资料档案关联只读取并校验项目归属，不修改上游模块。
+- 未修改任何已验收模块的业务状态机。
+
+## 9. 结论
+
+P1-TESTING-001 的后端领域模型、32 个 API、状态机、统计、前端 `/testing` 工作台 12 分区、后端 20 项与前端 12 项测试及全部门禁均已完成并通过本地与 GitHub Actions 真实验证。功能提交已快进推送至 `main`；数据库持久化与正式身份 / 第三方资质核验仍按既有治理状态保留，不作为本次实施范围。
