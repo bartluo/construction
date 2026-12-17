@@ -1800,6 +1800,46 @@ class InMemorySettlementRepository:
             created_at=self._now(),
         )
 
+    def _require_complete_verification(
+        self, measurement: Measurement, action: str
+    ) -> VerificationRecord:
+        """校验现场核实记录完整且有效；所有检查均不修改实体。"""
+        record = measurement.verification
+        if record is None:
+            raise BusinessRuleError(f"未完成现场核实，不得{action}")
+        current_lines = {line.id: line for line in measurement.lines}
+        seen: set[str] = set()
+        computed_quantity = Decimal("0")
+        computed_amount = Decimal("0")
+        for verified_line in record.lines:
+            if verified_line.id in seen:
+                raise BusinessRuleError("现场核实记录不得重复提交同一计量行")
+            seen.add(verified_line.id)
+            current_line = current_lines.get(verified_line.id)
+            if current_line is None:
+                raise BusinessRuleError("现场核实记录包含不属于当前计量申报的计量行")
+            quantity = _qty(verified_line.verified_quantity)
+            if quantity < 0:
+                raise BusinessRuleError("核实数量不得为负数")
+            expected_amount = _money(quantity * current_line.contract_unit_price)
+            if _money(verified_line.verified_amount) != expected_amount:
+                raise BusinessRuleError("现场核实金额与合同单价不一致")
+            if (
+                current_line.verified_quantity != quantity
+                or current_line.verified_amount != expected_amount
+            ):
+                raise BusinessRuleError("现场核实记录与计量行不一致")
+            computed_quantity += quantity
+            computed_amount += expected_amount
+        missing = [line.id for line in measurement.lines if line.id not in seen]
+        if missing:
+            raise BusinessRuleError(f"现场核实记录未覆盖全部计量行，缺少 {len(missing)} 行")
+        if record.total_verified_quantity != _qty(computed_quantity):
+            raise BusinessRuleError("现场核实记录数量合计不一致")
+        if record.total_verified_amount != _money(computed_amount):
+            raise BusinessRuleError("现场核实记录金额合计不一致")
+        return record
+
     def _transition_measurement(
         self,
         pd: _ProjectData,
@@ -1862,40 +1902,44 @@ class InMemorySettlementRepository:
             operator = self._require_operator(data.verifier, "核实人")
             line_map = {line.id: line for line in measurement.lines}
             seen: set[str] = set()
+            prepared: dict[str, tuple[Decimal, str]] = {}
             for item in data.lines:
                 if item.line_id in seen:
                     raise BusinessRuleError("同一计量行不得重复核实")
                 seen.add(item.line_id)
                 if item.line_id not in line_map:
                     raise NotFoundError(f"计量行 {item.line_id} 不存在")
-            for line in measurement.lines:
-                if line.id in seen:
-                    continue
-                line.verified_quantity = line.claimed_quantity
-                line.verified_amount = line.claimed_amount
-            for item in data.lines:
-                line = line_map[item.line_id]
                 quantity = _qty(item.verified_quantity)
+                if quantity < 0:
+                    raise BusinessRuleError("核实数量不得为负数")
+                prepared[item.line_id] = (quantity, _strip(item.note))
+            missing = [line.id for line in measurement.lines if line.id not in seen]
+            if missing:
+                raise BusinessRuleError(f"现场核实必须覆盖全部计量行，缺少 {len(missing)} 行")
+            verified_lines = self._copy(measurement.lines)
+            for line in verified_lines:
+                quantity, note = prepared[line.id]
                 line.verified_quantity = quantity
                 line.verified_amount = _money(quantity * line.contract_unit_price)
-                if item.note:
-                    line.note = _strip(item.note)
-            verified_lines = self._copy(measurement.lines)
+                if note:
+                    line.note = note
+            attachments = self._document_refs(project_id, data.attachments)
             record = VerificationRecord(
                 verifier=operator,
                 opinion=_strip(data.opinion),
                 verified_on=data.verified_on or _today(),
-                lines=verified_lines,
+                lines=self._copy(verified_lines),
                 total_verified_quantity=_qty(
                     sum((line.verified_quantity for line in verified_lines), Decimal("0"))
                 ),
                 total_verified_amount=_money(
                     sum((line.verified_amount for line in verified_lines), Decimal("0"))
                 ),
-                attachments=self._document_refs(project_id, data.attachments),
+                attachments=attachments,
                 note=_strip(data.note),
                 created_at=self._now(),
             )
+            measurement.lines = verified_lines
             measurement.verification = record
             measurement.total_verified_quantity = record.total_verified_quantity
             measurement.total_verified_amount = record.total_verified_amount
@@ -1923,6 +1967,7 @@ class InMemorySettlementRepository:
             self._require_transition(
                 "计量申报", measurement.status, "reviewed", _MEASUREMENT_TRANSITIONS
             )
+            self._require_complete_verification(measurement, "进入复核")
             from_status = measurement.status
             record = ReviewRecord(
                 reviewer=operator,
@@ -1957,18 +2002,19 @@ class InMemorySettlementRepository:
             self._require_transition(
                 "计量申报", measurement.status, "confirmed", _MEASUREMENT_TRANSITIONS
             )
-            for line in measurement.lines:
-                if measurement.verification is None:
-                    quantity = line.claimed_quantity
-                else:
-                    quantity = line.verified_quantity
-                line.confirmed_quantity = _qty(quantity)
+            verification = self._require_complete_verification(measurement, "确认工程量")
+            verified_quantities = {line.id: line.verified_quantity for line in verification.lines}
+            confirmed_lines = self._copy(measurement.lines)
+            for line in confirmed_lines:
+                quantity = _qty(verified_quantities[line.id])
+                line.confirmed_quantity = quantity
                 line.confirmed_amount = _money(quantity * line.contract_unit_price)
+            measurement.lines = confirmed_lines
             measurement.total_confirmed_quantity = _qty(
-                sum((line.confirmed_quantity for line in measurement.lines), Decimal("0"))
+                sum((line.confirmed_quantity for line in confirmed_lines), Decimal("0"))
             )
             measurement.total_confirmed_amount = _money(
-                sum((line.confirmed_amount for line in measurement.lines), Decimal("0"))
+                sum((line.confirmed_amount for line in confirmed_lines), Decimal("0"))
             )
             measurement.confirm_operator = operator
             measurement.confirmed_on = data.reviewed_on or _today()
