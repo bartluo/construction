@@ -137,6 +137,12 @@ export const NAV_SECTIONS: readonly NavSection[] = [
         permission: "change:record:read",
         description: "设计变更、技术评估、审批、现场签证、工程量确认、费用测算与实施跟踪",
       },
+      {
+        href: "/settlements",
+        label: "工程结算",
+        permission: PERMISSIONS.SETTLEMENT_VIEW,
+        description: "计量申报、现场核实、工程量确认、进度款结算、保证金、发票与支付申请",
+      },
     ],
   },
   {

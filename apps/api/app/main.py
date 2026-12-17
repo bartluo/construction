@@ -26,6 +26,7 @@ from app.api.projects import router as projects_router
 from app.api.quality import router as quality_router
 from app.api.safety import router as safety_router
 from app.api.schedule import router as schedule_router
+from app.api.settlement import router as settlement_router
 from app.api.subcontract import router as subcontract_router
 from app.api.wbs import router as wbs_router
 from app.core.config import Settings, get_settings
@@ -48,6 +49,12 @@ from app.modules.projects import InMemoryProjectRepository
 from app.modules.quality import InMemoryQualityRepository
 from app.modules.safety import InMemorySafetyRepository
 from app.modules.schedule import InMemoryScheduleRepository
+from app.modules.settlement import (
+    InMemorySettlementRepository,
+    UpstreamContract,
+    UpstreamItem,
+    UpstreamRecord,
+)
 from app.modules.subcontract import InMemorySubcontractRepository
 from app.modules.wbs import InMemoryTaskRepository
 
@@ -275,6 +282,112 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         link_resolver=build_change_link_resolver(app),
     )
 
+    # 结算模块只读取上游展示字段与状态，不修改任何上游模块数据
+    def _settlement_cost_contract(project_id: str, contract_id: str) -> UpstreamContract | None:
+        try:
+            contract = app.state.cost_repository.get_contract(project_id, contract_id)
+        except NotFoundError:
+            return None
+        return UpstreamContract(
+            id=contract.id,
+            code=contract.code,
+            name=contract.name,
+            amount=contract.current_amount,
+            tax_rate=contract.tax_rate,
+        )
+
+    def _settlement_subcontract_contract(
+        project_id: str, contract_id: str
+    ) -> UpstreamContract | None:
+        try:
+            contract = app.state.subcontract_repository.get_contract(project_id, contract_id)
+        except NotFoundError:
+            return None
+        party_name = ""
+        if contract.party_id:
+            try:
+                party_name = app.state.subcontract_repository.get_party(
+                    project_id, contract.party_id
+                ).name
+            except NotFoundError:
+                pass
+        return UpstreamContract(
+            id=contract.id,
+            code=contract.code,
+            name=contract.name,
+            amount=contract.amount_incl_tax,
+            party_name=party_name,
+            tax_rate=contract.tax_rate,
+        )
+
+    def _settlement_upstream_item(item: Any, contract_code: str) -> UpstreamItem:
+        return UpstreamItem(
+            id=item.id,
+            code=item.code,
+            name=item.name,
+            unit=item.unit,
+            quantity=item.quantity,
+            unit_price=item.unit_price,
+            contract_id=item.contract_id,
+            contract_code=contract_code,
+        )
+
+    def _settlement_subcontract_item(project_id: str, item_id: str) -> UpstreamItem | None:
+        for contract in app.state.subcontract_repository.list_contracts(project_id):
+            for item in app.state.subcontract_repository.list_items(project_id, contract.id):
+                if item.id == item_id:
+                    return _settlement_upstream_item(item, contract.code)
+        return None
+
+    def _settlement_subcontract_items(project_id: str, contract_id: str) -> list[UpstreamItem]:
+        try:
+            contract = app.state.subcontract_repository.get_contract(project_id, contract_id)
+            items = app.state.subcontract_repository.list_items(project_id, contract_id)
+        except NotFoundError:
+            return []
+        return [_settlement_upstream_item(item, contract.code) for item in items]
+
+    def _settlement_change(project_id: str, record_id: str) -> UpstreamRecord | None:
+        try:
+            record = app.state.change_repository.get_change(project_id, record_id)
+        except NotFoundError:
+            return None
+        return UpstreamRecord(
+            id=record.id, code=record.code, name=record.title, status=record.status
+        )
+
+    def _settlement_visit(project_id: str, record_id: str) -> UpstreamRecord | None:
+        try:
+            record = app.state.change_repository.get_visit(project_id, record_id)
+        except NotFoundError:
+            return None
+        return UpstreamRecord(
+            id=record.id,
+            code=record.code,
+            name=record.event_location or record.event_description,
+            status=record.status,
+        )
+
+    def _settlement_document(project_id: str, record_id: str) -> UpstreamRecord | None:
+        try:
+            record = app.state.document_repository.get_document(project_id, record_id)
+        except NotFoundError:
+            return None
+        return UpstreamRecord(
+            id=record.id, code=record.code, name=record.name, status=record.status
+        )
+
+    app.state.settlement_repository = InMemorySettlementRepository(
+        cost_contract_lookup=_settlement_cost_contract,
+        subcontract_contract_lookup=_settlement_subcontract_contract,
+        subcontract_item_lookup=_settlement_subcontract_item,
+        subcontract_items_lookup=_settlement_subcontract_items,
+        change_lookup=_settlement_change,
+        visit_lookup=_settlement_visit,
+        document_lookup=_settlement_document,
+        project_exists=lambda project_id: app.state.project_repository.get(project_id) is not None,
+    )
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=effective_settings.cors_allowed_origins,
@@ -317,6 +430,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(subcontract_router, prefix="/api/v1")
     app.include_router(document_router, prefix="/api/v1")
     app.include_router(change_router, prefix="/api/v1")
+    app.include_router(settlement_router, prefix="/api/v1")
     return app
 
 
