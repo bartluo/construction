@@ -143,6 +143,12 @@ export const NAV_SECTIONS: readonly NavSection[] = [
         permission: PERMISSIONS.SETTLEMENT_VIEW,
         description: "计量申报、现场核实、工程量确认、进度款结算、保证金、发票与支付申请",
       },
+      {
+        href: "/reports",
+        label: "统计报表",
+        permission: PERMISSIONS.SETTLEMENT_VIEW,
+        description: "项目综合报表与经营驾驶舱：进度、成本、质量、安全、设备、劳务、变更、结算等 14 个业务分区",
+      },
     ],
   },
   {

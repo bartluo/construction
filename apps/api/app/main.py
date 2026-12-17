@@ -24,6 +24,7 @@ from app.api.materials import router as materials_router
 from app.api.procurement import router as procurement_router
 from app.api.projects import router as projects_router
 from app.api.quality import router as quality_router
+from app.api.reporting import router as reporting_router
 from app.api.safety import router as safety_router
 from app.api.schedule import router as schedule_router
 from app.api.settlement import router as settlement_router
@@ -431,6 +432,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(document_router, prefix="/api/v1")
     app.include_router(change_router, prefix="/api/v1")
     app.include_router(settlement_router, prefix="/api/v1")
+    app.include_router(reporting_router, prefix="/api/v1")
     return app
 
 
