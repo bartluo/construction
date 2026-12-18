@@ -56,6 +56,7 @@ import {
   listStandards,
   listTestingPlans,
   startRecheck,
+  updateNonconformity,
   type Nonconformity,
   type OrderStatus,
   type ReportConclusion,
@@ -70,6 +71,7 @@ import {
   type TestingPlan,
   type TestingStatistics,
 } from "@/lib/testing-api";
+import { listQualityIssues, type QualityIssue } from "@/lib/api-client";
 
 export const TESTING_SECTIONS = [
   "试验检测总览",
@@ -1446,7 +1448,9 @@ function ResultsSection({ projectId, run, saving }: SectionProps) {
 function NonconformitySection({ projectId, run, saving }: SectionProps) {
   const [items, setItems] = useState<Nonconformity[]>([]);
   const [reports, setReports] = useState<TestReport[]>([]);
+  const [qualityIssues, setQualityIssues] = useState<QualityIssue[]>([]);
   const [reportId, setReportId] = useState("");
+  const [qualityIssueId, setQualityIssueId] = useState("");
   const [reason, setReason] = useState("");
   const [materialName, setMaterialName] = useState("");
   const [location, setLocation] = useState("");
@@ -1454,11 +1458,16 @@ function NonconformitySection({ projectId, run, saving }: SectionProps) {
 
   useEffect(() => {
     let current = true;
-    Promise.all([listNonconformities(projectId), listReports(projectId, { limit: 100 })])
-      .then(([ncEnvelope, reportsEnvelope]) => {
+    Promise.all([
+      listNonconformities(projectId),
+      listReports(projectId, { limit: 100 }),
+      listQualityIssues(projectId),
+    ])
+      .then(([ncEnvelope, reportsEnvelope, issuesEnvelope]) => {
         if (!current) return;
         setItems(ncEnvelope.data.items);
         setReports(reportsEnvelope.data.items);
+        setQualityIssues(issuesEnvelope.data);
       })
       .catch(() => {
         // 静默。
@@ -1477,8 +1486,10 @@ function NonconformitySection({ projectId, run, saving }: SectionProps) {
         material_name: materialName,
         location,
         measure,
+        ...(qualityIssueId ? { quality_issue_id: qualityIssueId } : {}),
       });
       setReportId("");
+      setQualityIssueId("");
       setReason("");
       setMaterialName("");
       setLocation("");
@@ -1518,6 +1529,20 @@ function NonconformitySection({ projectId, run, saving }: SectionProps) {
                 value={materialName}
                 onChange={(e) => setMaterialName(e.target.value)}
               />
+            </Field>
+            <Field label="关联质量问题（当前项目）">
+              <select
+                className={formFieldInputClassName}
+                value={qualityIssueId}
+                onChange={(e) => setQualityIssueId(e.target.value)}
+              >
+                <option value="">不关联</option>
+                {qualityIssues.map((issue) => (
+                  <option key={issue.id} value={issue.id}>
+                    {issue.code} · {issue.title}（{issue.status}）
+                  </option>
+                ))}
+              </select>
             </Field>
             <Field label="部位/位置">
               <input
@@ -1564,6 +1589,12 @@ function NonconformitySection({ projectId, run, saving }: SectionProps) {
                   </div>
                   <SimpleField label="原因" value={item.reason} />
                   <SimpleField label="材料" value={item.material_name} />
+                  {item.quality_issue ? (
+                    <SimpleField
+                      label="关联质量问题"
+                      value={`${item.quality_issue.code} · ${item.quality_issue.title}（${item.quality_issue.status}）`}
+                    />
+                  ) : null}
                 </div>
               </CardContent>
             </Card>
@@ -1580,8 +1611,9 @@ function NonconformitySection({ projectId, run, saving }: SectionProps) {
 
 function RecheckSection({ projectId, run, saving }: SectionProps) {
   const [items, setItems] = useState<Nonconformity[]>([]);
-  const [recheckPlan, setRecheckPlan] = useState("");
-  const [recheckResult, setRecheckResult] = useState("");
+  const [planById, setPlanById] = useState<Record<string, string>>({});
+  const [resultById, setResultById] = useState<Record<string, string>>({});
+  const [conclusionById, setConclusionById] = useState<Record<string, "" | "pass" | "fail">>({});
 
   useEffect(() => {
     let current = true;
@@ -1597,80 +1629,156 @@ function RecheckSection({ projectId, run, saving }: SectionProps) {
     };
   }, [projectId, saving]);
 
+  function planFor(item: Nonconformity) {
+    return planById[item.id] ?? item.recheck_plan ?? "";
+  }
+  function resultFor(item: Nonconformity) {
+    return resultById[item.id] ?? item.recheck_result ?? "";
+  }
+  function conclusionFor(item: Nonconformity): "" | "pass" | "fail" {
+    return conclusionById[item.id] ?? item.recheck_conclusion ?? "";
+  }
+
   async function handleStartRecheck(item: Nonconformity) {
     await run(async () => {
-      await startRecheck(projectId, item.id, recheckPlan || "启动复检");
-      setRecheckPlan("");
+      const plan = planFor(item).trim();
+      await startRecheck(projectId, item.id, plan || "启动复检");
+      if (plan) {
+        await updateNonconformity(projectId, item.id, { recheck_plan: plan });
+      }
+      setPlanById((prev) => ({ ...prev, [item.id]: "" }));
+    });
+  }
+
+  async function handleSaveRecheck(item: Nonconformity) {
+    await run(async () => {
+      const result = resultFor(item).trim();
+      const conclusion = conclusionFor(item);
+      await updateNonconformity(projectId, item.id, {
+        ...(result ? { recheck_result: result } : {}),
+        ...(conclusion ? { recheck_conclusion: conclusion } : {}),
+      });
+      setResultById((prev) => ({ ...prev, [item.id]: "" }));
+      setConclusionById((prev) => ({ ...prev, [item.id]: "" }));
     });
   }
 
   async function handleClose(item: Nonconformity) {
     await run(async () => {
-      await closeNonconformity(projectId, item.id, recheckResult || "闭环");
-      setRecheckResult("");
+      const result = resultFor(item).trim();
+      await updateNonconformity(projectId, item.id, {
+        ...(result ? { recheck_result: result } : {}),
+        recheck_conclusion: "pass",
+      });
+      await closeNonconformity(projectId, item.id, result || "闭环");
+      setResultById((prev) => ({ ...prev, [item.id]: "" }));
+      setConclusionById((prev) => ({ ...prev, [item.id]: "" }));
     });
   }
 
   return (
     <div className="space-y-4">
       <h2 className="text-lg font-semibold">复检与闭环</h2>
-      <div className="grid grid-cols-2 gap-3">
-        <Field label="复检计划（全局）">
-          <input
-            className={formFieldInputClassName}
-            value={recheckPlan}
-            onChange={(e) => setRecheckPlan(e.target.value)}
-          />
-        </Field>
-        <Field label="复检结论（全局）">
-          <input
-            className={formFieldInputClassName}
-            value={recheckResult}
-            onChange={(e) => setRecheckResult(e.target.value)}
-          />
-        </Field>
-      </div>
       {items.length === 0 ? (
         <EmptyHint />
       ) : (
         <div className="space-y-2">
-          {items.map((item) => (
-            <Card key={item.id}>
-              <CardContent className="flex flex-wrap items-start justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="font-medium">{item.report_id}</span>
-                    {statusNode(item.status)}
+          {items.map((item) => {
+            const conclusion = conclusionFor(item);
+            const canClose = item.status === "rechecking" && conclusion === "pass";
+            return (
+              <Card key={item.id}>
+                <CardContent className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium">{item.report_id}</span>
+                        {statusNode(item.status)}
+                      </div>
+                      <SimpleField label="原因" value={item.reason} />
+                      {item.quality_issue ? (
+                        <SimpleField
+                          label="关联质量问题"
+                          value={`${item.quality_issue.code} · ${item.quality_issue.title}（${item.quality_issue.status}）`}
+                        />
+                      ) : null}
+                    </div>
+                    {item.status === "open" ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={saving}
+                        onClick={() => handleStartRecheck(item)}
+                      >
+                        启动复检
+                      </Button>
+                    ) : null}
                   </div>
-                  <SimpleField label="原因" value={item.reason} />
-                  <SimpleField label="复检计划" value={item.recheck_plan} />
-                  <SimpleField label="复检结果" value={item.recheck_result} />
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {item.status === "open" ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={saving}
-                      onClick={() => handleStartRecheck(item)}
-                    >
-                      启动复检
-                    </Button>
+                  {item.status !== "closed" ? (
+                    <div className="grid grid-cols-3 gap-3">
+                      <Field label="复检计划">
+                        <input
+                          className={formFieldInputClassName}
+                          value={planFor(item)}
+                          onChange={(e) =>
+                            setPlanById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                          }
+                          disabled={saving}
+                        />
+                      </Field>
+                      <Field label="复检结果">
+                        <input
+                          className={formFieldInputClassName}
+                          value={resultFor(item)}
+                          onChange={(e) =>
+                            setResultById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                          }
+                          disabled={saving}
+                        />
+                      </Field>
+                      <Field label="复检结论">
+                        <select
+                          className={formFieldInputClassName}
+                          value={conclusion}
+                          onChange={(e) =>
+                            setConclusionById((prev) => ({
+                              ...prev,
+                              [item.id]: e.target.value as "" | "pass" | "fail",
+                            }))
+                          }
+                          disabled={saving}
+                        >
+                          <option value="">未定</option>
+                          <option value="pass">通过</option>
+                          <option value="fail">未通过</option>
+                        </select>
+                      </Field>
+                    </div>
                   ) : null}
                   {item.status === "rechecking" ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={saving}
-                      onClick={() => handleClose(item)}
-                    >
-                      闭环
-                    </Button>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={saving}
+                        onClick={() => handleSaveRecheck(item)}
+                      >
+                        保存复检结果
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={saving || !canClose}
+                        onClick={() => handleClose(item)}
+                      >
+                        {canClose ? "闭环" : "复检通过后闭环"}
+                      </Button>
+                    </div>
                   ) : null}
-                </div>
-              </CardContent>
-            </Card>
-          ))}
+                </CardContent>
+              </Card>
+            );
+          })}
         </div>
       )}
     </div>

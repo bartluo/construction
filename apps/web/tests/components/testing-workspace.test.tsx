@@ -24,9 +24,10 @@ const testingApiMocks = vi.hoisted(() => ({
   listStandards: vi.fn(),
   listTestingPlans: vi.fn(),
   startRecheck: vi.fn(),
+  updateNonconformity: vi.fn(),
 }));
 
-const apiMocks = vi.hoisted(() => ({ listProjects: vi.fn() }));
+const apiMocks = vi.hoisted(() => ({ listProjects: vi.fn(), listQualityIssues: vi.fn() }));
 
 vi.mock("@/lib/testing-api", () => testingApiMocks);
 
@@ -168,10 +169,12 @@ function nonconformity(projectId: string, overrides: Record<string, unknown> = {
     material_name: "商品混凝土",
     location: "3#楼",
     quality_issue_id: null,
+    quality_issue: null,
     responsible_unit: "",
     measure: "加固处理",
     recheck_plan: "",
     recheck_result: "",
+    recheck_conclusion: "",
     status: "open",
     events: [],
     created_at: "2026-12-22 09:00:00",
@@ -215,6 +218,8 @@ function mockProjectData(projectId: string) {
   testingApiMocks.listNonconformities.mockResolvedValue(envelope({ items: [nonconformity(projectId)] }));
   testingApiMocks.listCategories.mockResolvedValue(envelope({ items: [] }));
   testingApiMocks.listStandards.mockResolvedValue(envelope({ items: [] }));
+  testingApiMocks.updateNonconformity.mockResolvedValue(envelope(nonconformity(projectId)));
+  apiMocks.listQualityIssues.mockResolvedValue(envelope([]));
 }
 
 async function renderWorkspace() {
@@ -396,9 +401,11 @@ describe("工程试验与检测工作台", () => {
     );
   });
 
-  it("复检中可点击闭环调用 closeNonconformity", async () => {
+  it("复检通过后可点击闭环调用 closeNonconformity", async () => {
     testingApiMocks.listNonconformities.mockResolvedValue(
-      envelope({ items: [nonconformity("p1", { status: "rechecking" })] }),
+      envelope({
+        items: [nonconformity("p1", { status: "rechecking", recheck_conclusion: "pass" })],
+      }),
     );
     await renderWorkspace();
     await openSection("复检与闭环");

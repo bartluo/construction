@@ -349,6 +349,7 @@ class NonconformityInput(_NormalizedInput):
     measure: str = Field(default="", max_length=4000)
     recheck_plan: str = Field(default="", max_length=2000)
     recheck_result: str = Field(default="", max_length=2000)
+    recheck_conclusion: Literal["pass", "fail", ""] = ""
 
 
 class NonconformityPatch(_NormalizedInput):
@@ -360,6 +361,7 @@ class NonconformityPatch(_NormalizedInput):
     measure: str | None = Field(default=None, max_length=4000)
     recheck_plan: str | None = Field(default=None, max_length=2000)
     recheck_result: str | None = Field(default=None, max_length=2000)
+    recheck_conclusion: Literal["pass", "fail", ""] | None = Field(default=None)
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +540,15 @@ class NonconformityEvent(BaseModel):
     created_at: datetime
 
 
+class QualityIssueBrief(BaseModel):
+    """关联质量问题只读摘要，用于检测模块展示，不提供修改质量问题状态的能力。"""
+
+    id: str
+    code: str
+    title: str
+    status: str
+
+
 class Nonconformity(BaseModel):
     id: str
     project_id: str
@@ -546,10 +557,12 @@ class Nonconformity(BaseModel):
     material_name: str = ""
     location: str = ""
     quality_issue_id: str | None = None
+    quality_issue: QualityIssueBrief | None = None
     responsible_unit: str = ""
     measure: str = ""
     recheck_plan: str = ""
     recheck_result: str = ""
+    recheck_conclusion: Literal["pass", "fail", ""] = ""
     status: NonconformityStatus = "open"
     events: list[NonconformityEvent] = Field(default_factory=list)
     created_at: datetime
@@ -921,6 +934,25 @@ class InMemoryTestingRepository:
                 self._quality_lookup(project_id, issue_id)
             except NotFoundError as exc:
                 raise BusinessRuleError("关联质量问题不存在或不属于当前项目") from exc
+
+    def _with_quality_issue(self, nc: Nonconformity, project_id: str) -> Nonconformity:
+        """在返回给调用方前，附带关联质量问题的只读摘要（编号、标题、状态）。
+
+        仅用于展示，不提供任何修改质量问题状态的能力；质量问题归属由 _check_quality 保证。
+        """
+        if not nc.quality_issue_id or not self._quality_lookup:
+            return nc
+        try:
+            issue = self._quality_lookup(project_id, nc.quality_issue_id)
+        except NotFoundError:
+            return nc
+        brief = QualityIssueBrief(
+            id=getattr(issue, "id", ""),
+            code=getattr(issue, "code", ""),
+            title=getattr(issue, "title", ""),
+            status=getattr(issue, "status", ""),
+        )
+        return nc.model_copy(update={"quality_issue": brief})
 
     def _check_category(self, project_id: str, category_id: str | None) -> None:
         if category_id:
@@ -1610,13 +1642,19 @@ class InMemoryTestingRepository:
             if status is not None:
                 items = [item for item in items if item.status == status]
             items = sorted(items, key=lambda item: item.created_at, reverse=True)
-            return [Nonconformity.model_validate(item.model_dump()) for item in items]
+            return [
+                Nonconformity.model_validate(
+                    self._with_quality_issue(item, project_id).model_dump()
+                )
+                for item in items
+            ]
 
     def get_nonconformity(self, project_id: str, nc_id: str) -> Nonconformity:
         with self._lock:
             self._require_project(project_id)
+            nc = self._require(self._nonconformities, project_id, nc_id, "不合格处理")
             return Nonconformity.model_validate(
-                self._require(self._nonconformities, project_id, nc_id, "不合格处理").model_dump()
+                self._with_quality_issue(nc, project_id).model_dump()
             )
 
     def create_nonconformity(self, project_id: str, data: NonconformityInput) -> Nonconformity:
@@ -1640,6 +1678,7 @@ class InMemoryTestingRepository:
                 measure=data.measure,
                 recheck_plan=data.recheck_plan,
                 recheck_result=data.recheck_result,
+                recheck_conclusion=data.recheck_conclusion,
                 status="open",
                 events=[
                     NonconformityEvent(
@@ -1655,7 +1694,9 @@ class InMemoryTestingRepository:
                 updated_at=now,
             )
             bucket[nc.id] = nc
-            return Nonconformity.model_validate(nc.model_dump())
+            return Nonconformity.model_validate(
+                self._with_quality_issue(nc, project_id).model_dump()
+            )
 
     def update_nonconformity(
         self, project_id: str, nc_id: str, data: NonconformityPatch
@@ -1671,7 +1712,9 @@ class InMemoryTestingRepository:
             for field, value in patch.items():
                 setattr(nc, field, value)
             nc.updated_at = _now()
-            return Nonconformity.model_validate(nc.model_dump())
+            return Nonconformity.model_validate(
+                self._with_quality_issue(nc, project_id).model_dump()
+            )
 
     def start_recheck(self, project_id: str, nc_id: str, comment: str) -> Nonconformity:
         with self._lock:
@@ -1692,12 +1735,16 @@ class InMemoryTestingRepository:
                 )
             )
             nc.updated_at = _now()
-            return Nonconformity.model_validate(nc.model_dump())
+            return Nonconformity.model_validate(
+                self._with_quality_issue(nc, project_id).model_dump()
+            )
 
     def close_nonconformity(self, project_id: str, nc_id: str, comment: str) -> Nonconformity:
         with self._lock:
             self._require_project(project_id)
             nc = self._require(self._nonconformities, project_id, nc_id, "不合格处理")
+            if nc.recheck_conclusion != "pass":
+                raise BusinessRuleError("复检未通过，不得关闭不合格处理")
             _validate_transition(
                 nc.status, "closed", {"rechecking": {"closed"}}, entity="不合格处理"
             )
@@ -1713,7 +1760,9 @@ class InMemoryTestingRepository:
                 )
             )
             nc.updated_at = _now()
-            return Nonconformity.model_validate(nc.model_dump())
+            return Nonconformity.model_validate(
+                self._with_quality_issue(nc, project_id).model_dump()
+            )
 
     # ---- 状态流转：取样 ----
     def advance_sample(

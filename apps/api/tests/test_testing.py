@@ -390,6 +390,14 @@ def test_nonconformity_create_and_close(client):
     assert r.status_code == 200
     assert r.json()["data"]["status"] == "rechecking"
 
+    # 复检合格后方可闭环
+    r = client.patch(
+        f"/api/v1/testing/{pid}/nonconformities/{nc_id}",
+        json={"recheck_result": "复检强度达标", "recheck_conclusion": "pass"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["data"]["recheck_conclusion"] == "pass"
+
     r = client.post(
         f"/api/v1/testing/{pid}/nonconformities/{nc_id}/close", json={"comment": "闭环"}
     )

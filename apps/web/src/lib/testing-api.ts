@@ -203,6 +203,13 @@ export interface NonconformityEvent {
   created_at: string;
 }
 
+export interface QualityIssueBrief {
+  id: string;
+  code: string;
+  title: string;
+  status: string;
+}
+
 export interface Nonconformity {
   id: string;
   project_id: string;
@@ -211,10 +218,12 @@ export interface Nonconformity {
   material_name: string;
   location: string;
   quality_issue_id: string | null;
+  quality_issue: QualityIssueBrief | null;
   responsible_unit: string;
   measure: string;
   recheck_plan: string;
   recheck_result: string;
+  recheck_conclusion: "" | "pass" | "fail";
   status: NonconformityStatus;
   events: NonconformityEvent[];
   created_at: string;
@@ -431,6 +440,7 @@ export interface NonconformityInput {
   measure?: string;
   recheck_plan?: string;
   recheck_result?: string;
+  recheck_conclusion?: "" | "pass" | "fail";
 }
 
 export type NonconformityPatch = Partial<NonconformityInput>;
