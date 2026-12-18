@@ -132,10 +132,10 @@
 | --- | --- |
 | 功能提交（完整 SHA） | `25a0e6c8b22d333b254e8cd4ccca5241d51c54f6` |
 | 功能提交信息 | `feat(integration): link testing nonconformities with quality issues` |
-| 报告提交（完整 SHA） | 待推送后补充 |
+| 报告提交（完整 SHA） | `3b7021e302adf6391ebe18294ff6545937794551` |
 | 变更文件 | `apps/api/app/modules/testing.py`、`apps/api/tests/test_testing.py`、`apps/api/tests/test_testing_integration.py`、`apps/web/src/lib/testing-api.ts`、`apps/web/src/app/(app)/testing/sections.tsx`、`apps/web/tests/components/testing-workspace.test.tsx`（6 文件，+654 / −66） |
-| 推送 | `c45380e..25a0e6c  main -> main` |
-| 最新远程 HEAD | 待推送后补充 |
+| 推送 | `c45380e..25a0e6c  main -> main`（功能）；`25a0e6c..3b7021e  main -> main`（报告） |
+| 最新远程 HEAD | `3b7021e302adf6391ebe18294ff6545937794551` |
 
 ## 9. 尚未实现的事项及原因
 
