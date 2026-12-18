@@ -254,3 +254,66 @@ FIX-01 针对 P1-TESTING-001 功能提交后发现的三个完整性缺口：
 | FIX-01 功能提交信息 | `fix(testing): enforce numbering and report integrity` |
 | FIX-01 变更文件 | `apps/api/app/modules/testing.py`、`apps/api/tests/test_testing.py`、`apps/api/tests/test_testing_fix01.py`（3 文件，+623 / −11） |
 | 推送 | `7b6f507..b86aa8a  main -> main` |
+
+---
+
+## 11. FIX-01A-R1：强制检测失败结论一致性
+
+### 11.1 问题与修复
+
+FIX-01 后的 `_validate_report_consistency()` 仅在整体结论为 `pass` 时校验参数，导致参数结论已为 `fail` 而整体结论仍可为 `undetermined`，违反业务规则「只要任意一个检测参数为 fail，报告整体结论就必须为 fail」。
+
+修复 `_validate_report_consistency(parameters, conclusion)`（`apps/api/app/modules/testing.py`）：
+
+1. 只要存在任意参数 `conclusion == "fail"`，整体 `conclusion` 必须为 `"fail"`；否则抛 `BusinessRuleError`（HTTP 422）。
+2. 存在 fail 参数但整体为 `pass` 或 `undetermined`，均返回 HTTP 422。
+3. 整体为 `pass` 时继续执行原有完整性校验（参数非空、每个参数有有效数值、每个参数结论均为 pass）。
+4. 保留现有 Decimal 精度与 `ROUND_HALF_UP` 规则。
+5. 创建（`create_report`）与 PATCH（`update_report`）共用同一校验方法。
+6. PATCH 继续对合并后的完整报告校验，失败时原记录完全不变（先校验后写入，原子拒绝）。
+7. 未改变报告复核状态保护、编号唯一性及其他业务行为。
+
+### 11.2 补充测试（新增 5 项，`apps/api/tests/test_testing_fix01.py`）
+
+| 测试 | 结果 |
+| --- | --- |
+| 参数 fail、整体 undetermined：创建 422 | passed |
+| 参数 fail、整体 pass：422（沿用 FIX-01C 既有测试） | passed |
+| 参数 fail、整体 fail：创建成功 | passed |
+| PATCH 参数改为 fail、整体保持 undetermined：422，原报告完全不变 | passed |
+| PATCH 参数改为 fail、同时整体改为 fail：成功 | passed |
+| 多参数中任意一项 fail、整体非 fail：拒绝 | passed |
+
+### 11.3 本地验证结果（本次 FIX-01A-R1 实际执行）
+
+| 检查 | 结果 |
+| --- | --- |
+| 后端专项 `tests/test_testing_fix01.py` | **30 passed**（25 既有 + 5 新增） |
+| 后端专项 `tests/test_testing.py`（既有） | **20 passed** |
+| 后端全量 pytest（忽略 `tests/test_b1_database.py`） | **589 passed**（本地排除 3 个依赖真实 Postgres/Redis 服务的环境测试） |
+| Ruff：`ruff check app tests` | `All checks passed!` |
+| Mypy：`mypy app` | `Success: no issues found in 58 source files` |
+
+前端未修改，未重复前端构建与测试（符合本次范围）。
+
+### 11.4 GitHub Actions 真实验证（本次 FIX-01A-R1）
+
+功能提交 `bcf11f60bc64024d6bc9574b57df59d0d5bc239c` 触发 `backend-ci` run **`50245990510`**，**conclusion=success**：
+
+| Job ID | 名称 | 结论 |
+| ---: | --- | --- |
+| `154969649311` | api-test（Ruff lint、Mypy type check、Pytest no database implementation authorized） | success |
+| `154969649104` | worker-test（Ruff lint、Pytest worker real Redis） | success |
+| `154969648822` | compose-validate（Validate docker compose） | success |
+
+未出现付款或额度导致的 `CI BLOCKED`。
+
+### 11.5 FIX-01A-R1 提交
+
+| 项目 | 内容 |
+| --- | --- |
+| 修复前远程 HEAD | `ed5920c0f19b110fe163e32dcff4010f57bd0c99` |
+| FIX-01A-R1 功能提交（完整 SHA） | `bcf11f60bc64024d6bc9574b57df59d0d5bc239c` |
+| FIX-01A-R1 功能提交信息 | `fix(testing): enforce failed parameter conclusion` |
+| FIX-01A-R1 变更文件 | `apps/api/app/modules/testing.py`、`apps/api/tests/test_testing_fix01.py`（2 文件，+129 / −1） |
+| 推送 | `ed5920c..bcf11f6  main -> main` |
