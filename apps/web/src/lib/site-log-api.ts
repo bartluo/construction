@@ -108,6 +108,16 @@ export interface StatusEvent {
   created_at: string;
 }
 
+export interface WbsTaskBrief {
+  id: string;
+  code: string;
+  name: string;
+  level: number;
+  status: string;
+  planned_start: string | null;
+  planned_end: string | null;
+}
+
 export interface SiteLog {
   id: string;
   project_id: string;
@@ -122,6 +132,8 @@ export interface SiteLog {
   overview: string;
   supervisor_note: string;
   status: SiteLogStatus;
+  wbs_task_ids: string[];
+  wbs_tasks: WbsTaskBrief[];
   work_items: WorkItem[];
   labor_records: LaborRecord[];
   equipment_records: EquipmentRecord[];
@@ -315,6 +327,21 @@ export function updateSiteLog(projectId: string, logId: string, patch: SiteLogPa
     `${siteLogPath(projectId)}/logs/${encodeURIComponent(logId)}`,
     "PATCH",
     patch,
+  );
+}
+
+export function linkSiteLogWbsTasks(projectId: string, logId: string, taskIds: string[]) {
+  return write<SiteLog>(
+    `${siteLogPath(projectId)}/logs/${encodeURIComponent(logId)}/wbs-tasks`,
+    "POST",
+    { task_ids: taskIds },
+  );
+}
+
+export function unlinkSiteLogWbsTask(projectId: string, logId: string, taskId: string) {
+  return write<SiteLog>(
+    `${siteLogPath(projectId)}/logs/${encodeURIComponent(logId)}/wbs-tasks/${encodeURIComponent(taskId)}`,
+    "DELETE",
   );
 }
 

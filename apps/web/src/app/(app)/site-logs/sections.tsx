@@ -9,11 +9,13 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { FormField, formFieldInputClassName } from "@/components/ui/form-field";
 import { StatusBadge, type StatusTone } from "@/components/ui/status-badge";
+import { describeApiError, listWbsTasks, type WbsTask } from "@/lib/api-client";
 import {
   addAttachment,
   addWorkItem,
   archiveSiteLog,
   createSiteLog,
+  linkSiteLogWbsTasks,
   removeAttachment,
   removeWorkItem,
   returnSiteLog,
@@ -23,6 +25,7 @@ import {
   setMaterialRecords,
   setQualitySafety,
   submitSiteLog,
+  unlinkSiteLogWbsTask,
   type AttachmentInput,
   type CoordinationInput,
   type EquipmentInput,
@@ -40,6 +43,7 @@ export const SITE_LOG_SECTIONS = [
   "总览",
   "日志列表",
   "新建施工日志",
+  "WBS 任务关联",
   "当日施工内容",
   "人员投入",
   "机械设备投入",
@@ -340,6 +344,137 @@ function OverviewSection({ data, statistics }: SectionProps) {
           <SummaryCard title="异常天数" value={statistics.abnormal_count} />
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/** WBS 任务关联：当前日志关联的 WBS 任务摘要 + 选择本项目任务关联 + 解除关联。 */
+function WbsLinkSection({ projectId, data, run, saving }: SectionProps) {
+  const [tasks, setTasks] = useState<WbsTask[]>([]);
+  const [tasksError, setTasksError] = useState<unknown>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState("");
+
+  useEffect(() => {
+    let current = true;
+    setTasksError(null);
+    listWbsTasks(projectId)
+      .then((result) => {
+        if (!current) return;
+        setTasks(result.data);
+      })
+      .catch((cause: unknown) => {
+        if (current) setTasksError(cause);
+      });
+    return () => {
+      current = false;
+    };
+  }, [projectId]);
+
+  if (!data) return <EmptyNotice />;
+
+  const linkedIds = new Set(data.wbs_task_ids);
+  const available = tasks.filter((task) => !linkedIds.has(task.id));
+
+  const link = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!selectedTaskId) return;
+    run(async () => {
+      await linkSiteLogWbsTasks(projectId, data.id, [selectedTaskId]);
+      setSelectedTaskId("");
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader>
+          <CardTitle>已关联 WBS 施工任务（{data.log_no}）</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {tasksError !== null ? (
+            <p role="alert" className="text-sm text-destructive">
+              WBS 任务加载失败：{describeApiError(tasksError).description}
+            </p>
+          ) : data.wbs_tasks.length === 0 ? (
+            <EmptyNotice text="尚未关联 WBS 任务。" />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b text-muted-foreground">
+                    <th className="py-2">任务编号</th>
+                    <th>任务名称</th>
+                    <th>层级</th>
+                    <th>状态</th>
+                    <th>计划开始</th>
+                    <th>计划完成</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.wbs_tasks.map((task) => (
+                    <tr key={task.id} className="border-b last:border-0">
+                      <td className="py-2">{task.code}</td>
+                      <td>{task.name}</td>
+                      <td>{task.level}</td>
+                      <td>{task.status}</td>
+                      <td>{task.planned_start ?? "—"}</td>
+                      <td>{task.planned_end ?? "—"}</td>
+                      <td>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          aria-label={`解除关联 ${task.code}`}
+                          disabled={saving}
+                          onClick={() =>
+                            run(() => unlinkSiteLogWbsTask(projectId, data.id, task.id))
+                          }
+                        >
+                          解除关联
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader>
+          <CardTitle>关联 WBS 任务</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <form aria-label="关联 WBS 任务表单" className="flex flex-wrap items-end gap-2" onSubmit={link}>
+            <label className="text-sm">
+              选择任务（仅本项目）
+              <select
+                aria-label="选择 WBS 任务"
+                value={selectedTaskId}
+                className="ml-2 rounded border bg-background px-2 py-1 text-sm"
+                onChange={(event) => setSelectedTaskId(event.target.value)}
+              >
+                <option value="">请选择任务</option>
+                {available.map((task) => (
+                  <option key={task.id} value={task.id}>
+                    {`${task.code} ${task.name}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <Button type="submit" disabled={saving || !selectedTaskId}>
+              关联任务
+            </Button>
+          </form>
+          {available.length === 0 && data.wbs_tasks.length > 0 ? (
+            <p className="mt-2 text-sm text-muted-foreground">
+              当前项目其余 WBS 任务均已关联。
+            </p>
+          ) : null}
+        </CardContent>
+      </Card>
     </div>
   );
 }
@@ -1575,6 +1710,7 @@ export const SECTION_COMPONENTS: Record<SiteLogSection, ComponentType<SectionPro
   总览: OverviewSection,
   日志列表: LogListSection,
   新建施工日志: CreateSection,
+  "WBS 任务关联": WbsLinkSection,
   当日施工内容: WorkItemsSection,
   人员投入: LaborSection,
   机械设备投入: EquipmentSection,

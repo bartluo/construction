@@ -1050,3 +1050,262 @@ def test_all_record_ids_use_uuid4() -> None:
         prefix, raw_uuid = value.split("-", 1)
         assert prefix
         assert UUID(raw_uuid).version == 4
+
+
+# ---------------------------------------------------------------------------
+# P1-INTEGRATION-003：施工日志与 WBS 施工任务联动
+# ---------------------------------------------------------------------------
+
+
+def _link_wbs(client: TestClient, project_id: str, log_id: str, task_ids: list[str]) -> dict:
+    return client.post(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks",
+        json={"task_ids": task_ids},
+        headers=_headers(),
+    ).json()["data"]
+
+
+def _unlink_wbs(client: TestClient, project_id: str, log_id: str, task_id: str) -> dict:
+    return client.delete(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks/{task_id}",
+        headers=_headers(),
+    ).json()["data"]
+
+
+def test_link_wbs_tasks_same_project_success(client: TestClient) -> None:
+    project_id = _make_project(client, "IW1", "联动项目1")
+    task_id = _make_wbs(client, project_id, "W-L1", "地基浇筑")
+    log_id = _create_log(client, project_id)
+    detail = _link_wbs(client, project_id, log_id, [task_id])
+    assert task_id in detail["wbs_task_ids"]
+    briefs = detail["wbs_tasks"]
+    assert any(b["id"] == task_id and b["code"] == "W-L1" for b in briefs)
+
+
+def test_link_wbs_tasks_multiple_tasks(client: TestClient) -> None:
+    project_id = _make_project(client, "IW2", "联动项目2")
+    t1 = _make_wbs(client, project_id, "W-M1", "任务甲")
+    t2 = _make_wbs(client, project_id, "W-M2", "任务乙")
+    log_id = _create_log(client, project_id)
+    detail = _link_wbs(client, project_id, log_id, [t1, t2])
+    assert set(detail["wbs_task_ids"]) == {t1, t2}
+    assert len(detail["wbs_tasks"]) == 2
+
+
+def test_link_wbs_tasks_cross_project_rejected(client: TestClient) -> None:
+    p1 = _make_project(client, "IW3A", "项目甲")
+    p2 = _make_project(client, "IW3B", "项目乙")
+    task_id = _make_wbs(client, p2, "W-X1", "乙项目任务")
+    log_id = _create_log(client, p1)
+    resp = client.post(
+        f"{BASE}/site-logs/{p1}/logs/{log_id}/wbs-tasks",
+        json={"task_ids": [task_id]},
+        headers=_headers(),
+    )
+    assert resp.status_code == 422
+    assert task_id not in client.get(
+        f"{BASE}/site-logs/{p1}/logs/{log_id}", headers=_headers()
+    ).json()["data"]["wbs_task_ids"]
+
+
+def test_link_wbs_tasks_missing_task_rejected(client: TestClient) -> None:
+    project_id = _make_project(client, "IW4", "缺失任务项目")
+    log_id = _create_log(client, project_id)
+    resp = client.post(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks",
+        json={"task_ids": ["missing-task"]},
+        headers=_headers(),
+    )
+    assert resp.status_code == 422
+
+
+def test_link_wbs_tasks_duplicate_rejected(client: TestClient) -> None:
+    project_id = _make_project(client, "IW5", "重复关联项目")
+    task_id = _make_wbs(client, project_id, "W-D1", "唯一任务")
+    log_id = _create_log(client, project_id)
+    _link_wbs(client, project_id, log_id, [task_id])
+    resp = client.post(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks",
+        json={"task_ids": [task_id]},
+        headers=_headers(),
+    )
+    assert resp.status_code == 422
+
+
+def test_link_wbs_tasks_duplicate_within_payload_rejected(client: TestClient) -> None:
+    project_id = _make_project(client, "IW6", "请求内重复项目")
+    task_id = _make_wbs(client, project_id, "W-D2", "请求内重复任务")
+    log_id = _create_log(client, project_id)
+    resp = client.post(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks",
+        json={"task_ids": [task_id, task_id]},
+        headers=_headers(),
+    )
+    assert resp.status_code == 422
+
+
+def test_unlink_wbs_task_only_affects_relation(client: TestClient) -> None:
+    project_id = _make_project(client, "IW7", "解除关联项目")
+    t1 = _make_wbs(client, project_id, "W-U1", "保留任务")
+    t2 = _make_wbs(client, project_id, "W-U2", "解除任务")
+    log_id = _create_log(client, project_id)
+    _link_wbs(client, project_id, log_id, [t1, t2])
+    detail = _unlink_wbs(client, project_id, log_id, t2)
+    assert t1 in detail["wbs_task_ids"]
+    assert t2 not in detail["wbs_task_ids"]
+    assert len(detail["wbs_tasks"]) == 1
+
+
+def test_unlink_wbs_task_preserves_log_and_task(client: TestClient) -> None:
+    project_id = _make_project(client, "IW8", "保留原始项目")
+    task_id = _make_wbs(client, project_id, "W-K1", "保留任务")
+    log_id = _create_log(client, project_id, title="原始标题", overview="原始内容")
+    _link_wbs(client, project_id, log_id, [task_id])
+    _unlink_wbs(client, project_id, log_id, task_id)
+    detail = client.get(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}", headers=_headers()
+    ).json()["data"]
+    assert detail["title"] == "原始标题"
+    assert detail["overview"] == "原始内容"
+    task = client.get(
+        f"{BASE}/projects/{project_id}/wbs/{task_id}", headers=_headers()
+    ).json()["data"]
+    assert task["name"] == "保留任务"
+    assert task["planned_percent"] == task["actual_percent"]
+    assert task["actual_percent"] == 0
+
+
+def test_link_wbs_tasks_does_not_change_task_progress(client: TestClient) -> None:
+    project_id = _make_project(client, "IW9", "进度保护项目")
+    task_id = _make_wbs(client, project_id, "W-P1", "进度保护任务")
+    before = client.get(
+        f"{BASE}/projects/{project_id}/wbs/{task_id}", headers=_headers()
+    ).json()["data"]
+    log_id = _create_log(client, project_id)
+    _link_wbs(client, project_id, log_id, [task_id])
+    after = client.get(
+        f"{BASE}/projects/{project_id}/wbs/{task_id}", headers=_headers()
+    ).json()["data"]
+    assert after["planned_percent"] == before["planned_percent"]
+    assert after["actual_percent"] == before["actual_percent"]
+    assert after["status"] == before["status"]
+    assert after["planned_start"] == before["planned_start"]
+    assert after["planned_end"] == before["planned_end"]
+
+
+def test_wbs_task_shows_related_site_log_evidence(client: TestClient) -> None:
+    project_id = _make_project(client, "IW10", "日志证据项目")
+    task_id = _make_wbs(client, project_id, "W-E1", "日志证据任务")
+    log_id = _create_log(client, project_id, title="证据日志", overview="施工内容摘要")
+    _link_wbs(client, project_id, log_id, [task_id])
+    task = client.get(
+        f"{BASE}/projects/{project_id}/wbs/{task_id}", headers=_headers()
+    ).json()["data"]
+    assert log_id in task["site_log_ids"]
+    evidence = task["site_logs"]
+    assert any(e["id"] == log_id and e["log_no"] and e["title"] == "证据日志" for e in evidence)
+
+
+def test_project_data_fully_isolated(client: TestClient) -> None:
+    p1 = _make_project(client, "IW11A", "隔离甲")
+    p2 = _make_project(client, "IW11B", "隔离乙")
+    t1 = _make_wbs(client, p1, "W-I1", "甲任务")
+    log1 = _create_log(client, p1)
+    log2 = _create_log(client, p2)
+    _link_wbs(client, p1, log1, [t1])
+    # 乙项目日志详情不含甲项目任务
+    detail2 = client.get(
+        f"{BASE}/site-logs/{p2}/logs/{log2}", headers=_headers()
+    ).json()["data"]
+    assert detail2["wbs_task_ids"] == []
+    assert detail2["wbs_tasks"] == []
+    # 甲项目任务只关联甲项目日志
+    task = client.get(f"{BASE}/projects/{p1}/wbs/{t1}", headers=_headers()).json()["data"]
+    assert set(task["site_log_ids"]) == {log1}
+
+
+def test_link_failure_leaves_no_partial_relation(client: TestClient) -> None:
+    project_id = _make_project(client, "IW12", "原子写入项目")
+    valid = _make_wbs(client, project_id, "W-A1", "有效任务")
+    log_id = _create_log(client, project_id)
+    resp = client.post(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks",
+        json={"task_ids": [valid, "missing-task"]},
+        headers=_headers(),
+    )
+    assert resp.status_code == 422
+    detail = client.get(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}", headers=_headers()
+    ).json()["data"]
+    assert detail["wbs_task_ids"] == []
+
+
+def test_concurrent_link_no_duplicate_relation(client: TestClient) -> None:
+    import threading
+
+    project_id = _make_project(client, "IW13", "并发关联项目")
+    task_id = _make_wbs(client, project_id, "W-C1", "并发任务")
+    log_id = _create_log(client, project_id)
+
+    def worker() -> None:
+        try:
+            client.post(
+                f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks",
+                json={"task_ids": [task_id]},
+                headers=_headers(),
+            )
+        except Exception:
+            pass
+
+    threads = [threading.Thread(target=worker) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    detail = client.get(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}", headers=_headers()
+    ).json()["data"]
+    assert detail["wbs_task_ids"].count(task_id) == 1
+
+
+def test_task_detail_shows_full_evidence_summary(client: TestClient) -> None:
+    project_id = _make_project(client, "IW14", "证据摘要项目")
+    task_id = _make_wbs(client, project_id, "W-S1", "证据摘要任务")
+    log_id = _create_log(
+        client,
+        project_id,
+        title="完整证据",
+        construction_location="3号楼",
+        overview="现场绑扎钢筋",
+    )
+    _link_wbs(client, project_id, log_id, [task_id])
+    task = client.get(
+        f"{BASE}/projects/{project_id}/wbs/{task_id}", headers=_headers()
+    ).json()["data"]
+    assert len(task["site_logs"]) == 1
+    ev = task["site_logs"][0]
+    assert ev["log_no"]
+    assert ev["log_date"] == "2026-01-05"
+    assert ev["construction_location"] == "3号楼"
+    assert ev["status"] == "draft"
+    assert ev["overview"] == "现场绑扎钢筋"
+
+
+def test_unlink_preserves_task_after_relink(client: TestClient) -> None:
+    project_id = _make_project(client, "IW15", "任务原样项目")
+    task_id = _make_wbs(client, project_id, "W-O1", "原样任务")
+    log_id = _create_log(client, project_id)
+    _link_wbs(client, project_id, log_id, [task_id])
+    before = client.get(
+        f"{BASE}/projects/{project_id}/wbs/{task_id}", headers=_headers()
+    ).json()["data"]
+    _unlink_wbs(client, project_id, log_id, task_id)
+    after = client.get(
+        f"{BASE}/projects/{project_id}/wbs/{task_id}", headers=_headers()
+    ).json()["data"]
+    assert after["code"] == before["code"]
+    assert after["name"] == before["name"]
+    assert after["level"] == before["level"]
+    assert after["planned_percent"] == before["planned_percent"]
+    assert after["actual_percent"] == before["actual_percent"]
+    assert after["site_log_ids"] == []

@@ -10,6 +10,7 @@ const siteLogMocks = vi.hoisted(() => ({
   createSiteLog: vi.fn(),
   getSiteLog: vi.fn(),
   getSiteLogStatistics: vi.fn(),
+  linkSiteLogWbsTasks: vi.fn(),
   listSiteLogs: vi.fn(),
   removeAttachment: vi.fn(),
   removeWorkItem: vi.fn(),
@@ -20,10 +21,11 @@ const siteLogMocks = vi.hoisted(() => ({
   setMaterialRecords: vi.fn(),
   setQualitySafety: vi.fn(),
   submitSiteLog: vi.fn(),
+  unlinkSiteLogWbsTask: vi.fn(),
   updateSiteLog: vi.fn(),
 }));
 
-const apiMocks = vi.hoisted(() => ({ listProjects: vi.fn() }));
+const apiMocks = vi.hoisted(() => ({ listProjects: vi.fn(), listWbsTasks: vi.fn() }));
 
 vi.mock("@/lib/site-log-api", () => siteLogMocks);
 
@@ -39,6 +41,7 @@ const SECTION_NAMES = [
   "总览",
   "日志列表",
   "新建施工日志",
+  "WBS 任务关联",
   "当日施工内容",
   "人员投入",
   "机械设备投入",
@@ -69,6 +72,8 @@ function siteLog(projectId: string, overrides: Record<string, unknown> = {}) {
     overview: "完成基坑东侧开挖 120m³。",
     supervisor_note: "",
     status: "draft",
+    wbs_task_ids: [],
+    wbs_tasks: [],
     work_items: [],
     labor_records: [],
     equipment_records: [],
@@ -111,6 +116,32 @@ function mockProjectData(projectId: string, log: Record<string, unknown> = {}) {
   siteLogMocks.listSiteLogs.mockResolvedValue(envelope({ items: [item] }));
   siteLogMocks.getSiteLog.mockResolvedValue(envelope(item));
   siteLogMocks.getSiteLogStatistics.mockResolvedValue(envelope(statistics()));
+  apiMocks.listWbsTasks.mockResolvedValue(
+    envelope([
+      {
+        id: "t1",
+        project_id: projectId,
+        code: "WBS-01",
+        name: "一层柱钢筋绑扎",
+        parent_id: null,
+        level: 1,
+        order_index: 1,
+        planned_start: "2026-11-01",
+        planned_end: "2026-11-10",
+        actual_start: null,
+        actual_end: null,
+        planned_percent: 100,
+        actual_percent: 50,
+        status: "in_progress",
+        owner: "张工",
+        note: "",
+        site_log_ids: [],
+        site_logs: [],
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+      },
+    ]),
+  );
 }
 
 async function renderWorkspace() {
@@ -130,6 +161,7 @@ async function openSection(name: string) {
 beforeEach(() => {
   Object.values(siteLogMocks).forEach((mock) => mock.mockReset());
   apiMocks.listProjects.mockReset();
+  apiMocks.listWbsTasks.mockReset();
   apiMocks.listProjects.mockResolvedValue(
     envelope([
       { id: "p1", name: "一号项目", code: "P1" },
@@ -145,13 +177,50 @@ afterEach(() => {
 });
 
 describe("施工日志工作台", () => {
-  it("渲染 12 个分区并默认展示总览", async () => {
+  it("渲染 13 个分区并默认展示总览", async () => {
     await renderWorkspace();
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([...SECTION_NAMES]);
     expect(screen.getByRole("tab", { name: "总览" })).toHaveAttribute("aria-selected", "true");
     const panel = screen.getByRole("tabpanel");
     expect(within(panel).getByText("SL-20261217-001")).toBeTruthy();
     expect(within(panel).getByText("3")).toBeTruthy();
+  });
+
+  it("WBS 任务关联分区展示已关联任务并提供解除关联", async () => {
+    mockProjectData("p1", {
+      wbs_task_ids: ["t1"],
+      wbs_tasks: [
+        {
+          id: "t1",
+          code: "WBS-01",
+          name: "一层柱钢筋绑扎",
+          level: 1,
+          status: "in_progress",
+          planned_start: "2026-11-01",
+          planned_end: "2026-11-10",
+        },
+      ],
+    });
+    siteLogMocks.unlinkSiteLogWbsTask.mockResolvedValue(envelope(siteLog("p1")));
+    await renderWorkspace();
+    await openSection("WBS 任务关联");
+    expect(screen.getByText("WBS-01")).toBeTruthy();
+    expect(screen.getByText("一层柱钢筋绑扎")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "解除关联 WBS-01" }));
+    await waitFor(() =>
+      expect(siteLogMocks.unlinkSiteLogWbsTask).toHaveBeenCalledWith("p1", "log-1", "t1"),
+    );
+  });
+
+  it("WBS 任务关联分区可关联未关联任务", async () => {
+    siteLogMocks.linkSiteLogWbsTasks.mockResolvedValue(envelope(siteLog("p1")));
+    await renderWorkspace();
+    await openSection("WBS 任务关联");
+    fireEvent.change(screen.getByLabelText("选择 WBS 任务"), { target: { value: "t1" } });
+    fireEvent.click(screen.getByRole("button", { name: "关联任务" }));
+    await waitFor(() =>
+      expect(siteLogMocks.linkSiteLogWbsTasks).toHaveBeenCalledWith("p1", "log-1", ["t1"]),
+    );
   });
 
   it("切换项目后重新加载对应项目数据", async () => {

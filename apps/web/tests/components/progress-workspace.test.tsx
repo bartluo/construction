@@ -46,6 +46,8 @@ function task(overrides: Partial<api.WbsTask> & Pick<api.WbsTask, "id" | "code" 
     status: "not_started",
     owner: "",
     note: "",
+    site_log_ids: [],
+    site_logs: [],
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
     ...overrides,

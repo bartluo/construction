@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from threading import RLock
 from typing import Any, Literal, Protocol
@@ -91,12 +92,26 @@ class ProgressInput(_TaskDates):
     note: str = Field(default="", max_length=500)
 
 
+class SiteLogEvidenceBrief(BaseModel):
+    """施工日志只读证据摘要，用于 WBS 任务详情展示现场记录；不修改施工日志。"""
+
+    id: str
+    log_no: str
+    log_date: date | None = None
+    construction_location: str = ""
+    title: str = ""
+    overview: str = ""
+    status: str = ""
+
+
 class WbsTask(TaskInput):
     id: str
     project_id: str
     parent_id: str | None = None
     level: int = Field(ge=1)
     order_index: int = Field(ge=0)
+    site_log_ids: list[str] = Field(default_factory=list)
+    site_logs: list[SiteLogEvidenceBrief] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -165,6 +180,7 @@ class ProjectProgress(BaseModel):
 class TaskRepository(Protocol):
     def create(self, project_id: str, data: TaskInput) -> WbsTask: ...
     def get(self, project_id: str, task_id: str) -> WbsTask: ...
+    def get_raw(self, project_id: str, task_id: str) -> WbsTask: ...
     def list_tasks(self, project_id: str, parent_id: str | None = None) -> list[WbsTask]: ...
     def list_children(self, project_id: str, parent_id: str) -> list[WbsTask]: ...
     def update(self, project_id: str, task_id: str, patch: TaskPatch) -> WbsTask: ...
@@ -205,10 +221,11 @@ def _validate_payload(payload: dict[str, Any], message: str) -> TaskInput:
 
 
 class InMemoryTaskRepository:
-    def __init__(self) -> None:
+    def __init__(self, site_logs_lookup: Callable[[str], list] | None = None) -> None:
         self._tasks: dict[str, dict[str, WbsTask]] = {}
         self._history: dict[str, list[ProgressRecord]] = {}
         self._lock = RLock()
+        self._site_logs_lookup = site_logs_lookup
 
     # ---------- 内部工具 ----------
     def _bucket(self, project_id: str) -> dict[str, WbsTask]:
@@ -273,6 +290,39 @@ class InMemoryTaskRepository:
         total = sum(self._leaf_actual(project_id, child) for child in children)
         return _percent(total / len(children))
 
+    def _with_site_logs(self, task: WbsTask) -> WbsTask:
+        if not self._site_logs_lookup:
+            return task.model_copy(deep=True)
+        logs = self._site_logs_lookup(task.project_id) or []
+        related = [
+            log
+            for log in logs
+            if task.id in (getattr(log, "wbs_task_ids", None) or [])
+        ]
+        related = sorted(
+            related,
+            key=lambda log: (
+                getattr(log, "log_date", None) or date.min,
+                getattr(log, "log_no", ""),
+            ),
+        )
+        briefs = [
+            SiteLogEvidenceBrief(
+                id=getattr(log, "id", ""),
+                log_no=getattr(log, "log_no", ""),
+                log_date=getattr(log, "log_date", None),
+                construction_location=getattr(log, "construction_location", ""),
+                title=getattr(log, "title", ""),
+                overview=getattr(log, "overview", ""),
+                status=getattr(log, "status", ""),
+            )
+            for log in related
+        ]
+        return task.model_copy(
+            update={"site_log_ids": [log.id for log in related], "site_logs": briefs},
+            deep=True,
+        )
+
     # ---------- 查询 ----------
     def create(self, project_id: str, data: TaskInput) -> WbsTask:
         with self._lock:
@@ -293,9 +343,13 @@ class InMemoryTaskRepository:
             bucket[task.id] = task
             return task.model_copy(deep=True)
 
-    def get(self, project_id: str, task_id: str) -> WbsTask:
+    def get_raw(self, project_id: str, task_id: str) -> WbsTask:
         with self._lock:
             return self._require(project_id, task_id).model_copy(deep=True)
+
+    def get(self, project_id: str, task_id: str) -> WbsTask:
+        with self._lock:
+            return self._with_site_logs(self._require(project_id, task_id))
 
     def list_tasks(self, project_id: str, parent_id: str | None = None) -> list[WbsTask]:
         with self._lock:
@@ -303,13 +357,13 @@ class InMemoryTaskRepository:
             if parent_id is not None:
                 tasks = [t for t in tasks if t.parent_id == parent_id]
             ordered = sorted(tasks, key=lambda t: (t.level, t.order_index, t.created_at))
-            return [t.model_copy(deep=True) for t in ordered]
+            return [self._with_site_logs(t) for t in ordered]
 
     def list_children(self, project_id: str, parent_id: str) -> list[WbsTask]:
         with self._lock:
             self._require(project_id, parent_id)
             return [
-                t.model_copy(deep=True)
+                self._with_site_logs(t)
                 for t in self._siblings(project_id, parent_id, exclude="")
             ]
 

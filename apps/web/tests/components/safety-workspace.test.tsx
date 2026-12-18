@@ -77,6 +77,8 @@ const wbsTask: api.WbsTask = {
   status: "in_progress",
   owner: "张工",
   note: "",
+  site_log_ids: [],
+  site_logs: [],
   created_at: timestamp,
   updated_at: timestamp,
 };

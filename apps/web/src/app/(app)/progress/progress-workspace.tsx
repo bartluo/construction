@@ -420,6 +420,28 @@ export function ProgressWorkspace() {
                   },
                 },
                 {
+                  key: "evidence",
+                  header: "现场日志证据",
+                  render: ({ task }) => {
+                    if (task.site_logs.length === 0) return <span className="text-xs text-muted-foreground">无现场日志</span>;
+                    return (
+                      <ul className="space-y-1 text-xs">
+                        {task.site_logs.map((log) => (
+                          <li key={log.id} className="rounded border px-2 py-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono">{log.log_no}</span>
+                              <span>{log.log_date ?? "—"}</span>
+                              <span>{log.construction_location || "—"}</span>
+                              <StatusBadge label={log.status} tone="neutral" />
+                            </div>
+                            <div className="text-muted-foreground">{log.title}</div>
+                          </li>
+                        ))}
+                      </ul>
+                    );
+                  },
+                },
+                {
                   key: "action",
                   header: "操作",
                   render: ({ task }) => (

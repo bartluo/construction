@@ -102,6 +102,26 @@ def update_log(project_id: str, log_id: str, svc: ServiceDep, data: SiteLogPatch
     return result(svc.update_log(project_id, log_id, data))
 
 
+class WbsLinkInput(BaseModel):
+    """关联 WBS 任务请求体；task_ids 非空且去重后有效。"""
+
+    task_ids: list[str] = Field(min_length=1)
+
+
+@router.post("/{project_id}/logs/{log_id}/wbs-tasks")
+def link_wbs_tasks(
+    project_id: str, log_id: str, svc: ServiceDep, data: WbsLinkInput
+) -> dict[str, Any]:
+    return result(svc.link_wbs_tasks(project_id, log_id, data.task_ids))
+
+
+@router.delete("/{project_id}/logs/{log_id}/wbs-tasks/{task_id}")
+def unlink_wbs_task(
+    project_id: str, log_id: str, task_id: str, svc: ServiceDep
+) -> dict[str, Any]:
+    return result(svc.unlink_wbs_task(project_id, log_id, task_id))
+
+
 @router.post("/{project_id}/logs/{log_id}/submit")
 def submit_log(
     project_id: str, log_id: str, svc: ServiceDep, data: OperationComment

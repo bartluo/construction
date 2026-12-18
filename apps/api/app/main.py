@@ -202,7 +202,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = effective_settings
     app.state.project_repository = InMemoryProjectRepository()
-    app.state.task_repository = InMemoryTaskRepository()
+    app.state.task_repository = InMemoryTaskRepository(
+        # 只读反向查询：WBS 任务详情需展示关联的现场施工日志证据，运行时延迟获取
+        site_logs_lookup=lambda project_id: (
+            app.state.site_log_repository.list_logs(project_id)
+            if hasattr(app.state, "site_log_repository")
+            else []
+        ),
+    )
     app.state.cost_repository = InMemoryCostRepository()
     app.state.procurement_repository = InMemoryProcurementRepository()
     app.state.materials_repository = InMemoryMaterialsRepository()
@@ -399,7 +406,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 施工日志：关联上游数据仅只读校验项目归属，不修改任何上游台账
     app.state.site_log_repository = InMemorySiteLogRepository(
         project_exists=lambda project_id: app.state.project_repository.get(project_id) is not None,
-        wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
+        wbs_lookup=lambda project_id, task_id: (
+            app.state.task_repository.get_raw(project_id, task_id)
+        ),
         labor_lookup=lambda project_id, person_id: app.state.labor_repository.get_person(
             project_id, person_id
         ),

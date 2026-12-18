@@ -367,6 +367,18 @@ class StatusEvent(BaseModel):
     created_at: datetime
 
 
+class WbsTaskBrief(BaseModel):
+    """WBS 任务只读摘要，用于施工日志详情展示关联任务；不修改 WBS 业务数据。"""
+
+    id: str
+    code: str
+    name: str
+    level: int = 1
+    status: str = ""
+    planned_start: date | None = None
+    planned_end: date | None = None
+
+
 class SiteLog(BaseModel):
     id: str
     project_id: str
@@ -381,6 +393,8 @@ class SiteLog(BaseModel):
     overview: str = ""
     supervisor_note: str = ""
     status: LogStatus = "draft"
+    wbs_task_ids: list[str] = Field(default_factory=list)
+    wbs_tasks: list[WbsTaskBrief] = Field(default_factory=list)
     work_items: list[WorkItem] = Field(default_factory=list)
     labor_records: list[LaborRecord] = Field(default_factory=list)
     equipment_records: list[EquipmentRecord] = Field(default_factory=list)
@@ -490,6 +504,12 @@ class SiteLogRepository(Protocol):
     def get_log(self, project_id: str, log_id: str) -> SiteLogDetail: ...
     def create_log(self, project_id: str, data: SiteLogInput) -> SiteLogDetail: ...
     def update_log(self, project_id: str, log_id: str, data: SiteLogPatch) -> SiteLogDetail: ...
+    def link_wbs_tasks(
+        self, project_id: str, log_id: str, task_ids: list[str]
+    ) -> SiteLogDetail: ...
+    def unlink_wbs_task(
+        self, project_id: str, log_id: str, task_id: str
+    ) -> SiteLogDetail: ...
     def submit_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail: ...
     def return_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail: ...
     def archive_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail: ...
@@ -622,6 +642,33 @@ class InMemorySiteLogRepository:
             except NotFoundError as exc:
                 raise BusinessRuleError("关联 WBS 任务不存在或不属于当前项目") from exc
 
+    def _wbs_brief(self, project_id: str, task_id: str) -> WbsTaskBrief | None:
+        if not self._wbs_lookup:
+            return None
+        try:
+            task = self._wbs_lookup(project_id, task_id)
+        except (NotFoundError, Exception):
+            return None
+        if task is None:
+            return None
+        return WbsTaskBrief(
+            id=getattr(task, "id", task_id),
+            code=getattr(task, "code", ""),
+            name=getattr(task, "name", ""),
+            level=int(getattr(task, "level", 1) or 1),
+            status=getattr(task, "status", ""),
+            planned_start=getattr(task, "planned_start", None),
+            planned_end=getattr(task, "planned_end", None),
+        )
+
+    def _with_wbs_tasks(self, log: SiteLog) -> SiteLog:
+        briefs = [
+            b
+            for b in (self._wbs_brief(log.project_id, tid) for tid in log.wbs_task_ids)
+            if b is not None
+        ]
+        return log.model_copy(update={"wbs_tasks": briefs})
+
     def _check_equipment(self, project_id: str, equipment_id: str | None) -> None:
         if equipment_id and self._equipment_lookup:
             try:
@@ -677,12 +724,49 @@ class InMemorySiteLogRepository:
                     or needle in item.construction_team.lower()
                 ]
             items = sorted(items, key=lambda item: (item.log_date, item.log_no), reverse=True)
-            return [SiteLog.model_validate(item.model_dump()) for item in items]
+            return [
+                SiteLog.model_validate(self._with_wbs_tasks(item).model_dump())
+                for item in items
+            ]
 
     def get_log(self, project_id: str, log_id: str) -> SiteLogDetail:
         with self._lock:
             self._require_project(project_id)
-            return SiteLogDetail.model_validate(self._require_log(project_id, log_id).model_dump())
+            log = self._require_log(project_id, log_id)
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+
+    def link_wbs_tasks(self, project_id: str, log_id: str, task_ids: list[str]) -> SiteLogDetail:
+        with self._lock:
+            self._require_project(project_id)
+            log = self._require_log(project_id, log_id)
+            self._writable(log)
+            # 校验全部任务（存在 + 同项目），失败不写入
+            for task_id in task_ids:
+                self._check_wbs(project_id, task_id)
+            existing = set(log.wbs_task_ids)
+            new_ids: list[str] = []
+            for task_id in task_ids:
+                if task_id in existing:
+                    raise BusinessRuleError("该 WBS 任务已关联，请勿重复关联")
+                if task_id in new_ids:
+                    raise BusinessRuleError("同一 WBS 任务不得重复关联")
+                new_ids.append(task_id)
+            log.wbs_task_ids = sorted(set(log.wbs_task_ids) | set(new_ids))
+            log.updated_at = _now()
+            bucket = self._bucket(project_id)
+            bucket[log_id] = log
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+
+    def unlink_wbs_task(self, project_id: str, log_id: str, task_id: str) -> SiteLogDetail:
+        with self._lock:
+            self._require_project(project_id)
+            log = self._require_log(project_id, log_id)
+            self._writable(log)
+            log.wbs_task_ids = [tid for tid in log.wbs_task_ids if tid != task_id]
+            log.updated_at = _now()
+            bucket = self._bucket(project_id)
+            bucket[log_id] = log
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     def create_log(self, project_id: str, data: SiteLogInput) -> SiteLogDetail:
         with self._lock:
@@ -714,7 +798,7 @@ class InMemorySiteLogRepository:
                 updated_at=now,
             )
             bucket[log.id] = log
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     def update_log(self, project_id: str, log_id: str, data: SiteLogPatch) -> SiteLogDetail:
         with self._lock:
@@ -727,7 +811,7 @@ class InMemorySiteLogRepository:
             if "log_date" in patch:
                 log.weekday = _weekday(log.log_date)
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     # ---- 状态流转 ----
     def submit_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
@@ -744,7 +828,7 @@ class InMemorySiteLogRepository:
             log.status = "submitted"
             log.events.append(_event("submit", from_status, "submitted", comment))
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     def return_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
         with self._lock:
@@ -755,7 +839,7 @@ class InMemorySiteLogRepository:
             log.status = "returned"
             log.events.append(_event("return", "submitted", "returned", comment))
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     def archive_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
         with self._lock:
@@ -768,7 +852,7 @@ class InMemorySiteLogRepository:
             log.status = "archived"
             log.events.append(_event("archive", "submitted", "archived", comment))
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     # ---- 施工内容 ----
     def add_work_item(self, project_id: str, log_id: str, data: WorkItemInput) -> SiteLogDetail:
@@ -780,7 +864,7 @@ class InMemorySiteLogRepository:
             item = WorkItem(id=_new_id("wi"), **data.model_dump())
             log.work_items.append(item)
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     def remove_work_item(self, project_id: str, log_id: str, item_id: str) -> SiteLogDetail:
         with self._lock:
@@ -789,7 +873,7 @@ class InMemorySiteLogRepository:
             self._writable(log)
             log.work_items = [item for item in log.work_items if item.id != item_id]
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     # ---- 人员投入 ----
     def set_labor_records(
@@ -804,7 +888,7 @@ class InMemorySiteLogRepository:
                 LaborRecord(id=_new_id("lb"), **item.model_dump()) for item in items
             ]
             log.updated_at = now
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     # ---- 设备投入 ----
     def set_equipment_records(
@@ -821,7 +905,7 @@ class InMemorySiteLogRepository:
                 EquipmentRecord(id=_new_id("eq"), **item.model_dump()) for item in items
             ]
             log.updated_at = now
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     # ---- 材料使用 ----
     def set_material_records(
@@ -838,7 +922,7 @@ class InMemorySiteLogRepository:
                 MaterialUseRecord(id=_new_id("mt"), **item.model_dump()) for item in items
             ]
             log.updated_at = now
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     # ---- 质量与安全 ----
     def set_quality_safety(
@@ -853,7 +937,7 @@ class InMemorySiteLogRepository:
             record = QualitySafetyRecord(id=_new_id("qs"), **data.model_dump())
             log.quality_safety = [record]
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     # ---- 现场协调 ----
     def set_coordination(
@@ -866,7 +950,7 @@ class InMemorySiteLogRepository:
             record = CoordinationRecord(id=_new_id("cd"), **data.model_dump())
             log.coordination = [record]
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     # ---- 附件 ----
     def add_attachment(self, project_id: str, log_id: str, data: AttachmentInput) -> SiteLogDetail:
@@ -888,7 +972,7 @@ class InMemorySiteLogRepository:
             )
             log.attachments.append(attachment)
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     def remove_attachment(self, project_id: str, log_id: str, attachment_id: str) -> SiteLogDetail:
         with self._lock:
@@ -897,7 +981,7 @@ class InMemorySiteLogRepository:
             self._writable(log)
             log.attachments = [item for item in log.attachments if item.id != attachment_id]
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(log.model_dump())
+            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
 
     # ---- 统计（真实日志） ----
     def statistics(self, project_id: str) -> SiteLogStatistics:
@@ -1021,6 +1105,14 @@ class SiteLogService:
 
     def update_log(self, project_id: str, log_id: str, data: SiteLogPatch) -> SiteLogDetail:
         return self._repo.update_log(project_id, log_id, data)
+
+    def link_wbs_tasks(
+        self, project_id: str, log_id: str, task_ids: list[str]
+    ) -> SiteLogDetail:
+        return self._repo.link_wbs_tasks(project_id, log_id, task_ids)
+
+    def unlink_wbs_task(self, project_id: str, log_id: str, task_id: str) -> SiteLogDetail:
+        return self._repo.unlink_wbs_task(project_id, log_id, task_id)
 
     def submit_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
         return self._repo.submit_log(project_id, log_id, comment)

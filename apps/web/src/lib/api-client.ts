@@ -296,6 +296,16 @@ export const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
   completed: "已完成",
 };
 
+export interface SiteLogEvidenceBrief {
+  id: string;
+  log_no: string;
+  log_date: string | null;
+  construction_location: string;
+  title: string;
+  overview: string;
+  status: string;
+}
+
 export interface WbsTask {
   id: string;
   project_id: string;
@@ -313,6 +323,8 @@ export interface WbsTask {
   status: TaskStatus;
   owner: string;
   note: string;
+  site_log_ids: string[];
+  site_logs: SiteLogEvidenceBrief[];
   created_at: string;
   updated_at: string;
 }
