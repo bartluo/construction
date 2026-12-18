@@ -56,6 +56,11 @@ def _quantity(value: Any, *, field: str = "") -> Decimal:
     return _decimal(value, places=QUANTITY_PLACES, field=field)
 
 
+def _normalize_no(value: str) -> str:
+    """统一编号比较规则：去除首尾空格后按不区分大小写比较。"""
+    return value.strip().lower()
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -939,6 +944,41 @@ class InMemoryTestingRepository:
         existing = [getattr(record, attr) for record in bucket.values()]
         return f"{prefix}-{_next_code(existing)}"
 
+    def _ensure_unique_no(
+        self, bucket: dict[str, Any], attr: str, no: str, *, exclude_id: str | None = None
+    ) -> None:
+        """校验编号在项目内唯一（去首尾空格、不区分大小写），冲突抛 ConflictError。
+
+        必须在持有 RLock 的临界区内调用，与写入共享同一把锁，避免并发竞态。
+        """
+        normalized = _normalize_no(no)
+        for record in bucket.values():
+            if record.id == exclude_id:
+                continue
+            if _normalize_no(getattr(record, attr)) == normalized:
+                raise ConflictError(f"{attr} 编号 {no} 在当前项目内已存在")
+
+    def _validate_report_consistency(
+        self, parameters: list[ReportParameter], conclusion: str
+    ) -> None:
+        """整体判定与参数判定保持一致。
+
+        - 整体 pass 必须：参数非空、每个参数有有效数值、每个参数结论均为 pass。
+        - 任一参数 fail 时整体不得为 pass。
+        - 存在 undetermined / 缺失数值 / 空参数列表时不得整体 pass。
+        """
+        if conclusion != "pass":
+            return
+        if not parameters:
+            raise BusinessRuleError("整体判定为合格必须有检测参数")
+        for item in parameters:
+            if item.result_value is None:
+                raise BusinessRuleError(f"参数「{item.parameter}」缺失检测数值，不得判定整体合格")
+            if item.conclusion != "pass":
+                raise BusinessRuleError(
+                    f"参数「{item.parameter}」结论为 {item.conclusion}，不得判定整体合格"
+                )
+
     # ---- 检测计划 CRUD ----
     def list_plans(
         self,
@@ -985,6 +1025,8 @@ class InMemoryTestingRepository:
             self._check_wbs(project_id, data.wbs_task_id)
             now = _now()
             plan_no = data.plan_no or self._next_no(bucket, "PLAN")
+            if data.plan_no:
+                self._ensure_unique_no(bucket, "plan_no", plan_no)
             plan = TestingPlan(
                 id=_new_id("plan"),
                 project_id=project_id,
@@ -1021,6 +1063,11 @@ class InMemoryTestingRepository:
             if "sample_quantity" in patch and patch["sample_quantity"] is not None:
                 patch["sample_quantity"] = _quantity(
                     patch["sample_quantity"], field="检测频次/数量"
+                )
+            if "plan_no" in patch and patch["plan_no"] is not None:
+                self._ensure_unique_no(
+                    self._bucket(self._plans, project_id), "plan_no", patch["plan_no"],
+                    exclude_id=plan.id,
                 )
             for field, value in patch.items():
                 setattr(plan, field, value)
@@ -1215,6 +1262,8 @@ class InMemoryTestingRepository:
             self._check_procurement(project_id, data.procurement_order_id)
             self._check_site_log(project_id, data.site_log_id)
             sample_no = data.sample_no or self._next_no(bucket, "SMP", "sample_no")
+            if data.sample_no:
+                self._ensure_unique_no(bucket, "sample_no", sample_no)
             now = _now()
             attachments = [
                 SampleAttachment(
@@ -1272,6 +1321,11 @@ class InMemoryTestingRepository:
                     checker(project_id, patch[ref_field])
             if "sample_quantity" in patch and patch["sample_quantity"] is not None:
                 patch["sample_quantity"] = _quantity(patch["sample_quantity"], field="取样数量")
+            if "sample_no" in patch and patch["sample_no"] is not None:
+                self._ensure_unique_no(
+                    self._bucket(self._samples, project_id), "sample_no", patch["sample_no"],
+                    exclude_id=sample.id,
+                )
             for field, value in patch.items():
                 setattr(sample, field, value)
             sample.updated_at = _now()
@@ -1320,6 +1374,8 @@ class InMemoryTestingRepository:
                     raise BusinessRuleError("已取消样品不能委托送检")
             now = _now()
             order_no = data.order_no or self._next_no(bucket, "ORD", "order_no")
+            if data.order_no:
+                self._ensure_unique_no(bucket, "order_no", order_no)
             order_items = [
                 OrderSampleItem(
                     id=_new_id("osi"),
@@ -1380,6 +1436,11 @@ class InMemoryTestingRepository:
             patch = data.model_dump(exclude_unset=True)
             if "submit_quantity" in patch and patch["submit_quantity"] is not None:
                 patch["submit_quantity"] = _quantity(patch["submit_quantity"], field="委托数量")
+            if "order_no" in patch and patch["order_no"] is not None:
+                self._ensure_unique_no(
+                    self._bucket(self._orders, project_id), "order_no", patch["order_no"],
+                    exclude_id=order.id,
+                )
             for field, value in patch.items():
                 setattr(order, field, value)
             order.updated_at = _now()
@@ -1427,8 +1488,12 @@ class InMemoryTestingRepository:
                 raise BusinessRuleError("已取消委托不能登记报告")
             if sample.status == "cancelled":
                 raise BusinessRuleError("已取消样品不能登记报告")
+            if data.review_status == "reviewed":
+                raise BusinessRuleError("普通登记报告不得直接标记为已复核")
             now = _now()
             report_no = data.report_no or self._next_no(bucket, "RPT", "report_no")
+            if data.report_no:
+                self._ensure_unique_no(bucket, "report_no", report_no)
             report_file = (
                 FileMeta(
                     name=data.report_file.file_name,
@@ -1464,6 +1529,7 @@ class InMemoryTestingRepository:
                 )
                 for att in data.attachments
             ]
+            self._validate_report_consistency(parameters, data.conclusion)
             report = TestReport(
                 id=_new_id("rpt"),
                 project_id=project_id,
@@ -1493,18 +1559,24 @@ class InMemoryTestingRepository:
             if report.review_status == "reviewed":
                 raise BusinessRuleError("已复核报告禁止修改")
             patch = data.model_dump(exclude_unset=True)
+            if "review_status" in patch:
+                raise BusinessRuleError("普通编辑不得修改报告复核状态")
             if "parameters" in patch and patch["parameters"] is not None:
-                patch["parameters"] = [
-                    ReportParameter(
-                        id=_new_id("rp"),
-                        parameter=item.parameter,
-                        result_value=item.result_value,
-                        unit=item.unit,
-                        standard_desc=item.standard_desc,
-                        conclusion=item.conclusion,
+                normalized_params: list[ReportParameter] = []
+                for item in patch["parameters"]:
+                    if isinstance(item, dict):
+                        item = ReportParameterInput(**item)
+                    normalized_params.append(
+                        ReportParameter(
+                            id=_new_id("rp"),
+                            parameter=item.parameter,
+                            result_value=item.result_value,
+                            unit=item.unit,
+                            standard_desc=item.standard_desc,
+                            conclusion=item.conclusion,
+                        )
                     )
-                    for item in patch["parameters"]
-                ]
+                patch["parameters"] = normalized_params
             if "report_file" in patch and patch["report_file"] is not None:
                 patch["report_file"] = FileMeta(
                     name=patch["report_file"].file_name,
@@ -1512,6 +1584,14 @@ class InMemoryTestingRepository:
                     storage_key=patch["report_file"].storage_key,
                     size=patch["report_file"].size,
                 )
+            if "report_no" in patch and patch["report_no"] is not None:
+                self._ensure_unique_no(
+                    self._bucket(self._reports, project_id), "report_no", patch["report_no"],
+                    exclude_id=report.id,
+                )
+            merged_parameters = patch.get("parameters", report.parameters)
+            merged_conclusion = patch.get("conclusion", report.conclusion)
+            self._validate_report_consistency(merged_parameters, merged_conclusion)
             for field, value in patch.items():
                 setattr(report, field, value)
             report.updated_at = _now()

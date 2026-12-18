@@ -77,7 +77,14 @@ def _report(
             "sample_id": sample_id,
             "report_date": "2026-12-06",
             "conclusion": conclusion,
-            "parameters": [{"parameter": "抗压强度", "result_value": value, "unit": "MPa"}],
+            "parameters": [
+                {
+                    "parameter": "抗压强度",
+                    "result_value": value,
+                    "unit": "MPa",
+                    "conclusion": conclusion,
+                }
+            ],
         },
     )
     assert r.status_code == 201, r.text
