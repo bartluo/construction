@@ -209,6 +209,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if hasattr(app.state, "site_log_repository")
             else []
         ),
+        # 进度填报关联日志：只读单条查询，用于校验存在/同项目与生成证据摘要
+        site_log_lookup=lambda project_id, log_id: (
+            app.state.site_log_repository.get_log(project_id, log_id)
+            if hasattr(app.state, "site_log_repository")
+            else None
+        ),
     )
     app.state.cost_repository = InMemoryCostRepository()
     app.state.procurement_repository = InMemoryProcurementRepository()

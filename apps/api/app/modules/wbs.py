@@ -90,6 +90,8 @@ class ProgressInput(_TaskDates):
     actual_start: date | None = None
     actual_end: date | None = None
     note: str = Field(default="", max_length=500)
+    # 本次进度填报关联的现场施工日志（只作证据追溯，不参与进度计算）
+    site_log_ids: list[str] = Field(default_factory=list)
 
 
 class SiteLogEvidenceBrief(BaseModel):
@@ -131,6 +133,9 @@ class ProgressRecord(BaseModel):
     before_actual_end: date | None = None
     after_actual_end: date | None = None
     note: str = ""
+    # 本次进度变更关联的施工日志证据；不可被后续填报覆盖，仅作历史追溯
+    site_log_ids: list[str] = Field(default_factory=list)
+    site_logs: list[SiteLogEvidenceBrief] = Field(default_factory=list)
 
 
 class ProgressEntry(BaseModel):
@@ -221,11 +226,16 @@ def _validate_payload(payload: dict[str, Any], message: str) -> TaskInput:
 
 
 class InMemoryTaskRepository:
-    def __init__(self, site_logs_lookup: Callable[[str], list] | None = None) -> None:
+    def __init__(
+        self,
+        site_logs_lookup: Callable[[str], list] | None = None,
+        site_log_lookup: Callable[[str, str], Any] | None = None,
+    ) -> None:
         self._tasks: dict[str, dict[str, WbsTask]] = {}
         self._history: dict[str, list[ProgressRecord]] = {}
         self._lock = RLock()
         self._site_logs_lookup = site_logs_lookup
+        self._site_log_lookup = site_log_lookup
 
     # ---------- 内部工具 ----------
     def _bucket(self, project_id: str) -> dict[str, WbsTask]:
@@ -323,6 +333,42 @@ class InMemoryTaskRepository:
             deep=True,
         )
 
+    def _site_log_briefs(self, project_id: str, log_ids: list[str]) -> list[SiteLogEvidenceBrief]:
+        if not self._site_log_lookup:
+            return []
+        briefs: list[SiteLogEvidenceBrief] = []
+        for log_id in log_ids:
+            log = self._site_log_lookup(project_id, log_id)
+            if log is None:
+                continue
+            briefs.append(
+                SiteLogEvidenceBrief(
+                    id=getattr(log, "id", log_id),
+                    log_no=getattr(log, "log_no", ""),
+                    log_date=getattr(log, "log_date", None),
+                    construction_location=getattr(log, "construction_location", ""),
+                    title=getattr(log, "title", ""),
+                    overview=getattr(log, "overview", ""),
+                    status=getattr(log, "status", ""),
+                )
+            )
+        return briefs
+
+    def _check_site_logs(self, project_id: str, log_ids: list[str]) -> None:
+        """进度填报前校验关联日志：全部存在、同项目、无重复；任一失败即整体拒绝。"""
+        if not log_ids:
+            return
+        if len(set(log_ids)) != len(log_ids):
+            raise BusinessRuleError("关联的施工日志存在重复项")
+        if not self._site_log_lookup:
+            raise BusinessRuleError("施工日志关联能力不可用")
+        for log_id in log_ids:
+            log = self._site_log_lookup(project_id, log_id)
+            if log is None:
+                raise NotFoundError("施工日志不存在")
+            if getattr(log, "project_id", project_id) != project_id:
+                raise BusinessRuleError("不能关联其他项目的施工日志")
+
     # ---------- 查询 ----------
     def create(self, project_id: str, data: TaskInput) -> WbsTask:
         with self._lock:
@@ -379,10 +425,12 @@ class InMemoryTaskRepository:
 
     def _append_history(
         self, before: WbsTask, after: WbsTask, note: str = "",
+        site_log_ids: list[str] | None = None,
     ) -> None:
         """PATCH 与 POST progress 共用的唯一历史写入点；仅在实际进度数据变化时记录。"""
         if not self._progress_changed(before, after):
             return
+        log_ids = site_log_ids or []
         self._history.setdefault(after.project_id, []).append(
             ProgressRecord(
                 id=uuid4().hex,
@@ -399,6 +447,8 @@ class InMemoryTaskRepository:
                 before_actual_end=before.actual_end,
                 after_actual_end=after.actual_end,
                 note=note,
+                site_log_ids=log_ids,
+                site_logs=self._site_log_briefs(after.project_id, log_ids),
             ),
         )
 
@@ -480,6 +530,8 @@ class InMemoryTaskRepository:
                 values["actual_end"] = data.actual_end
             if not values:
                 raise BusinessRuleError("未提交任何进度调整字段")
+            # 进度填报关联的施工日志：先完成全部校验，失败则整体拒绝，不产生部分关联
+            self._check_site_logs(project_id, data.site_log_ids)
             merged = old.model_dump()
             merged.update(values)
             if merged["status"] == "completed" and merged["actual_percent"] != PERCENT_MAX:
@@ -496,7 +548,7 @@ class InMemoryTaskRepository:
                 updated_at=now,
             )
             self._bucket(project_id)[task_id] = updated
-            self._append_history(old, updated, data.note)
+            self._append_history(old, updated, data.note, data.site_log_ids)
             return updated.model_copy(deep=True)
 
     def history(self, project_id: str, task_id: str | None = None) -> list[ProgressRecord]:
@@ -507,7 +559,19 @@ class InMemoryTaskRepository:
                 r for r in self._history.get(project_id, [])
                 if task_id is None or r.task_id == task_id
             ]
-            return [r.model_copy(deep=True) for r in sorted(records, key=lambda r: r.changed_at)]
+            records = sorted(records, key=lambda r: r.changed_at)
+            # 保留写入时固化的证据快照；若当时未取到（如日志后置创建），则按当前可读摘要重建
+            hydrated = [
+                r.model_copy(
+                    update={
+                        "site_logs": r.site_logs
+                        or self._site_log_briefs(r.project_id, r.site_log_ids),
+                    },
+                    deep=True,
+                )
+                for r in records
+            ]
+            return hydrated
 
     # ---------- 汇总 ----------
     def summary(self, project_id: str, today: date | None = None) -> ProjectProgress:

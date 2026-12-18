@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProgressWorkspace, buildTreeRows } from "@/app/(app)/progress/progress-workspace";
 import * as api from "@/lib/api-client";
+import * as siteLogApi from "@/lib/site-log-api";
 
 vi.mock("@/lib/api-client", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/lib/api-client")>();
@@ -21,6 +22,14 @@ vi.mock("@/lib/api-client", async (importOriginal) => {
   };
 });
 
+vi.mock("@/lib/site-log-api", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/lib/site-log-api")>();
+  return {
+    ...original,
+    listSiteLogs: vi.fn(),
+  };
+});
+
 const project = {
   id: "p1",
   code: "A1",
@@ -29,6 +38,34 @@ const project = {
   start_date: null,
   end_date: null,
   description: null,
+};
+
+const siteLog = {
+  id: "s1",
+  project_id: "p1",
+  log_no: "LOG-001",
+  log_date: "2026-02-03",
+  weekday: "星期二",
+  weather: "晴",
+  temperature: "12°C",
+  construction_location: "B区",
+  construction_team: "钢筋二班",
+  title: "首层柱钢筋验收",
+  overview: "现场施工记录",
+  supervisor_note: "",
+  status: "submitted" as const,
+  wbs_task_ids: [],
+  wbs_tasks: [],
+  work_items: [],
+  labor_records: [],
+  equipment_records: [],
+  material_records: [],
+  quality_safety: [],
+  coordination: [],
+  attachments: [],
+  events: [],
+  created_at: "2026-02-03T00:00:00Z",
+  updated_at: "2026-02-03T00:00:00Z",
 };
 
 function task(overrides: Partial<api.WbsTask> & Pick<api.WbsTask, "id" | "code" | "name">): api.WbsTask {
@@ -109,6 +146,8 @@ const record: api.ProgressRecord = {
   before_actual_end: null,
   after_actual_end: null,
   note: "首段完成",
+  site_log_ids: [],
+  site_logs: [],
 };
 
 beforeEach(() => {
@@ -118,6 +157,7 @@ beforeEach(() => {
   vi.mocked(api.listWbsTasks).mockResolvedValue({ data: [root, child, sibling] });
   vi.mocked(api.getProjectProgress).mockResolvedValue({ data: progress });
   vi.mocked(api.listProgressHistory).mockResolvedValue({ data: [record] });
+  vi.mocked(siteLogApi.listSiteLogs).mockResolvedValue({ data: { items: [siteLog] } });
   vi.mocked(api.createWbsTask).mockResolvedValue({ data: child });
   vi.mocked(api.updateWbsTask).mockResolvedValue({ data: root });
   vi.mocked(api.deleteWbsTask).mockResolvedValue({ data: { deleted: true, removed_tasks: 2 } });
@@ -264,5 +304,41 @@ describe("施工进度工作区", () => {
     vi.mocked(api.listProjects).mockResolvedValue({ data: [] });
     fireEvent.click(screen.getByRole("button", { name: "刷新项目" }));
     expect(await screen.findByText("暂无项目，请先在项目管理中创建项目。")).toBeInTheDocument();
+  });
+
+  it("填报进度可关联本项目施工日志并提交证据", async () => {
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    fireEvent.click(screen.getAllByRole("button", { name: "填报进度" })[0]);
+    const form = await screen.findByLabelText("进度填报表单");
+    fireEvent.change(within(form).getByLabelText("实际完成百分比"), { target: { value: "55" } });
+    fireEvent.click(within(form).getByRole("checkbox", { name: /首层柱钢筋验收/ }));
+    fireEvent.click(within(form).getByRole("button", { name: "保存进度" }));
+    await waitFor(() =>
+      expect(api.recordTaskProgress).toHaveBeenCalledWith(
+        "p1",
+        expect.any(String),
+        expect.objectContaining({ actual_percent: 55, site_log_ids: ["s1"] }),
+      ),
+    );
+    expect(siteLogApi.listSiteLogs).toHaveBeenCalledWith("p1", expect.objectContaining({ limit: 200 }));
+  });
+
+  it("进度历史展示关联日志证据摘要", async () => {
+    const withEvidence: api.ProgressRecord = {
+      ...record,
+      site_log_ids: ["s1"],
+      site_logs: [{
+        id: "s1", log_no: "LOG-001", log_date: "2026-02-03",
+        construction_location: "B区", title: "首层柱钢筋验收", overview: "现场施工记录", status: "submitted",
+      }],
+    };
+    vi.mocked(api.listProgressHistory).mockResolvedValue({ data: [withEvidence] });
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    const history = screen.getByLabelText("进度调整历史");
+    expect(await within(history).findByText("LOG-001")).toBeInTheDocument();
+    expect(within(history).getByText("首层柱钢筋验收")).toBeInTheDocument();
+    expect(within(history).getByText("B区")).toBeInTheDocument();
   });
 });

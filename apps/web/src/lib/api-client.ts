@@ -353,6 +353,7 @@ export interface ProgressUpdateInput {
   actual_start?: string | null;
   actual_end?: string | null;
   note?: string;
+  site_log_ids?: string[];
 }
 
 export interface ProgressEntry {
@@ -406,6 +407,8 @@ export interface ProgressRecord {
   before_actual_end: string | null;
   after_actual_end: string | null;
   note: string;
+  site_log_ids: string[];
+  site_logs: SiteLogEvidenceBrief[];
 }
 
 const wbsPath = (projectId: string) => `${projectPath(projectId)}/wbs`;

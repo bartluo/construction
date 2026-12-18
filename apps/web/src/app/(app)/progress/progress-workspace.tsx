@@ -28,6 +28,7 @@ import {
   type WbsTask,
   type WbsTaskInput,
 } from "@/lib/api-client";
+import { listSiteLogs, type SiteLog } from "@/lib/site-log-api";
 
 const fieldClass = "rounded border bg-background px-3 py-2 text-sm";
 const STATUS_TONES: Record<TaskStatus, StatusTone> = {
@@ -133,6 +134,11 @@ export function ProgressWorkspace() {
   const [historyError, setHistoryError] = useState<unknown>(null);
   const [historyRefresh, setHistoryRefresh] = useState(0);
 
+  const [siteLogs, setSiteLogs] = useState<SiteLog[]>([]);
+  const [progressTask, setProgressTask] = useState<WbsTask | null>(null);
+  const [progressForm, setProgressForm] = useState<ProgressUpdateInput>({});
+  const [selectedLogIds, setSelectedLogIds] = useState<string[]>([]);
+
   const [editing, setEditing] = useState<{ taskId: string | null; parentId: string | null } | null>(null);
   const [form, setForm] = useState<WbsTaskInput>(blankTask);
   const [pendingDelete, setPendingDelete] = useState<WbsTask | null>(null);
@@ -196,6 +202,18 @@ export function ProgressWorkspace() {
     return () => { current = false; };
   }, [projectId, historyRefresh]);
 
+  useEffect(() => {
+    if (!projectId) {
+      setSiteLogs([]);
+      return;
+    }
+    let current = true;
+    listSiteLogs(projectId, { limit: 200 })
+      .then((result) => { if (current) setSiteLogs(result.data.items); })
+      .catch(() => { if (current) setSiteLogs([]); });
+    return () => { current = false; };
+  }, [projectId, taskRefresh]);
+
   const rows = useMemo(() => buildTreeRows(tasks), [tasks]);
   const effectiveByTask = useMemo(() => {
     const map = new Map<string, number>();
@@ -254,6 +272,35 @@ export function ProgressWorkspace() {
   async function updateProgress(task: WbsTask, input: ProgressUpdateInput) {
     if (!projectId) return;
     await run(() => recordTaskProgress(projectId, task.id, input));
+  }
+
+  function startProgress(task: WbsTask) {
+    setProgressTask(task);
+    setProgressForm({
+      actual_percent: task.actual_percent,
+      status: task.status,
+      note: "",
+    });
+    setSelectedLogIds([]);
+    setActionError(null);
+  }
+
+  function toggleLog(logId: string) {
+    setSelectedLogIds((ids) =>
+      ids.includes(logId) ? ids.filter((id) => id !== logId) : [...ids, logId],
+    );
+  }
+
+  function submitProgress(event: FormEvent) {
+    event.preventDefault();
+    if (!projectId || !progressTask) return;
+    void run(async () => {
+      await recordTaskProgress(projectId, progressTask.id, {
+        ...progressForm,
+        site_log_ids: selectedLogIds,
+      });
+      setProgressTask(null);
+    });
   }
 
   return (
@@ -447,6 +494,7 @@ export function ProgressWorkspace() {
                   render: ({ task }) => (
                     <span className="flex flex-wrap gap-1">
                       <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => startCreate(task.id)}>加子任务</Button>
+                      <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => startProgress(task)}>填报进度</Button>
                       <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => startEdit(task)}>编辑</Button>
                       <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => void run(() => moveWbsTask(projectId, task.id, Math.max(0, task.order_index - 1)))}>上移</Button>
                       <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => void run(() => moveWbsTask(projectId, task.id, task.order_index + 1))}>下移</Button>
@@ -477,6 +525,52 @@ export function ProgressWorkspace() {
                 </div>
               </form>
             ) : null}
+
+            {progressTask ? (
+              <form onSubmit={submitProgress} className="grid max-w-2xl gap-3 rounded border p-4" aria-label="进度填报表单">
+                <h3 className="text-lg font-semibold">填报进度 — {progressTask.code} {progressTask.name}</h3>
+                <label>实际完成百分比
+                  <input aria-label="实际完成百分比" type="number" min={0} max={100} className={`${fieldClass} ml-2`}
+                    value={progressForm.actual_percent ?? 0}
+                    onChange={(event) => setProgressForm({ ...progressForm, actual_percent: Number(event.target.value) })} />
+                </label>
+                <label>任务状态
+                  <select aria-label="任务状态" className={`${fieldClass} ml-2`} value={progressForm.status ?? "not_started"}
+                    onChange={(event) => setProgressForm({ ...progressForm, status: event.target.value as TaskStatus })}>
+                    {statusOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                  </select>
+                </label>
+                <label>进度说明
+                  <textarea aria-label="进度说明" className={`${fieldClass} ml-2`} value={progressForm.note ?? ""}
+                    onChange={(event) => setProgressForm({ ...progressForm, note: event.target.value })} />
+                </label>
+                <fieldset className="rounded border p-3">
+                  <legend className="text-sm">关联施工日志证据（可选，仅作追溯，不改变进度）</legend>
+                  {siteLogs.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">本项目暂无施工日志，可先在施工日志工作台创建。</p>
+                  ) : (
+                    <ul className="grid gap-1 text-sm sm:grid-cols-2">
+                      {siteLogs.map((log) => (
+                        <li key={log.id}>
+                          <label className="flex items-start gap-2">
+                            <input type="checkbox" checked={selectedLogIds.includes(log.id)} onChange={() => toggleLog(log.id)} />
+                            <span>
+                              <span className="font-mono">{log.log_no}</span>{" "}
+                              <span className="text-muted-foreground">{log.log_date ?? "—"} {log.construction_location || ""}</span>
+                              <span className="block text-muted-foreground">{log.title}</span>
+                            </span>
+                          </label>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </fieldset>
+                <div className="flex gap-2">
+                  <Button type="submit" disabled={saving}>保存进度</Button>
+                  <Button type="button" variant="outline" disabled={saving} onClick={() => setProgressTask(null)}>取消</Button>
+                </div>
+              </form>
+            ) : null}
           </section>
 
           <section aria-label="进度调整历史" className="space-y-3">
@@ -496,6 +590,24 @@ export function ProgressWorkspace() {
                 { key: "percent", header: "进度变化", render: (row) => `${row.before_percent}% → ${row.after_percent}%` },
                 { key: "status", header: "状态变化", render: (row) => `${TASK_STATUS_LABELS[row.before_status] ?? row.before_status} → ${TASK_STATUS_LABELS[row.after_status] ?? row.after_status}` },
                 { key: "dates", header: "实际起止变化", render: (row) => `${row.before_actual_start ?? "-"} → ${row.after_actual_start ?? "-"}；${row.before_actual_end ?? "-"} → ${row.after_actual_end ?? "-"}` },
+                { key: "evidence", header: "关联日志证据", render: (row) => {
+                  if (row.site_logs.length === 0) return <span className="text-xs text-muted-foreground">无关联日志</span>;
+                  return (
+                    <ul className="space-y-1 text-xs">
+                      {row.site_logs.map((log) => (
+                        <li key={log.id} className="rounded border px-2 py-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono">{log.log_no}</span>
+                            <span>{log.log_date ?? "—"}</span>
+                            <span>{log.construction_location || "—"}</span>
+                            <StatusBadge label={log.status} tone="neutral" />
+                          </div>
+                          <div className="text-muted-foreground">{log.title}</div>
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                } },
                 { key: "note", header: "备注", render: (row) => row.note || "—" },
               ]}
             />
