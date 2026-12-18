@@ -12,11 +12,15 @@ import {
   deleteQualityIssue,
   escalateQualityIssue,
   getQualityIssueTimeline,
+  linkQualityIssueSiteLogs,
+  unlinkQualityIssueSiteLog,
   updateQualityIssue,
   type QualityCheckRecord,
   type QualityIssue,
+  type QualitySiteLogBrief,
   type QualityTimelineEvent,
 } from "@/lib/api-client";
+import { listSiteLogs, type SiteLog } from "@/lib/site-log-api";
 
 import {
   DetailPanel,
@@ -380,6 +384,8 @@ export function QualityIssuesSection({
   const [deleteTarget, setDeleteTarget] = useState<QualityIssue | null>(null);
   const [escalateTarget, setEscalateTarget] = useState<QualityIssue | null>(null);
   const [escalateNote, setEscalateNote] = useState("");
+  const [siteLogOptions, setSiteLogOptions] = useState<SiteLog[]>([]);
+  const [selectedLogId, setSelectedLogId] = useState("");
 
   const wbsLabel = (taskId: string) => {
     const task = data.wbsTasks.find((item) => item.id === taskId);
@@ -711,6 +717,89 @@ export function QualityIssuesSection({
             ) : (
               <IssueTimeline events={timeline} />
             )}
+          </div>
+          <div>
+            <h4 className="mb-1 text-sm font-medium">关联施工日志</h4>
+            {detail.site_logs.length === 0 ? (
+              <p className="text-sm text-muted-foreground">尚未关联施工日志。</p>
+            ) : (
+              <ul className="mb-2 space-y-1" data-testid="linked-site-logs">
+                {detail.site_logs.map((log: QualitySiteLogBrief) => (
+                  <li
+                    key={log.id}
+                    className="flex items-center justify-between rounded border px-2 py-1 text-sm"
+                  >
+                    <span>
+                      {log.log_date} {log.log_no} · {log.construction_location} · {log.title}
+                    </span>
+                    {detail.status !== "closed" ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={saving}
+                        onClick={() =>
+                          void run(async () => {
+                            const updated = await unlinkQualityIssueSiteLog(
+                              projectId,
+                              detail.id,
+                              log.id,
+                            );
+                            setDetail(updated);
+                            onReload();
+                          }, "已解除施工日志关联")
+                        }
+                      >
+                        解除
+                      </Button>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {detail.status !== "closed" ? (
+              <div className="flex items-center gap-2">
+                <select
+                  aria-label="选择施工日志"
+                  className="min-w-0 flex-1 rounded border px-2 py-1 text-sm"
+                  value={selectedLogId}
+                  onChange={(event) => setSelectedLogId(event.target.value)}
+                  onClick={() => {
+                    if (siteLogOptions.length === 0) {
+                      void run(async () => {
+                        const result = await listSiteLogs(projectId, { limit: 200 });
+                        setSiteLogOptions(result.data.items ?? []);
+                      }, "施工日志已加载");
+                    }
+                  }}
+                >
+                  <option value="">选择当前项目施工日志…</option>
+                  {siteLogOptions.map((log) => (
+                    <option key={log.id} value={log.id}>
+                      {log.log_date} {log.log_no} · {log.construction_location} · {log.title}
+                    </option>
+                  ))}
+                </select>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={saving || !selectedLogId}
+                  onClick={() =>
+                    void run(async () => {
+                      const updated = await linkQualityIssueSiteLogs(projectId, detail.id, [
+                        selectedLogId,
+                      ]);
+                      setSelectedLogId("");
+                      setDetail(updated);
+                      onReload();
+                    }, "已关联施工日志")
+                  }
+                >
+                  关联
+                </Button>
+              </div>
+            ) : null}
           </div>
           <div>
             <h4 className="mb-1 text-sm font-medium">状态事件</h4>

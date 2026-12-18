@@ -3765,6 +3765,16 @@ export interface QualityIssueStatusEvent {
   created_at: string;
 }
 
+export interface QualitySiteLogBrief {
+  id: string;
+  log_no: string;
+  log_date: string;
+  construction_location: string;
+  title: string;
+  overview: string;
+  status: string;
+}
+
 export interface QualityIssue {
   id: string;
   project_id: string;
@@ -3785,6 +3795,8 @@ export interface QualityIssue {
   status: string;
   status_events: QualityIssueStatusEvent[];
   attachments: QualityAttachment[];
+  site_log_ids: string[];
+  site_logs: QualitySiteLogBrief[];
   active_rectification_id: string | null;
   closed_at: string | null;
   idempotency_key: string | null;
@@ -3868,6 +3880,50 @@ export function getQualityIssueTimeline(projectId: string, issueId: string) {
   );
 }
 
+/* ------------------------- 质量问题/整改关联施工日志 ------------------------- */
+
+export interface QualitySiteLogLinkInput {
+  log_ids: string[];
+}
+
+export function linkQualityIssueSiteLogs(projectId: string, issueId: string, logIds: string[]) {
+  return writeQuality<QualityIssue>(
+    `${qualityPath(projectId)}/issues/${encodeURIComponent(issueId)}/site-logs`,
+    "POST",
+    { log_ids: logIds },
+  );
+}
+
+export function unlinkQualityIssueSiteLog(projectId: string, issueId: string, logId: string) {
+  return apiRequest<ApiEnvelope<QualityIssue>>(
+    `${qualityPath(projectId)}/issues/${encodeURIComponent(issueId)}/site-logs/${encodeURIComponent(logId)}`,
+    { method: "DELETE" },
+  ).then((response) => response.data);
+}
+
+export function linkQualityRectificationSiteLogs(
+  projectId: string,
+  rectificationId: string,
+  logIds: string[],
+) {
+  return writeQuality<QualityRectification>(
+    `${qualityPath(projectId)}/rectifications/${encodeURIComponent(rectificationId)}/site-logs`,
+    "POST",
+    { log_ids: logIds },
+  );
+}
+
+export function unlinkQualityRectificationSiteLog(
+  projectId: string,
+  rectificationId: string,
+  logId: string,
+) {
+  return apiRequest<ApiEnvelope<QualityRectification>>(
+    `${qualityPath(projectId)}/rectifications/${encodeURIComponent(rectificationId)}/site-logs/${encodeURIComponent(logId)}`,
+    { method: "DELETE" },
+  ).then((response) => response.data);
+}
+
 /* ------------------------------ 整改通知与处理 ------------------------------ */
 
 export interface QualityRectificationEvent {
@@ -3894,6 +3950,11 @@ export interface QualityRectification {
   completed_at: string | null;
   completion_description: string;
   completion_result: string;
+  rectification_started_at: string | null;
+  rectification_note: string;
+  rectification_location: string;
+  site_log_ids: string[];
+  site_logs: QualitySiteLogBrief[];
   returned_count: number;
   return_reason: string;
   attachments: QualityAttachment[];

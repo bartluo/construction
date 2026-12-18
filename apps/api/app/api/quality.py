@@ -6,7 +6,7 @@ from datetime import date, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request, status
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from app.api.projects import paginate, result
 from app.api.projects import repository as projects_repository
@@ -43,6 +43,12 @@ class LotStatusActionInput(StatusActionInput):
     """检验批状态操作：submit / start_inspection / submit_for_acceptance / accept / reject。"""
 
     action: str = Field(min_length=1, max_length=50)
+
+
+class LinkSiteLogsInput(BaseModel):
+    """质量问题/整改过程关联施工日志。"""
+
+    log_ids: list[str] = Field(default_factory=list)
 
 
 router = APIRouter(prefix="/projects/{project_id}/quality", tags=["quality"])
@@ -495,6 +501,55 @@ def return_rectification(
 ) -> dict[str, Any]:
     _ensure_project(request, project_id)
     return result(repo.return_rectification(project_id, rectification_id, data))
+
+
+# ---------------- 质量问题/整改关联施工日志（只读边界） ----------------
+@router.post("/issues/{issue_id}/site-logs", description=NOTICE)
+def link_issue_site_logs(
+    project_id: str,
+    issue_id: str,
+    request: Request,
+    data: LinkSiteLogsInput,
+    repo: RepositoryDep,
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.link_site_logs(project_id, issue_id, data.log_ids))
+
+
+@router.delete("/issues/{issue_id}/site-logs/{log_id}", description=NOTICE)
+def unlink_issue_site_log(
+    project_id: str,
+    issue_id: str,
+    log_id: str,
+    request: Request,
+    repo: RepositoryDep,
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.unlink_site_log(project_id, issue_id, log_id))
+
+
+@router.post("/rectifications/{rectification_id}/site-logs", description=NOTICE)
+def link_rectification_site_logs(
+    project_id: str,
+    rectification_id: str,
+    request: Request,
+    data: LinkSiteLogsInput,
+    repo: RepositoryDep,
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.link_rectification_site_logs(project_id, rectification_id, data.log_ids))
+
+
+@router.delete("/rectifications/{rectification_id}/site-logs/{log_id}", description=NOTICE)
+def unlink_rectification_site_log(
+    project_id: str,
+    rectification_id: str,
+    log_id: str,
+    request: Request,
+    repo: RepositoryDep,
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.unlink_rectification_site_log(project_id, rectification_id, log_id))
 
 
 # ---------------- 复查 ----------------

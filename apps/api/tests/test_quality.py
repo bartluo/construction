@@ -1090,3 +1090,277 @@ def test_issue_timeline_and_archive(client: TestClient, project_id: str) -> None
     entities = {row["entity"] for row in entries}
     assert {"issue", "rectification", "review"} <= entities
     assert page["total"] >= 3
+
+
+# ===========================================================================
+# P1-INTEGRATION-002：质量问题关联施工日志（只读边界 + 状态约束）
+# ===========================================================================
+SLOG = "/api/v1/site-logs"
+
+
+def _site_log(client: TestClient, project_id: str, **extra: Any) -> dict[str, Any]:
+    payload = {
+        "log_date": "2026-01-05",
+        "weather": "晴",
+        "construction_location": "3 号楼 三层",
+        "construction_team": "钢筋一班",
+        "title": "三层钢筋施工日志",
+        "overview": "柱钢筋绑扎与验收",
+        "supervisor_note": "现场记录",
+        **extra,
+    }
+    resp = client.post(f"{SLOG}/{project_id}/logs", json=payload)
+    assert resp.status_code == 201, resp.text
+    return dict(resp.json()["data"])
+
+
+def _link_logs(
+    client: TestClient, project_id: str, issue_id: str, log_ids: list[str], expected: int = 200
+) -> Any:
+    resp = client.post(
+        _url(project_id, f"/issues/{issue_id}/site-logs"), json={"log_ids": log_ids}
+    )
+    return _data(resp, expected) if expected == 200 else _error(resp, expected)
+
+
+def _link_rec_logs(
+    client: TestClient,
+    project_id: str,
+    rec_id: str,
+    log_ids: list[str],
+    expected: int = 200,
+) -> Any:
+    resp = client.post(
+        _url(project_id, f"/rectifications/{rec_id}/site-logs"),
+        json={"log_ids": log_ids},
+    )
+    return _data(resp, expected) if expected == 200 else _error(resp, expected)
+
+
+def _unlink_log(
+    client: TestClient, project_id: str, issue_id: str, log_id: str, expected: int = 200
+) -> Any:
+    resp = client.delete(_url(project_id, f"/issues/{issue_id}/site-logs/{log_id}"))
+    return _data(resp, expected) if expected == 200 else _error(resp, expected)
+
+
+# ---------------- 23. 同项目关联成功 + 摘要展示 ----------------
+def test_link_site_log_success_with_summary(client: TestClient, project_id: str) -> None:
+    issue = _issue(client, project_id)
+    log = _site_log(client, project_id, log_date="2026-01-05", construction_location="3 号楼 三层")
+    linked = _link_logs(client, project_id, issue["id"], [log["id"]])
+    assert linked["site_log_ids"] == [log["id"]]
+    briefs = linked["site_logs"]
+    assert len(briefs) == 1
+    assert briefs[0]["id"] == log["id"]
+    assert briefs[0]["log_no"] == log["log_no"]
+    assert briefs[0]["log_date"] == "2026-01-05"
+    assert briefs[0]["construction_location"] == "3 号楼 三层"
+    assert briefs[0]["title"]
+    # 持久化后 get_issue 也携带摘要
+    detail = _data(client.get(_url(project_id, f"/issues/{issue['id']}")))
+    assert detail["site_log_ids"] == [log["id"]]
+    assert detail["site_logs"][0]["id"] == log["id"]
+
+
+# ---------------- 24. 跨项目日志关联拒绝 ----------------
+def test_cross_project_site_log_rejected(client: TestClient, project_id: str) -> None:
+    other = _new_project(client, "P-QLT-OTHER")
+    issue = _issue(client, project_id)
+    log = _site_log(client, other, title="其他项目日志")
+    assert "不存在或不属于当前项目" in _link_logs(
+        client, project_id, issue["id"], [log["id"]], expected=422
+    )
+    # 原质量问题未发生任何变化
+    detail = _data(client.get(_url(project_id, f"/issues/{issue['id']}")))
+    assert detail["site_log_ids"] == []
+
+
+# ---------------- 25. 不存在的日志关联拒绝 ----------------
+def test_missing_site_log_rejected(client: TestClient, project_id: str) -> None:
+    issue = _issue(client, project_id)
+    assert "不存在或不属于当前项目" in _link_logs(
+        client, project_id, issue["id"], ["log-missing-123"], expected=422
+    )
+    assert _data(client.get(_url(project_id, f"/issues/{issue['id']}")))["site_log_ids"] == []
+
+
+# ---------------- 26. 重复关联拒绝 ----------------
+def test_duplicate_site_log_rejected(client: TestClient, project_id: str) -> None:
+    issue = _issue(client, project_id)
+    log = _site_log(client, project_id)
+    _link_logs(client, project_id, issue["id"], [log["id"]])
+    assert "已关联" in _link_logs(
+        client, project_id, issue["id"], [log["id"]], expected=422
+    )
+
+
+# ---------------- 27. 一个质量问题关联多条日志 ----------------
+def test_multiple_site_logs_linked(client: TestClient, project_id: str) -> None:
+    issue = _issue(client, project_id)
+    log_a = _site_log(client, project_id, log_date="2026-01-05", title="发现日志")
+    log_b = _site_log(client, project_id, log_date="2026-01-06", title="整改过程日志")
+    log_c = _site_log(client, project_id, log_date="2026-01-07", title="复查验收日志")
+    linked = _link_logs(client, project_id, issue["id"], [log_a["id"], log_b["id"], log_c["id"]])
+    assert set(linked["site_log_ids"]) == {log_a["id"], log_b["id"], log_c["id"]}
+    assert len(linked["site_logs"]) == 3
+
+
+# ---------------- 28. 解除关联不影响原始施工日志 ----------------
+def test_unlink_does_not_touch_original_log(client: TestClient, project_id: str) -> None:
+    issue = _issue(client, project_id)
+    log = _site_log(client, project_id)
+    _link_logs(client, project_id, issue["id"], [log["id"]])
+    detail = _unlink_log(client, project_id, issue["id"], log["id"])
+    assert detail["site_log_ids"] == []
+    assert detail["site_logs"] == []
+    # 原始施工日志仍然完整存在
+    raw = client.get(f"{SLOG}/{project_id}/logs/{log['id']}")
+    assert raw.status_code == 200, raw.text
+    assert raw.json()["data"]["id"] == log["id"]
+    assert raw.json()["data"]["overview"]
+    # 已解除后原日志可被重新关联
+    _link_logs(client, project_id, issue["id"], [log["id"]])
+
+
+# ---------------- 29. 施工日志正文不能被质量模块修改 ----------------
+def test_quality_module_never_mutates_site_log(client: TestClient, project_id: str) -> None:
+    issue = _issue(client, project_id)
+    log = _site_log(client, project_id, overview="原始施工日志正文")
+    before = client.get(f"{SLOG}/{project_id}/logs/{log['id']}").json()["data"]
+    # 关联 / 解除 / 关联多轮
+    _link_logs(client, project_id, issue["id"], [log["id"]])
+    _unlink_log(client, project_id, issue["id"], log["id"])
+    _link_logs(client, project_id, issue["id"], [log["id"]])
+    after = client.get(f"{SLOG}/{project_id}/logs/{log['id']}").json()["data"]
+    assert before["overview"] == after["overview"]
+    assert before["log_date"] == after["log_date"]
+    assert before["construction_location"] == after["construction_location"]
+    assert before["status"] == after["status"]
+
+
+# ---------------- 30. 未整改不得提交复查 ----------------
+def test_cannot_review_before_rectification(client: TestClient, project_id: str) -> None:
+    issue = _issue(client, project_id)
+    # 未生成整改直接复查
+    resp = client.post(
+        _url(project_id, f"/issues/{issue['id']}/reviews"),
+        json={"reviewer": "王监理", "reviewed_at": _TODAY.isoformat(), "result": "passed"},
+    )
+    assert resp.status_code in (409, 422), resp.text
+
+
+# ---------------- 31. 复查通过允许关闭 + 追溯 ----------------
+def test_review_pass_allows_close_with_trace(client: TestClient, project_id: str) -> None:
+    issue = _issue(client, project_id)
+    rec = _rectification(client, project_id, issue)
+    # 整改过程关联施工日志
+    log = _site_log(client, project_id)
+    _link_rec_logs(client, project_id, rec["id"], [log["id"]])
+    _submit(client, project_id, rec)
+    review = _review(client, project_id, issue, result="passed")
+    assert review["result"] == "passed"
+    closed = _data(client.get(_url(project_id, f"/issues/{issue['id']}")))
+    assert closed["status"] == "closed"
+    # 关闭后仍可完整追溯整改历史（时间线 + 事件）
+    timeline = _data(client.get(_url(project_id, f"/issues/{issue['id']}/timeline")))
+    actions = [e["action"] for e in timeline]
+    assert "notify_rectification" in actions
+    assert "submit_rectification" in actions
+    assert "review" in actions
+    # 整改记录仍保留施工日志摘要
+    rec_detail = _data(client.get(_url(project_id, f"/rectifications/{rec['id']}")))
+    assert rec_detail["site_log_ids"] == [log["id"]]
+    assert rec_detail["site_logs"][0]["id"] == log["id"]
+
+
+# ---------------- 32. 复查不通过退回整改 ----------------
+def test_review_fail_returns_to_rectifying(client: TestClient, project_id: str) -> None:
+    issue = _issue(client, project_id)
+    rec = _rectification(client, project_id, issue)
+    _submit(client, project_id, rec)
+    _review(client, project_id, issue, result="failed", opinion="复查未通过，退回整改")
+    after = _data(client.get(_url(project_id, f"/issues/{issue['id']}")))
+    assert after["status"] == "rectifying"
+    rec_after = _data(client.get(_url(project_id, f"/rectifications/{rec['id']}")))
+    assert rec_after["status"] == "failed"
+    # 退回后重新生成整改并走完闭环
+    rec2 = _rectification(client, project_id, issue)
+    _submit(client, project_id, rec2)
+    _review(client, project_id, issue, result="passed")
+    assert _data(client.get(_url(project_id, f"/issues/{issue['id']}")))["status"] == "closed"
+
+
+# ---------------- 33. 已关闭问题不得普通 PATCH 修改 ----------------
+def test_closed_issue_rejects_patch(client: TestClient, project_id: str) -> None:
+    issue = _issue(client, project_id)
+    rec = _rectification(client, project_id, issue)
+    _submit(client, project_id, rec)
+    _review(client, project_id, issue, result="passed")
+    resp = client.patch(
+        _url(project_id, f"/issues/{issue['id']}"), json={"title": "试图篡改"}
+    )
+    assert "不得修改" in _error(resp, 422)
+    # 关闭后也不得再关联施工日志
+    log = _site_log(client, project_id)
+    assert "已关闭" in _link_logs(client, project_id, issue["id"], [log["id"]], expected=422)
+
+
+# ---------------- 34. 非法流转失败后原记录与事件不变 ----------------
+def test_illegal_transition_leaves_state_and_events_unchanged(
+    client: TestClient, project_id: str
+) -> None:
+    issue = _issue(client, project_id)
+    rec = _rectification(client, project_id, issue)
+    before = _data(client.get(_url(project_id, f"/issues/{issue['id']}")))
+    before_events = len(before["status_events"])
+    # 未提交整改直接退回 -> 拒绝
+    _error(
+        client.post(_url(project_id, f"/rectifications/{rec['id']}/return"), json={"reason": "x"}),
+        422,
+    )
+    after = _data(client.get(_url(project_id, f"/issues/{issue['id']}")))
+    assert after["status"] == before["status"]
+    assert len(after["status_events"]) == before_events
+    # 未整改直接复查 -> 拒绝，事件数不变
+    client.post(
+        _url(project_id, f"/issues/{issue['id']}/reviews"),
+        json={"reviewer": "王监理", "reviewed_at": _TODAY.isoformat(), "result": "passed"},
+    )
+    after2 = _data(client.get(_url(project_id, f"/issues/{issue['id']}")))
+    assert after2["status"] == before["status"]
+    assert len(after2["status_events"]) == before_events
+
+
+# ---------------- 35. 项目数据完全隔离 ----------------
+def test_project_isolation_for_site_log_links(client: TestClient, project_id: str) -> None:
+    other = _new_project(client, "P-QLT-ISO")
+    issue = _issue(client, project_id)
+    log = _site_log(client, project_id)
+    _link_logs(client, project_id, issue["id"], [log["id"]])
+    # 其它项目看不到该质量问题（项目隔离）
+    assert client.get(_url(other, f"/issues/{issue['id']}")).status_code == 404
+    # 用其它项目查询该日志 -> 404
+    assert client.get(f"{SLOG}/{other}/logs/{log['id']}").status_code == 404
+
+
+# ---------------- 36. 并发关联不产生重复 ---------------
+def test_concurrent_link_no_duplicate(client: TestClient, project_id: str) -> None:
+    issue = _issue(client, project_id)
+    logs = [_site_log(client, project_id, log_date=f"2026-01-{d:02d}") for d in range(1, 6)]
+    ids = [item["id"] for item in logs]
+
+    def link(index: int) -> None:
+        # 并发下重复关联被拒绝(422)是预期行为；不产生重复记录即可
+        resp = client.post(
+            _url(project_id, f"/issues/{issue['id']}/site-logs"),
+            json={"log_ids": [ids[index % len(ids)]]},
+        )
+        assert resp.status_code in (200, 422), resp.text
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(link, range(12)))
+    detail = _data(client.get(_url(project_id, f"/issues/{issue['id']}")))
+    assert len(detail["site_log_ids"]) == len(set(detail["site_log_ids"]))
+    assert set(detail["site_log_ids"]) == set(ids)
+

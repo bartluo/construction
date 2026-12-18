@@ -447,6 +447,18 @@ class IssueStatusEvent(BaseModel):
     created_at: datetime
 
 
+class SiteLogBrief(BaseModel):
+    """施工日志只读摘要，用于质量问题/整改过程展示；质量模块不修改原始施工日志。"""
+
+    id: str
+    log_no: str
+    log_date: date
+    construction_location: str
+    title: str
+    overview: str
+    status: str
+
+
 class QualityIssue(BaseModel):
     id: str
     project_id: str
@@ -467,6 +479,8 @@ class QualityIssue(BaseModel):
     status: IssueStatus
     status_events: list[IssueStatusEvent] = Field(default_factory=list)
     attachments: list[Attachment] = Field(default_factory=list)
+    site_log_ids: list[str] = Field(default_factory=list)
+    site_logs: list[SiteLogBrief] = Field(default_factory=list)
     active_rectification_id: str | None = None
     closed_at: datetime | None = None
     idempotency_key: str | None = None
@@ -522,6 +536,11 @@ class Rectification(BaseModel):
     completed_at: datetime | None = None
     completion_description: str = ""
     completion_result: str = ""
+    rectification_started_at: datetime | None = None
+    rectification_note: str = ""
+    rectification_location: str = ""
+    site_log_ids: list[str] = Field(default_factory=list)
+    site_logs: list[SiteLogBrief] = Field(default_factory=list)
     returned_count: int = 0
     return_reason: str = ""
     attachments: list[Attachment] = Field(default_factory=list)
@@ -768,6 +787,7 @@ SPECIALTY_LABELS: dict[str, str] = {
 # 只读关联查询：由 API 层注入，避免质量模块直接依赖 WBS / 物料存储
 WbsLookup = Callable[[str, str], Any]
 MaterialLookup = Callable[[str, str], Any]
+SiteLogLookup = Callable[[str, str], Any]
 
 
 class QualityRepository(Protocol):
@@ -871,6 +891,17 @@ class QualityRepository(Protocol):
         self, project_id: str, *, issue_id: str | None = None, result: str | None = None
     ) -> list[Review]: ...
     def create_review(self, project_id: str, issue_id: str, data: ReviewInput) -> Review: ...
+    # 质量问题关联施工日志（只读边界）
+    def link_site_logs(
+        self, project_id: str, issue_id: str, log_ids: list[str]
+    ) -> QualityIssue: ...
+    def unlink_site_log(self, project_id: str, issue_id: str, log_id: str) -> QualityIssue: ...
+    def link_rectification_site_logs(
+        self, project_id: str, rectification_id: str, log_ids: list[str]
+    ) -> Rectification: ...
+    def unlink_rectification_site_log(
+        self, project_id: str, rectification_id: str, log_id: str
+    ) -> Rectification: ...
     # 材料质量检查
     def list_material_checks(
         self,
@@ -940,6 +971,7 @@ class InMemoryQualityRepository:
         self,
         wbs_lookup: WbsLookup | None = None,
         material_lookup: MaterialLookup | None = None,
+        site_log_lookup: SiteLogLookup | None = None,
     ) -> None:
         self._standards: dict[str, dict[str, Standard]] = {}
         self._lots: dict[str, dict[str, InspectionLot]] = {}
@@ -953,6 +985,7 @@ class InMemoryQualityRepository:
         self._lock = RLock()
         self._wbs_lookup = wbs_lookup
         self._material_lookup = material_lookup
+        self._site_log_lookup = site_log_lookup
 
     # ---------- 内部工具 ----------
     def _std(self, project_id: str) -> dict[str, Standard]:
@@ -1025,6 +1058,43 @@ class InMemoryQualityRepository:
         if material is None:
             raise BusinessRuleError("关联的物料档案不存在或不属于当前项目")
         return material
+
+    def _require_site_log(self, project_id: str, log_id: str) -> Any:
+        if self._site_log_lookup is None:
+            raise BusinessRuleError("施工日志校验不可用，请稍后重试")
+        try:
+            log = self._site_log_lookup(project_id, log_id)
+        except NotFoundError as exc:
+            raise BusinessRuleError("关联的施工日志不存在或不属于当前项目") from exc
+        if log is None:
+            raise BusinessRuleError("关联的施工日志不存在或不属于当前项目")
+        return log
+
+    def _site_log_brief(self, project_id: str, log_id: str) -> SiteLogBrief | None:
+        if not self._site_log_lookup:
+            return None
+        try:
+            log = self._site_log_lookup(project_id, log_id)
+        except (NotFoundError, Exception):
+            return None
+        if log is None:
+            return None
+        raw_date = getattr(log, "log_date", None)
+        log_date = raw_date if isinstance(raw_date, date) else date.today()
+        return SiteLogBrief(
+            id=getattr(log, "id", ""),
+            log_no=getattr(log, "log_no", "") or getattr(log, "code", ""),
+            log_date=log_date,
+            construction_location=getattr(log, "construction_location", ""),
+            title=getattr(log, "title", "") or getattr(log, "overview", ""),
+            overview=getattr(log, "overview", ""),
+            status=getattr(log, "status", ""),
+        )
+
+    def _with_site_logs(self, model: BaseModel, project_id: str, log_ids: list[str]) -> BaseModel:
+        """在返回前附带施工日志只读摘要；缺失/删除的日志被安全忽略，不破坏数据。"""
+        briefs = [b for b in (self._site_log_brief(project_id, lid) for lid in log_ids) if b]
+        return model.model_copy(update={"site_logs": briefs})
 
     @staticmethod
     def _items_from(inputs: list[StandardItemInput]) -> list[StandardItem]:
@@ -1554,14 +1624,21 @@ class InMemoryQualityRepository:
                     or _contains(r.responsible_person, search)
                 ]
             rows.sort(key=lambda r: r.created_at)
-            return [self._copy(r) for r in reversed(rows)]
+            return [
+                QualityIssue.model_validate(
+                    self._with_site_logs(r, project_id, r.site_log_ids).model_dump()
+                )
+                for r in reversed(rows)
+            ]
 
     def get_issue(self, project_id: str, issue_id: str) -> QualityIssue:
         with self._lock:
             issue = self._iss(project_id).get(issue_id)
             if issue is None:
                 raise NotFoundError("质量问题不存在")
-            return self._copy(issue)
+            return QualityIssue.model_validate(
+                self._with_site_logs(issue, project_id, issue.site_log_ids).model_dump()
+            )
 
     def create_issue(self, project_id: str, data: IssueInput) -> QualityIssue:
         with self._lock:
@@ -1570,7 +1647,11 @@ class InMemoryQualityRepository:
                     self._iss(project_id), "idempotency_key", data.idempotency_key
                 )
                 if existing is not None:
-                    return self._copy(existing)
+                    return QualityIssue.model_validate(
+                        self._with_site_logs(
+                            existing, project_id, existing.site_log_ids
+                        ).model_dump()
+                    )
             if data.lot_id and data.lot_id not in self._lot(project_id):
                 raise BusinessRuleError("关联的检验批不存在")
             if data.check_id:
@@ -1615,7 +1696,9 @@ class InMemoryQualityRepository:
                 updated_at=now,
             )
             self._iss(project_id)[issue.id] = issue
-            return self._copy(issue)
+            return QualityIssue.model_validate(
+                self._with_site_logs(issue, project_id, issue.site_log_ids).model_dump()
+            )
 
     def update_issue(self, project_id: str, issue_id: str, patch: IssuePatch) -> QualityIssue:
         with self._lock:
@@ -1637,7 +1720,9 @@ class InMemoryQualityRepository:
                 raise BusinessRuleError("待复查的质量问题不得调整等级")
             updated = issue.model_copy(update={**changes, "updated_at": _now()})
             self._iss(project_id)[issue_id] = updated
-            return self._copy(updated)
+            return QualityIssue.model_validate(
+                self._with_site_logs(updated, project_id, updated.site_log_ids).model_dump()
+            )
 
     def delete_issue(self, project_id: str, issue_id: str) -> None:
         with self._lock:
@@ -1675,7 +1760,9 @@ class InMemoryQualityRepository:
                 update={"status": "escalated", "status_events": events, "updated_at": now}
             )
             self._iss(project_id)[issue_id] = updated
-            return self._copy(updated)
+            return QualityIssue.model_validate(
+                self._with_site_logs(updated, project_id, updated.site_log_ids).model_dump()
+            )
 
     def issue_timeline(self, project_id: str, issue_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -1807,7 +1894,12 @@ class InMemoryQualityRepository:
                     or _contains(r.requirement, search)
                 ]
             rows.sort(key=lambda r: r.created_at)
-            return [self._copy(r) for r in reversed(rows)]
+            return [
+                Rectification.model_validate(
+                    self._with_site_logs(r, project_id, r.site_log_ids).model_dump()
+                )
+                for r in reversed(rows)
+            ]
 
     def get_rectification(self, project_id: str, rectification_id: str) -> Rectification:
         with self._lock:
@@ -1815,7 +1907,9 @@ class InMemoryQualityRepository:
             rec = self._rec(project_id).get(rectification_id)
             if rec is None:
                 raise NotFoundError("整改任务不存在")
-            return self._copy(rec)
+            return Rectification.model_validate(
+                self._with_site_logs(rec, project_id, rec.site_log_ids).model_dump()
+            )
 
     def create_rectification(
         self, project_id: str, issue_id: str, data: RectificationInput
@@ -1829,7 +1923,11 @@ class InMemoryQualityRepository:
                     self._rec(project_id), "idempotency_key", data.idempotency_key
                 )
                 if existing is not None:
-                    return self._copy(existing)
+                    return Rectification.model_validate(
+                        self._with_site_logs(
+                            existing, project_id, existing.site_log_ids
+                        ).model_dump()
+                    )
             active = next(
                 (
                     r
@@ -1892,7 +1990,9 @@ class InMemoryQualityRepository:
                     "updated_at": now,
                 }
             )
-            return self._copy(rec)
+            return Rectification.model_validate(
+                self._with_site_logs(rec, project_id, rec.site_log_ids).model_dump()
+            )
 
     def submit_rectification(
         self, project_id: str, rectification_id: str, data: RectificationSubmitInput
@@ -1902,7 +2002,7 @@ class InMemoryQualityRepository:
             rec = self._rec(project_id).get(rectification_id)
             if rec is None:
                 raise NotFoundError("整改任务不存在")
-            if rec.status not in ("pending", "processing", "returned", "overdue"):
+            if rec.status not in ("pending", "processing", "returned", "overdue", "failed"):
                 raise BusinessRuleError("当前整改任务状态不允许提交整改完成申请")
             completed_at = _aware(data.completed_at)
             if completed_at < rec.created_at:
@@ -1950,7 +2050,9 @@ class InMemoryQualityRepository:
                     "updated_at": now,
                 }
             )
-            return self._copy(updated)
+            return Rectification.model_validate(
+                self._with_site_logs(updated, project_id, updated.site_log_ids).model_dump()
+            )
 
     def return_rectification(
         self, project_id: str, rectification_id: str, data: RectificationReturnInput
@@ -2003,7 +2105,9 @@ class InMemoryQualityRepository:
                     "updated_at": now,
                 }
             )
-            return self._copy(updated)
+            return Rectification.model_validate(
+                self._with_site_logs(updated, project_id, updated.site_log_ids).model_dump()
+            )
 
     def mark_overdue(
         self, project_id: str, *, as_of: datetime | None = None
@@ -2132,6 +2236,83 @@ class InMemoryQualityRepository:
                     }
                 )
             return self._copy(review)
+
+    # ---------- 质量问题/整改关联施工日志（只读边界） ----------
+    def link_site_logs(self, project_id: str, issue_id: str, log_ids: list[str]) -> QualityIssue:
+        with self._lock:
+            issue = self._iss(project_id).get(issue_id)
+            if issue is None:
+                raise NotFoundError("质量问题不存在")
+            if issue.status == "closed":
+                raise BusinessRuleError("已关闭质量问题不得再关联施工日志")
+            # 校验全部日志（存在 + 同项目），失败不写入
+            for log_id in log_ids:
+                self._require_site_log(project_id, log_id)
+            # 去重：已关联的忽略，本批内重复也去重；重复关联同一日志拒绝
+            existing = set(issue.site_log_ids)
+            new_ids: list[str] = []
+            for log_id in log_ids:
+                if log_id in existing:
+                    raise BusinessRuleError("该施工日志已关联，请勿重复关联")
+                if log_id in new_ids:
+                    raise BusinessRuleError("同一施工日志不得重复关联")
+                new_ids.append(log_id)
+            issue.site_log_ids = sorted(set(issue.site_log_ids) | set(new_ids))
+            issue.updated_at = _now()
+            return QualityIssue.model_validate(
+                self._with_site_logs(issue, project_id, issue.site_log_ids).model_dump()
+            )
+
+    def unlink_site_log(self, project_id: str, issue_id: str, log_id: str) -> QualityIssue:
+        with self._lock:
+            issue = self._iss(project_id).get(issue_id)
+            if issue is None:
+                raise NotFoundError("质量问题不存在")
+            if issue.status == "closed":
+                raise BusinessRuleError("已关闭质量问题不得再解除施工日志关联")
+            issue.site_log_ids = [lid for lid in issue.site_log_ids if lid != log_id]
+            issue.updated_at = _now()
+            return QualityIssue.model_validate(
+                self._with_site_logs(issue, project_id, issue.site_log_ids).model_dump()
+            )
+
+    def link_rectification_site_logs(
+        self, project_id: str, rectification_id: str, log_ids: list[str]
+    ) -> Rectification:
+        with self._lock:
+            rec = self._rec(project_id).get(rectification_id)
+            if rec is None:
+                raise NotFoundError("整改记录不存在")
+            if rec.status in ("closed", "returned"):
+                raise BusinessRuleError("该整改记录不得再关联施工日志")
+            for log_id in log_ids:
+                self._require_site_log(project_id, log_id)
+            existing = set(rec.site_log_ids)
+            new_ids: list[str] = []
+            for log_id in log_ids:
+                if log_id in existing:
+                    raise BusinessRuleError("该施工日志已关联，请勿重复关联")
+                if log_id in new_ids:
+                    raise BusinessRuleError("同一施工日志不得重复关联")
+                new_ids.append(log_id)
+            rec.site_log_ids = sorted(set(rec.site_log_ids) | set(new_ids))
+            return Rectification.model_validate(
+                self._with_site_logs(rec, project_id, rec.site_log_ids).model_dump()
+            )
+
+    def unlink_rectification_site_log(
+        self, project_id: str, rectification_id: str, log_id: str
+    ) -> Rectification:
+        with self._lock:
+            rec = self._rec(project_id).get(rectification_id)
+            if rec is None:
+                raise NotFoundError("整改记录不存在")
+            if rec.status in ("closed", "returned"):
+                raise BusinessRuleError("该整改记录不得再解除施工日志关联")
+            rec.site_log_ids = [lid for lid in rec.site_log_ids if lid != log_id]
+            return Rectification.model_validate(
+                self._with_site_logs(rec, project_id, rec.site_log_ids).model_dump()
+            )
 
     # ---------- 材料质量检查 ----------
     def list_material_checks(
@@ -2308,7 +2489,9 @@ class InMemoryQualityRepository:
             self._mchk(project_id)[check_id] = row.model_copy(
                 update={"issue_id": issue.id, "updated_at": now}
             )
-            return self._copy(issue)
+            return QualityIssue.model_validate(
+                self._with_site_logs(issue, project_id, issue.site_log_ids).model_dump()
+            )
 
     # ---------- 工程质量验收 ----------
     def list_acceptances(

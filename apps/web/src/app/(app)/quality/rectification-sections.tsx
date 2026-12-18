@@ -9,13 +9,17 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   createQualityRectification,
   createQualityReview,
+  linkQualityRectificationSiteLogs,
   markQualityRectificationsOverdue,
   returnQualityRectification,
   submitQualityRectification,
+  unlinkQualityRectificationSiteLog,
   type QualityIssue,
   type QualityRectification,
   type QualityReview,
+  type QualitySiteLogBrief,
 } from "@/lib/api-client";
+import { listSiteLogs, type SiteLog } from "@/lib/site-log-api";
 
 import {
   DetailPanel,
@@ -261,6 +265,8 @@ export function QualityRectificationHandlingSection({
   const [description, setDescription] = useState("");
   const [result, setResult] = useState("");
   const [formError, setFormError] = useState("");
+  const [siteLogOptions, setSiteLogOptions] = useState<SiteLog[]>([]);
+  const [selectedLogId, setSelectedLogId] = useState("");
 
   const openSubmit = (item: QualityRectification) => {
     setSubmitTarget(item);
@@ -392,6 +398,87 @@ export function QualityRectificationHandlingSection({
           <DetailRow label="整改结果">{detail.completion_result || "-"}</DetailRow>
           <DetailRow label="完成时间">{detail.completed_at ?? "-"}</DetailRow>
           <DetailRow label="退回原因">{detail.return_reason || "-"}</DetailRow>
+          <div>
+            <h4 className="mb-1 text-sm font-medium">整改过程施工日志</h4>
+            {detail.site_logs.length === 0 ? (
+              <p className="text-sm text-muted-foreground">尚未关联整改过程施工日志。</p>
+            ) : (
+              <ul className="mb-2 space-y-1" data-testid="rectification-site-logs">
+                {detail.site_logs.map((log: QualitySiteLogBrief) => (
+                  <li
+                    key={log.id}
+                    className="flex items-center justify-between rounded border px-2 py-1 text-sm"
+                  >
+                    <span>
+                      {log.log_date} {log.log_no} · {log.construction_location} · {log.title}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={saving}
+                      onClick={() =>
+                        void run(async () => {
+                          const updated = await unlinkQualityRectificationSiteLog(
+                            projectId,
+                            detail.id,
+                            log.id,
+                          );
+                          setDetail(updated);
+                          onReload();
+                        }, "已解除整改施工日志关联")
+                      }
+                    >
+                      解除
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="flex items-center gap-2">
+              <select
+                aria-label="选择整改过程施工日志"
+                className="min-w-0 flex-1 rounded border px-2 py-1 text-sm"
+                value={selectedLogId}
+                onChange={(event) => setSelectedLogId(event.target.value)}
+                onClick={() => {
+                  if (siteLogOptions.length === 0) {
+                    void run(async () => {
+                      const result = await listSiteLogs(projectId, { limit: 200 });
+                      setSiteLogOptions(result.data.items ?? []);
+                    }, "施工日志已加载");
+                  }
+                }}
+              >
+                <option value="">选择当前项目施工日志…</option>
+                {siteLogOptions.map((log) => (
+                  <option key={log.id} value={log.id}>
+                    {log.log_date} {log.log_no} · {log.construction_location} · {log.title}
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={saving || !selectedLogId}
+                onClick={() =>
+                  void run(async () => {
+                    const updated = await linkQualityRectificationSiteLogs(
+                      projectId,
+                      detail.id,
+                      [selectedLogId],
+                    );
+                    setSelectedLogId("");
+                    setDetail(updated);
+                    onReload();
+                  }, "已关联整改过程施工日志")
+                }
+              >
+                关联
+              </Button>
+            </div>
+          </div>
           <div>
             <h4 className="mb-1 text-sm font-medium">整改历史</h4>
             <EventTimeline

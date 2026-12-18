@@ -213,6 +213,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         material_lookup=lambda project_id, material_id: app.state.materials_repository.get_material(
             project_id, material_id
         ),
+        site_log_lookup=lambda project_id, log_id: app.state.site_log_repository.get_log(
+            project_id, log_id
+        ),
     )
     # 安全模块只通过只读查询关联 WBS 任务，不写入其它模块存储
     app.state.safety_repository = InMemorySafetyRepository(
