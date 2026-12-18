@@ -162,3 +162,95 @@
 ## 9. 结论
 
 P1-TESTING-001 的后端领域模型、32 个 API、状态机、统计、前端 `/testing` 工作台 12 分区、后端 20 项与前端 12 项测试及全部门禁均已完成并通过本地与 GitHub Actions 真实验证。功能提交已快进推送至 `main`；数据库持久化与正式身份 / 第三方资质核验仍按既有治理状态保留，不作为本次实施范围。
+
+---
+
+## 10. FIX-01：编号唯一性与检测报告完整性修复
+
+### 10.1 修复范围
+
+FIX-01 针对 P1-TESTING-001 功能提交后发现的三个完整性缺口：
+
+- **FIX-01A 项目内编号唯一性**：`plan_no` / `sample_no` / `order_no` / `report_no` 必须在同一项目内唯一。自动生成编号必须唯一；手动指定编号创建与 PATCH 修改都必须唯一性校验；冲突返回 HTTP 409；不同项目允许相同编号；所有校验与写入在同一个 `RLock` 临界区内完成；冲突时不得产生部分写入或追加错误事件；编号统一去首尾空格后按不区分大小写比较（`_normalize_no`），查询与创建使用同一规则。
+- **FIX-01B 检测报告复核状态保护**：普通创建报告只能生成 `pending` 状态；创建请求传入 `review_status="reviewed"` 必须拒绝（422）；普通 PATCH 不得修改 `review_status`；不得把 pending 伪造成 reviewed；已 reviewed 报告禁止普通 PATCH 修改；未虚构复核人 / 审核人 / 电子签名 / 审批身份；未建立正式复核授权流程前报告保持 pending。
+- **FIX-01C 检测报告判定一致性**：整体 `pass` 必须同时满足参数列表非空、每个参数有有效检测数值、每个参数结论均为 pass；任一参数 fail 时整体不得为 pass；存在 undetermined / 缺失数值 / 空参数列表时不得整体 pass；整体 undetermined 不计入合格；创建时校验完整报告；PATCH 对合并后的完整报告重新校验，不能只校验本次提交字段；校验失败原子拒绝；保持 Decimal 与 `ROUND_HALF_UP` 数值规则。
+
+### 10.2 修复实现
+
+新增辅助方法（`apps/api/app/modules/testing.py`）：
+
+- `_normalize_no(value)`：统一编号比较规则，去首尾空格后不区分大小写。
+- `_ensure_unique_no(bucket, attr, no, exclude_id=None)`：在项目内校验编号唯一，冲突抛 `ConflictError`（HTTP 409）；必须在持有 `RLock` 的临界区内调用，与写入共享同一把锁。
+- `_validate_report_consistency(parameters, conclusion)`：整体判定与参数判定一致性校验。
+
+接入点：`create_plan` / `update_plan`、`create_sample` / `update_sample`、`create_order` / `update_order`、`create_report` / `update_report`。其中 `create_report` 额外校验 `review_status="reviewed"` 拒绝；`update_report` 额外校验 `review_status` 不得出现在 PATCH 中，并对合并后的完整报告重新校验一致性（原子拒绝，先校验后写入，失败不落盘）。`update_report` 的参数转换同时修复了 PATCH 传入原始 dict 参数时 `ReportParameter` 构造的兼容性问题。
+
+### 10.3 修复前后行为差异
+
+| 场景 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 手动创建重复编号 | 静默允许，产生重复编号 | HTTP 409 |
+| PATCH 修改为已存在编号 | 静默允许 | HTTP 409 |
+| 不同项目相同编号 | 允许（项目隔离） | 允许（项目隔离，保持不变） |
+| 并发创建相同手动编号 | 可能产生多个重复 | 恰好一个成功，其余 409 |
+| 创建报告传 `review_status=reviewed` | 静默接受并标记已复核 | HTTP 422 拒绝 |
+| PATCH 传 `review_status` | 可修改复核状态 | HTTP 422 拒绝 |
+| 已 reviewed 报告 PATCH | 可修改 | HTTP 422 拒绝 |
+| 整体 pass 但参数 fail / undetermined / 缺失 / 空 | 允许 | HTTP 422 拒绝 |
+| PATCH 改参数致整体不一致 | 可能留下部分修改 | HTTP 422，原子拒绝，报告完全不变 |
+| PATCH 传入 dict 参数 | 构造 `ReportParameter` 失败 | 正常规范化处理 |
+
+### 10.4 FIX-01 专项测试
+
+新增 `apps/api/tests/test_testing_fix01.py`，使用真实 FastAPI TestClient + InMemory Repository（非 Mock 业务替代），共 **25 项**：
+
+- **FIX-01A（9 项）**：手动重复 plan/sample/order/report 编号 409；PATCH 计划/报告到已存在编号 409；不同项目相同编号成功；并发创建相同手动编号仅一个成功；冲突后记录与事件保持不变；自动生成编号并发唯一。
+- **FIX-01B（6 项）**：创建传 reviewed 拒绝；创建默认 pending；PATCH 传 reviewed 拒绝；PATCH 其他字段不改变复核状态；已 reviewed 记录 PATCH 拒绝；非法请求后报告数据与事件不变。
+- **FIX-01C（9 项）**：全参数 pass 且有值整体 pass 成功；参数 fail / undetermined / 缺失值 / 空列表而整体 pass 拒绝；有 fail 参数整体 fail 成功；PATCH 改参数为 fail / undetermined 而整体 pass 拒绝；非法 PATCH 后原报告完全不变。
+
+### 10.5 本地验证结果（本次 FIX-01 实际执行）
+
+| 检查 | 结果 |
+| --- | --- |
+| 后端专项 pytest `tests/test_testing_fix01.py` | **25 passed** |
+| 后端专项 pytest `tests/test_testing.py`（既有） | **20 passed**（适配判定一致性规则） |
+| 后端全量 pytest（忽略 `tests/test_b1_database.py`） | **584 passed**（本地排除 3 个依赖真实 Postgres/Redis 服务的环境测试） |
+| Ruff：`ruff check app tests` | `All checks passed!` |
+| Mypy：`mypy app` | `Success: no issues found in 58 source files` |
+| 前端专项 Vitest `testing-workspace.test.tsx` | **12 passed** |
+| 前端全量 Vitest | **26 files passed，291 tests passed** |
+| ESLint | 无 warnings or errors |
+| TypeScript `tsc --noEmit` | 无错误 |
+| Next.js production build | 编译成功，`/testing` 路由生成 |
+
+本地 3 个环境依赖测试（`test_readiness_checks_real_dependencies`、`test_real_postgresql_select_one`、`test_real_redis_ping_and_roundtrip`）因本机未启动本地 Postgres/Redis 服务而无法运行；这些测试由 CI 提供真实服务执行（见 10.6），非代码失败。
+
+### 10.6 GitHub Actions 真实验证（本次 FIX-01）
+
+功能提交 `b86aa8aa04041ba263d8fc98922626d0df4ccf38` 触发 `backend-ci` run **`50243608526`**，**conclusion=success**：
+
+| Job ID | 名称 | 结论 |
+| ---: | --- | --- |
+| `154961815584` | api-test（Ruff lint、Mypy type check、Pytest no database implementation authorized） | success |
+| `154961815578` | worker-test（Ruff lint、Pytest worker real Redis） | success |
+| `154961815365` | compose-validate（Validate docker compose） | success |
+
+`frontend-ci` 本次未触发：本次提交仅修改 `apps/api/**`，而 `frontend.yml` 仅在 `apps/web/**`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`、`frontend.yml` 路径变更时触发；前端无代码改动，无需重跑。未出现付款或额度导致的 `CI BLOCKED`。
+
+### 10.7 尚存限制
+
+- InMemory Repository 使试验检测数据仅运行时有效，服务重启即丢失（与既有治理状态一致）。
+- 报告复核仍无正式授权流程：未建立真实身份前，报告保持 `pending`，不提供 / 不显示虚假的“复核完成”操作。
+- 检测机构资质仅记录用户提供的信息，不自动声称已完成官方核验；检测结果必须由用户录入或来自委托机构，未录入报告不得视为合格。
+- 本地未启动真实 Postgres/Redis 服务，3 个环境依赖测试仅在 CI（提供服务）中执行。
+- 数据库持久化与正式身份 / 第三方资质核验仍按既有治理状态（GD-06=DEFER、GD-07=HOLD、G0=HOLD、B1/B2/B3=NOT AUTHORIZED、ORM/Alembic=NOT AUTHORIZED、DDL/DML=NOT AUTHORIZED）保留。
+
+### 10.8 FIX-01 提交
+
+| 项目 | 内容 |
+| --- | --- |
+| 修复前远程 HEAD | `7b6f507b82e23f8b7e9012f5fc78b20ce9c38fac` |
+| FIX-01 功能提交（完整 SHA） | `b86aa8aa04041ba263d8fc98922626d0df4ccf38` |
+| FIX-01 功能提交信息 | `fix(testing): enforce numbering and report integrity` |
+| FIX-01 变更文件 | `apps/api/app/modules/testing.py`、`apps/api/tests/test_testing.py`、`apps/api/tests/test_testing_fix01.py`（3 文件，+623 / −11） |
+| 推送 | `7b6f507..b86aa8a  main -> main` |
