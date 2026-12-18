@@ -306,6 +306,22 @@ export interface SiteLogEvidenceBrief {
   status: string;
 }
 
+export interface ChangeEvidenceBrief {
+  id: string;
+  code: string;
+  title: string;
+  change_type: string;
+  status: string;
+}
+
+export interface VisitEvidenceBrief {
+  id: string;
+  code: string;
+  event_type: string;
+  event_description: string;
+  status: string;
+}
+
 export interface WbsTask {
   id: string;
   project_id: string;
@@ -354,6 +370,8 @@ export interface ProgressUpdateInput {
   actual_end?: string | null;
   note?: string;
   site_log_ids?: string[];
+  change_record_ids?: string[];
+  visit_record_ids?: string[];
 }
 
 export interface ProgressEntry {
@@ -409,6 +427,10 @@ export interface ProgressRecord {
   note: string;
   site_log_ids: string[];
   site_logs: SiteLogEvidenceBrief[];
+  change_record_ids: string[];
+  change_records: ChangeEvidenceBrief[];
+  visit_record_ids: string[];
+  visit_records: VisitEvidenceBrief[];
 }
 
 const wbsPath = (projectId: string) => `${projectPath(projectId)}/wbs`;

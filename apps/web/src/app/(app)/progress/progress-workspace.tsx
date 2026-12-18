@@ -29,6 +29,12 @@ import {
   type WbsTaskInput,
 } from "@/lib/api-client";
 import { listSiteLogs, type SiteLog } from "@/lib/site-log-api";
+import {
+  listChangeRecords,
+  listVisitRecords,
+  type ChangeRecord,
+  type VisitRecord,
+} from "@/lib/change-api";
 
 const fieldClass = "rounded border bg-background px-3 py-2 text-sm";
 const STATUS_TONES: Record<TaskStatus, StatusTone> = {
@@ -135,9 +141,13 @@ export function ProgressWorkspace() {
   const [historyRefresh, setHistoryRefresh] = useState(0);
 
   const [siteLogs, setSiteLogs] = useState<SiteLog[]>([]);
+  const [changeRecords, setChangeRecords] = useState<ChangeRecord[]>([]);
+  const [visitRecords, setVisitRecords] = useState<VisitRecord[]>([]);
   const [progressTask, setProgressTask] = useState<WbsTask | null>(null);
   const [progressForm, setProgressForm] = useState<ProgressUpdateInput>({});
   const [selectedLogIds, setSelectedLogIds] = useState<string[]>([]);
+  const [selectedChangeIds, setSelectedChangeIds] = useState<string[]>([]);
+  const [selectedVisitIds, setSelectedVisitIds] = useState<string[]>([]);
 
   const [editing, setEditing] = useState<{ taskId: string | null; parentId: string | null } | null>(null);
   const [form, setForm] = useState<WbsTaskInput>(blankTask);
@@ -214,6 +224,23 @@ export function ProgressWorkspace() {
     return () => { current = false; };
   }, [projectId, taskRefresh]);
 
+  useEffect(() => {
+    if (!projectId) {
+      setChangeRecords([]);
+      setVisitRecords([]);
+      return;
+    }
+    let current = true;
+    // 仅加载当前项目的工程变更与现场签证记录
+    listChangeRecords(projectId, { limit: 200 })
+      .then((result) => { if (current) setChangeRecords(result.data); })
+      .catch(() => { if (current) setChangeRecords([]); });
+    listVisitRecords(projectId, { limit: 200 })
+      .then((result) => { if (current) setVisitRecords(result.data); })
+      .catch(() => { if (current) setVisitRecords([]); });
+    return () => { current = false; };
+  }, [projectId, taskRefresh]);
+
   const rows = useMemo(() => buildTreeRows(tasks), [tasks]);
   const effectiveByTask = useMemo(() => {
     const map = new Map<string, number>();
@@ -282,12 +309,26 @@ export function ProgressWorkspace() {
       note: "",
     });
     setSelectedLogIds([]);
+    setSelectedChangeIds([]);
+    setSelectedVisitIds([]);
     setActionError(null);
   }
 
   function toggleLog(logId: string) {
     setSelectedLogIds((ids) =>
       ids.includes(logId) ? ids.filter((id) => id !== logId) : [...ids, logId],
+    );
+  }
+
+  function toggleChange(changeId: string) {
+    setSelectedChangeIds((ids) =>
+      ids.includes(changeId) ? ids.filter((id) => id !== changeId) : [...ids, changeId],
+    );
+  }
+
+  function toggleVisit(visitId: string) {
+    setSelectedVisitIds((ids) =>
+      ids.includes(visitId) ? ids.filter((id) => id !== visitId) : [...ids, visitId],
     );
   }
 
@@ -298,6 +339,8 @@ export function ProgressWorkspace() {
       await recordTaskProgress(projectId, progressTask.id, {
         ...progressForm,
         site_log_ids: selectedLogIds,
+        change_record_ids: selectedChangeIds,
+        visit_record_ids: selectedVisitIds,
       });
       setProgressTask(null);
     });
@@ -565,6 +608,55 @@ export function ProgressWorkspace() {
                     </ul>
                   )}
                 </fieldset>
+                <fieldset className="rounded border p-3">
+                  <legend className="text-sm">关联工程变更 / 现场签证（可选，证据追溯，不代表已批准或已实施）</legend>
+                  {changeRecords.length === 0 && visitRecords.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">本项目暂无工程变更或现场签证记录。</p>
+                  ) : (
+                    <div className="space-y-3 text-sm">
+                      {changeRecords.length > 0 ? (
+                        <div>
+                          <div className="mb-1 text-xs text-muted-foreground">工程变更</div>
+                          <ul className="grid gap-1 sm:grid-cols-2">
+                            {changeRecords.map((record) => (
+                              <li key={record.id}>
+                                <label className="flex items-start gap-2">
+                                  <input type="checkbox" checked={selectedChangeIds.includes(record.id)} onChange={() => toggleChange(record.id)} />
+                                  <span>
+                                    <span className="font-mono">{record.code}</span>{" "}
+                                    <StatusBadge label={record.status} tone="neutral" className="ml-1" />
+                                    <span className="block text-muted-foreground">{record.title}</span>
+                                    <span className="block text-xs text-muted-foreground">类型：{record.change_type}</span>
+                                  </span>
+                                </label>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : null}
+                      {visitRecords.length > 0 ? (
+                        <div>
+                          <div className="mb-1 text-xs text-muted-foreground">现场签证</div>
+                          <ul className="grid gap-1 sm:grid-cols-2">
+                            {visitRecords.map((record) => (
+                              <li key={record.id}>
+                                <label className="flex items-start gap-2">
+                                  <input type="checkbox" checked={selectedVisitIds.includes(record.id)} onChange={() => toggleVisit(record.id)} />
+                                  <span>
+                                    <span className="font-mono">{record.code}</span>{" "}
+                                    <StatusBadge label={record.status} tone="neutral" className="ml-1" />
+                                    <span className="block text-muted-foreground">{record.event_description}</span>
+                                    <span className="block text-xs text-muted-foreground">类型：{record.event_type}</span>
+                                  </span>
+                                </label>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
+                </fieldset>
                 <div className="flex gap-2">
                   <Button type="submit" disabled={saving}>保存进度</Button>
                   <Button type="button" variant="outline" disabled={saving} onClick={() => setProgressTask(null)}>取消</Button>
@@ -603,6 +695,33 @@ export function ProgressWorkspace() {
                             <StatusBadge label={log.status} tone="neutral" />
                           </div>
                           <div className="text-muted-foreground">{log.title}</div>
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                } },
+                { key: "change_evidence", header: "工程变更证据", render: (row) => {
+                  if (row.change_records.length === 0 && row.visit_records.length === 0) {
+                    return <span className="text-xs text-muted-foreground">无关联变更</span>;
+                  }
+                  return (
+                    <ul className="space-y-1 text-xs">
+                      {row.change_records.map((change) => (
+                        <li key={change.id} className="rounded border px-2 py-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono">{change.code}</span>
+                            <StatusBadge label={change.status} tone="neutral" />
+                          </div>
+                          <div className="text-muted-foreground">{change.title}（{change.change_type}）</div>
+                        </li>
+                      ))}
+                      {row.visit_records.map((visit) => (
+                        <li key={visit.id} className="rounded border px-2 py-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono">{visit.code}</span>
+                            <StatusBadge label={visit.status} tone="neutral" />
+                          </div>
+                          <div className="text-muted-foreground">{visit.event_description}（{visit.event_type}）</div>
                         </li>
                       ))}
                     </ul>

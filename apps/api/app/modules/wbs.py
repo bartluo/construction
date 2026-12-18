@@ -92,6 +92,9 @@ class ProgressInput(_TaskDates):
     note: str = Field(default="", max_length=500)
     # 本次进度填报关联的现场施工日志（只作证据追溯，不参与进度计算）
     site_log_ids: list[str] = Field(default_factory=list)
+    # 本次进度填报关联的工程变更 / 现场签证（证据追溯，不代表已批准或已实施）
+    change_record_ids: list[str] = Field(default_factory=list)
+    visit_record_ids: list[str] = Field(default_factory=list)
 
 
 class SiteLogEvidenceBrief(BaseModel):
@@ -103,6 +106,26 @@ class SiteLogEvidenceBrief(BaseModel):
     construction_location: str = ""
     title: str = ""
     overview: str = ""
+    status: str = ""
+
+
+class ChangeEvidenceBrief(BaseModel):
+    """进度记录关联的工程变更只读摘要（证据追溯，不参与进度计算）。"""
+
+    id: str
+    code: str = ""
+    title: str = ""
+    change_type: str = ""
+    status: str = ""
+
+
+class VisitEvidenceBrief(BaseModel):
+    """进度记录关联的现场签证只读摘要（证据追溯，不参与进度计算）。"""
+
+    id: str
+    code: str = ""
+    event_type: str = ""
+    event_description: str = ""
     status: str = ""
 
 
@@ -136,6 +159,11 @@ class ProgressRecord(BaseModel):
     # 本次进度变更关联的施工日志证据；不可被后续填报覆盖，仅作历史追溯
     site_log_ids: list[str] = Field(default_factory=list)
     site_logs: list[SiteLogEvidenceBrief] = Field(default_factory=list)
+    # 本次进度变更关联的工程变更 / 现场签证证据；不可被后续填报覆盖
+    change_record_ids: list[str] = Field(default_factory=list)
+    change_records: list[ChangeEvidenceBrief] = Field(default_factory=list)
+    visit_record_ids: list[str] = Field(default_factory=list)
+    visit_records: list[VisitEvidenceBrief] = Field(default_factory=list)
 
 
 class ProgressEntry(BaseModel):
@@ -230,12 +258,16 @@ class InMemoryTaskRepository:
         self,
         site_logs_lookup: Callable[[str], list] | None = None,
         site_log_lookup: Callable[[str, str], Any] | None = None,
+        change_lookup: Callable[[str, str], Any] | None = None,
+        visit_lookup: Callable[[str, str], Any] | None = None,
     ) -> None:
         self._tasks: dict[str, dict[str, WbsTask]] = {}
         self._history: dict[str, list[ProgressRecord]] = {}
         self._lock = RLock()
         self._site_logs_lookup = site_logs_lookup
         self._site_log_lookup = site_log_lookup
+        self._change_lookup = change_lookup
+        self._visit_lookup = visit_lookup
 
     # ---------- 内部工具 ----------
     def _bucket(self, project_id: str) -> dict[str, WbsTask]:
@@ -369,6 +401,71 @@ class InMemoryTaskRepository:
             if getattr(log, "project_id", project_id) != project_id:
                 raise BusinessRuleError("不能关联其他项目的施工日志")
 
+    def _change_briefs(self, project_id: str, change_ids: list[str]) -> list[ChangeEvidenceBrief]:
+        if not self._change_lookup:
+            return []
+        briefs: list[ChangeEvidenceBrief] = []
+        for cid in change_ids:
+            record = self._change_lookup(project_id, cid)
+            if record is None:
+                continue
+            briefs.append(
+                ChangeEvidenceBrief(
+                    id=getattr(record, "id", cid),
+                    code=getattr(record, "code", ""),
+                    title=getattr(record, "title", ""),
+                    change_type=getattr(record, "change_type", ""),
+                    status=getattr(record, "status", ""),
+                )
+            )
+        return briefs
+
+    def _visit_briefs(self, project_id: str, visit_ids: list[str]) -> list[VisitEvidenceBrief]:
+        if not self._visit_lookup:
+            return []
+        briefs: list[VisitEvidenceBrief] = []
+        for vid in visit_ids:
+            record = self._visit_lookup(project_id, vid)
+            if record is None:
+                continue
+            briefs.append(
+                VisitEvidenceBrief(
+                    id=getattr(record, "id", vid),
+                    code=getattr(record, "code", ""),
+                    event_type=getattr(record, "event_type", ""),
+                    event_description=getattr(record, "event_description", ""),
+                    status=getattr(record, "status", ""),
+                )
+            )
+        return briefs
+
+    def _check_change_evidence(
+        self, project_id: str, change_ids: list[str], visit_ids: list[str],
+    ) -> None:
+        """进度填报前校验工程变更/现场签证：全部存在、同项目、无重复；任一失败整体拒绝。"""
+        if change_ids:
+            if len(set(change_ids)) != len(change_ids):
+                raise BusinessRuleError("关联的工程变更记录存在重复项")
+            if not self._change_lookup:
+                raise BusinessRuleError("工程变更关联能力不可用")
+            for cid in change_ids:
+                record = self._change_lookup(project_id, cid)
+                if record is None:
+                    raise NotFoundError("工程变更记录不存在")
+                if getattr(record, "project_id", project_id) != project_id:
+                    raise BusinessRuleError("不能关联其他项目的工程变更记录")
+        if visit_ids:
+            if len(set(visit_ids)) != len(visit_ids):
+                raise BusinessRuleError("关联的现场签证记录存在重复项")
+            if not self._visit_lookup:
+                raise BusinessRuleError("现场签证关联能力不可用")
+            for vid in visit_ids:
+                record = self._visit_lookup(project_id, vid)
+                if record is None:
+                    raise NotFoundError("现场签证记录不存在")
+                if getattr(record, "project_id", project_id) != project_id:
+                    raise BusinessRuleError("不能关联其他项目的现场签证记录")
+
     # ---------- 查询 ----------
     def create(self, project_id: str, data: TaskInput) -> WbsTask:
         with self._lock:
@@ -426,11 +523,15 @@ class InMemoryTaskRepository:
     def _append_history(
         self, before: WbsTask, after: WbsTask, note: str = "",
         site_log_ids: list[str] | None = None,
+        change_record_ids: list[str] | None = None,
+        visit_record_ids: list[str] | None = None,
     ) -> None:
         """PATCH 与 POST progress 共用的唯一历史写入点；仅在实际进度数据变化时记录。"""
         if not self._progress_changed(before, after):
             return
         log_ids = site_log_ids or []
+        change_ids = change_record_ids or []
+        visit_ids = visit_record_ids or []
         self._history.setdefault(after.project_id, []).append(
             ProgressRecord(
                 id=uuid4().hex,
@@ -449,6 +550,10 @@ class InMemoryTaskRepository:
                 note=note,
                 site_log_ids=log_ids,
                 site_logs=self._site_log_briefs(after.project_id, log_ids),
+                change_record_ids=change_ids,
+                change_records=self._change_briefs(after.project_id, change_ids),
+                visit_record_ids=visit_ids,
+                visit_records=self._visit_briefs(after.project_id, visit_ids),
             ),
         )
 
@@ -532,6 +637,8 @@ class InMemoryTaskRepository:
                 raise BusinessRuleError("未提交任何进度调整字段")
             # 进度填报关联的施工日志：先完成全部校验，失败则整体拒绝，不产生部分关联
             self._check_site_logs(project_id, data.site_log_ids)
+            # 工程变更/现场签证关联：先全部校验，失败整体拒绝，不产生部分进度历史
+            self._check_change_evidence(project_id, data.change_record_ids, data.visit_record_ids)
             merged = old.model_dump()
             merged.update(values)
             if merged["status"] == "completed" and merged["actual_percent"] != PERCENT_MAX:
@@ -548,7 +655,10 @@ class InMemoryTaskRepository:
                 updated_at=now,
             )
             self._bucket(project_id)[task_id] = updated
-            self._append_history(old, updated, data.note, data.site_log_ids)
+            self._append_history(
+                old, updated, data.note, data.site_log_ids,
+                data.change_record_ids, data.visit_record_ids,
+            )
             return updated.model_copy(deep=True)
 
     def history(self, project_id: str, task_id: str | None = None) -> list[ProgressRecord]:
@@ -560,12 +670,16 @@ class InMemoryTaskRepository:
                 if task_id is None or r.task_id == task_id
             ]
             records = sorted(records, key=lambda r: r.changed_at)
-            # 保留写入时固化的证据快照；若当时未取到（如日志后置创建），则按当前可读摘要重建
+            # 保留写入时固化的证据快照；若当时未取到（如单据后置创建），则按当前可读摘要重建
             hydrated = [
                 r.model_copy(
                     update={
                         "site_logs": r.site_logs
                         or self._site_log_briefs(r.project_id, r.site_log_ids),
+                        "change_records": r.change_records
+                        or self._change_briefs(r.project_id, r.change_record_ids),
+                        "visit_records": r.visit_records
+                        or self._visit_briefs(r.project_id, r.visit_record_ids),
                     },
                     deep=True,
                 )

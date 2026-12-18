@@ -304,6 +304,7 @@ HISTORY_FIELDS = {
     "project_id", "task_id", "changed_at", "before_percent", "after_percent",
     "before_status", "after_status", "before_actual_start", "after_actual_start",
     "before_actual_end", "after_actual_end", "note", "site_log_ids", "site_logs",
+    "change_record_ids", "change_records", "visit_record_ids", "visit_records",
 }
 
 
@@ -740,3 +741,316 @@ def test_progress_record_status_only_with_evidence() -> None:
         assert records[0]["site_log_ids"] == [log_id]
         assert records[0]["after_status"] == "completed"
         assert records[0]["after_percent"] == 100
+
+
+# ============ P1-INTEGRATION-005：工程变更 / 现场签证 证据联动 ============
+
+
+def _change_record(client: TestClient, project_id: str, **overrides: object) -> str:
+    body = {
+        "code": overrides.pop("code", "BG-001"),
+        "title": overrides.pop("title", "结构变更"),
+        "change_type": overrides.pop("change_type", "technical"),
+        "proposed_on": "2026-02-01",
+        "reason": "现场条件变化",
+    }
+    body.update(overrides)
+    resp = client.post(f"{BASE}/{project_id}/changes", json=body)
+    assert resp.status_code == 201, resp.text
+    return resp.json()["data"]["id"]
+
+
+def _visit_record(client: TestClient, project_id: str, **overrides: object) -> str:
+    body = {
+        "code": overrides.pop("code", "QZ-001"),
+        "event_date": "2026-02-05",
+        "event_location": "C区",
+        "event_type": overrides.pop("event_type", "site_condition"),
+        "event_description": overrides.pop("event_description", "现场签证事件"),
+        "responsible_party": "施工二队",
+    }
+    body.update(overrides)
+    resp = client.post(f"{BASE}/{project_id}/changes/visits", json=body)
+    assert resp.status_code == 201, resp.text
+    return resp.json()["data"]["id"]
+
+
+def test_progress_links_same_project_change() -> None:
+    """同项目工程变更关联成功，历史保留只读摘要。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        change_id = _change_record(client, project_id, title="结构变更A")
+        _progress(client, project_id, task["id"], actual_percent=40, change_record_ids=[change_id])
+        records = _history(client, project_id)
+        assert len(records) == 1
+        assert records[0]["change_record_ids"] == [change_id]
+        assert records[0]["visit_record_ids"] == []
+        assert len(records[0]["change_records"]) == 1
+        brief = records[0]["change_records"][0]
+        assert brief["id"] == change_id
+        assert brief["code"] == "BG-001"
+        assert brief["title"] == "结构变更A"
+        assert brief["change_type"] == "technical"
+        assert brief["status"] == "draft"
+
+
+def test_progress_links_multiple_changes() -> None:
+    """一条进度记录关联多条工程变更记录。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        c1 = _change_record(client, project_id, code="BG-001", title="变更一")
+        c2 = _change_record(client, project_id, code="BG-002", title="变更二")
+        _progress(client, project_id, task["id"], actual_percent=40, change_record_ids=[c1, c2])
+        records = _history(client, project_id)
+        assert len(records[0]["change_records"]) == 2
+        assert {b["code"] for b in records[0]["change_records"]} == {"BG-001", "BG-002"}
+
+
+def test_progress_links_same_project_visit() -> None:
+    """现场签证关联成功，历史保留只读摘要。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        visit_id = _visit_record(client, project_id, event_description="签证事件")
+        _progress(client, project_id, task["id"], actual_percent=40, visit_record_ids=[visit_id])
+        records = _history(client, project_id)
+        assert records[0]["visit_record_ids"] == [visit_id]
+        assert records[0]["change_record_ids"] == []
+        assert len(records[0]["visit_records"]) == 1
+        brief = records[0]["visit_records"][0]
+        assert brief["code"] == "QZ-001"
+        assert brief["event_description"] == "签证事件"
+        assert brief["status"] == "draft"
+
+
+def test_progress_rejects_cross_project_change() -> None:
+    """跨项目工程变更记录拒绝。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        other = _project(client, "W2")
+        task = _task(client, project_id, code="A")
+        other_change = _change_record(client, other, code="BG-X")
+        resp = client.post(
+            f"{BASE}/{project_id}/wbs/{task['id']}/progress",
+            json={"actual_percent": 40, "change_record_ids": [other_change]},
+        )
+        assert resp.status_code == 404
+
+
+def test_progress_rejects_missing_change() -> None:
+    """不存在的工程变更记录拒绝。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        resp = client.post(
+            f"{BASE}/{project_id}/wbs/{task['id']}/progress",
+            json={"actual_percent": 40, "change_record_ids": ["nope"]},
+        )
+        assert resp.status_code == 404
+
+
+def test_progress_rejects_duplicate_change_in_history() -> None:
+    """重复关联（跨次提交同一变更）拒绝：同一变更重复出现在 change_record_ids。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        c1 = _change_record(client, project_id)
+        resp = client.post(
+            f"{BASE}/{project_id}/wbs/{task['id']}/progress",
+            json={"actual_percent": 40, "change_record_ids": [c1, c1]},
+        )
+        assert resp.status_code == 422
+
+
+def test_progress_rejects_duplicate_change_in_request() -> None:
+    """请求体内重复 ID 拒绝（含重复 visit）。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        v1 = _visit_record(client, project_id)
+        resp = client.post(
+            f"{BASE}/{project_id}/wbs/{task['id']}/progress",
+            json={"actual_percent": 40, "visit_record_ids": [v1, v1]},
+        )
+        assert resp.status_code == 422
+
+
+def test_progress_all_or_nothing_on_invalid_change() -> None:
+    """多条记录中任意一条非法时整体拒绝，不产生部分进度历史。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        c1 = _change_record(client, project_id)
+        resp = client.post(
+            f"{BASE}/{project_id}/wbs/{task['id']}/progress",
+            json={"actual_percent": 40, "change_record_ids": [c1, "missing"]},
+        )
+        assert resp.status_code == 404
+        assert _history(client, project_id) == []
+
+
+def test_progress_all_or_nothing_on_cross_project_mix() -> None:
+    """多条记录中任一跨项目时整体拒绝，不产生部分历史。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        other = _project(client, "W2")
+        task = _task(client, project_id, code="A")
+        c1 = _change_record(client, project_id)
+        other_change = _change_record(client, other, code="BG-X")
+        resp = client.post(
+            f"{BASE}/{project_id}/wbs/{task['id']}/progress",
+            json={"actual_percent": 40, "change_record_ids": [c1, other_change]},
+        )
+        assert resp.status_code == 404
+        assert _history(client, project_id) == []
+
+
+def test_later_progress_does_not_overwrite_change_evidence() -> None:
+    """后续填报不覆盖原历史变更证据：各自保留各自证据。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        c1 = _change_record(client, project_id, code="BG-001", title="首次变更")
+        _progress(client, project_id, task["id"], actual_percent=30, change_record_ids=[c1])
+        _progress(client, project_id, task["id"], actual_percent=60, change_record_ids=[])
+        records = _history(client, project_id)
+        assert len(records) == 2
+        assert records[0]["change_record_ids"] == [c1]
+        assert records[0]["change_records"][0]["title"] == "首次变更"
+        assert records[1]["change_record_ids"] == []
+        assert records[1]["change_records"] == []
+
+
+def test_change_status_change_does_not_overwrite_snapshot() -> None:
+    """变更单据状态变化不覆盖历史快照：历史保留填报时的状态。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        c1 = _change_record(client, project_id)
+        _progress(client, project_id, task["id"], actual_percent=40, change_record_ids=[c1])
+        # 单据状态变化（提交→批准），历史快照仍保留 draft
+        client.post(f"{BASE}/{project_id}/changes/{c1}/submit")
+        client.post(f"{BASE}/{project_id}/changes/{c1}/approve")
+        records = _history(client, project_id)
+        assert records[0]["change_records"][0]["status"] == "draft"
+        assert records[0]["change_records"][0]["code"] == "BG-001"
+
+
+def test_history_query_returns_complete_change_summary() -> None:
+    """历史查询返回完整变更摘要：编号/标题/类型/状态。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        c1 = _change_record(
+            client, project_id, code="BG-007", title="钢筋变更", change_type="material",
+        )
+        _progress(client, project_id, task["id"], actual_percent=50, change_record_ids=[c1])
+        records = _history(client, project_id)
+        brief = records[0]["change_records"][0]
+        assert brief["code"] == "BG-007"
+        assert brief["title"] == "钢筋变更"
+        assert brief["change_type"] == "material"
+        assert brief["status"] == "draft"
+
+
+def test_history_without_change_links_ok() -> None:
+    """没有关联变更时历史记录正常，change/visit 为空列表。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        _progress(client, project_id, task["id"], actual_percent=40)
+        records = _history(client, project_id)
+        assert records[0]["change_record_ids"] == []
+        assert records[0]["change_records"] == []
+        assert records[0]["visit_record_ids"] == []
+        assert records[0]["visit_records"] == []
+
+
+def test_concurrent_progress_appends_without_loss() -> None:
+    """并发进度历史追加不丢失；各自证据互不干扰。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        change_ids = [
+            _change_record(client, project_id, code=f"BG-{i:03d}") for i in range(1, 11)
+        ]
+        url = f"{BASE}/{project_id}/wbs/{task['id']}/progress"
+        # 先提交初始 0%（任务默认 0%，无变化不产生历史），仅建立基线
+        client.post(url, json={"actual_percent": 0})
+
+        def record(i: int) -> None:
+            payload = {
+                "actual_percent": (i + 1) * 5,
+                "change_record_ids": [change_ids[i]],
+            }
+            resp = client.post(url, json=payload)
+            assert resp.status_code == 200, resp.text
+
+        threads = [threading.Thread(target=record, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        records = _history(client, project_id)
+        # 10 次并发追加全部保留，无丢失
+        assert len(records) == 10
+        codes = sorted(b["code"] for r in records for b in r["change_records"])
+        assert codes == [f"BG-{i:03d}" for i in range(1, 11)]
+
+
+def test_project_data_isolation() -> None:
+    """项目之间的数据完全隔离：其他项目的变更不可见、不可关联。"""
+    with TestClient(create_app()) as client:
+        p1 = _project(client, "W1")
+        p2 = _project(client, "W2")
+        task1 = _task(client, p1, code="A")
+        c2 = _change_record(client, p2, code="BG-P2")
+        # 用 p1 的进度关联 p2 的变更 → 拒绝
+        resp = client.post(
+            f"{BASE}/{p1}/wbs/{task1['id']}/progress",
+            json={"actual_percent": 40, "change_record_ids": [c2]},
+        )
+        assert resp.status_code == 404
+        # p1 历史不残留
+        assert _history(client, p1) == []
+
+
+def test_link_change_does_not_alter_task_progress_status() -> None:
+    """关联变更不自动改变任务进度和状态：仅记录证据，不触碰任务字段。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A", actual_percent=20, status="in_progress")
+        c1 = _change_record(client, project_id)
+        # 仅关联变更，不提交进度字段；无进度变化则不产生历史
+        client.post(
+            f"{BASE}/{project_id}/wbs/{task['id']}/progress",
+            json={"change_record_ids": [c1]},
+        )
+        # 无进度变化则不产生历史；任务字段不变
+        detail = client.get(f"{BASE}/{project_id}/wbs/{task['id']}").json()["data"]
+        assert detail["actual_percent"] == 20
+        assert detail["status"] == "in_progress"
+        assert _history(client, project_id) == []
+
+
+def test_site_log_and_change_evidence_coexist() -> None:
+    """关联施工日志与工程变更证据可以同时保留。"""
+    with TestClient(create_app()) as client:
+        project_id = _project(client)
+        task = _task(client, project_id, code="A")
+        log_id = _site_log(client, project_id)
+        c1 = _change_record(client, project_id)
+        v1 = _visit_record(client, project_id)
+        _progress(
+            client, project_id, task["id"], actual_percent=40,
+            site_log_ids=[log_id], change_record_ids=[c1], visit_record_ids=[v1],
+        )
+        records = _history(client, project_id)
+        assert records[0]["site_log_ids"] == [log_id]
+        assert records[0]["change_record_ids"] == [c1]
+        assert records[0]["visit_record_ids"] == [v1]
+        assert len(records[0]["site_logs"]) == 1
+        assert len(records[0]["change_records"]) == 1
+        assert len(records[0]["visit_records"]) == 1

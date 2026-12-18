@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProgressWorkspace, buildTreeRows } from "@/app/(app)/progress/progress-workspace";
 import * as api from "@/lib/api-client";
 import * as siteLogApi from "@/lib/site-log-api";
+import * as changeApi from "@/lib/change-api";
 
 vi.mock("@/lib/api-client", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/lib/api-client")>();
@@ -27,6 +28,15 @@ vi.mock("@/lib/site-log-api", async (importOriginal) => {
   return {
     ...original,
     listSiteLogs: vi.fn(),
+  };
+});
+
+vi.mock("@/lib/change-api", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/lib/change-api")>();
+  return {
+    ...original,
+    listChangeRecords: vi.fn(),
+    listVisitRecords: vi.fn(),
   };
 });
 
@@ -66,6 +76,77 @@ const siteLog = {
   events: [],
   created_at: "2026-02-03T00:00:00Z",
   updated_at: "2026-02-03T00:00:00Z",
+};
+
+const changeRecord: changeApi.ChangeRecord = {
+  id: "c1",
+  project_id: "p1",
+  code: "BG-001",
+  title: "结构变更",
+  change_type: "technical",
+  wbs_task_id: null,
+  wbs_task_code: "",
+  wbs_task_name: "",
+  schedule_plan_id: null,
+  schedule_plan_code: "",
+  contract_id: null,
+  contract_code: "",
+  subcontract_party_id: null,
+  subcontract_party_code: "",
+  subcontract_party_name: "",
+  proposed_by_org: "",
+  proposer: "",
+  proposed_on: "2026-02-01",
+  reason: "现场条件变化",
+  original_design: "",
+  revised_design: "",
+  scope: "",
+  affected_area: "",
+  planned_start_date: null,
+  urgency: "normal",
+  attachments: [],
+  note: "",
+  status: "approved",
+  assessments: [],
+  implemented: false,
+  archived_at: null,
+  created_at: "2026-02-01T00:00:00Z",
+  updated_at: "2026-02-01T00:00:00Z",
+};
+
+const visitRecord: changeApi.VisitRecord = {
+  id: "v1",
+  project_id: "p1",
+  code: "QZ-001",
+  event_date: "2026-02-05",
+  event_location: "C区",
+  event_type: "site_condition",
+  event_description: "现场签证事件",
+  responsible_party: "施工二队",
+  change_id: null,
+  change_code: "",
+  contract_id: null,
+  contract_code: "",
+  subcontract_party_id: null,
+  subcontract_party_code: "",
+  subcontract_party_name: "",
+  wbs_task_id: null,
+  wbs_task_code: "",
+  attachments: [],
+  applicant_org: "",
+  applicant: "",
+  applied_on: null,
+  verify_opinion: "",
+  verifier: "",
+  verified_on: null,
+  review_opinion: "",
+  reviewed_by: "",
+  reviewed_at: null,
+  status: "approved",
+  archived_at: null,
+  note: "",
+  created_at: "2026-02-05T00:00:00Z",
+  updated_at: "2026-02-05T00:00:00Z",
 };
 
 function task(overrides: Partial<api.WbsTask> & Pick<api.WbsTask, "id" | "code" | "name">): api.WbsTask {
@@ -148,6 +229,10 @@ const record: api.ProgressRecord = {
   note: "首段完成",
   site_log_ids: [],
   site_logs: [],
+  change_record_ids: [],
+  change_records: [],
+  visit_record_ids: [],
+  visit_records: [],
 };
 
 beforeEach(() => {
@@ -158,6 +243,8 @@ beforeEach(() => {
   vi.mocked(api.getProjectProgress).mockResolvedValue({ data: progress });
   vi.mocked(api.listProgressHistory).mockResolvedValue({ data: [record] });
   vi.mocked(siteLogApi.listSiteLogs).mockResolvedValue({ data: { items: [siteLog] } });
+  vi.mocked(changeApi.listChangeRecords).mockResolvedValue({ data: [changeRecord] });
+  vi.mocked(changeApi.listVisitRecords).mockResolvedValue({ data: [visitRecord] });
   vi.mocked(api.createWbsTask).mockResolvedValue({ data: child });
   vi.mocked(api.updateWbsTask).mockResolvedValue({ data: root });
   vi.mocked(api.deleteWbsTask).mockResolvedValue({ data: { deleted: true, removed_tasks: 2 } });
@@ -340,5 +427,116 @@ describe("施工进度工作区", () => {
     expect(await within(history).findByText("LOG-001")).toBeInTheDocument();
     expect(within(history).getByText("首层柱钢筋验收")).toBeInTheDocument();
     expect(within(history).getByText("B区")).toBeInTheDocument();
+  });
+});
+
+describe("施工进度工作区 · 工程变更证据联动", () => {
+  it("加载当前项目的工程变更与现场签证记录", async () => {
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    fireEvent.click(screen.getAllByRole("button", { name: "填报进度" })[0]);
+    const form = await screen.findByLabelText("进度填报表单");
+    await within(form).findByText("BG-001");
+    await within(form).findByText("QZ-001");
+    expect(changeApi.listChangeRecords).toHaveBeenCalledWith("p1", expect.objectContaining({ limit: 200 }));
+    expect(changeApi.listVisitRecords).toHaveBeenCalledWith("p1", expect.objectContaining({ limit: 200 }));
+  });
+
+  it("变更记录按项目隔离，其他项目记录不加载", async () => {
+    vi.mocked(changeApi.listChangeRecords).mockResolvedValue({ data: [{ ...changeRecord, code: "BG-OT" }] });
+    vi.mocked(changeApi.listVisitRecords).mockResolvedValue({ data: [] });
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    fireEvent.click(screen.getAllByRole("button", { name: "填报进度" })[0]);
+    const form = await screen.findByLabelText("进度填报表单");
+    await within(form).findByText("BG-OT");
+    expect(within(form).queryByText("QZ-001")).not.toBeInTheDocument();
+  });
+
+  it("多选与取消选择变更记录", async () => {
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    fireEvent.click(screen.getAllByRole("button", { name: "填报进度" })[0]);
+    const form = await screen.findByLabelText("进度填报表单");
+    const changeBox = await within(form).findByRole("checkbox", { name: /结构变更/ });
+    fireEvent.click(changeBox);
+    expect(changeBox).toBeChecked();
+    fireEvent.click(changeBox);
+    expect(changeBox).not.toBeChecked();
+  });
+
+  it("提交请求携带正确的工程变更与现场签证关联 ID", async () => {
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    fireEvent.click(screen.getAllByRole("button", { name: "填报进度" })[0]);
+    const form = await screen.findByLabelText("进度填报表单");
+    fireEvent.change(within(form).getByLabelText("实际完成百分比"), { target: { value: "55" } });
+    fireEvent.click(await within(form).findByRole("checkbox", { name: /结构变更/ }));
+    fireEvent.click(within(form).getByRole("checkbox", { name: /现场签证事件/ }));
+    fireEvent.click(within(form).getByRole("button", { name: "保存进度" }));
+    await waitFor(() =>
+      expect(api.recordTaskProgress).toHaveBeenCalledWith(
+        "p1",
+        expect.any(String),
+        expect.objectContaining({
+          actual_percent: 55,
+          change_record_ids: ["c1"],
+          visit_record_ids: ["v1"],
+          site_log_ids: [],
+        }),
+      ),
+    );
+  });
+
+  it("历史记录展示变更证据摘要", async () => {
+    const withEvidence: api.ProgressRecord = {
+      ...record,
+      change_record_ids: ["c1"],
+      change_records: [{ id: "c1", code: "BG-001", title: "结构变更", change_type: "technical", status: "approved" }],
+      visit_record_ids: ["v1"],
+      visit_records: [{ id: "v1", code: "QZ-001", event_type: "site_condition", event_description: "现场签证事件", status: "approved" }],
+    };
+    vi.mocked(api.listProgressHistory).mockResolvedValue({ data: [withEvidence] });
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    const history = screen.getByLabelText("进度调整历史");
+    expect(await within(history).findByText("BG-001")).toBeInTheDocument();
+    expect(within(history).getByText("结构变更（technical）")).toBeInTheDocument();
+    expect(within(history).getByText("QZ-001")).toBeInTheDocument();
+  });
+
+  it("无关联变更时历史记录明确显示无关联变更", async () => {
+    vi.mocked(api.listProgressHistory).mockResolvedValue({ data: [{ ...record }] });
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    const history = screen.getByLabelText("进度调整历史");
+    expect(await within(history).findByText("无关联变更")).toBeInTheDocument();
+  });
+
+  it("API 失败时错误提示正确", async () => {
+    vi.mocked(changeApi.listChangeRecords).mockRejectedValue(new Error("加载失败"));
+    vi.mocked(changeApi.listVisitRecords).mockRejectedValue(new Error("加载失败"));
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    fireEvent.click(screen.getAllByRole("button", { name: "填报进度" })[0]);
+    const form = await screen.findByLabelText("进度填报表单");
+    await within(form).findByText("本项目暂无工程变更或现场签证记录。");
+  });
+
+  it("施工日志关联功能继续正常工作", async () => {
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    fireEvent.click(screen.getAllByRole("button", { name: "填报进度" })[0]);
+    const form = await screen.findByLabelText("进度填报表单");
+    fireEvent.click(await within(form).findByRole("checkbox", { name: /首层柱钢筋验收/ }));
+    fireEvent.click(within(form).getByRole("checkbox", { name: /结构变更/ }));
+    fireEvent.click(within(form).getByRole("button", { name: "保存进度" }));
+    await waitFor(() =>
+      expect(api.recordTaskProgress).toHaveBeenCalledWith(
+        "p1",
+        expect.any(String),
+        expect.objectContaining({ site_log_ids: ["s1"], change_record_ids: ["c1"] }),
+      ),
+    );
   });
 });

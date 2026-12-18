@@ -215,6 +215,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if hasattr(app.state, "site_log_repository")
             else None
         ),
+        # 进度填报关联工程变更 / 现场签证：只读单条查询，校验存在/同项目与生成证据摘要
+        change_lookup=lambda project_id, change_id: (
+            app.state.change_repository.get_change(project_id, change_id)
+            if hasattr(app.state, "change_repository")
+            else None
+        ),
+        visit_lookup=lambda project_id, visit_id: (
+            app.state.change_repository.get_visit(project_id, visit_id)
+            if hasattr(app.state, "change_repository")
+            else None
+        ),
     )
     app.state.cost_repository = InMemoryCostRepository()
     app.state.procurement_repository = InMemoryProcurementRepository()
