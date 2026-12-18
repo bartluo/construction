@@ -963,10 +963,13 @@ class InMemoryTestingRepository:
     ) -> None:
         """整体判定与参数判定保持一致。
 
+        - 只要任一参数结论为 fail，整体结论必须为 fail。
         - 整体 pass 必须：参数非空、每个参数有有效数值、每个参数结论均为 pass。
-        - 任一参数 fail 时整体不得为 pass。
         - 存在 undetermined / 缺失数值 / 空参数列表时不得整体 pass。
         """
+        has_fail = any(item.conclusion == "fail" for item in parameters)
+        if has_fail and conclusion != "fail":
+            raise BusinessRuleError("存在不合格参数，整体结论必须为不合格")
         if conclusion != "pass":
             return
         if not parameters:

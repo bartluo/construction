@@ -523,3 +523,128 @@ def test_invalid_patch_leaves_report_unchanged(client):
     assert after["parameters"][0]["result_value"] == "35.500"
     assert after["parameters"][0]["conclusion"] == "pass"
     assert len(after["events"]) == events_before
+
+
+# ---------------------------------------------------------------------------
+# FIX-01A-R1：强制检测失败结论一致性
+# ---------------------------------------------------------------------------
+
+
+def test_param_fail_but_overall_undetermined_rejected(client):
+    pid = _project(client)["id"]
+    s = _sample(client, pid)
+    o = _order(client, pid, s["id"])
+    r = client.post(
+        f"/api/v1/testing/{pid}/reports",
+        json={
+            "order_id": o["id"],
+            "sample_id": s["id"],
+            "report_date": "2026-12-06",
+            "conclusion": "undetermined",
+            "parameters": [
+                {
+                    "parameter": "抗压强度",
+                    "result_value": "20.000",
+                    "unit": "MPa",
+                    "conclusion": "fail",
+                }
+            ],
+        },
+    )
+    assert r.status_code == 422, r.text
+
+
+def test_param_fail_but_overall_fail_ok(client):
+    pid = _project(client)["id"]
+    s = _sample(client, pid)
+    o = _order(client, pid, s["id"])
+    r = _report(
+        client,
+        pid,
+        o["id"],
+        s["id"],
+        conclusion="fail",
+        parameters=[
+            {"parameter": "抗压强度", "result_value": "20.000", "unit": "MPa", "conclusion": "fail"}
+        ],
+    )
+    assert r["conclusion"] == "fail"
+
+
+def test_patch_param_to_fail_but_overall_undetermined_rejected(client):
+    pid = _project(client)["id"]
+    s = _sample(client, pid)
+    o = _order(client, pid, s["id"])
+    r1 = _report(client, pid, o["id"], s["id"], conclusion="undetermined")
+    before = client.get(f"/api/v1/testing/{pid}/reports/{r1['id']}").json()["data"]
+    events_before = len(before["events"])
+    resp = client.patch(
+        f"/api/v1/testing/{pid}/reports/{r1['id']}",
+        json={
+            "parameters": [
+                {
+                    "parameter": "抗压强度",
+                    "result_value": "20.000",
+                    "unit": "MPa",
+                    "conclusion": "fail",
+                }
+            ]
+        },
+    )
+    assert resp.status_code == 422, resp.text
+    after = client.get(f"/api/v1/testing/{pid}/reports/{r1['id']}").json()["data"]
+    assert after["parameters"][0]["conclusion"] == "undetermined"
+    assert len(after["events"]) == events_before
+
+
+def test_patch_param_to_fail_and_overall_fail_ok(client):
+    pid = _project(client)["id"]
+    s = _sample(client, pid)
+    o = _order(client, pid, s["id"])
+    r1 = _report(client, pid, o["id"], s["id"], conclusion="undetermined")
+    resp = client.patch(
+        f"/api/v1/testing/{pid}/reports/{r1['id']}",
+        json={
+            "conclusion": "fail",
+            "parameters": [
+                {
+                    "parameter": "抗压强度",
+                    "result_value": "20.000",
+                    "unit": "MPa",
+                    "conclusion": "fail",
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["conclusion"] == "fail"
+
+
+def test_any_param_fail_requires_overall_fail_rejected(client):
+    pid = _project(client)["id"]
+    s = _sample(client, pid)
+    o = _order(client, pid, s["id"])
+    r = client.post(
+        f"/api/v1/testing/{pid}/reports",
+        json={
+            "order_id": o["id"],
+            "sample_id": s["id"],
+            "report_date": "2026-12-06",
+            "conclusion": "undetermined",
+            "parameters": [
+                {
+                    "parameter": "抗压强度",
+                    "result_value": "35.500",
+                    "unit": "MPa",
+                    "conclusion": "pass",
+                },
+                {
+                    "parameter": "坍落度",
+                    "result_value": "180.000",
+                    "unit": "mm",
+                    "conclusion": "fail",
+                },
+            ],
+        },
+    )
+    assert r.status_code == 422, r.text
