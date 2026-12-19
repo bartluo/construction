@@ -1309,3 +1309,345 @@ def test_unlink_preserves_task_after_relink(client: TestClient) -> None:
     assert after["planned_percent"] == before["planned_percent"]
     assert after["actual_percent"] == before["actual_percent"]
     assert after["site_log_ids"] == []
+
+
+# ---------------------------------------------------------------------------
+# P1-INTEGRATION-006：物料使用记录与 WBS 施工任务联动
+# ---------------------------------------------------------------------------
+
+
+def _mat(name: str, **overrides: object) -> dict:
+    base = {
+        "material_name": name,
+        "specification": "HRB400 Φ20",
+        "used_quantity": "3.5",
+        "unit": "t",
+        "usage_location": "首层柱",
+    }
+    base.update(overrides)
+    return base
+
+
+def _set_materials(
+    client: TestClient, project_id: str, log_id: str, items: list[dict]
+) -> object:
+    return client.put(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}/material-records",
+        json=items,
+        headers=_headers(),
+    )
+
+
+def _materials(client: TestClient, project_id: str, log_id: str) -> list[dict]:
+    resp = client.get(f"{BASE}/site-logs/{project_id}/logs/{log_id}", headers=_headers())
+    assert resp.status_code == 200, resp.text
+    return resp.json()["data"]["material_records"]
+
+
+def _task_detail(client: TestClient, project_id: str, task_id: str) -> dict:
+    resp = client.get(f"{BASE}/projects/{project_id}/wbs/{task_id}", headers=_headers())
+    assert resp.status_code == 200, resp.text
+    return resp.json()["data"]
+
+
+def _usage_names(client: TestClient, project_id: str, task_id: str) -> list[str]:
+    detail = _task_detail(client, project_id, task_id)
+    return [brief["material_name"] for brief in detail["material_usages"]]
+
+
+def test_material_usage_links_same_project_task(client: TestClient) -> None:
+    """1. 同项目 WBS 任务关联成功，记录保留 wbs_task_id。"""
+    project_id = _make_project(client, "M1", "物料联动1")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_id = _create_log(client, project_id)
+    resp = _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=task_id)])
+    assert resp.status_code == 200, resp.text
+    records = _materials(client, project_id, log_id)
+    assert len(records) == 1
+    assert records[0]["wbs_task_id"] == task_id
+
+
+def test_log_with_multiple_material_usages(client: TestClient) -> None:
+    """2. 一条施工日志包含多项物料使用记录。"""
+    project_id = _make_project(client, "M2", "物料联动2")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_id = _create_log(client, project_id)
+    _set_materials(
+        client,
+        project_id,
+        log_id,
+        [
+            _mat("钢筋", wbs_task_id=task_id),
+            _mat("混凝土", used_quantity="12", unit="m3", wbs_task_id=task_id),
+        ],
+    )
+    records = _materials(client, project_id, log_id)
+    assert len(records) == 2
+    assert {r["material_name"] for r in records} == {"钢筋", "混凝土"}
+    detail = _task_detail(client, project_id, task_id)
+    assert len(detail["material_usages"]) == 2
+
+
+def test_material_usages_link_different_tasks(client: TestClient) -> None:
+    """3. 多条物料使用记录关联不同 WBS 任务，反向查询各自归属正确。"""
+    project_id = _make_project(client, "M3", "物料联动3")
+    t1 = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    t2 = _make_wbs(client, project_id, "1.2", "混凝土工程")
+    log_id = _create_log(client, project_id)
+    _set_materials(
+        client,
+        project_id,
+        log_id,
+        [_mat("钢筋", wbs_task_id=t1), _mat("混凝土", wbs_task_id=t2)],
+    )
+    assert _usage_names(client, project_id, t1) == ["钢筋"]
+    assert _usage_names(client, project_id, t2) == ["混凝土"]
+
+
+def test_material_usage_rejects_cross_project_task(client: TestClient) -> None:
+    """4. 跨项目 WBS 任务关联拒绝，且无部分写入。"""
+    p1 = _make_project(client, "M4A", "物料联动4A")
+    p2 = _make_project(client, "M4B", "物料联动4B")
+    other_task = _make_wbs(client, p2, "1.1", "其他项目任务")
+    log_id = _create_log(client, p1)
+    resp = _set_materials(client, p1, log_id, [_mat("钢筋", wbs_task_id=other_task)])
+    assert resp.status_code == 422, resp.text
+    assert _materials(client, p1, log_id) == []
+
+
+def test_material_usage_rejects_missing_task(client: TestClient) -> None:
+    """5. 不存在的 WBS 任务拒绝。"""
+    project_id = _make_project(client, "M5", "物料联动5")
+    log_id = _create_log(client, project_id)
+    resp = _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id="not-exist")])
+    assert resp.status_code == 422, resp.text
+    assert _materials(client, project_id, log_id) == []
+
+
+def test_material_usage_rejects_illegal_task_id(client: TestClient) -> None:
+    """6. 非法关联 ID（超长/空串）拒绝。"""
+    project_id = _make_project(client, "M6", "物料联动6")
+    log_id = _create_log(client, project_id)
+    resp = _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id="x" * 80)])
+    assert resp.status_code == 422, resp.text
+    assert _materials(client, project_id, log_id) == []
+
+
+def test_material_usage_update_task_link(client: TestClient) -> None:
+    """7. 修改物料记录时正确更新任务关联。"""
+    project_id = _make_project(client, "M7", "物料联动7")
+    t1 = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    t2 = _make_wbs(client, project_id, "1.2", "模板工程")
+    log_id = _create_log(client, project_id)
+    _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=t1)])
+    _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=t2)])
+    assert _materials(client, project_id, log_id)[0]["wbs_task_id"] == t2
+    assert _task_detail(client, project_id, t1)["material_usages"] == []
+    assert len(_task_detail(client, project_id, t2)["material_usages"]) == 1
+
+
+def test_unlink_keeps_material_record(client: TestClient) -> None:
+    """8. 解除关联后原物料记录仍然存在（仅 wbs_task_id 清空）。"""
+    project_id = _make_project(client, "M8", "物料联动8")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_id = _create_log(client, project_id)
+    _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=task_id)])
+    _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=None)])
+    records = _materials(client, project_id, log_id)
+    assert len(records) == 1
+    assert records[0]["material_name"] == "钢筋"
+    assert records[0]["wbs_task_id"] is None
+    assert _task_detail(client, project_id, task_id)["material_usages"] == []
+
+
+def test_unlink_keeps_wbs_task(client: TestClient) -> None:
+    """9. 解除关联后 WBS 任务仍然存在且字段不变。"""
+    project_id = _make_project(client, "M9", "物料联动9")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_id = _create_log(client, project_id)
+    before = _task_detail(client, project_id, task_id)
+    _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=task_id)])
+    _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=None)])
+    after = _task_detail(client, project_id, task_id)
+    assert after["id"] == task_id
+    assert after["actual_percent"] == before["actual_percent"]
+    assert after["status"] == before["status"]
+
+
+def test_modify_log_does_not_affect_other_logs(client: TestClient) -> None:
+    """10. 修改日志不影响其他日志的物料关联。"""
+    project_id = _make_project(client, "M10", "物料联动10")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_a = _create_log(client, project_id, title="日志A")
+    log_b = _create_log(client, project_id, title="日志B", log_date="2026-01-06")
+    _set_materials(client, project_id, log_a, [_mat("钢筋", wbs_task_id=task_id)])
+    _set_materials(client, project_id, log_b, [_mat("模板", wbs_task_id=task_id)])
+    _set_materials(client, project_id, log_a, [])
+    assert _materials(client, project_id, log_a) == []
+    records_b = _materials(client, project_id, log_b)
+    assert len(records_b) == 1
+    assert records_b[0]["material_name"] == "模板"
+    assert records_b[0]["wbs_task_id"] == task_id
+
+
+def test_task_detail_returns_full_material_summary(client: TestClient) -> None:
+    """11. WBS 任务详情返回完整物料摘要（名称/规格/数量/单位/部位/日志号/日期）。"""
+    project_id = _make_project(client, "M11", "物料联动11")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_id = _create_log(client, project_id, title="摘要日志")
+    _set_materials(
+        client,
+        project_id,
+        log_id,
+        [
+            _mat(
+                "钢筋",
+                specification="HRB400 Φ20",
+                used_quantity="3.5",
+                unit="t",
+                usage_location="首层柱",
+                wbs_task_id=task_id,
+            )
+        ],
+    )
+    brief = _task_detail(client, project_id, task_id)["material_usages"][0]
+    log_resp = client.get(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}", headers=_headers()
+    )
+    log = log_resp.json()["data"]
+    assert brief["material_name"] == "钢筋"
+    assert brief["specification"] == "HRB400 Φ20"
+    assert brief["used_quantity"] == 3.5
+    assert brief["unit"] == "t"
+    assert brief["usage_location"] == "首层柱"
+    assert brief["log_no"] == log["log_no"]
+    assert brief["log_date"] == log["log_date"]
+
+
+def test_material_usage_project_isolation(client: TestClient) -> None:
+    """12. 项目之间数据完全隔离：反向查询只返回本项目记录。"""
+    p1 = _make_project(client, "M12A", "物料联动12A")
+    p2 = _make_project(client, "M12B", "物料联动12B")
+    t1 = _make_wbs(client, p1, "1.1", "P1任务")
+    t2 = _make_wbs(client, p2, "1.1", "P2任务")
+    log1 = _create_log(client, p1)
+    log2 = _create_log(client, p2)
+    _set_materials(client, p1, log1, [_mat("钢筋P1", wbs_task_id=t1)])
+    _set_materials(client, p2, log2, [_mat("钢筋P2", wbs_task_id=t2)])
+    assert _usage_names(client, p1, t1) == ["钢筋P1"]
+    assert _usage_names(client, p2, t2) == ["钢筋P2"]
+
+
+def test_concurrent_material_links_no_loss() -> None:
+    """13. 并发关联不会丢失数据：并发写入不同日志的物料记录全部保留。"""
+    project_id = "M13"
+    repo = InMemorySiteLogRepository(
+        project_exists=lambda pid: pid == project_id,
+        wbs_lookup=lambda pid, task_id: object(),
+    )
+    log_ids = [
+        repo.create_log(project_id, _direct_input(title=f"并发日志{i}")).id for i in range(20)
+    ]
+    barrier = Barrier(20)
+
+    def link(log_id: str) -> None:
+        barrier.wait()
+        repo.set_material_records(
+            project_id, log_id, [MaterialUseInput(**_mat("钢筋", wbs_task_id="T1"))]
+        )
+
+    with ThreadPoolExecutor(max_workers=20) as executor:
+        list(executor.map(link, log_ids))
+
+    for log_id in log_ids:
+        records = repo.get_log(project_id, log_id).material_records
+        assert len(records) == 1
+        assert records[0].wbs_task_id == "T1"
+
+
+def test_material_link_failure_no_partial_write(client: TestClient) -> None:
+    """14. 关联失败时无部分写入：任一非法则整体拒绝。"""
+    project_id = _make_project(client, "M14", "物料联动14")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_id = _create_log(client, project_id)
+    resp = _set_materials(
+        client,
+        project_id,
+        log_id,
+        [_mat("钢筋", wbs_task_id=task_id), _mat("混凝土", wbs_task_id="bad-id")],
+    )
+    assert resp.status_code == 422, resp.text
+    assert _materials(client, project_id, log_id) == []
+    assert _task_detail(client, project_id, task_id)["material_usages"] == []
+
+
+def _make_warehouse(client: TestClient, project_id: str) -> str:
+    resp = client.post(
+        f"{BASE}/projects/{project_id}/materials/warehouses",
+        json={"code": "WH1", "name": "主仓库"},
+        headers=_headers(),
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["data"]["id"]
+
+
+def _stock_balance(client: TestClient, project_id: str) -> list[dict]:
+    resp = client.get(
+        f"{BASE}/projects/{project_id}/materials/stocks", headers=_headers()
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["data"]
+
+
+def _movement_count(client: TestClient, project_id: str) -> int:
+    resp = client.get(
+        f"{BASE}/projects/{project_id}/materials/movements", headers=_headers()
+    )
+    assert resp.status_code == 200, resp.text
+    return len(resp.json()["data"])
+
+
+def test_material_link_does_not_change_inventory(client: TestClient) -> None:
+    """15. 关联操作不改变库存数量（不扣减、不生成出入库）。"""
+    project_id = _make_project(client, "M15", "物料联动15")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    warehouse_id = _make_warehouse(client, project_id)
+    material_id = _make_material(client, project_id, "钢筋库存")
+    receipt = client.post(
+        f"{BASE}/projects/{project_id}/materials/receipts",
+        json={
+            "warehouse_id": warehouse_id,
+            "date": "2026-01-04",
+            "lines": [{"material_id": material_id, "quantity": "100"}],
+        },
+        headers=_headers(),
+    )
+    assert receipt.status_code == 201, receipt.text
+    confirm = client.post(
+        f"{BASE}/projects/{project_id}/materials/receipts/"
+        f"{receipt.json()['data']['id']}/confirm",
+        headers=_headers(),
+    )
+    assert confirm.status_code == 200, confirm.text
+    before = _stock_balance(client, project_id)
+    assert [float(s["quantity"]) for s in before] == [100.0]
+
+    log_id = _create_log(client, project_id)
+    _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=task_id)])
+    assert _stock_balance(client, project_id) == before
+
+
+def test_material_link_generates_no_outbound_record(client: TestClient) -> None:
+    """16. 关联操作不生成正式出库/领料/库存变动记录。"""
+    project_id = _make_project(client, "M16", "物料联动16")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_id = _create_log(client, project_id)
+    movements_before = _movement_count(client, project_id)
+    _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=task_id)])
+    for path in ("issues", "requisitions", "movements", "receipts"):
+        resp = client.get(
+            f"{BASE}/projects/{project_id}/materials/{path}", headers=_headers()
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["data"] == []
+    assert _movement_count(client, project_id) == movements_before

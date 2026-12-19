@@ -532,6 +532,31 @@ export function ProgressWorkspace() {
                   },
                 },
                 {
+                  key: "material_usages",
+                  header: "物料使用记录",
+                  render: ({ task }) => {
+                    if (task.material_usages.length === 0) {
+                      return <span className="text-xs text-muted-foreground">暂无物料使用记录</span>;
+                    }
+                    return (
+                      <ul className="space-y-1 text-xs">
+                        {task.material_usages.map((usage) => (
+                          <li key={usage.id} className="rounded border px-2 py-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium">{usage.material_name}</span>
+                              <span>{usage.specification || "—"}</span>
+                              <span>{usage.used_quantity ?? "—"} {usage.unit}</span>
+                            </div>
+                            <div className="text-muted-foreground">
+                              部位：{usage.usage_location || "—"}；来源日志：{usage.log_no}（{usage.log_date ?? "—"}）
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    );
+                  },
+                },
+                {
                   key: "action",
                   header: "操作",
                   render: ({ task }) => (

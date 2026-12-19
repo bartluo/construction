@@ -1025,6 +1025,7 @@ interface MaterialDraft {
   used_quantity: string;
   unit: string;
   usage_location: string;
+  wbs_task_id: string;
   remark: string;
 }
 
@@ -1036,6 +1037,7 @@ function emptyMaterialDraft(): MaterialDraft {
     used_quantity: "",
     unit: "",
     usage_location: "",
+    wbs_task_id: "",
     remark: "",
   };
 }
@@ -1048,13 +1050,33 @@ function materialToInput(draft: MaterialDraft): MaterialUseInput {
     used_quantity: toInput(draft.used_quantity),
     unit: toInput(draft.unit),
     usage_location: toInput(draft.usage_location),
+    // 空选择必须显式提交 null，否则字段被丢弃、后端无法解除关联。
+    wbs_task_id: toInput(draft.wbs_task_id) ?? null,
     remark: toInput(draft.remark),
   };
 }
 
-/** 材料使用记录：行内编辑，整表 PUT 覆盖。 */
+/** 材料使用记录：行内编辑，整表 PUT 覆盖；每条记录可关联本项目 WBS 施工任务。 */
 function MaterialSection({ projectId, data, run, saving }: SectionProps) {
   const [drafts, setDrafts] = useState<MaterialDraft[]>([]);
+  const [tasks, setTasks] = useState<WbsTask[]>([]);
+  const [tasksError, setTasksError] = useState<unknown>(null);
+
+  useEffect(() => {
+    let current = true;
+    setTasksError(null);
+    listWbsTasks(projectId)
+      .then((result) => {
+        if (current) setTasks(result.data);
+      })
+      .catch((cause: unknown) => {
+        if (current) setTasksError(cause);
+      });
+    return () => {
+      current = false;
+    };
+  }, [projectId]);
+
   useEffect(() => {
     setDrafts(
       (data?.material_records ?? []).map((record) => ({
@@ -1064,12 +1086,15 @@ function MaterialSection({ projectId, data, run, saving }: SectionProps) {
         used_quantity: textOrEmpty(record.used_quantity),
         unit: record.unit,
         usage_location: record.usage_location,
+        wbs_task_id: textOrEmpty(record.wbs_task_id),
         remark: record.remark,
       })),
     );
   }, [data]);
 
   if (!data) return <EmptyNotice />;
+
+  const taskOptions = tasks.map((task) => ({ value: task.id, label: `${task.code} ${task.name}` }));
 
   const update = (index: number, key: keyof MaterialDraft, value: string) => {
     setDrafts((current) =>
@@ -1083,10 +1108,23 @@ function MaterialSection({ projectId, data, run, saving }: SectionProps) {
 
   return (
     <div className="space-y-4">
+      {tasksError !== null ? (
+        <p role="alert" className="text-sm text-destructive">
+          WBS 任务加载失败：{describeApiError(tasksError).description}
+        </p>
+      ) : null}
       {drafts.length === 0 ? <EmptyNotice /> : null}
       {drafts.map((draft, index) => (
         <RecordRow key={`material-${index}`} label={`材料记录 ${index + 1}`}>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <SelectField
+              id={`material-wbs-task-${index}`}
+              label="关联施工任务"
+              value={draft.wbs_task_id}
+              options={taskOptions}
+              placeholder="不关联任务"
+              onChange={(value) => update(index, "wbs_task_id", value)}
+            />
             <TextField id={`material-id-${index}`} label="材料 ID" value={draft.material_id} onChange={(value) => update(index, "material_id", value)} />
             <TextField id={`material-name-${index}`} label="材料名称" value={draft.material_name} onChange={(value) => update(index, "material_name", value)} />
             <TextField id={`material-spec-${index}`} label="规格型号" value={draft.specification} onChange={(value) => update(index, "specification", value)} />

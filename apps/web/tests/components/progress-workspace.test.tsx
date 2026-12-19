@@ -166,6 +166,7 @@ function task(overrides: Partial<api.WbsTask> & Pick<api.WbsTask, "id" | "code" 
     note: "",
     site_log_ids: [],
     site_logs: [],
+    material_usages: [],
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
     ...overrides,
@@ -343,6 +344,74 @@ describe("施工进度工作区", () => {
     expect(api.listProgressHistory).toHaveBeenCalledWith("p1");
     expect(await screen.findByText("首段完成")).toBeInTheDocument();
     expect(screen.getByText("10% → 40%")).toBeInTheDocument();
+  });
+
+  it("任务行展示关联物料使用摘要并标注来源日志", async () => {
+    const linked = task({
+      id: "t2",
+      code: "1.1",
+      name: "土方开挖",
+      parent_id: "t1",
+      level: 2,
+      actual_percent: 40,
+      status: "in_progress",
+      material_usages: [
+        {
+          id: "mt-1",
+          material_name: "螺纹钢",
+          specification: "HRB400 Φ20",
+          used_quantity: 3.5,
+          unit: "t",
+          usage_location: "首层柱",
+          log_no: "SL-20261217-001",
+          log_date: "2026-12-17",
+        },
+      ],
+    });
+    vi.mocked(api.listWbsTasks).mockResolvedValue({ data: [root, linked, sibling] });
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    expect(screen.getByText("螺纹钢")).toBeInTheDocument();
+    expect(screen.getByText("HRB400 Φ20")).toBeInTheDocument();
+    expect(screen.getByText(/3.5 t/)).toBeInTheDocument();
+    expect(screen.getByText(/部位：首层柱；来源日志：SL-20261217-001（2026-12-17）/)).toBeInTheDocument();
+    expect(screen.getAllByText("暂无物料使用记录").length).toBeGreaterThan(0);
+  });
+
+  it("无关联物料时展示暂无物料使用记录", async () => {
+    render(<ProgressWorkspace />);
+    await screen.findByText("土方开挖");
+    expect(screen.getAllByText("暂无物料使用记录")).toHaveLength(3);
+  });
+
+  it("关联物料不改变任务进度与状态", async () => {
+    const linked = task({
+      id: "t2",
+      code: "1.1",
+      name: "土方开挖",
+      parent_id: "t1",
+      level: 2,
+      actual_percent: 40,
+      status: "in_progress",
+      material_usages: [
+        {
+          id: "mt-1",
+          material_name: "螺纹钢",
+          specification: "HRB400 Φ20",
+          used_quantity: 3.5,
+          unit: "t",
+          usage_location: "首层柱",
+          log_no: "SL-20261217-001",
+          log_date: "2026-12-17",
+        },
+      ],
+    });
+    vi.mocked(api.listWbsTasks).mockResolvedValue({ data: [root, linked, sibling] });
+    render(<ProgressWorkspace />);
+    await screen.findByText("螺纹钢");
+    expect(screen.getByLabelText("土方开挖实际完成百分比")).toHaveValue(40);
+    expect(screen.getByLabelText("土方开挖状态")).toHaveValue("in_progress");
+    expect(api.recordTaskProgress).not.toHaveBeenCalled();
   });
 
   it("进度提交失败时展示后端错误且不伪造成功", async () => {

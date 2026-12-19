@@ -137,6 +137,7 @@ function mockProjectData(projectId: string, log: Record<string, unknown> = {}) {
         note: "",
         site_log_ids: [],
         site_logs: [],
+        material_usages: [],
         created_at: "2026-01-01T00:00:00Z",
         updated_at: "2026-01-01T00:00:00Z",
       },
@@ -436,5 +437,169 @@ describe("施工日志工作台", () => {
     await renderWorkspace();
     await openSection("人员投入");
     expect(screen.getByText("暂无记录")).toBeTruthy();
+  });
+
+  it("材料使用记录每条可选择本项目 WBS 施工任务并回显", async () => {
+    await renderWorkspace();
+    mockProjectData("p1", {
+      material_records: [
+        {
+          id: "mt-1",
+          material_id: null,
+          material_name: "螺纹钢",
+          specification: "HRB400 Φ20",
+          used_quantity: "3.5",
+          unit: "t",
+          usage_location: "首层柱",
+          wbs_task_id: "t1",
+          remark: "",
+        },
+        {
+          id: "mt-2",
+          material_id: null,
+          material_name: "商品混凝土",
+          specification: "C30",
+          used_quantity: "12",
+          unit: "m3",
+          usage_location: "首层梁",
+          wbs_task_id: null,
+          remark: "",
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    await openSection("材料使用记录");
+
+    const first = await screen.findByRole("group", { name: "材料记录 1" });
+    const second = screen.getByRole("group", { name: "材料记录 2" });
+    const firstSelect = within(first).getByLabelText("关联施工任务") as HTMLSelectElement;
+    const secondSelect = within(second).getByLabelText("关联施工任务") as HTMLSelectElement;
+    expect(firstSelect.value).toBe("t1");
+    expect(secondSelect.value).toBe("");
+    const options = within(firstSelect).getAllByRole("option").map((item) => item.textContent);
+    expect(options).toEqual(["不关联任务", "WBS-01 一层柱钢筋绑扎"]);
+  });
+
+  it("材料记录选择任务后保存调用 setMaterialRecords 并提交 wbs_task_id", async () => {
+    await renderWorkspace();
+    mockProjectData("p1", {
+      material_records: [
+        {
+          id: "mt-1",
+          material_id: null,
+          material_name: "螺纹钢",
+          specification: "HRB400 Φ20",
+          used_quantity: "3.5",
+          unit: "t",
+          usage_location: "首层柱",
+          wbs_task_id: null,
+          remark: "",
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    await openSection("材料使用记录");
+
+    const row = await screen.findByRole("group", { name: "材料记录 1" });
+    fireEvent.change(within(row).getByLabelText("关联施工任务"), { target: { value: "t1" } });
+    siteLogMocks.setMaterialRecords.mockResolvedValue(envelope([]));
+    fireEvent.click(screen.getByRole("button", { name: "保存材料记录" }));
+    await waitFor(() =>
+      expect(siteLogMocks.setMaterialRecords).toHaveBeenCalledWith(
+        "p1",
+        "log-1",
+        expect.arrayContaining([
+          expect.objectContaining({ material_name: "螺纹钢", wbs_task_id: "t1" }),
+        ]),
+      ),
+    );
+  });
+
+  it("解除物料与任务关联时提交 null 而不是空字符串", async () => {
+    await renderWorkspace();
+    mockProjectData("p1", {
+      material_records: [
+        {
+          id: "mt-1",
+          material_id: null,
+          material_name: "螺纹钢",
+          specification: "HRB400 Φ20",
+          used_quantity: "3.5",
+          unit: "t",
+          usage_location: "首层柱",
+          wbs_task_id: "t1",
+          remark: "",
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    await openSection("材料使用记录");
+
+    const row = await screen.findByRole("group", { name: "材料记录 1" });
+    fireEvent.change(within(row).getByLabelText("关联施工任务"), { target: { value: "" } });
+    siteLogMocks.setMaterialRecords.mockResolvedValue(envelope([]));
+    fireEvent.click(screen.getByRole("button", { name: "保存材料记录" }));
+    await waitFor(() =>
+      expect(siteLogMocks.setMaterialRecords).toHaveBeenCalledWith(
+        "p1",
+        "log-1",
+        [expect.objectContaining({ material_name: "螺纹钢", wbs_task_id: null })],
+      ),
+    );
+  });
+
+  it("保存材料记录失败时展示真实错误提示", async () => {
+    await renderWorkspace();
+    mockProjectData("p1", {
+      material_records: [
+        {
+          id: "mt-1",
+          material_id: null,
+          material_name: "螺纹钢",
+          specification: "HRB400 Φ20",
+          used_quantity: "3.5",
+          unit: "t",
+          usage_location: "首层柱",
+          wbs_task_id: "t1",
+          remark: "",
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    await openSection("材料使用记录");
+
+    siteLogMocks.setMaterialRecords.mockRejectedValue(
+      new Error("关联 WBS 任务不存在或不属于当前项目"),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "保存材料记录" }));
+    expect(await screen.findByText(/关联 WBS 任务不存在或不属于当前项目/)).toBeTruthy();
+  });
+
+  it("WBS 任务列表加载失败时材料分区展示提示", async () => {
+    await renderWorkspace();
+    mockProjectData("p1", {
+      material_records: [
+        {
+          id: "mt-1",
+          material_id: null,
+          material_name: "螺纹钢",
+          specification: "HRB400 Φ20",
+          used_quantity: "3.5",
+          unit: "t",
+          usage_location: "首层柱",
+          wbs_task_id: null,
+          remark: "",
+        },
+      ],
+    });
+    apiMocks.listWbsTasks.mockRejectedValue(new Error("WBS 服务不可用"));
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    await openSection("材料使用记录");
+    expect(await screen.findByText(/WBS 任务加载失败/)).toBeTruthy();
   });
 });

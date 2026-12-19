@@ -53,6 +53,7 @@ export interface MaterialUseRecord {
   used_quantity: DecimalText | null;
   unit: string;
   usage_location: string;
+  wbs_task_id: string | null;
   remark: string;
 }
 
@@ -245,6 +246,7 @@ export interface MaterialUseInput {
   used_quantity?: DecimalText;
   unit?: string;
   usage_location?: string;
+  wbs_task_id?: string | null;
   remark?: string;
 }
 

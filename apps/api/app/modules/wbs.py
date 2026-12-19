@@ -109,6 +109,19 @@ class SiteLogEvidenceBrief(BaseModel):
     status: str = ""
 
 
+class MaterialUsageBrief(BaseModel):
+    """WBS 任务关联的现场物料使用只读摘要（来源施工日志，不修改物料/库存/成本）。"""
+
+    id: str
+    material_name: str = ""
+    specification: str = ""
+    used_quantity: float | None = None
+    unit: str = ""
+    usage_location: str = ""
+    log_no: str = ""
+    log_date: date | None = None
+
+
 class ChangeEvidenceBrief(BaseModel):
     """进度记录关联的工程变更只读摘要（证据追溯，不参与进度计算）。"""
 
@@ -137,6 +150,7 @@ class WbsTask(TaskInput):
     order_index: int = Field(ge=0)
     site_log_ids: list[str] = Field(default_factory=list)
     site_logs: list[SiteLogEvidenceBrief] = Field(default_factory=list)
+    material_usages: list[MaterialUsageBrief] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -260,6 +274,7 @@ class InMemoryTaskRepository:
         site_log_lookup: Callable[[str, str], Any] | None = None,
         change_lookup: Callable[[str, str], Any] | None = None,
         visit_lookup: Callable[[str, str], Any] | None = None,
+        material_usage_lookup: Callable[[str, str], list] | None = None,
     ) -> None:
         self._tasks: dict[str, dict[str, WbsTask]] = {}
         self._history: dict[str, list[ProgressRecord]] = {}
@@ -268,6 +283,7 @@ class InMemoryTaskRepository:
         self._site_log_lookup = site_log_lookup
         self._change_lookup = change_lookup
         self._visit_lookup = visit_lookup
+        self._material_usage_lookup = material_usage_lookup
 
     # ---------- 内部工具 ----------
     def _bucket(self, project_id: str) -> dict[str, WbsTask]:
@@ -364,6 +380,16 @@ class InMemoryTaskRepository:
             update={"site_log_ids": [log.id for log in related], "site_logs": briefs},
             deep=True,
         )
+
+    def _with_material_usages(self, task: WbsTask) -> WbsTask:
+        if not self._material_usage_lookup:
+            return task.model_copy(deep=True)
+        briefs = self._material_usage_lookup(task.project_id, task.id) or []
+        return task.model_copy(update={"material_usages": briefs}, deep=True)
+
+    def _with_evidence(self, task: WbsTask) -> WbsTask:
+        """叠加只读证据：施工日志、变更/签证、现场物料使用记录。"""
+        return self._with_material_usages(self._with_site_logs(task))
 
     def _site_log_briefs(self, project_id: str, log_ids: list[str]) -> list[SiteLogEvidenceBrief]:
         if not self._site_log_lookup:
@@ -492,7 +518,7 @@ class InMemoryTaskRepository:
 
     def get(self, project_id: str, task_id: str) -> WbsTask:
         with self._lock:
-            return self._with_site_logs(self._require(project_id, task_id))
+            return self._with_evidence(self._require(project_id, task_id))
 
     def list_tasks(self, project_id: str, parent_id: str | None = None) -> list[WbsTask]:
         with self._lock:
@@ -500,13 +526,13 @@ class InMemoryTaskRepository:
             if parent_id is not None:
                 tasks = [t for t in tasks if t.parent_id == parent_id]
             ordered = sorted(tasks, key=lambda t: (t.level, t.order_index, t.created_at))
-            return [self._with_site_logs(t) for t in ordered]
+            return [self._with_evidence(t) for t in ordered]
 
     def list_children(self, project_id: str, parent_id: str) -> list[WbsTask]:
         with self._lock:
             self._require(project_id, parent_id)
             return [
-                self._with_site_logs(t)
+                self._with_evidence(t)
                 for t in self._siblings(project_id, parent_id, exclude="")
             ]
 

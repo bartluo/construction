@@ -63,6 +63,7 @@ const wbsTask: api.WbsTask = {
   note: "",
   site_log_ids: [],
   site_logs: [],
+  material_usages: [],
   created_at: timestamp,
   updated_at: timestamp,
 };

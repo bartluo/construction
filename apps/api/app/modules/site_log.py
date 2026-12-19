@@ -189,6 +189,8 @@ class MaterialUseInput(_NormalizedInput):
     used_quantity: Decimal | None = None
     unit: str = Field(default="", max_length=20)
     usage_location: str = Field(default="", max_length=200)
+    # 该物料使用记录关联的 WBS 施工任务（证据追溯，不修改任务进度/状态/库存）
+    wbs_task_id: str | None = Field(default=None, max_length=64)
     remark: str = Field(default="", max_length=1000)
 
     @model_validator(mode="after")
@@ -326,6 +328,7 @@ class MaterialUseRecord(BaseModel):
     used_quantity: Decimal | None = None
     unit: str = ""
     usage_location: str = ""
+    wbs_task_id: str | None = None
     remark: str = ""
 
 
@@ -917,6 +920,8 @@ class InMemorySiteLogRepository:
             self._writable(log)
             for item in items:
                 self._check_material(project_id, item.material_id)
+                # 每条物料使用记录可关联一个 WBS 任务；全部校验成功后整体写入，失败无部分写入
+                self._check_wbs(project_id, item.wbs_task_id)
             now = _now()
             log.material_records = [
                 MaterialUseRecord(id=_new_id("mt"), **item.model_dump()) for item in items

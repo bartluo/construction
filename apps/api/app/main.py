@@ -61,7 +61,7 @@ from app.modules.settlement import (
 from app.modules.site_log import InMemorySiteLogRepository, SiteLogService
 from app.modules.subcontract import InMemorySubcontractRepository
 from app.modules.testing import InMemoryTestingRepository, TestingService
-from app.modules.wbs import InMemoryTaskRepository
+from app.modules.wbs import InMemoryTaskRepository, MaterialUsageBrief
 
 # 客户端可透传的 request id 白名单：防止换行/控制字符注入日志
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -225,6 +225,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.change_repository.get_visit(project_id, visit_id)
             if hasattr(app.state, "change_repository")
             else None
+        ),
+        # WBS 任务详情反向查询现场物料使用记录：遍历当前项目施工日志，
+        # 收集每条 MaterialUseRecord.wbs_task_id == task_id 的记录（只读，不修改物料/库存）
+        material_usage_lookup=lambda project_id, task_id: (
+            [
+                MaterialUsageBrief(
+                    id=getattr(record, "id", ""),
+                    material_name=getattr(record, "material_name", ""),
+                    specification=getattr(record, "specification", ""),
+                    used_quantity=(
+                        float(record.used_quantity)
+                        if getattr(record, "used_quantity", None) is not None
+                        else None
+                    ),
+                    unit=getattr(record, "unit", ""),
+                    usage_location=getattr(record, "usage_location", ""),
+                    log_no=getattr(log, "log_no", ""),
+                    log_date=getattr(log, "log_date", None),
+                )
+                for log in (
+                    app.state.site_log_repository.list_logs(project_id)
+                    if hasattr(app.state, "site_log_repository")
+                    else []
+                )
+                for record in (getattr(log, "material_records", None) or [])
+                if getattr(record, "wbs_task_id", None) == task_id
+            ]
+            if hasattr(app.state, "site_log_repository")
+            else []
         ),
     )
     app.state.cost_repository = InMemoryCostRepository()

@@ -322,6 +322,17 @@ export interface VisitEvidenceBrief {
   status: string;
 }
 
+export interface MaterialUsageBrief {
+  id: string;
+  material_name: string;
+  specification: string;
+  used_quantity: number | null;
+  unit: string;
+  usage_location: string;
+  log_no: string;
+  log_date: string | null;
+}
+
 export interface WbsTask {
   id: string;
   project_id: string;
@@ -341,6 +352,7 @@ export interface WbsTask {
   note: string;
   site_log_ids: string[];
   site_logs: SiteLogEvidenceBrief[];
+  material_usages: MaterialUsageBrief[];
   created_at: string;
   updated_at: string;
 }
