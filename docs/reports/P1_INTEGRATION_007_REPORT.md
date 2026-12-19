@@ -137,3 +137,68 @@ apps/web/tests/components/site-logs-workspace.test.tsx | 183 +-
 ## 交付状态
 
 已完成实现与推送，**等待负责人验收，不自行宣布阶段正式关闭**。
+
+---
+
+## FIX-01：补齐劳务组织关联有效性校验
+
+修复基线：`5063a1325458acead7886ba73ffba177020f2f7d`
+
+### 修复内容（仅定点修复）
+
+- `apps/api/app/modules/site_log.py`
+  - 新增私有 `_resolve_labor_company`，在锁外统一校验劳务公司：存在、属于当前项目、状态为 `active`；
+    任一不满足即抛出明确 `BusinessRuleError`，不静默接受。
+  - `_resolve_labor_org`：
+    - 显式 `company_id`：改用 `_resolve_labor_company` 校验项目归属与 active 状态。
+    - 仅传 `team_id`：校验班组存在、属于当前项目且状态为 `active`；若班组有 `company_id`，
+      再次调用 `_resolve_labor_company` 校验派生公司存在、同项目且为 `active`；
+      班组无所属公司时允许仅关联班组，`company_id` 保持 `null`。
+    - 同时传 `company_id` + `team_id`：在原有「班组 `company_id` 必须等于传入 `company_id`」规则之上，
+      同时校验公司与班组均为 active 且属于当前项目，不允许自由文本绕过 ID 校验。
+    - 解除关联（`company_id` / `team_id` 为 `null`）仍保留人员投入记录及原有文本字段，
+      不写劳务公司、班组、考勤、工资或人员档案。
+  - 跨仓储调用仍全部发生在 SiteLog 锁之外，未引入双仓储锁嵌套；`labor_team_lookup` 触发的
+    `get_team` 反向查询仍在 Labor 锁释放后执行。
+- 未修改前端、API 路径、请求结构、历史关联记录或其他已验收模块。
+
+### 新增专项测试（后端 8 项，均使用真实 Repository + 真实 `create_app()`）
+
+1. 显式关联已停用劳务公司，拒绝。
+2. 仅传 `team_id`，班组所属公司已停用，拒绝。
+3. 仅传 `team_id`，班组所属公司不存在，拒绝。
+4. 仅传 `team_id`，班组所属公司 ID 指向其他项目，拒绝。
+5. 仅传 `team_id`，班组无所属公司，允许关联且 `company_id=null`。
+6. 已有关联历史记录不因公司停用而被自动删除或修改。
+7. 所有失败操作不得造成部分写入（一条有效 + 一条无效整体拒绝，日志无记录）。
+8. 关联已停用班组，拒绝（补充覆盖班组 active 校验）。
+
+### FIX-01 验证结果
+
+| 项目 | 结果 |
+| --- | --- |
+| `tests/test_site_log_labor_link.py` | 24 passed（原 16 + 新增 8） |
+| `tests/test_site_log.py` / `tests/test_labor.py` | 全部通过 |
+| 后端全量 pytest | 全部通过（沿用既有数据库测试限制） |
+| Ruff | All checks passed |
+| Mypy | Success: no issues found in 58 source files |
+| 前端全量 Vitest | 318 passed（26 个测试文件） |
+| ESLint | No ESLint warnings or errors |
+| TypeScript type check | 通过 |
+| Next.js production build | 通过 |
+
+### FIX-01 治理边界
+
+维持 InMemory Repository；未新增 ORM、Alembic migration、业务数据库表；未执行 DDL/DML；
+未连接业务 PostgreSQL 执行写操作；未改变 GD-06、GD-07、G0、B1/B2/B3 治理状态。
+
+### FIX-01 提交
+
+- 功能提交：`4c718d8829df6e4bfec177bcd886ae9c63554adf`（fix(integration): validate active labor organization links）
+- 报告提交：本文件所在提交（docs(reports): record integration 007 link validation fix）
+- GitHub Actions（真实结果）：
+  - backend-ci Run ID `50468122485`（SHA `4c718d8`）：success；Job `api-test` / `worker-test` / `compose-validate` 全部 success。
+  - frontend-ci：本轮未触发（工作流仅监听 `apps/web/**`、`pnpm-lock.yaml`、`pnpm-workspace.yaml` 与自身文件变更，
+    本轮未修改前端）；前端全量 Vitest / ESLint / TypeScript / Next.js production build 均已在本地验证通过。
+
+FIX-01 完成后等待负责人验收，不自行宣布阶段关闭。
