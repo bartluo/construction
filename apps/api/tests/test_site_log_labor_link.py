@@ -380,3 +380,125 @@ def test_concurrent_write_summary_consistent(client: TestClient) -> None:
         usages = result["site_log_usages"]
         assert len(usages) == 1
         assert 0 <= usages[0]["attendance_count"] <= 3
+
+
+# ---------------------------------------------------------------------------
+# FIX-01：劳务组织 active / 项目归属有效性校验
+# ---------------------------------------------------------------------------
+
+
+def _disable_company(client: TestClient, project_id: str, company_id: str) -> None:
+    r = client.post(
+        f"{BASE}/projects/{project_id}/labor/companies/{company_id}/disable",
+        json={"operator": "管理员", "note": "停用校验"},
+        headers=_headers(),
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["data"]["status"] == "inactive"
+
+
+def _log_detail(client: TestClient, project_id: str, log_id: str) -> dict:
+    r = client.get(f"{BASE}/site-logs/{project_id}/logs/{log_id}", headers=_headers())
+    assert r.status_code == 200, r.text
+    return r.json()["data"]
+
+
+def test_fix01_explicit_inactive_company_rejected(client: TestClient) -> None:
+    p = _make_project(client, "F01C1", "停用公司项目")
+    company = _make_company(client, p, "91110000200111111A", "已停用公司")
+    _disable_company(client, p, company)
+    log = _make_log(client, p)
+    r = _set_labor(client, p, log, [_labor_item(company_id=company)])
+    assert r.status_code == 422, r.text
+    assert "停用" in r.text
+    assert _log_detail(client, p, log)["labor_records"] == []
+
+
+def test_fix01_team_with_inactive_company_rejected(client: TestClient) -> None:
+    p = _make_project(client, "F01C2", "班组公司停用项目")
+    company = _make_company(client, p, "91110000200111111B", "已停用公司")
+    team = _make_team(client, p, "钢筋班", company_id=company)
+    _disable_company(client, p, company)
+    log = _make_log(client, p)
+    r = _set_labor(client, p, log, [_labor_item(team_id=team)])
+    assert r.status_code == 422, r.text
+    assert "停用" in r.text
+    assert _log_detail(client, p, log)["labor_records"] == []
+
+
+def test_fix01_team_with_nonexistent_company_rejected(client: TestClient) -> None:
+    p = _make_project(client, "F01C3", "班组公司不存在项目")
+    team = _make_team(client, p, "木工班", company_id="co-missing")
+    log = _make_log(client, p)
+    r = _set_labor(client, p, log, [_labor_item(team_id=team)])
+    assert r.status_code == 422, r.text
+    assert _log_detail(client, p, log)["labor_records"] == []
+
+
+def test_fix01_team_with_cross_project_company_rejected(client: TestClient) -> None:
+    p1 = _make_project(client, "F01C4A", "日志项目")
+    p2 = _make_project(client, "F01C4B", "公司项目")
+    company = _make_company(client, p2, "91110000200111111C", "乙公司")
+    team = _make_team(client, p1, "混凝土班", company_id=company)
+    log = _make_log(client, p1)
+    r = _set_labor(client, p1, log, [_labor_item(team_id=team)])
+    assert r.status_code == 422, r.text
+    assert _log_detail(client, p1, log)["labor_records"] == []
+
+
+def test_fix01_team_without_company_links_team_only(client: TestClient) -> None:
+    p = _make_project(client, "F01C5", "无公司班组项目")
+    team = _make_team(client, p, "独立班组", company_id=None)
+    log = _make_log(client, p)
+    r = _set_labor(client, p, log, [_labor_item(team_id=team)])
+    assert r.status_code == 200, r.text
+    record = r.json()["data"]["labor_records"][0]
+    assert record["team_id"] == team
+    assert record["company_id"] is None
+
+
+def test_fix01_existing_link_not_removed_after_company_disabled(client: TestClient) -> None:
+    p = _make_project(client, "F01C6", "历史关联项目")
+    company = _make_company(client, p, "91110000200111111D", "历史公司")
+    log = _make_log(client, p)
+    payload = [_labor_item(company_id=company, work_content="历史作业", remark="历史备注")]
+    created = _set_labor(client, p, log, payload)
+    assert created.status_code == 200, created.text
+    original = created.json()["data"]["labor_records"][0]
+    _disable_company(client, p, company)
+    stored = _log_detail(client, p, log)["labor_records"][0]
+    assert stored == original, "停用公司不得自动修改或删除已有关联记录"
+    assert stored["company_id"] == company
+    assert stored["work_content"] == "历史作业"
+
+
+def test_fix01_invalid_item_causes_no_partial_write(client: TestClient) -> None:
+    p = _make_project(client, "F01C7", "无部分写入项目")
+    active = _make_company(client, p, "91110000200111111E", "有效公司")
+    inactive = _make_company(client, p, "91110000200111111F", "停用公司")
+    _disable_company(client, p, inactive)
+    log = _make_log(client, p)
+    r = _set_labor(
+        client,
+        p,
+        log,
+        [
+            _labor_item(company_id=active, work_content="有效记录"),
+            _labor_item(company_id=inactive, work_content="无效记录"),
+        ],
+    )
+    assert r.status_code == 422, r.text
+    assert _log_detail(client, p, log)["labor_records"] == [], "失败操作不得写入任何记录"
+
+
+def test_fix01_inactive_team_rejected(client: TestClient) -> None:
+    p = _make_project(client, "F01C8", "停用班组项目")
+    team = _make_team(client, p, "停用班组", company_id=None)
+    repo = client.app.state.labor_repository
+    with repo._lock:
+        repo._tm(p)[team].status = "inactive"
+    log = _make_log(client, p)
+    r = _set_labor(client, p, log, [_labor_item(team_id=team)])
+    assert r.status_code == 422, r.text
+    assert "停用" in r.text
+    assert _log_detail(client, p, log)["labor_records"] == []

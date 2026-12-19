@@ -746,13 +746,9 @@ class InMemorySiteLogRepository:
         team_id = item.team_id
         labor_company = item.labor_company
         team = item.team
+        company = None
         if company_id:
-            if not self._labor_company_lookup:
-                raise BusinessRuleError("劳务公司校验不可用，无法关联劳务公司")
-            try:
-                company = self._labor_company_lookup(project_id, company_id)
-            except NotFoundError as exc:
-                raise BusinessRuleError("关联劳务公司不存在或不属于当前项目") from exc
+            company = self._resolve_labor_company(project_id, company_id, "关联劳务公司")
             if not labor_company:
                 labor_company = getattr(company, "name", "")
         if team_id:
@@ -762,13 +758,25 @@ class InMemorySiteLogRepository:
                 team_obj = self._labor_team_lookup(project_id, team_id)
             except NotFoundError as exc:
                 raise BusinessRuleError("关联劳务班组不存在或不属于当前项目") from exc
+            if getattr(team_obj, "project_id", project_id) != project_id:
+                raise BusinessRuleError("关联劳务班组不属于当前项目")
+            if getattr(team_obj, "status", None) != "active":
+                raise BusinessRuleError("关联劳务班组已停用，无法建立新的关联")
             team_company_id = getattr(team_obj, "company_id", None)
             if company_id:
                 if team_company_id != company_id:
                     raise BusinessRuleError("劳务班组不属于所选劳务公司")
             else:
                 company_id = team_company_id
-                if company_id and not labor_company:
+                if company_id:
+                    derived_company = self._resolve_labor_company(
+                        project_id, company_id, "班组所属劳务公司"
+                    )
+                    if not labor_company:
+                        labor_company = getattr(team_obj, "company_name", "") or getattr(
+                            derived_company, "name", ""
+                        )
+                elif not labor_company:
                     labor_company = getattr(team_obj, "company_name", "")
             if not team:
                 team = getattr(team_obj, "name", "")
@@ -780,6 +788,20 @@ class InMemorySiteLogRepository:
                 "team": team,
             }
         )
+
+    def _resolve_labor_company(self, project_id: str, company_id: str, label: str) -> Any:
+        """锁外校验劳务公司存在、属于当前项目且处于 active 状态。"""
+        if not self._labor_company_lookup:
+            raise BusinessRuleError("劳务公司校验不可用，无法关联劳务公司")
+        try:
+            company = self._labor_company_lookup(project_id, company_id)
+        except NotFoundError as exc:
+            raise BusinessRuleError(f"{label}不存在或不属于当前项目") from exc
+        if getattr(company, "project_id", project_id) != project_id:
+            raise BusinessRuleError(f"{label}不属于当前项目")
+        if getattr(company, "status", None) != "active":
+            raise BusinessRuleError(f"{label}已停用，无法建立新的关联")
+        return company
 
     # ---- CRUD ----
     def list_logs(
