@@ -286,6 +286,7 @@ export function EquipmentArchiveSection({ projectId, data, saving, run }: DataSe
   const [editingId, setEditingId] = useState<string | null>(null);
   const [detail, setDetail] = useState<EquipmentArchive | null>(null);
   const [error, setError] = useState<unknown>(null);
+  const [detailError, setDetailError] = useState<unknown>(null);
   const [statusFilter, setStatusFilter] = useState("");
   const [keyword, setKeyword] = useState("");
 
@@ -325,10 +326,14 @@ export function EquipmentArchiveSection({ projectId, data, saving, run }: DataSe
 
   async function openArchive(item: Equipment) {
     setError(null);
-    await run(async () => {
+    setDetailError(null);
+    setDetail(null);
+    try {
       const response = await getEquipmentArchive(projectId, item.id);
       setDetail(response.data);
-    });
+    } catch (cause) {
+      setDetailError(cause);
+    }
   }
 
   const categoryOptions = data.categories
@@ -559,6 +564,7 @@ export function EquipmentArchiveSection({ projectId, data, saving, run }: DataSe
         ) : null}
       </Table>
 
+      {detailError !== null ? <FormMessage error={detailError} /> : null}
       {detail ? (
         <DetailPanel title={`设备档案 ${detail.equipment.code}`} onClose={() => setDetail(null)}>
           <div className="grid gap-2 md:grid-cols-2">
@@ -589,6 +595,50 @@ export function EquipmentArchiveSection({ projectId, data, saving, run }: DataSe
 
           <h4 className="font-medium">状态事件</h4>
           <EventTimeline events={detail.equipment.status_events} />
+
+          <h4 className="font-medium">施工日志投入记录</h4>
+          {detail.equipment.site_log_usages?.length ? (
+            <Table
+              head={[
+                "日期",
+                "日志编号",
+                "施工地点",
+                "设备名称",
+                "设备编号",
+                "使用台班",
+                "使用时长",
+                "工作状态",
+                "故障情况",
+                "备注",
+                "来源",
+              ]}
+            >
+              {detail.equipment.site_log_usages.map((usage) => (
+                <tr key={`${usage.site_log_id}:${usage.equipment_id}`}>
+                  <td>{formatDate(usage.log_date)}</td>
+                  <td>{usage.log_no || "-"}</td>
+                  <td>{usage.construction_location || "-"}</td>
+                  <td>{usage.equipment_name || "-"}</td>
+                  <td>{usage.equipment_no || "-"}</td>
+                  <td>{formatNumber(usage.machine_shift)}</td>
+                  <td>{formatNumber(usage.usage_hours)}</td>
+                  <td>{usage.work_status || "-"}</td>
+                  <td>{usage.fault_status || "-"}</td>
+                  <td>{usage.remark || "-"}</td>
+                  <td>
+                    <a
+                      href={`/site-logs?logId=${encodeURIComponent(usage.site_log_id)}`}
+                      className="text-primary underline"
+                    >
+                      查看来源日志
+                    </a>
+                  </td>
+                </tr>
+              ))}
+            </Table>
+          ) : (
+            <p className="text-sm text-muted-foreground">暂无关联的施工日志投入记录。</p>
+          )}
 
           <h4 className="font-medium">进退场记录</h4>
           <ul className="space-y-1 text-sm">

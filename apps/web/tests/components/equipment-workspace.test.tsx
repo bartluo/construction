@@ -99,6 +99,7 @@ const equipment: api.Equipment = {
   note: "",
   attachments: [],
   status_events: [],
+  site_log_usages: [],
   idempotency_key: null,
   created_at: timestamp,
   updated_at: timestamp,
@@ -861,5 +862,85 @@ describe("EquipmentWorkspace", () => {
 
     release(category);
     await waitFor(() => expect(within(panel).getByRole("button", { name: "新增字典项" })).toBeTruthy());
+  });
+
+  const siteLogUsage = (overrides: Partial<api.SiteLogEquipmentUsage> = {}): api.SiteLogEquipmentUsage => ({
+    site_log_id: "log-1",
+    log_no: "LOG-20260105-001",
+    log_date: "2026-01-05",
+    construction_location: "A区",
+    equipment_id: "e1",
+    equipment_name: "履带式挖掘机",
+    equipment_no: "EQ-001",
+    machine_shift: "2.00",
+    usage_hours: "8.00",
+    work_status: "正常",
+    fault_status: "无",
+    remark: "现场快照",
+    ...overrides,
+  });
+
+  async function openArchiveDetail(usages: api.SiteLogEquipmentUsage[]) {
+    vi.mocked(api.getEquipmentArchive).mockResolvedValue(
+      envelope({ ...archive, equipment: { ...equipment, site_log_usages: usages } }),
+    );
+    await renderLoaded();
+    const panel = openTab("设备档案");
+    fireEvent.click(within(panel).getByRole("button", { name: "完整档案" }));
+    await within(panel).findByText("施工日志投入记录");
+    return panel;
+  }
+
+  it("设备详情展示施工日志投入摘要与来源入口", async () => {
+    const panel = await openArchiveDetail([siteLogUsage()]);
+    expect(within(panel).getByText("LOG-20260105-001")).toBeTruthy();
+    expect(within(panel).getByText("A区")).toBeTruthy();
+    expect(within(panel).getAllByText("履带式挖掘机").length).toBeGreaterThan(0);
+    expect(within(panel).getByText("EQ-001")).toBeTruthy();
+    expect(within(panel).getByText("现场快照")).toBeTruthy();
+    const link = within(panel).getByRole("link", { name: "查看来源日志" });
+    expect(link.getAttribute("href")).toBe("/site-logs?logId=log-1");
+  });
+
+  it("设备详情无关联投入记录时展示明确空状态", async () => {
+    const panel = await openArchiveDetail([]);
+    expect(within(panel).getByText("暂无关联的施工日志投入记录。")).toBeTruthy();
+  });
+
+  it("设备详情加载失败时展示真实错误且不伪造空状态", async () => {
+    vi.mocked(api.getEquipmentArchive).mockRejectedValue(new Error("设备档案加载失败：网络异常"));
+    await renderLoaded();
+    const panel = openTab("设备档案");
+    fireEvent.click(within(panel).getByRole("button", { name: "完整档案" }));
+    expect(await within(panel).findByText(/设备档案加载失败：网络异常/)).toBeTruthy();
+    expect(within(panel).queryByText("暂无关联的施工日志投入记录。")).toBeNull();
+  });
+
+  it("设备详情展示多条施工日志投入记录", async () => {
+    const panel = await openArchiveDetail([
+      siteLogUsage(),
+      siteLogUsage({
+        site_log_id: "log-2",
+        log_no: "LOG-20260106-002",
+        log_date: "2026-01-06",
+        construction_location: "B区",
+        machine_shift: "3.00",
+        usage_hours: "12.00",
+        fault_status: "轻微故障",
+        remark: "第二条",
+      }),
+    ]);
+    expect(within(panel).getByText("LOG-20260105-001")).toBeTruthy();
+    expect(within(panel).getByText("LOG-20260106-002")).toBeTruthy();
+    expect(within(panel).getByText("轻微故障")).toBeTruthy();
+    expect(within(panel).getAllByRole("link", { name: "查看来源日志" })).toHaveLength(2);
+  });
+
+  it("设备详情来源日志跳转携带对应日志 ID", async () => {
+    const panel = await openArchiveDetail([
+      siteLogUsage({ site_log_id: "special log/1", log_no: "LOG-SPECIAL" }),
+    ]);
+    const link = within(panel).getByRole("link", { name: "查看来源日志" });
+    expect(link.getAttribute("href")).toBe("/site-logs?logId=special%20log%2F1");
   });
 });

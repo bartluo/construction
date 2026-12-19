@@ -408,6 +408,23 @@ class EquipmentPatch(_MoneyModel, _TimeAwareModel):
     note: str | None = Field(default=None, max_length=1000)
 
 
+class SiteLogEquipmentUsage(BaseModel):
+    """施工日志设备投入只读摘要：仅用于追溯，不进入设备正式台账。"""
+
+    site_log_id: str
+    log_no: str = ""
+    log_date: date | None = None
+    construction_location: str = ""
+    equipment_id: str
+    equipment_name: str = ""
+    equipment_no: str = ""
+    machine_shift: Decimal | None = None
+    usage_hours: Decimal | None = None
+    work_status: str = ""
+    fault_status: str = ""
+    remark: str = ""
+
+
 class Equipment(BaseModel):
     id: str
     project_id: str
@@ -435,6 +452,7 @@ class Equipment(BaseModel):
     note: str = ""
     attachments: list[Attachment] = Field(default_factory=list)
     status_events: list[StatusEvent] = Field(default_factory=list)
+    site_log_usages: list[SiteLogEquipmentUsage] = Field(default_factory=list)
     idempotency_key: str | None = None
     created_at: datetime
     updated_at: datetime
@@ -1131,6 +1149,12 @@ class SafetyHazardLookup(Protocol):
     def __call__(self, project_id: str, hazard_id: str) -> Any: ...
 
 
+class SiteLogEquipmentUsageLookup(Protocol):
+    """施工日志设备投入只读摘要查询：不修改施工日志或设备台账。"""
+
+    def __call__(self, project_id: str, equipment_id: str) -> list[SiteLogEquipmentUsage]: ...
+
+
 # ---------------- Repository ----------------
 class EquipmentRepository(Protocol):
     """施工设备数据仓储接口：按项目隔离，编号与状态流转线程安全。"""
@@ -1347,6 +1371,7 @@ class InMemoryEquipmentRepository:
         resource_lookup: ResourceLookup | None = None,
         safety_inspection_lookup: SafetyInspectionLookup | None = None,
         safety_hazard_lookup: SafetyHazardLookup | None = None,
+        site_log_equipment_usage_lookup: SiteLogEquipmentUsageLookup | None = None,
     ) -> None:
         self._categories: dict[str, dict[str, Category]] = {}
         self._equipment: dict[str, dict[str, Equipment]] = {}
@@ -1368,6 +1393,7 @@ class InMemoryEquipmentRepository:
         self._resource_lookup = resource_lookup
         self._safety_inspection_lookup = safety_inspection_lookup
         self._safety_hazard_lookup = safety_hazard_lookup
+        self._site_log_equipment_usage_lookup = site_log_equipment_usage_lookup
 
     # ---------- 内部工具 ----------
     def _cat(self, project_id: str) -> dict[str, Category]:
@@ -1800,7 +1826,13 @@ class InMemoryEquipmentRepository:
 
     def get_equipment(self, project_id: str, equipment_id: str) -> Equipment:
         with self._lock:
-            return self._copy(self._equipment_or_404(project_id, equipment_id))
+            equipment = self._copy(self._equipment_or_404(project_id, equipment_id))
+        usages = (
+            self._site_log_equipment_usage_lookup(project_id, equipment_id)
+            if self._site_log_equipment_usage_lookup
+            else []
+        )
+        return equipment.model_copy(update={"site_log_usages": usages}, deep=True)
 
     def update_equipment(
         self, project_id: str, equipment_id: str, data: EquipmentPatch
@@ -3574,6 +3606,12 @@ class InMemoryEquipmentRepository:
         self._sync_overdue(project_id)
         with self._lock:
             equipment = self._copy(self._equipment_or_404(project_id, equipment_id))
+        usages = (
+            self._site_log_equipment_usage_lookup(project_id, equipment_id)
+            if self._site_log_equipment_usage_lookup
+            else []
+        )
+        equipment = equipment.model_copy(update={"site_log_usages": usages}, deep=True)
         data = self._snapshot(project_id)
 
         def pick(key: str) -> list[Any]:

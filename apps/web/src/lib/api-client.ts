@@ -5891,6 +5891,21 @@ export type EquipmentCategoryInput = Pick<EquipmentCategory, "kind" | "code" | "
 
 export type EquipmentCategoryPatch = Partial<Pick<EquipmentCategory, "name" | "description" | "enabled">>;
 
+export interface SiteLogEquipmentUsage {
+  site_log_id: string;
+  log_no: string;
+  log_date: string | null;
+  construction_location: string;
+  equipment_id: string;
+  equipment_name: string;
+  equipment_no: string;
+  machine_shift: string | null;
+  usage_hours: string | null;
+  work_status: string;
+  fault_status: string;
+  remark: string;
+}
+
 export interface Equipment {
   id: string;
   project_id: string;
@@ -5918,6 +5933,7 @@ export interface Equipment {
   note: string;
   attachments: EquipmentAttachment[];
   status_events: EquipmentStatusEvent[];
+  site_log_usages: SiteLogEquipmentUsage[];
   idempotency_key: string | null;
   created_at: string;
   updated_at: string;

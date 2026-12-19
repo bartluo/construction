@@ -776,6 +776,9 @@ def test_equipment_record_does_not_modify_equipment_status(client: TestClient) -
     after = client.get(
         f"{BASE}/projects/{project_id}/equipment/equipment/{equipment_id}", headers=_headers()
     ).json()["data"]
+    # 新增的 site_log_usages 为只读追溯摘要；设备档案本身不得被写入修改
+    assert before.pop("site_log_usages") == []
+    assert after.pop("site_log_usages")[-1]["equipment_id"] == equipment_id
     assert after == before
 
 
