@@ -8,9 +8,12 @@ Decimal 精度、负数拒绝、关联校验（存在性 + 项目归属）、状
 
 from __future__ import annotations
 
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import pairwise
 from threading import Barrier
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -25,6 +28,7 @@ from app.modules.site_log import (
     LaborInput,
     MaterialUseInput,
     QualitySafetyInput,
+    SiteLog,
     SiteLogInput,
     SiteLogPatch,
     WorkItemInput,
@@ -1904,3 +1908,462 @@ def test_raw_snapshot_does_not_carry_wbs_evidence() -> None:
     assert raw.wbs_tasks == []
     raw.material_records.append(MaterialUseInput(**_mat("钢筋")))
     assert repo.get_raw_log(project_id, log.id).material_records == []
+
+
+# ---------------------------------------------------------------------------
+# FIX-02：原始日志快照无锁读取的数据竞争回归
+# ---------------------------------------------------------------------------
+
+
+def _snapshot_repo() -> InMemorySiteLogRepository:
+    """真实 Repository（非 Mock Lookup），WBS Lookup 返回同项目任务对象。"""
+    return InMemorySiteLogRepository(
+        project_exists=lambda project_id: True,
+        wbs_lookup=lambda project_id, task_id: object(),
+    )
+
+
+def _assert_consistent_log(log: object) -> None:
+    """快照字段必须来自同一时刻：同一批写入的物料记录批次标记一致。"""
+    records = list(getattr(log, "material_records", None) or [])
+    tags = {record.material_name[-1:] for record in records}
+    task_ids = {record.wbs_task_id for record in records}
+    assert len(tags) <= 1, f"快照包含不同写入批次的物料记录：{tags}"
+    assert len(task_ids) <= 1, f"快照包含不同批次的任务关联：{task_ids}"
+
+
+def test_snapshot_reads_stable_while_creating_logs() -> None:
+    """1. 多线程同时新增日志与读取原始快照：无字典迭代异常，快照始终完整。"""
+    project_id = "SNAP1"
+    repo = _snapshot_repo()
+    writers, readers = 6, 6
+    rounds = 20
+    barrier = Barrier(writers + readers)
+
+    def write(index: int) -> int:
+        barrier.wait()
+        for round_index in range(rounds):
+            repo.create_log(project_id, _direct_input(title=f"写{index}-{round_index}"))
+        return rounds
+
+    def read(_: int) -> list[int]:
+        barrier.wait()
+        sizes: list[int] = []
+        for _ in range(rounds):
+            items = repo.list_raw_logs(project_id)
+            for item in items:
+                assert item.log_no and item.title
+                assert item.wbs_tasks == []
+            sizes.append(len(items))
+        return sizes
+
+    def run() -> tuple[list[int], list[list[int]]]:
+        jobs = [("write", index) for index in range(writers)] + [
+            ("read", index) for index in range(readers)
+        ]
+        with ThreadPoolExecutor(max_workers=writers + readers) as executor:
+            futures = [
+                executor.submit(write, index) if kind == "write" else executor.submit(read, index)
+                for kind, index in jobs
+            ]
+            results = [future.result() for future in futures]
+        return results[:writers], results[writers:]
+
+    written, read_sizes = _run_with_timeout(run)
+    assert written == [rounds] * writers
+    assert all(isinstance(size, int) for sizes in read_sizes for size in sizes)
+    assert len(repo.list_raw_logs(project_id)) == writers * rounds
+
+
+def test_snapshot_not_torn_by_concurrent_material_replacement() -> None:
+    """2a. 快照生成期间发生整批替换：快照仍取自替换前的完整状态，不出现字段混搭。
+
+    通过延迟快照自身的深拷贝，确定性地把写入安排在读取中途；修复前快照锁缺失，
+    读取线程会读到替换后的对象，得到从未存在过的字段组合。
+    """
+    project_id = "SNAP2A"
+    repo = _snapshot_repo()
+    log_id = repo.create_log(project_id, _direct_input()).id
+
+    def batch(tag: str) -> list[MaterialUseInput]:
+        return [
+            MaterialUseInput(**_mat(f"钢筋{tag}", wbs_task_id=f"T-{tag}")),
+            MaterialUseInput(**_mat(f"混凝土{tag}", wbs_task_id=f"T-{tag}")),
+        ]
+
+    repo.set_material_records(project_id, log_id, batch("A"))
+    reading = threading.Event()
+    written = threading.Event()
+    snapshots: list[SiteLog] = []
+    original_copy = SiteLog.model_copy
+    copy_called = False
+
+    def slow_copy(self: SiteLog, **kwargs: object) -> SiteLog:
+        nonlocal copy_called
+        if threading.current_thread() is reader and not copy_called:
+            copy_called = True
+            reading.set()
+            # writer 若能写入会置 written；修复后它会被 _lock 阻塞，这里超时后继续
+            written.wait(1)
+        return original_copy(self, **kwargs)
+
+    def read() -> None:
+        snapshots.append(repo.list_raw_logs(project_id)[0])
+
+    def write() -> None:
+        reading.wait(5)
+        repo.set_material_records(project_id, log_id, batch("B"))
+        written.set()
+
+    reader = threading.Thread(target=read)
+    writer = threading.Thread(target=write)
+    with patch.object(SiteLog, "model_copy", slow_copy):
+        reader.start()
+        writer.start()
+        reader.join(20)
+        writer.join(20)
+    assert not reader.is_alive() and not writer.is_alive(), "读写未在超时内完成，疑似死锁"
+    snapshot = snapshots[0]
+
+    _assert_consistent_log(snapshot)
+    # 修复后快照与写入严格互斥：快照为替换前完整状态，仓储内已是替换后的状态
+    assert [record.material_name for record in snapshot.material_records] == ["钢筋A", "混凝土A"]
+    assert [r.material_name for r in repo.get_raw_log(project_id, log_id).material_records] == [
+        "钢筋B",
+        "混凝土B",
+    ]
+
+
+def test_snapshot_fields_consistent_while_updating_materials() -> None:
+    """2b. 多线程持续替换物料记录与读取快照：快照始终取自同一批次。"""
+    project_id = "SNAP2"
+    repo = _snapshot_repo()
+    log_id = repo.create_log(project_id, _direct_input()).id
+    barrier = Barrier(2)
+    rounds = 200
+    original_copy = SiteLog.model_copy
+
+    def slow_copy(self: SiteLog, **kwargs: object) -> SiteLog:
+        time.sleep(0.001)
+        return original_copy(self, **kwargs)
+
+    def write(_: int) -> int:
+        barrier.wait()
+        for round_index in range(rounds):
+            tag = "A" if round_index % 2 == 0 else "B"
+            repo.set_material_records(
+                project_id,
+                log_id,
+                [
+                    MaterialUseInput(**_mat(f"钢筋{tag}", wbs_task_id=f"T-{tag}")),
+                    MaterialUseInput(**_mat(f"混凝土{tag}", wbs_task_id=f"T-{tag}")),
+                ],
+            )
+        return rounds
+
+    def read(_: int) -> int:
+        barrier.wait()
+        for _ in range(rounds):
+            _assert_consistent_log(repo.get_raw_log(project_id, log_id))
+            _assert_consistent_log(repo.list_raw_logs(project_id)[0])
+        return rounds
+
+    def run() -> list[int]:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(write, 0), executor.submit(read, 0)]
+            return [future.result() for future in futures]
+
+    with patch.object(SiteLog, "model_copy", slow_copy):
+        assert _run_with_timeout(run) == [rounds, rounds]
+
+
+def test_snapshot_complete_while_status_and_attachments_change() -> None:
+    """3. 多线程同时修改日志状态、附件与读取快照：快照数据完整可解析。"""
+    project_id = "SNAP3"
+    repo = _snapshot_repo()
+    log_id = repo.create_log(project_id, _direct_input()).id
+    repo.link_wbs_tasks(project_id, log_id, ["T1"])
+    barrier = Barrier(2)
+    rounds = 60
+
+    def write(_: int) -> int:
+        barrier.wait()
+        for round_index in range(rounds):
+            repo.submit_log(project_id, log_id, "提交")
+            repo.return_log(project_id, log_id, "退回")
+            repo.add_attachment(
+                project_id,
+                log_id,
+                AttachmentInput(category="photo", file_name=f"{round_index}.jpg"),
+            )
+            repo.update_log(project_id, log_id, SiteLogPatch(title=f"标题{round_index}"))
+        return rounds
+
+    def read(_: int) -> int:
+        barrier.wait()
+        for _ in range(rounds * 4):
+            for item in repo.list_raw_logs(project_id):
+                assert item.project_id == project_id
+                assert item.status in ("draft", "submitted", "returned", "archived")
+                assert item.weekday == "星期一"
+                assert item.wbs_task_ids == ["T1"]
+                for attachment in item.attachments:
+                    assert attachment.file.name.endswith(".jpg")
+        return rounds * 4
+
+    def run() -> list[int]:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(write, 0), executor.submit(read, 0)]
+            return [future.result() for future in futures]
+
+    assert _run_with_timeout(run) == [rounds, rounds * 4]
+    assert len(repo.get_log(project_id, log_id).attachments) == rounds
+
+
+def test_snapshot_fully_isolated_from_internal_objects() -> None:
+    """4. 快照与仓库内部对象完全隔离：外部修改快照不影响业务数据。"""
+    project_id = "SNAP4"
+    repo = _snapshot_repo()
+    log_id = repo.create_log(project_id, _direct_input()).id
+    repo.set_material_records(project_id, log_id, [MaterialUseInput(**_mat("钢筋"))])
+
+    raw = repo.get_raw_log(project_id, log_id)
+    raw.material_records.clear()
+    raw.material_records.append(
+        MaterialUseInput(**_mat("篡改", wbs_task_id="T-X"))
+    )
+    raw.wbs_task_ids.append("T-Y")
+    listed = repo.list_raw_logs(project_id)[0]
+    listed.title = "被篡改的标题"
+    listed.material_records.clear()
+
+    stored = repo.get_raw_log(project_id, log_id)
+    assert [record.material_name for record in stored.material_records] == ["钢筋"]
+    assert stored.wbs_task_ids == []
+    assert stored.title == "5号施工日志"
+    assert len(repo.get_log(project_id, log_id).material_records) == 1
+
+
+def test_snapshot_stable_during_mixed_concurrent_operations() -> None:
+    """5. 并发新增、修改、关联、提交期间，快照读取保持稳定。"""
+    project_id = "SNAP5"
+    repo = _snapshot_repo()
+    barrier = Barrier(3)
+    rounds = 40
+
+    def create(_: int) -> int:
+        barrier.wait()
+        for round_index in range(rounds):
+            log = repo.create_log(project_id, _direct_input(title=f"新建{round_index}"))
+            repo.link_wbs_tasks(project_id, log.id, ["T1"])
+        return rounds
+
+    def mutate(_: int) -> int:
+        barrier.wait()
+        log_id = repo.create_log(project_id, _direct_input(title="被修改日志")).id
+        for round_index in range(rounds):
+            repo.update_log(project_id, log_id, SiteLogPatch(overview=f"概览{round_index}"))
+            repo.set_material_records(
+                project_id,
+                log_id,
+                [
+                    MaterialUseInput(**_mat(f"物料{round_index}a")),
+                    MaterialUseInput(**_mat(f"物料{round_index}b")),
+                ],
+            )
+            repo.set_labor_records(project_id, log_id, [LaborInput(worker_count="5")])
+        return rounds
+
+    def read(_: int) -> int:
+        barrier.wait()
+        for _ in range(rounds * 3):
+            items = repo.list_raw_logs(project_id)
+            for item in items:
+                assert item.project_id == project_id
+                assert item.wbs_tasks == []
+                _assert_consistent_log(item)
+        return rounds * 3
+
+    def run() -> list[int]:
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = [
+                executor.submit(create, 0),
+                executor.submit(mutate, 0),
+                executor.submit(read, 0),
+            ]
+            return [future.result() for future in futures]
+
+    assert _run_with_timeout(run) == [rounds, rounds, rounds * 3]
+    assert len(repo.list_raw_logs(project_id)) == rounds + 1
+
+
+def test_concurrent_snapshot_read_and_log_writes_no_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """6. 真实装配下 WBS 任务详情与日志写入并发执行，不死锁。"""
+    client, _ = _real_client(monkeypatch)
+    project_id = _make_project(client, "SNAP6", "快照并发6")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_ids = [_create_log(client, project_id, title=f"日志{i}") for i in range(10)]
+    barrier = Barrier(len(log_ids) + 8)
+
+    def write(index: int) -> int:
+        barrier.wait()
+        log_id = log_ids[index]
+        link = client.post(
+            f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks",
+            json={"task_ids": [task_id]},
+            headers=_headers(),
+        )
+        materials = _set_materials(
+            client, project_id, log_id, [_mat("钢筋", wbs_task_id=task_id)]
+        )
+        return link.status_code + materials.status_code
+
+    def read(_: int) -> int:
+        barrier.wait()
+        return client.get(
+            f"{BASE}/projects/{project_id}/wbs/{task_id}", headers=_headers()
+        ).status_code
+
+    def run() -> list[int]:
+        with ThreadPoolExecutor(max_workers=len(log_ids) + 8) as executor:
+            futures = [
+                executor.submit(write, index) if kind == "write" else executor.submit(read, index)
+                for kind, index in [("write", i) for i in range(len(log_ids))]
+                + [("read", i) for i in range(8)]
+            ]
+            return [future.result() for future in futures]
+
+    results = _run_with_timeout(run)
+    assert results[: len(log_ids)] == [400] * len(log_ids)  # 两次调用均 200
+    assert results[len(log_ids) :] == [200] * 8
+
+
+def test_concurrent_snapshot_heavy_task_detail_no_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """7. 施工日志列表（经快照组装证据）与 WBS 任务详情并发执行，不死锁。"""
+    client, _ = _real_client(monkeypatch)
+    project_id = _make_project(client, "SNAP7", "快照并发7")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    for index in range(8):
+        log_id = _create_log(client, project_id, title=f"列表{index}")
+        client.post(
+            f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks",
+            json={"task_ids": [task_id]},
+            headers=_headers(),
+        )
+        _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=task_id)])
+    kinds = ["list", "get", "progress"] * 6
+    barrier = Barrier(len(kinds))
+
+    def call(kind: str) -> int:
+        barrier.wait()
+        if kind == "list":
+            path = f"{BASE}/site-logs/{project_id}/logs"
+        elif kind == "get":
+            path = f"{BASE}/projects/{project_id}/wbs/{task_id}"
+        else:
+            path = f"{BASE}/projects/{project_id}/wbs/{task_id}/progress"
+        return client.get(path, headers=_headers()).status_code
+
+    def run() -> list[int]:
+        with ThreadPoolExecutor(max_workers=len(kinds)) as executor:
+            futures = [executor.submit(call, kind) for kind in kinds]
+            return [future.result() for future in futures]
+
+    codes = _run_with_timeout(run)
+    assert codes[0::3] == [200] * 6
+    assert codes[1::3] == [200] * 6
+
+
+def test_concurrent_snapshot_matches_stored_materials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """8. 并发结束后，WBS 物料摘要与施工日志真实物料记录一致。"""
+    client, _ = _real_client(monkeypatch)
+    project_id = _make_project(client, "SNAP8", "快照并发8")
+    t1 = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    t2 = _make_wbs(client, project_id, "1.2", "混凝土工程")
+    log_ids = [_create_log(client, project_id, title=f"日志{i}") for i in range(8)]
+    barrier = Barrier(len(log_ids))
+
+    def write(index: int) -> int:
+        barrier.wait()
+        task_id = t1 if index % 2 == 0 else t2
+        name = "钢筋" if task_id == t1 else "混凝土"
+        return _set_materials(
+            client, project_id, log_ids[index], [_mat(name, wbs_task_id=task_id)]
+        ).status_code
+
+    def run() -> list[int]:
+        with ThreadPoolExecutor(max_workers=len(log_ids)) as executor:
+            futures = [executor.submit(write, index) for index in range(len(log_ids))]
+            return [future.result() for future in futures]
+
+    assert _run_with_timeout(run) == [200] * len(log_ids)
+    expected: dict[str, list[str]] = {t1: [], t2: []}
+    for index, log_id in enumerate(log_ids):
+        task_id = t1 if index % 2 == 0 else t2
+        records = _materials(client, project_id, log_id)
+        assert len(records) == 1
+        expected[task_id].append(records[0]["material_name"])
+    for task_id, names in expected.items():
+        detail = _task_detail(client, project_id, task_id)
+        assert [brief["material_name"] for brief in detail["material_usages"]] == names
+        for brief in detail["material_usages"]:
+            assert brief["log_no"] and brief["log_date"]
+            assert brief["specification"] and brief["unit"]
+
+
+def test_concurrent_snapshots_keep_project_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """9. 多项目并发操作时，快照严格项目隔离。"""
+    client, _ = _real_client(monkeypatch)
+    project_ids = [_make_project(client, f"SNAP9{c}", f"隔离项目{c}") for c in "ABCD"]
+    tasks = {
+        project_id: _make_wbs(client, project_id, "1.1", f"{index}号任务")
+        for index, project_id in enumerate(project_ids)
+    }
+    logs = {project_id: _create_log(client, project_id) for project_id in project_ids}
+    barrier = Barrier(len(project_ids) * 2)
+
+    def write(project_id: str) -> int:
+        barrier.wait()
+        name = f"物料{project_ids.index(project_id)}"
+        return _set_materials(
+            client, project_id, logs[project_id], [_mat(name, wbs_task_id=tasks[project_id])]
+        ).status_code
+
+    def read(project_id: str) -> list[str]:
+        barrier.wait()
+        return [brief["material_name"] for brief in _task_detail(
+            client, project_id, tasks[project_id]
+        )["material_usages"]]
+
+    def run() -> tuple[list[int], list[list[str]]]:
+        with ThreadPoolExecutor(max_workers=len(project_ids) * 2) as executor:
+            writes = [executor.submit(write, pid) for pid in project_ids]
+            reads = [executor.submit(read, pid) for pid in project_ids]
+            return [f.result() for f in writes], [f.result() for f in reads]
+
+    write_codes, snapshots = _run_with_timeout(run)
+    assert write_codes == [200] * len(project_ids)
+    for index, project_id in enumerate(project_ids):
+        names = snapshots[index]
+        assert names in ([], [f"物料{index}"])
+        detail = _task_detail(client, project_id, tasks[project_id])
+        assert [b["material_name"] for b in detail["material_usages"]] == [f"物料{index}"]
+        # 跨项目任务不可见
+        other = project_ids[(index + 1) % len(project_ids)]
+        assert client.get(
+            f"{BASE}/projects/{other}/wbs/{tasks[project_id]}", headers=_headers()
+        ).status_code == 404
+        assert (
+            _set_materials(
+                client, project_id, logs[project_id], [_mat("跨项目", wbs_task_id=tasks[other])]
+            ).status_code
+            == 422
+        )

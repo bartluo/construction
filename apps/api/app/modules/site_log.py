@@ -595,6 +595,11 @@ class InMemorySiteLogRepository:
     - 关联数据仅通过只读 lookup 校验项目归属，不修改上游。
     - 实例持有 RLock，所有读写与编号生成/写入、状态检查/更新/事件追加均在同一临界区内。
     - 对外返回 Pydantic 深拷贝，不暴露内部可变对象。
+    - 锁顺序约定：所有跨仓储回调（WBS / 物料 / 设备 / 质量 / 安全 Lookup）一律在
+      `_lock` 之外发起；`_lock` 内只做纯本地读写与深拷贝，不回调任何其它仓储。
+      因此 WBS 持锁 → 本仓储原始快照（获取 `_lock`）时，不会有人持有 `_lock`
+      反向等待 WBS 锁，锁图无环；同时原始快照与业务写入共用 `_lock`，
+      读写严格互斥，深拷贝期间对象不会被并发修改。
     """
 
     def __init__(
@@ -678,6 +683,16 @@ class InMemorySiteLogRepository:
         ]
         return log.model_copy(update={"wbs_tasks": briefs})
 
+    def _locked(self, project_id: str, log_id: str) -> SiteLog:
+        """在 `_lock` 内取日志深拷贝，用于锁外组装响应，避免锁外读到并发修改。"""
+        with self._lock:
+            self._require_project(project_id)
+            return self._require_log(project_id, log_id).model_copy(deep=True)
+
+    def _detail(self, log: SiteLog) -> SiteLogDetail:
+        """锁外组装详情响应：此处才回调 WBS Lookup，此时不持有本仓储业务锁。"""
+        return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+
     def _check_equipment(self, project_id: str, equipment_id: str | None) -> None:
         if equipment_id and self._equipment_lookup:
             try:
@@ -717,7 +732,7 @@ class InMemorySiteLogRepository:
     ) -> list[SiteLog]:
         with self._lock:
             self._require_project(project_id)
-            items = list(self._bucket(project_id).values())
+            items = [item.model_copy(deep=True) for item in self._bucket(project_id).values()]
             if log_date is not None:
                 items = [item for item in items if item.log_date == log_date]
             if status is not None:
@@ -733,16 +748,11 @@ class InMemorySiteLogRepository:
                     or needle in item.construction_team.lower()
                 ]
             items = sorted(items, key=lambda item: (item.log_date, item.log_no), reverse=True)
-            return [
-                SiteLog.model_validate(self._with_wbs_tasks(item).model_dump())
-                for item in items
-            ]
+        # WBS 证据在锁外组装，避免持有业务锁时获取 WBS 锁
+        return [self._detail(item) for item in items]
 
     def get_log(self, project_id: str, log_id: str) -> SiteLogDetail:
-        with self._lock:
-            self._require_project(project_id)
-            log = self._require_log(project_id, log_id)
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     def list_raw_logs(self, project_id: str) -> list[SiteLog]:
         """原始只读快照：仅返回当前项目施工日志及其物料记录，不附加 WBS 证据、不回调 WBS。
@@ -750,30 +760,31 @@ class InMemorySiteLogRepository:
         供 WBS 侧反向查询物料使用记录使用，避免 WBS 持锁 → 本仓储 → WBS 的递归与锁嵌套。
         返回深拷贝，调用方无法修改仓储内数据。
 
-        注意：此方法不获取仓储锁（仅读取原子替换的字典引用），以便在 WBS 持锁期间安全调用，
-        彻底消除双仓储锁顺序反转。
+        并发安全：快照生成与业务写入共用 `_lock`，读写严格互斥，深拷贝期间对象不会被
+        并发修改；`_lock` 内只做纯本地读取与深拷贝、不回调 WBS，因此 WBS 持锁调用本方法
+        时不会形成锁反转，读取到的每份快照都取自某一时刻的完整业务对象。
         """
-        self._require_project(project_id)
-        items = sorted(
-            self._bucket(project_id).values(),
-            key=lambda item: (item.log_date, item.log_no),
-            reverse=True,
-        )
-        return [item.model_copy(deep=True) for item in items]
+        with self._lock:
+            self._require_project(project_id)
+            items = sorted(
+                list(self._bucket(project_id).values()),
+                key=lambda item: (item.log_date, item.log_no),
+                reverse=True,
+            )
+            return [item.model_copy(deep=True) for item in items]
 
     def get_raw_log(self, project_id: str, log_id: str) -> SiteLog:
-        """原始只读单条快照：不附加 WBS 证据、不回调 WBS，返回深拷贝；同样不获取仓储锁。"""
-        self._require_project(project_id)
-        return self._require_log(project_id, log_id).model_copy(deep=True)
+        """原始只读单条快照：不附加 WBS 证据、不回调 WBS，返回深拷贝；同样持有 `_lock`。"""
+        with self._lock:
+            self._require_project(project_id)
+            return self._require_log(project_id, log_id).model_copy(deep=True)
 
     def link_wbs_tasks(self, project_id: str, log_id: str, task_ids: list[str]) -> SiteLogDetail:
+        # WBS 校验在业务锁之外完成，避免持有 SiteLog 锁时获取 WBS 锁
         with self._lock:
             self._require_project(project_id)
             log = self._require_log(project_id, log_id)
             self._writable(log)
-            # 校验全部任务（存在 + 同项目），失败不写入
-            for task_id in task_ids:
-                self._check_wbs(project_id, task_id)
             existing = set(log.wbs_task_ids)
             new_ids: list[str] = []
             for task_id in task_ids:
@@ -782,11 +793,19 @@ class InMemorySiteLogRepository:
                 if task_id in new_ids:
                     raise BusinessRuleError("同一 WBS 任务不得重复关联")
                 new_ids.append(task_id)
+        # 校验全部任务（存在 + 同项目），失败不写入
+        for task_id in new_ids:
+            self._check_wbs(project_id, task_id)
+        with self._lock:
+            self._require_project(project_id)
+            log = self._require_log(project_id, log_id)
+            self._writable(log)
+            for task_id in new_ids:
+                if task_id in log.wbs_task_ids:
+                    raise BusinessRuleError("该 WBS 任务已关联，请勿重复关联")
             log.wbs_task_ids = sorted(set(log.wbs_task_ids) | set(new_ids))
             log.updated_at = _now()
-            bucket = self._bucket(project_id)
-            bucket[log_id] = log
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     def unlink_wbs_task(self, project_id: str, log_id: str, task_id: str) -> SiteLogDetail:
         with self._lock:
@@ -795,9 +814,7 @@ class InMemorySiteLogRepository:
             self._writable(log)
             log.wbs_task_ids = [tid for tid in log.wbs_task_ids if tid != task_id]
             log.updated_at = _now()
-            bucket = self._bucket(project_id)
-            bucket[log_id] = log
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     def create_log(self, project_id: str, data: SiteLogInput) -> SiteLogDetail:
         with self._lock:
@@ -829,7 +846,7 @@ class InMemorySiteLogRepository:
                 updated_at=now,
             )
             bucket[log.id] = log
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log.id))
 
     def update_log(self, project_id: str, log_id: str, data: SiteLogPatch) -> SiteLogDetail:
         with self._lock:
@@ -842,7 +859,7 @@ class InMemorySiteLogRepository:
             if "log_date" in patch:
                 log.weekday = _weekday(log.log_date)
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     # ---- 状态流转 ----
     def submit_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
@@ -859,7 +876,7 @@ class InMemorySiteLogRepository:
             log.status = "submitted"
             log.events.append(_event("submit", from_status, "submitted", comment))
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     def return_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
         with self._lock:
@@ -870,7 +887,7 @@ class InMemorySiteLogRepository:
             log.status = "returned"
             log.events.append(_event("return", "submitted", "returned", comment))
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     def archive_log(self, project_id: str, log_id: str, comment: str) -> SiteLogDetail:
         with self._lock:
@@ -883,19 +900,23 @@ class InMemorySiteLogRepository:
             log.status = "archived"
             log.events.append(_event("archive", "submitted", "archived", comment))
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     # ---- 施工内容 ----
     def add_work_item(self, project_id: str, log_id: str, data: WorkItemInput) -> SiteLogDetail:
         with self._lock:
             self._require_project(project_id)
+            self._writable(self._require_log(project_id, log_id))
+        # WBS 校验在业务锁之外完成
+        self._check_wbs(project_id, data.wbs_task_id)
+        with self._lock:
+            self._require_project(project_id)
             log = self._require_log(project_id, log_id)
             self._writable(log)
-            self._check_wbs(project_id, data.wbs_task_id)
             item = WorkItem(id=_new_id("wi"), **data.model_dump())
             log.work_items.append(item)
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     def remove_work_item(self, project_id: str, log_id: str, item_id: str) -> SiteLogDetail:
         with self._lock:
@@ -904,7 +925,7 @@ class InMemorySiteLogRepository:
             self._writable(log)
             log.work_items = [item for item in log.work_items if item.id != item_id]
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     # ---- 人员投入 ----
     def set_labor_records(
@@ -919,7 +940,7 @@ class InMemorySiteLogRepository:
                 LaborRecord(id=_new_id("lb"), **item.model_dump()) for item in items
             ]
             log.updated_at = now
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     # ---- 设备投入 ----
     def set_equipment_records(
@@ -927,16 +948,18 @@ class InMemorySiteLogRepository:
     ) -> SiteLogDetail:
         with self._lock:
             self._require_project(project_id)
+            self._writable(self._require_log(project_id, log_id))
+        for item in items:
+            self._check_equipment(project_id, item.equipment_id)
+        with self._lock:
+            self._require_project(project_id)
             log = self._require_log(project_id, log_id)
             self._writable(log)
-            for item in items:
-                self._check_equipment(project_id, item.equipment_id)
-            now = _now()
             log.equipment_records = [
                 EquipmentRecord(id=_new_id("eq"), **item.model_dump()) for item in items
             ]
-            log.updated_at = now
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+            log.updated_at = _now()
+        return self._detail(self._locked(project_id, log_id))
 
     # ---- 材料使用 ----
     def set_material_records(
@@ -960,9 +983,7 @@ class InMemorySiteLogRepository:
             ]
             log.updated_at = _now()
         # 第三阶段：锁外组装响应（读取 WBS 证据），避免 SiteLog 持锁时反向获取 WBS 锁
-        with self._lock:
-            updated = self._require_log(project_id, log_id)
-        return SiteLogDetail.model_validate(self._with_wbs_tasks(updated).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     # ---- 质量与安全 ----
     def set_quality_safety(
@@ -970,14 +991,17 @@ class InMemorySiteLogRepository:
     ) -> SiteLogDetail:
         with self._lock:
             self._require_project(project_id)
+            self._writable(self._require_log(project_id, log_id))
+        self._check_quality(project_id, data.quality_issue_id)
+        self._check_safety(project_id, data.safety_issue_id)
+        with self._lock:
+            self._require_project(project_id)
             log = self._require_log(project_id, log_id)
             self._writable(log)
-            self._check_quality(project_id, data.quality_issue_id)
-            self._check_safety(project_id, data.safety_issue_id)
             record = QualitySafetyRecord(id=_new_id("qs"), **data.model_dump())
             log.quality_safety = [record]
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     # ---- 现场协调 ----
     def set_coordination(
@@ -990,7 +1014,7 @@ class InMemorySiteLogRepository:
             record = CoordinationRecord(id=_new_id("cd"), **data.model_dump())
             log.coordination = [record]
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     # ---- 附件 ----
     def add_attachment(self, project_id: str, log_id: str, data: AttachmentInput) -> SiteLogDetail:
@@ -1012,7 +1036,7 @@ class InMemorySiteLogRepository:
             )
             log.attachments.append(attachment)
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     def remove_attachment(self, project_id: str, log_id: str, attachment_id: str) -> SiteLogDetail:
         with self._lock:
@@ -1021,7 +1045,7 @@ class InMemorySiteLogRepository:
             self._writable(log)
             log.attachments = [item for item in log.attachments if item.id != attachment_id]
             log.updated_at = _now()
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        return self._detail(self._locked(project_id, log_id))
 
     # ---- 统计（真实日志） ----
     def statistics(self, project_id: str) -> SiteLogStatistics:
