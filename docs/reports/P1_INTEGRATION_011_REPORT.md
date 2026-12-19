@@ -102,10 +102,10 @@
 
 | Workflow | Run ID | 结论 | Job 真实结论 |
 | --- | --- | --- | --- |
-| backend-ci | `50496810739` | 见推送后确认 | 见推送后确认 |
-| frontend-ci | `50496810744` | 见推送后确认 | 见推送后确认 |
+| backend-ci | `50496810739` | success | `api-test` success、`compose-validate` success、`worker-test` success |
+| frontend-ci | `50496810744` | success | `web-check` success |
 
-以上 Run 均对应功能提交 `d999633`，在功能提交推送后立即创建。最终结论以 GitHub Actions 实际返回为准，已在交付回复中同步。
+以上 Run 均对应功能提交 `d999633`。`api-test` 包含 Ruff lint、Mypy type check 与 Pytest（无数据库实现授权模式，`--ignore=tests/test_b1_database.py`）；`worker-test` 使用真实 Redis；`web-check` 包含 ESLint、TypeScript 类型检查、Vitest 与 Next.js production build。存在既有 Node.js 20 弃用注解，未影响 job 结论。
 
 ## 九、数据库边界与治理状态
 
