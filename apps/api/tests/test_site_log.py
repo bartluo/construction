@@ -1651,3 +1651,256 @@ def test_material_link_generates_no_outbound_record(client: TestClient) -> None:
         assert resp.status_code == 200, resp.text
         assert resp.json()["data"] == []
     assert _movement_count(client, project_id) == movements_before
+
+
+# ---------------------------------------------------------------------------
+# FIX-01：物料使用记录与 WBS 双向查询递归 / 双仓储锁顺序回归
+# ---------------------------------------------------------------------------
+
+# 死锁测试超时保护（秒）：超时即判定为死锁，避免测试永久挂起
+DEADLOCK_TIMEOUT = 20.0
+
+
+def _run_with_timeout(callable_, timeout: float = DEADLOCK_TIMEOUT):
+    """在独立线程执行并设置超时；超时说明出现死锁或递归挂起。
+
+    超时后不等待工作线程退出（否则会卡在线程池关闭处），直接抛出 TimeoutError。
+    """
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        return executor.submit(callable_).result(timeout=timeout)
+    except TimeoutError:
+        pytest.fail(f"并发执行超过 {timeout}s 未完成，疑似死锁")
+    finally:
+        executor.shutdown(wait=False)
+
+
+def _real_client(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, dict[str, int]]:
+    """使用真实 create_app() 仓库装配（非 Mock Lookup），并统计 WBS Lookup 调用次数。"""
+    from app.main import create_app
+
+    app = create_app()
+    counters = {"wbs_lookup": 0}
+    repo = app.state.site_log_repository
+    original = repo._wbs_lookup
+    assert original is not None, "真实装配必须提供 WBS Lookup"
+
+    def counting(project_id: str, task_id: str):
+        counters["wbs_lookup"] += 1
+        return original(project_id, task_id)
+
+    monkeypatch.setattr(repo, "_wbs_lookup", counting)
+    return TestClient(app), counters
+
+
+def test_task_detail_no_recursion_when_log_linked_to_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    """1. 施工日志已关联 WBS 任务时，查询任务详情不会递归。"""
+    client, _ = _real_client(monkeypatch)
+    project_id = _make_project(client, "FIX1", "递归修复1")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_id = _create_log(client, project_id)
+    link = client.post(
+        f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks",
+        json={"task_ids": [task_id]},
+        headers=_headers(),
+    )
+    assert link.status_code == 200, link.text
+    _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=task_id)])
+
+    detail = _run_with_timeout(lambda: _task_detail(client, project_id, task_id))
+    assert [b["material_name"] for b in detail["material_usages"]] == ["钢筋"]
+    # 日志级 WBS 证据仍保留，未因切断递归而丢失
+    assert [b["id"] for b in detail["site_logs"]] == [log_id]
+
+
+def test_multi_logs_multi_tasks_material_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """2. 多日志关联多任务时，任务详情正确展示各自物料摘要。"""
+    client, _ = _real_client(monkeypatch)
+    project_id = _make_project(client, "FIX2", "递归修复2")
+    t1 = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    t2 = _make_wbs(client, project_id, "1.2", "混凝土工程")
+    log_a = _create_log(client, project_id, title="日志A")
+    log_b = _create_log(client, project_id, title="日志B", log_date="2026-01-06")
+    _set_materials(client, project_id, log_a, [_mat("钢筋", wbs_task_id=t1)])
+    _set_materials(
+        client,
+        project_id,
+        log_b,
+        [_mat("混凝土", wbs_task_id=t2), _mat("模板", wbs_task_id=t1)],
+    )
+
+    detail = _task_detail(client, project_id, t1)
+    assert [b["material_name"] for b in detail["material_usages"]] == ["模板", "钢筋"]
+    assert {b["log_date"] for b in detail["material_usages"]} == {"2026-01-05", "2026-01-06"}
+    assert len({b["log_no"] for b in detail["material_usages"]}) == 2
+    t2_detail = _task_detail(client, project_id, t2)
+    assert [b["material_name"] for b in t2_detail["material_usages"]] == ["混凝土"]
+
+
+def test_material_summary_does_not_repeat_wbs_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """3. 查询物料摘要不触发重复 WBS Lookup：每个任务至多一次日志证据查询。"""
+    client, counters = _real_client(monkeypatch)
+    project_id = _make_project(client, "FIX3", "递归修复3")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_ids = [_create_log(client, project_id, title=f"日志{i}") for i in range(3)]
+    for log_id in log_ids:
+        _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=task_id)])
+
+    counters["wbs_lookup"] = 0
+    detail = _run_with_timeout(lambda: _task_detail(client, project_id, task_id))
+    assert len(detail["material_usages"]) == 3
+    # 物料摘要通过原始快照读取，不再经 list_logs 逐条回调 WBS Lookup
+    assert counters["wbs_lookup"] == 0
+
+
+def test_concurrent_material_link_and_task_detail_no_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """5. 真实装配下并发关联物料与查询任务详情，不死锁且数据一致。"""
+    client, _ = _real_client(monkeypatch)
+    project_id = _make_project(client, "FIX5", "锁顺序5")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    log_ids = [_create_log(client, project_id, title=f"并发{i}") for i in range(12)]
+    for log_id in log_ids:
+        client.post(
+            f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks",
+            json={"task_ids": [task_id]},
+            headers=_headers(),
+        )
+    barrier = Barrier(len(log_ids) + 8)
+
+    def write(index: int) -> int:
+        barrier.wait()
+        return _set_materials(
+            client, project_id, log_ids[index], [_mat("钢筋", wbs_task_id=task_id)]
+        ).status_code
+
+    def read(_: int) -> int:
+        barrier.wait()
+        return client.get(
+            f"{BASE}/projects/{project_id}/wbs/{task_id}", headers=_headers()
+        ).status_code
+
+    def run() -> tuple[list[int], list[int]]:
+        # 写入与查询必须同时发起：先各自放行，再按真实并发交错执行
+        jobs = [("write", index) for index in range(len(log_ids))] + [
+            ("read", index) for index in range(8)
+        ]
+        with ThreadPoolExecutor(max_workers=len(jobs)) as executor:
+            futures = [
+                executor.submit(write, index) if kind == "write" else executor.submit(read, index)
+                for kind, index in jobs
+            ]
+            results = [future.result() for future in futures]
+        return results[: len(log_ids)], results[len(log_ids) :]
+
+    writes, reads = _run_with_timeout(run)
+    assert writes == [200] * len(log_ids)
+    assert reads == [200] * 8
+    detail = _task_detail(client, project_id, task_id)
+    assert len(detail["material_usages"]) == len(log_ids)
+    for log_id in log_ids:
+        assert len(_materials(client, project_id, log_id)) == 1
+
+
+def test_concurrent_log_list_and_task_detail_no_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """6. 真实装配下并发查询施工日志列表与任务详情，不死锁。"""
+    client, _ = _real_client(monkeypatch)
+    project_id = _make_project(client, "FIX6", "锁顺序6")
+    task_id = _make_wbs(client, project_id, "1.1", "钢筋工程")
+    for index in range(6):
+        log_id = _create_log(client, project_id, title=f"列表{index}")
+        client.post(
+            f"{BASE}/site-logs/{project_id}/logs/{log_id}/wbs-tasks",
+            json={"task_ids": [task_id]},
+            headers=_headers(),
+        )
+        _set_materials(client, project_id, log_id, [_mat("钢筋", wbs_task_id=task_id)])
+    barrier = Barrier(16)
+
+    def run() -> list[int]:
+        def call(kind: str) -> int:
+            barrier.wait()
+            path = (
+                f"{BASE}/site-logs/{project_id}/logs"
+                if kind == "list"
+                else f"{BASE}/projects/{project_id}/wbs/{task_id}"
+            )
+            return client.get(path, headers=_headers()).status_code
+
+        with ThreadPoolExecutor(max_workers=16) as executor:
+            futures = [executor.submit(call, kind) for kind in ["list", "detail"] * 8]
+            return [future.result() for future in futures]
+
+    assert _run_with_timeout(run) == [200] * 16
+
+
+def test_concurrent_results_keep_counts_and_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """7. 并发完成后物料数量、任务关联与项目隔离仍然正确。"""
+    client, _ = _real_client(monkeypatch)
+    p1 = _make_project(client, "FIX7A", "并发隔离A")
+    p2 = _make_project(client, "FIX7B", "并发隔离B")
+    t1 = _make_wbs(client, p1, "1.1", "A任务")
+    t2 = _make_wbs(client, p2, "1.1", "B任务")
+    log1 = _create_log(client, p1)
+    log2 = _create_log(client, p2)
+    barrier = Barrier(2)
+
+    def link(pair: tuple[str, str, str]) -> int:
+        project_id, log_id, task_id = pair
+        barrier.wait()
+        return _set_materials(
+            client, project_id, log_id, [_mat("钢筋", wbs_task_id=task_id)]
+        ).status_code
+
+    def run() -> list[int]:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            return list(executor.map(link, [(p1, log1, t1), (p2, log2, t2)]))
+
+    assert _run_with_timeout(run) == [200, 200]
+    assert _usage_names(client, p1, t1) == ["钢筋"]
+    assert _usage_names(client, p2, t2) == ["钢筋"]
+    assert len(_materials(client, p1, log1)) == 1
+    assert len(_materials(client, p2, log2)) == 1
+    # 项目隔离：跨项目访问与跨项目关联均不可见 / 被拒绝
+    assert client.get(f"{BASE}/projects/{p2}/wbs/{t1}", headers=_headers()).status_code == 404
+    assert (
+        _set_materials(client, p1, log1, [_mat("钢筋", wbs_task_id=t2)]).status_code == 422
+    )
+
+
+def test_link_rejected_when_wbs_lookup_unavailable() -> None:
+    """8. WBS Lookup 不可用时关联必须明确失败，不能静默接受。"""
+    project_id = "FIX8"
+    repo = _direct_repo(project_id)
+    log_id = repo.create_log(project_id, _direct_input()).id
+    with pytest.raises(BusinessRuleError):
+        repo.set_material_records(
+            project_id, log_id, [MaterialUseInput(**_mat("钢筋", wbs_task_id="T1"))]
+        )
+    assert repo.get_log(project_id, log_id).material_records == []
+    # 不关联任务时仍可正常保存
+    saved = repo.set_material_records(
+        project_id, log_id, [MaterialUseInput(**_mat("钢筋"))]
+    )
+    assert saved.material_records[0].wbs_task_id is None
+
+
+def test_raw_snapshot_does_not_carry_wbs_evidence() -> None:
+    """原始只读快照：仅返回本仓储数据，不附加 WBS 证据且为深拷贝。"""
+    project_id = "FIX9"
+    repo = InMemorySiteLogRepository(
+        project_exists=lambda pid: pid == project_id,
+        wbs_lookup=lambda pid, task_id: object(),
+    )
+    log = repo.create_log(project_id, _direct_input())
+    repo.link_wbs_tasks(project_id, log.id, ["T1"])
+    raw = repo.list_raw_logs(project_id)[0]
+    assert raw.wbs_task_ids == ["T1"]
+    assert raw.wbs_tasks == []
+    raw.material_records.append(MaterialUseInput(**_mat("钢筋")))
+    assert repo.get_raw_log(project_id, log.id).material_records == []

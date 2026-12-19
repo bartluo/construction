@@ -203,15 +203,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = effective_settings
     app.state.project_repository = InMemoryProjectRepository()
     app.state.task_repository = InMemoryTaskRepository(
-        # 只读反向查询：WBS 任务详情需展示关联的现场施工日志证据，运行时延迟获取
+        # 只读反向查询：WBS 任务详情需展示关联的现场施工日志证据。
+        # 使用原始快照 list_raw_logs（不附加 WBS 证据、不回调本仓储），避免
+        # WBS 持锁 → SiteLog 持锁 → WBS 的递归与锁顺序反转。
         site_logs_lookup=lambda project_id: (
-            app.state.site_log_repository.list_logs(project_id)
+            app.state.site_log_repository.list_raw_logs(project_id)
             if hasattr(app.state, "site_log_repository")
             else []
         ),
-        # 进度填报关联日志：只读单条查询，用于校验存在/同项目与生成证据摘要
+        # 进度填报关联日志：只读单条原始快照（不附加 WBS 证据、不回调 WBS），
+        # 用于校验存在/同项目与生成证据摘要
         site_log_lookup=lambda project_id, log_id: (
-            app.state.site_log_repository.get_log(project_id, log_id)
+            app.state.site_log_repository.get_raw_log(project_id, log_id)
             if hasattr(app.state, "site_log_repository")
             else None
         ),
@@ -226,8 +229,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if hasattr(app.state, "change_repository")
             else None
         ),
-        # WBS 任务详情反向查询现场物料使用记录：遍历当前项目施工日志，
-        # 收集每条 MaterialUseRecord.wbs_task_id == task_id 的记录（只读，不修改物料/库存）
+        # WBS 任务详情反向查询现场物料使用记录：遍历当前项目施工日志的原始只读快照，
+        # 收集每条 MaterialUseRecord.wbs_task_id == task_id 的记录。
+        # 使用 list_raw_logs 而非 list_logs：后者会附加 WBS 证据并回调本仓储，
+        # 在 WBS 持锁期间形成递归调用与双仓储锁顺序冲突。
         material_usage_lookup=lambda project_id, task_id: (
             [
                 MaterialUsageBrief(
@@ -245,7 +250,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     log_date=getattr(log, "log_date", None),
                 )
                 for log in (
-                    app.state.site_log_repository.list_logs(project_id)
+                    app.state.site_log_repository.list_raw_logs(project_id)
                     if hasattr(app.state, "site_log_repository")
                     else []
                 )

@@ -505,6 +505,8 @@ class SiteLogRepository(Protocol):
         search: str | None = None,
     ) -> list[SiteLog]: ...
     def get_log(self, project_id: str, log_id: str) -> SiteLogDetail: ...
+    def list_raw_logs(self, project_id: str) -> list[SiteLog]: ...
+    def get_raw_log(self, project_id: str, log_id: str) -> SiteLog: ...
     def create_log(self, project_id: str, data: SiteLogInput) -> SiteLogDetail: ...
     def update_log(self, project_id: str, log_id: str, data: SiteLogPatch) -> SiteLogDetail: ...
     def link_wbs_tasks(
@@ -639,11 +641,15 @@ class InMemorySiteLogRepository:
 
     # ---- 关联项目归属校验（只读） ----
     def _check_wbs(self, project_id: str, task_id: str | None) -> None:
-        if task_id and self._wbs_lookup:
-            try:
-                self._wbs_lookup(project_id, task_id)
-            except NotFoundError as exc:
-                raise BusinessRuleError("关联 WBS 任务不存在或不属于当前项目") from exc
+        if not task_id:
+            return
+        if not self._wbs_lookup:
+            # 无法校验任务存在性与项目归属时明确失败，不得静默接受非法关联
+            raise BusinessRuleError("WBS 任务校验不可用，无法关联施工任务")
+        try:
+            self._wbs_lookup(project_id, task_id)
+        except NotFoundError as exc:
+            raise BusinessRuleError("关联 WBS 任务不存在或不属于当前项目") from exc
 
     def _wbs_brief(self, project_id: str, task_id: str) -> WbsTaskBrief | None:
         if not self._wbs_lookup:
@@ -737,6 +743,28 @@ class InMemorySiteLogRepository:
             self._require_project(project_id)
             log = self._require_log(project_id, log_id)
             return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+
+    def list_raw_logs(self, project_id: str) -> list[SiteLog]:
+        """原始只读快照：仅返回当前项目施工日志及其物料记录，不附加 WBS 证据、不回调 WBS。
+
+        供 WBS 侧反向查询物料使用记录使用，避免 WBS 持锁 → 本仓储 → WBS 的递归与锁嵌套。
+        返回深拷贝，调用方无法修改仓储内数据。
+
+        注意：此方法不获取仓储锁（仅读取原子替换的字典引用），以便在 WBS 持锁期间安全调用，
+        彻底消除双仓储锁顺序反转。
+        """
+        self._require_project(project_id)
+        items = sorted(
+            self._bucket(project_id).values(),
+            key=lambda item: (item.log_date, item.log_no),
+            reverse=True,
+        )
+        return [item.model_copy(deep=True) for item in items]
+
+    def get_raw_log(self, project_id: str, log_id: str) -> SiteLog:
+        """原始只读单条快照：不附加 WBS 证据、不回调 WBS，返回深拷贝；同样不获取仓储锁。"""
+        self._require_project(project_id)
+        return self._require_log(project_id, log_id).model_copy(deep=True)
 
     def link_wbs_tasks(self, project_id: str, log_id: str, task_ids: list[str]) -> SiteLogDetail:
         with self._lock:
@@ -914,20 +942,27 @@ class InMemorySiteLogRepository:
     def set_material_records(
         self, project_id: str, log_id: str, items: list[MaterialUseInput]
     ) -> SiteLogDetail:
+        # 第一阶段：锁外只读校验（WBS 任务存在性/项目归属），避免 SiteLog 持锁时获取 WBS 锁
+        with self._lock:
+            self._require_project(project_id)
+            self._writable(self._require_log(project_id, log_id))
+        for item in items:
+            self._check_material(project_id, item.material_id)
+            # 每条物料使用记录可关联一个 WBS 任务
+            self._check_wbs(project_id, item.wbs_task_id)
+        # 第二阶段：锁内原子写入，全部校验已通过，失败无部分写入
         with self._lock:
             self._require_project(project_id)
             log = self._require_log(project_id, log_id)
             self._writable(log)
-            for item in items:
-                self._check_material(project_id, item.material_id)
-                # 每条物料使用记录可关联一个 WBS 任务；全部校验成功后整体写入，失败无部分写入
-                self._check_wbs(project_id, item.wbs_task_id)
-            now = _now()
             log.material_records = [
                 MaterialUseRecord(id=_new_id("mt"), **item.model_dump()) for item in items
             ]
-            log.updated_at = now
-            return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+            log.updated_at = _now()
+        # 第三阶段：锁外组装响应（读取 WBS 证据），避免 SiteLog 持锁时反向获取 WBS 锁
+        with self._lock:
+            updated = self._require_log(project_id, log_id)
+        return SiteLogDetail.model_validate(self._with_wbs_tasks(updated).model_dump())
 
     # ---- 质量与安全 ----
     def set_quality_safety(
