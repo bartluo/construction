@@ -70,6 +70,8 @@ from app.modules.site_log import (
     InMemorySiteLogRepository,
     SafetyInspectionLookup,
     SiteLogSafetyInspection,
+    SiteLogSafetyIssue,
+    SiteLogSafetyIssueLookup,
     SiteLogService,
     SiteLogTestingSample,
     TestingSampleLookup,
@@ -217,6 +219,99 @@ def build_safety_inspection_lookup(app: FastAPI) -> SafetyInspectionLookup:
             for inspection in repo.list_inspections(project_id)
             if getattr(inspection, "site_log_id", None) == site_log_id
         ]
+        return [item.model_copy(deep=True) for item in summaries]
+
+    return lookup
+
+
+def build_site_log_safety_issue_lookup(
+    app: FastAPI,
+) -> SiteLogSafetyIssueLookup:
+    """施工日志 -> 安全检查 -> 隐患 -> 整改/复查只读摘要装配。
+
+    仅调用安全仓储的 raw 快照接口，避免触发逾期同步或详情回调；摘要按显式
+    ``inspection.site_log_id`` 与 ``issue.inspection_id`` 精确关联，并严格按项目隔离。
+    """
+
+    def lookup(project_id: str, site_log_id: str) -> list[SiteLogSafetyIssue]:
+        repo = app.state.safety_repository
+        if repo is None:
+            return []
+        inspections = [
+            item
+            for item in repo.list_inspections(project_id)
+            if getattr(item, "site_log_id", None) == site_log_id
+        ]
+        if not inspections:
+            return []
+        inspection_codes = {item.id: item.code for item in inspections}
+        linked_inspection_ids = set(inspection_codes)
+
+        issues = [
+            item
+            for item in repo.list_raw_issues(project_id)
+            if item.inspection_id in linked_inspection_ids
+        ]
+        if not issues:
+            return []
+        issue_ids = {item.id for item in issues}
+
+        latest_rectifications: dict[str, Any] = {}
+        for item in repo.list_raw_rectifications(project_id):
+            if item.issue_id not in issue_ids:
+                continue
+            current = latest_rectifications.get(item.issue_id)
+            if current is None or (item.created_at, item.id) > (current.created_at, current.id):
+                latest_rectifications[item.issue_id] = item
+
+        latest_reviews: dict[str, Any] = {}
+        for item in repo.list_raw_reviews(project_id):
+            if item.issue_id not in issue_ids:
+                continue
+            current = latest_reviews.get(item.issue_id)
+            if current is None or (item.created_at, item.id) > (current.created_at, current.id):
+                latest_reviews[item.issue_id] = item
+
+        summaries: list[SiteLogSafetyIssue] = []
+        seen: set[str] = set()
+        for issue in issues:
+            if issue.id in seen:
+                continue
+            seen.add(issue.id)
+            rectification = latest_rectifications.get(issue.id)
+            review = latest_reviews.get(issue.id)
+            summaries.append(
+                SiteLogSafetyIssue(
+                    issue_id=issue.id,
+                    code=issue.code,
+                    title=issue.title,
+                    type=issue.type,
+                    severity=issue.severity,
+                    location=issue.location,
+                    responsible_unit=issue.responsible_unit,
+                    responsible_person=issue.responsible_person,
+                    rectification_deadline=issue.rectification_deadline,
+                    status=issue.status,
+                    inspection_id=issue.inspection_id,
+                    inspection_code=(
+                        inspection_codes.get(issue.inspection_id) if issue.inspection_id else None
+                    ),
+                    rectification_id=rectification.id if rectification else None,
+                    rectification_code=rectification.code if rectification else None,
+                    rectification_status=rectification.status if rectification else None,
+                    rectification_completed_at=(
+                        rectification.completed_at if rectification else None
+                    ),
+                    rectification_completion_description=(
+                        rectification.completion_description if rectification else None
+                    ),
+                    review_id=review.id if review else None,
+                    review_code=review.code if review else None,
+                    review_result=review.result if review else None,
+                    review_reviewed_at=review.reviewed_at if review else None,
+                    review_opinion=review.opinion if review else None,
+                )
+            )
         return [item.model_copy(deep=True) for item in summaries]
 
     return lookup
@@ -638,6 +733,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ),
         testing_sample_lookup=build_testing_sample_lookup(app),
         safety_inspection_lookup=build_safety_inspection_lookup(app),
+        site_log_safety_issue_lookup=build_site_log_safety_issue_lookup(app),
     )
     app.state.site_log_service = SiteLogService(app.state.site_log_repository)
 

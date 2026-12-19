@@ -4744,6 +4744,32 @@ export interface SiteLogSafetyInspection {
   issue_count: number;
 }
 
+/** 施工日志关联安全检查所产生的隐患与整改进展只读摘要（来源：SiteLogDetail.safety_issues）。 */
+export interface SiteLogSafetyIssue {
+  issue_id: string;
+  code: string;
+  title: string;
+  type: string;
+  severity: string;
+  location: string;
+  responsible_unit: string;
+  responsible_person: string;
+  rectification_deadline: string;
+  status: string;
+  inspection_id: string | null;
+  inspection_code: string | null;
+  rectification_id: string | null;
+  rectification_code: string | null;
+  rectification_status: string | null;
+  rectification_completed_at: string | null;
+  rectification_completion_description: string | null;
+  review_id: string | null;
+  review_code: string | null;
+  review_result: string | null;
+  review_reviewed_at: string | null;
+  review_opinion: string | null;
+}
+
 export interface SafetyInspection {
   id: string;
   project_id: string;

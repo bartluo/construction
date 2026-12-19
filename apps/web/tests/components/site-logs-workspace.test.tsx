@@ -82,6 +82,7 @@ function siteLog(projectId: string, overrides: Record<string, unknown> = {}) {
     wbs_tasks: [],
     testing_samples: [],
     safety_inspections: [],
+    safety_issues: [],
     work_items: [],
     labor_records: [],
     equipment_records: [],
@@ -127,6 +128,34 @@ function safetyInspection(overrides: Record<string, unknown> = {}) {
     status: null,
     inspector: "王五",
     issue_count: 0,
+    ...overrides,
+  };
+}
+
+function safetyIssue(overrides: Record<string, unknown> = {}) {
+  return {
+    issue_id: "is1",
+    code: "SIS-20261220-0001",
+    title: "临边防护缺失",
+    type: "protection",
+    severity: "major",
+    location: "A区基坑东侧",
+    responsible_unit: "钢筋一班",
+    responsible_person: "张三",
+    rectification_deadline: "2026-12-25",
+    status: "pending_review",
+    inspection_id: "in1",
+    inspection_code: "SIN-20261220-0001",
+    rectification_id: "rc1",
+    rectification_code: "SRC-20261220-0001",
+    rectification_status: "submitted",
+    rectification_completed_at: "2026-12-21T10:00:00Z",
+    rectification_completion_description: "防护栏杆已补齐",
+    review_id: "rv1",
+    review_code: "SRV-20261222-0001",
+    review_result: "passed",
+    review_reviewed_at: "2026-12-22",
+    review_opinion: "现场复核符合要求",
     ...overrides,
   };
 }
@@ -944,5 +973,114 @@ describe("施工日志工作台", () => {
     const alert = await screen.findByText(/施工日志数据加载失败/);
     expect(alert.textContent).toContain("安全检查摘要服务不可用");
     expect(screen.queryByText(/尚未关联安全检查记录/)).toBeNull();
+  });
+
+  it("施工日志详情展示单条关联安全隐患及整改进展", async () => {
+    mockProjectData("p1", { safety_issues: [safetyIssue()] });
+    await renderWorkspace();
+
+    expect(await screen.findByText("安全隐患与整改进展")).toBeTruthy();
+    expect(screen.getByText("SIS-20261220-0001")).toBeTruthy();
+    expect(screen.getByText("临边防护缺失")).toBeTruthy();
+    expect(screen.getByText("防护缺失")).toBeTruthy();
+    expect(screen.getByText("较严重")).toBeTruthy();
+    expect(screen.getByText("A区基坑东侧")).toBeTruthy();
+    expect(screen.getByText("钢筋一班 / 张三")).toBeTruthy();
+    expect(screen.getByText("2026-12-25")).toBeTruthy();
+    expect(screen.getByText("待复查")).toBeTruthy();
+    expect(screen.getByText(/1 条/)).toBeTruthy();
+  });
+
+  it("施工日志隐患摘要展示整改状态与复查结果", async () => {
+    mockProjectData("p1", {
+      safety_issues: [
+        safetyIssue({
+          review_result: "failed",
+          review_opinion: "仍不符合要求，继续整改",
+        }),
+      ],
+    });
+    await renderWorkspace();
+
+    expect(await screen.findByText("SRC-20261220-0001")).toBeTruthy();
+    const table = screen.getByRole("table", { name: "关联安全隐患与整改进展" });
+    expect(within(table).getByText("已提交")).toBeTruthy();
+    expect(within(table).getByText("防护栏杆已补齐")).toBeTruthy();
+    expect(within(table).getByText("SRV-20261222-0001")).toBeTruthy();
+    expect(within(table).getByText("不通过")).toBeTruthy();
+    expect(within(table).getByText("仍不符合要求，继续整改")).toBeTruthy();
+  });
+
+  it("施工日志详情展示多条关联安全隐患", async () => {
+    mockProjectData("p1", {
+      safety_issues: [
+        safetyIssue(),
+        safetyIssue({
+          issue_id: "is2",
+          code: "SIS-20261220-0002",
+          title: "安全通道堵塞",
+          type: "other",
+          severity: "minor",
+          status: "closed",
+          rectification_id: null,
+          rectification_code: null,
+          rectification_status: null,
+          rectification_completed_at: null,
+          rectification_completion_description: null,
+          review_id: null,
+          review_code: null,
+          review_result: null,
+          review_reviewed_at: null,
+          review_opinion: null,
+        }),
+      ],
+    });
+    await renderWorkspace();
+
+    expect(await screen.findByText("SIS-20261220-0001")).toBeTruthy();
+    expect(screen.getByText("SIS-20261220-0002")).toBeTruthy();
+    expect(screen.getByText("安全通道堵塞")).toBeTruthy();
+    expect(screen.getByText(/2 条/)).toBeTruthy();
+  });
+
+  it("没有关联安全隐患时展示明确空状态", async () => {
+    await renderWorkspace();
+    expect(await screen.findByText("安全隐患与整改进展")).toBeTruthy();
+    expect(screen.getByText(/暂无关联的安全隐患/)).toBeTruthy();
+    expect(within(screen.getByRole("tabpanel")).getAllByText("只读摘要 · 0 条").length).toBe(2);
+  });
+
+  it("安全隐患摘要加载失败时展示真实错误而不是空数据", async () => {
+    siteLogMocks.getSiteLog.mockRejectedValue(new Error("安全隐患摘要服务不可用"));
+    render(<SiteLogsWorkspace />);
+    const alert = await screen.findByText(/施工日志数据加载失败/);
+    expect(alert.textContent).toContain("安全隐患摘要服务不可用");
+    expect(screen.queryByText(/暂无关联的安全隐患/)).toBeNull();
+  });
+
+  it("隐患详情与来源检查跳转携带定位参数", async () => {
+    mockProjectData("p1", { safety_issues: [safetyIssue()] });
+    await renderWorkspace();
+
+    const issueLink = await screen.findByRole("link", { name: "查看安全隐患 SIS-20261220-0001" });
+    expect(issueLink.getAttribute("href")).toBe("/safety?issueId=is1");
+    const detailLink = screen.getByRole("link", { name: "查看隐患详情 SIS-20261220-0001" });
+    expect(detailLink.getAttribute("href")).toBe("/safety?issueId=is1");
+    const inspectionLink = screen.getByRole("link", { name: "查看来源安全检查 SIN-20261220-0001" });
+    expect(inspectionLink.getAttribute("href")).toBe("/safety?inspectionId=in1");
+  });
+
+  it("切换项目后不显示其他项目的关联安全隐患", async () => {
+    await renderWorkspace();
+    mockProjectData("p1", { safety_issues: [safetyIssue()] });
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    expect(await screen.findByText("SIS-20261220-0001")).toBeTruthy();
+
+    mockProjectData("p2", { safety_issues: [] });
+    fireEvent.change(screen.getByLabelText("选择项目"), { target: { value: "p2" } });
+    await waitFor(() => expect(siteLogMocks.getSiteLog).toHaveBeenCalledWith("p2", "log-2"));
+    expect(screen.queryByText("SIS-20261220-0001")).toBeNull();
+    expect(screen.getByText(/暂无关联的安全隐患/)).toBeTruthy();
   });
 });

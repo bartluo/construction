@@ -925,4 +925,20 @@ describe("SafetyWorkspace", () => {
     expect(await screen.findByText("安全检查详情 · SIN-20261201-0001")).toBeTruthy();
     expect(api.getSafetyInspection).toHaveBeenCalledWith("p1", "in1");
   });
+
+  it("通过 issueId 深链直接定位隐患详情并展示来源施工日志入口", async () => {
+    window.history.pushState({}, "", "/safety?issueId=i1");
+    const linkedInspection = { ...inspection, site_log_id: "log-1" };
+    vi.mocked(api.listSafetyInspections).mockResolvedValue(envelope([linkedInspection]));
+    vi.mocked(api.getSafetyIssue).mockResolvedValue(envelope(issue));
+    vi.mocked(api.getSafetyIssueTimeline).mockResolvedValue(envelope([]));
+    render(<SafetyWorkspace />);
+    expect(await screen.findByText("安全隐患详情 · SIS-20261201-0001")).toBeTruthy();
+    expect(api.getSafetyIssue).toHaveBeenCalledWith("p1", "i1");
+    const inspectionLink = screen.getByRole("link", { name: "查看来源检查 SIN-20261201-0001" });
+    expect(inspectionLink.getAttribute("href")).toBe("/safety?inspectionId=in1");
+    const logLink = screen.getByRole("link", { name: "查看施工日志详情" });
+    expect(logLink.getAttribute("href")).toBe("/site-logs?projectId=p1&logId=log-1");
+    expect(screen.getByText("SL-20261220-001｜2026-12-20｜混凝土浇筑日志")).toBeTruthy();
+  });
 });

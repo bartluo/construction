@@ -1308,6 +1308,12 @@ class SafetyRepository(Protocol):
         self, project_id: str, *, issue_id: str | None = None
     ) -> list[Review]: ...
 
+    def list_raw_issues(self, project_id: str) -> list[SafetyIssue]: ...
+
+    def list_raw_rectifications(self, project_id: str) -> list[Rectification]: ...
+
+    def list_raw_reviews(self, project_id: str) -> list[Review]: ...
+
     def create_review(self, project_id: str, issue_id: str, data: ReviewInput) -> Review: ...
 
     # 专项施工方案
@@ -2549,6 +2555,21 @@ class InMemorySafetyRepository:
         if issue_id:
             items = [item for item in items if item.issue_id == issue_id]
         return [self._copy(item) for item in reversed(items)]
+
+    def list_raw_issues(self, project_id: str) -> list[SafetyIssue]:
+        """跨模块只读快照：不触发逾期同步，不修改任何隐患记录。"""
+        with self._lock:
+            return [self._copy(item) for item in self._iss(project_id).values()]
+
+    def list_raw_rectifications(self, project_id: str) -> list[Rectification]:
+        """跨模块只读快照：不触发逾期同步，不修改任何整改记录。"""
+        with self._lock:
+            return [self._copy(item) for item in self._rec(project_id).values()]
+
+    def list_raw_reviews(self, project_id: str) -> list[Review]:
+        """跨模块只读快照：不修改任何复查记录。"""
+        with self._lock:
+            return [self._copy(item) for item in self._rev(project_id).values()]
 
     def create_review(self, project_id: str, issue_id: str, data: ReviewInput) -> Review:
         with self._lock:

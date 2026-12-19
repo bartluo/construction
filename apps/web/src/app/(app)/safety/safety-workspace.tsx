@@ -73,6 +73,7 @@ export function SafetyWorkspace() {
   const [actionMessage, setActionMessage] = useState("");
   const [activeSection, setActiveSection] = useState<SafetySectionName>("安全总览");
   const [focusInspectionId, setFocusInspectionId] = useState<string | null>(null);
+  const [focusIssueId, setFocusIssueId] = useState<string | null>(null);
 
   useEffect(() => {
     let current = true;
@@ -182,9 +183,16 @@ export function SafetyWorkspace() {
     };
   }, [projectId, month, refresh]);
 
-  // 施工日志详情深链：项目就绪后，携带 inspectionId 时直接定位对应安全检查记录。
+  // 深链定位：来源施工日志携带 issueId 时直接定位安全隐患详情；
+  // 安全检查详情携带 inspectionId 时定位对应安全检查记录。
   useEffect(() => {
     if (!projectId) return;
+    const focusIssue = new URLSearchParams(window.location.search).get("issueId");
+    if (focusIssue) {
+      setActiveSection("安全隐患");
+      setFocusIssueId(focusIssue);
+      return;
+    }
     const focus = new URLSearchParams(window.location.search).get("inspectionId");
     if (!focus) return;
     setActiveSection("安全检查");
@@ -241,7 +249,14 @@ export function SafetyWorkspace() {
           />
         );
       case "安全隐患":
-        return <SafetyIssuesSection {...common} data={data} onReload={reload} />;
+        return (
+          <SafetyIssuesSection
+            {...common}
+            data={data}
+            onReload={reload}
+            initialIssueId={focusIssueId}
+          />
+        );
       case "整改通知":
         return <SafetyRectificationNoticeSection {...common} data={data} onReload={reload} />;
       case "整改处理":

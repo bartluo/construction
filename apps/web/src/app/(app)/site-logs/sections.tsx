@@ -8,8 +8,17 @@ import { useEffect, useState } from "react";
 
 import {
   INSPECTION_TYPE_LABELS,
+  ISSUE_SEVERITY_LABELS,
+  ISSUE_SEVERITY_TONES,
+  ISSUE_STATUS_LABELS,
+  ISSUE_STATUS_TONES,
+  ISSUE_TYPE_LABELS,
   ITEM_RESULT_LABELS,
   ITEM_RESULT_TONES,
+  RECTIFICATION_STATUS_LABELS,
+  RECTIFICATION_STATUS_TONES,
+  REVIEW_RESULT_LABELS,
+  REVIEW_RESULT_TONES,
 } from "@/app/(app)/safety/types";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -52,6 +61,7 @@ import {
   type SiteLogListQuery,
   type SiteLogPageInfo,
   type SiteLogSafetyInspection,
+  type SiteLogSafetyIssue,
   type SiteLogStatistics,
   type SiteLogTestingSample,
   type WorkItemInput,
@@ -474,6 +484,151 @@ function SafetyInspectionsCard({
   );
 }
 
+/** 安全隐患与整改进展：仅展示来源检查显式关联的隐患及其整改、复查只读进展。 */
+function SafetyIssuesCard({
+  items,
+  error,
+}: {
+  items: SiteLogSafetyIssue[];
+  error: unknown;
+}) {
+  return (
+    <section className="space-y-3 rounded-lg border p-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="font-semibold">安全隐患与整改进展</h3>
+        <span className="text-xs text-muted-foreground">只读摘要 · {items.length} 条</span>
+      </div>
+      {error !== null ? (
+        <p role="alert" className="text-sm text-destructive">
+          安全隐患与整改进展加载失败：{describeApiError(error).description}
+        </p>
+      ) : items.length === 0 ? (
+        <p className="text-sm text-muted-foreground">该施工日志暂无关联的安全隐患。</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table aria-label="关联安全隐患与整改进展" className="w-full text-sm">
+            <thead className="bg-muted text-left">
+              <tr>
+                <th className="p-2">隐患编号</th>
+                <th className="p-2">隐患标题</th>
+                <th className="p-2">类型</th>
+                <th className="p-2">严重程度</th>
+                <th className="p-2">隐患位置</th>
+                <th className="p-2">责任单位 / 责任人</th>
+                <th className="p-2">整改期限</th>
+                <th className="p-2">隐患状态</th>
+                <th className="p-2">整改 / 复查进展</th>
+                <th className="p-2">来源检查</th>
+                <th className="p-2">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => (
+                <tr key={item.issue_id} className="border-t">
+                  <td className="p-2">
+                    <Link
+                      aria-label={`查看安全隐患 ${item.code}`}
+                      className="font-mono text-blue-600 underline"
+                      href={`/safety?issueId=${encodeURIComponent(item.issue_id)}`}
+                    >
+                      {item.code}
+                    </Link>
+                  </td>
+                  <td className="p-2">{item.title}</td>
+                  <td className="p-2">{ISSUE_TYPE_LABELS[item.type] ?? item.type}</td>
+                  <td className="p-2">
+                    <StatusBadge
+                      label={ISSUE_SEVERITY_LABELS[item.severity] ?? item.severity}
+                      tone={ISSUE_SEVERITY_TONES[item.severity] ?? "neutral"}
+                    />
+                  </td>
+                  <td className="p-2">{item.location}</td>
+                  <td className="p-2">
+                    {item.responsible_unit} / {item.responsible_person}
+                  </td>
+                  <td className="p-2">{item.rectification_deadline}</td>
+                  <td className="p-2">
+                    <StatusBadge
+                      label={ISSUE_STATUS_LABELS[item.status] ?? item.status}
+                      tone={ISSUE_STATUS_TONES[item.status] ?? "neutral"}
+                    />
+                  </td>
+                  <td className="p-2">
+                    <div className="space-y-1">
+                      {item.rectification_code ? (
+                        <div>
+                          <StatusBadge
+                            label={
+                              RECTIFICATION_STATUS_LABELS[item.rectification_status ?? ""] ??
+                              item.rectification_status ??
+                              "-"
+                            }
+                            tone={
+                              RECTIFICATION_STATUS_TONES[item.rectification_status ?? ""] ??
+                              "neutral"
+                            }
+                          />
+                          <span className="ml-1 font-mono text-xs">{item.rectification_code}</span>
+                        </div>
+                      ) : null}
+                      {item.rectification_completion_description ? (
+                        <div className="text-xs text-muted-foreground">
+                          {item.rectification_completion_description}
+                        </div>
+                      ) : null}
+                      {item.review_code ? (
+                        <div>
+                          <StatusBadge
+                            label={
+                              REVIEW_RESULT_LABELS[item.review_result ?? ""] ??
+                              item.review_result ??
+                              "-"
+                            }
+                            tone={REVIEW_RESULT_TONES[item.review_result ?? ""] ?? "neutral"}
+                          />
+                          <span className="ml-1 font-mono text-xs">{item.review_code}</span>
+                        </div>
+                      ) : null}
+                      {item.review_opinion ? (
+                        <div className="text-xs text-muted-foreground">{item.review_opinion}</div>
+                      ) : null}
+                      {!item.rectification_code && !item.review_code ? (
+                        <span className="text-xs text-muted-foreground">暂无整改与复查记录</span>
+                      ) : null}
+                    </div>
+                  </td>
+                  <td className="p-2">
+                    {item.inspection_id ? (
+                      <Link
+                        aria-label={`查看来源安全检查 ${item.inspection_code ?? item.inspection_id}`}
+                        className="font-mono text-blue-600 underline"
+                        href={`/safety?inspectionId=${encodeURIComponent(item.inspection_id)}`}
+                      >
+                        {item.inspection_code ?? item.inspection_id}
+                      </Link>
+                    ) : (
+                      "-"
+                    )}
+                  </td>
+                  <td className="p-2">
+                    <Link
+                      aria-label={`查看隐患详情 ${item.code}`}
+                      className="text-blue-600 underline"
+                      href={`/safety?issueId=${encodeURIComponent(item.issue_id)}`}
+                    >
+                      查看详情
+                    </Link>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function OverviewSection({ data, statistics, error }: SectionProps) {
   if (!data && !statistics) return <EmptyNotice />;
   return (
@@ -520,6 +675,7 @@ function OverviewSection({ data, statistics, error }: SectionProps) {
         </Card>
         <TestingSamplesCard samples={data.testing_samples ?? []} />
         <SafetyInspectionsCard items={data.safety_inspections ?? []} error={error} />
+        <SafetyIssuesCard items={data.safety_issues ?? []} error={error} />
         </>
       ) : (
         <EmptyNotice text="暂无施工日志，请先在「新建施工日志」分区创建，或在「日志列表」中选择。" />

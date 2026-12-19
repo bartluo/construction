@@ -5,9 +5,10 @@ import {
   apiRequest,
   type ApiEnvelope,
   type SiteLogSafetyInspection,
+  type SiteLogSafetyIssue,
 } from "@/lib/api-client";
 
-export type { SiteLogSafetyInspection } from "@/lib/api-client";
+export type { SiteLogSafetyInspection, SiteLogSafetyIssue } from "@/lib/api-client";
 
 export type DecimalText = string;
 
@@ -162,6 +163,7 @@ export interface SiteLog {
   wbs_tasks: WbsTaskBrief[];
   testing_samples: SiteLogTestingSample[];
   safety_inspections?: SiteLogSafetyInspection[];
+  safety_issues?: SiteLogSafetyIssue[];
   work_items: WorkItem[];
   labor_records: LaborRecord[];
   equipment_records: EquipmentRecord[];
@@ -176,6 +178,7 @@ export interface SiteLog {
 
 export interface SiteLogDetail extends SiteLog {
   safety_inspections: SiteLogSafetyInspection[];
+  safety_issues: SiteLogSafetyIssue[];
 }
 
 export interface SiteLogStatistics {

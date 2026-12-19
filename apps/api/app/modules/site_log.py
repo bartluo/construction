@@ -450,9 +450,37 @@ class SiteLogSafetyInspection(BaseModel):
     issue_count: int
 
 
+class SiteLogSafetyIssue(BaseModel):
+    """施工日志关联安全检查所产生的隐患与整改进展只读摘要。"""
+
+    issue_id: str
+    code: str
+    title: str
+    type: str
+    severity: str
+    location: str
+    responsible_unit: str
+    responsible_person: str
+    rectification_deadline: date
+    status: str
+    inspection_id: str | None = None
+    inspection_code: str | None = None
+    rectification_id: str | None = None
+    rectification_code: str | None = None
+    rectification_status: str | None = None
+    rectification_completed_at: datetime | None = None
+    rectification_completion_description: str | None = None
+    review_id: str | None = None
+    review_code: str | None = None
+    review_result: str | None = None
+    review_reviewed_at: date | None = None
+    review_opinion: str | None = None
+
+
 class SiteLogDetail(SiteLog):
     testing_samples: list[SiteLogTestingSample] = Field(default_factory=list)
     safety_inspections: list[SiteLogSafetyInspection] = Field(default_factory=list)
+    safety_issues: list[SiteLogSafetyIssue] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -546,6 +574,10 @@ class TestingSampleLookup(Protocol):
 
 class SafetyInspectionLookup(Protocol):
     def __call__(self, project_id: str, site_log_id: str) -> list[SiteLogSafetyInspection]: ...
+
+
+class SiteLogSafetyIssueLookup(Protocol):
+    def __call__(self, project_id: str, site_log_id: str) -> list[SiteLogSafetyIssue]: ...
 
 
 class ProjectExists(Protocol):
@@ -673,6 +705,7 @@ class InMemorySiteLogRepository:
         safety_issue_lookup: SafetyIssueLookup | None = None,
         testing_sample_lookup: TestingSampleLookup | None = None,
         safety_inspection_lookup: SafetyInspectionLookup | None = None,
+        site_log_safety_issue_lookup: SiteLogSafetyIssueLookup | None = None,
     ) -> None:
         self._lock = RLock()
         self._logs: dict[str, dict[str, SiteLog]] = {}
@@ -687,6 +720,7 @@ class InMemorySiteLogRepository:
         self._safety_issue_lookup = safety_issue_lookup
         self._testing_sample_lookup = testing_sample_lookup
         self._safety_inspection_lookup = safety_inspection_lookup
+        self._site_log_safety_issue_lookup = site_log_safety_issue_lookup
 
     # ---- bucket helpers ----
     def _bucket(self, project_id: str) -> dict[str, SiteLog]:
@@ -763,6 +797,16 @@ class InMemorySiteLogRepository:
         if self._safety_inspection_lookup is not None:
             inspections = self._safety_inspection_lookup(log.project_id, log.id)
             detail.safety_inspections = [item.model_copy(deep=True) for item in inspections]
+        if self._site_log_safety_issue_lookup is not None:
+            issues = self._site_log_safety_issue_lookup(log.project_id, log.id)
+            seen_issue_ids: set[str] = set()
+            issue_summaries: list[SiteLogSafetyIssue] = []
+            for item in issues:
+                if item.issue_id in seen_issue_ids:
+                    continue
+                seen_issue_ids.add(item.issue_id)
+                issue_summaries.append(item.model_copy(deep=True))
+            detail.safety_issues = issue_summaries
         return detail
 
     def _check_equipment(self, project_id: str, equipment_id: str | None) -> None:

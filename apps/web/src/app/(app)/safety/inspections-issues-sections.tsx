@@ -619,7 +619,15 @@ export function SafetyInspectionsSection({
 
 /* ------------------------------ 安全隐患 ------------------------------ */
 
-export function SafetyIssuesSection({ projectId, data, loading, saving, run, onReload }: DataSectionProps) {
+export function SafetyIssuesSection({
+  projectId,
+  data,
+  loading,
+  saving,
+  run,
+  onReload,
+  initialIssueId,
+}: DataSectionProps & { initialIssueId?: string | null }) {
   const [title, setTitle] = useState("");
   const [type, setType] = useState("other");
   const [severity, setSeverity] = useState("minor");
@@ -640,6 +648,7 @@ export function SafetyIssuesSection({ projectId, data, loading, saving, run, onR
   const [timeline, setTimeline] = useState<SafetyTimelineEvent[]>([]);
   const [detailError, setDetailError] = useState("");
   const [escalateReason, setEscalateReason] = useState("");
+  const focusIssueHandled = useRef<string | null>(null);
 
   const filtered = data.issues.filter((issue) => {
     if (statusFilter && issue.status !== statusFilter) return false;
@@ -689,6 +698,14 @@ export function SafetyIssuesSection({ projectId, data, loading, saving, run, onR
       setDetailError(errorText(cause));
     }
   }
+
+  // 来源施工日志深链：项目就绪后，携带 issueId 时直接打开对应隐患详情。
+  useEffect(() => {
+    if (!initialIssueId || focusIssueHandled.current === initialIssueId) return;
+    focusIssueHandled.current = initialIssueId;
+    void openDetail(initialIssueId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialIssueId]);
 
   async function saveIssue() {
     if (!selected) return;
@@ -909,6 +926,42 @@ export function SafetyIssuesSection({ projectId, data, loading, saving, run, onR
             <StatusPill toneMap={ISSUE_STATUS_TONES} labelMap={ISSUE_STATUS_LABELS} status={selected.status} />
           </DetailRow>
           <DetailRow label="是否升级">{selected.escalated ? `是（${selected.escalate_reason}）` : "否"}</DetailRow>
+          <DetailRow label="来源检查">
+            {selected.inspection_id ? (
+              (() => {
+                const sourceInspection = data.inspections.find(
+                  (item) => item.id === selected.inspection_id,
+                );
+                const sourceLogId = sourceInspection?.site_log_id ?? null;
+                const sourceLog = sourceLogId
+                  ? data.siteLogs.find((log) => log.id === sourceLogId)
+                  : null;
+                return (
+                  <span className="space-x-2">
+                    <Link
+                      aria-label={`查看来源检查 ${sourceInspection?.code ?? selected.inspection_id}`}
+                      className="font-mono text-blue-600 underline"
+                      href={`/safety?inspectionId=${encodeURIComponent(selected.inspection_id)}`}
+                    >
+                      {sourceInspection?.code ?? selected.inspection_id}
+                    </Link>
+                    {sourceLogId ? (
+                      <Link
+                        aria-label="查看施工日志详情"
+                        className="text-blue-600 underline"
+                        href={`/site-logs?projectId=${encodeURIComponent(projectId)}&logId=${encodeURIComponent(sourceLogId)}`}
+                      >
+                        查看施工日志详情
+                      </Link>
+                    ) : null}
+                    {sourceLog ? <span className="text-muted-foreground">{sourceLog.log_no}｜{sourceLog.log_date}｜{sourceLog.title}</span> : null}
+                  </span>
+                );
+              })()
+            ) : (
+              "未关联检查记录"
+            )}
+          </DetailRow>
           <DetailRow label="关闭时间">{formatDateTime(selected.closed_at)}</DetailRow>
           <label className="block text-sm">
             隐患描述
