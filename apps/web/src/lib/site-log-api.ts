@@ -6,9 +6,14 @@ import {
   type ApiEnvelope,
   type SiteLogSafetyInspection,
   type SiteLogSafetyIssue,
+  type SiteLogSubcontractRecord,
 } from "@/lib/api-client";
 
-export type { SiteLogSafetyInspection, SiteLogSafetyIssue } from "@/lib/api-client";
+export type {
+  SiteLogSafetyInspection,
+  SiteLogSafetyIssue,
+  SiteLogSubcontractRecord,
+} from "@/lib/api-client";
 
 export type DecimalText = string;
 
@@ -179,6 +184,7 @@ export interface SiteLog {
 export interface SiteLogDetail extends SiteLog {
   safety_inspections: SiteLogSafetyInspection[];
   safety_issues: SiteLogSafetyIssue[];
+  subcontract_records: SiteLogSubcontractRecord[];
 }
 
 export interface SiteLogStatistics {

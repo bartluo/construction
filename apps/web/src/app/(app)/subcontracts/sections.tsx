@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -34,8 +35,10 @@ import {
   updateSubcontractContract,
   updateSubcontractItem,
   updateSubcontractParty,
+  updateSubcontractRelation,
   verifySubcontractCertificate,
 } from "@/lib/api-client";
+import { listSiteLogs, type SiteLog } from "@/lib/site-log-api";
 
 import {
   ResourceSection,
@@ -57,6 +60,7 @@ import {
   type SubcontractArchive,
   type SubcontractData,
 } from "./types";
+import type { SubcontractRelation } from "@/lib/api-client";
 
 function str(value: ResourceFieldValue | undefined): string {
   return value === undefined || value === null ? "" : String(value);
@@ -764,9 +768,100 @@ const relationFields: FieldConfig[] = [
   field("description", "履约范围说明"),
 ];
 
+/**
+ * 当前项目施工日志选项：仅用于「来源施工日志」下拉框。
+ * 加载失败时返回空列表并交由区域错误提示展示，绝不复用其它项目的日志。
+ */
+function useSiteLogOptions(projectId: string): { logs: SiteLog[]; error: unknown } {
+  const [logs, setLogs] = useState<SiteLog[]>([]);
+  const [error, setError] = useState<unknown>(null);
+  useEffect(() => {
+    let current = true;
+    setError(null);
+    if (!projectId) {
+      setLogs([]);
+      return () => {
+        current = false;
+      };
+    }
+    listSiteLogs(projectId, { page: 1, limit: 100 })
+      .then((result) => {
+        if (current) setLogs(result.data.items);
+      })
+      .catch((cause: unknown) => {
+        if (!current) return;
+        setLogs([]);
+        setError(cause);
+      });
+    return () => {
+      current = false;
+    };
+  }, [projectId]);
+  return { logs, error };
+}
+
+/** 来源施工日志只读摘要：仅展示履约记录上显式保存的日志编号、日期与部位。 */
+function SourceSiteLogCard({
+  relation,
+  projectId,
+  label = "来源施工日志",
+}: {
+  relation: SubcontractRelation;
+  projectId: string;
+  label?: string;
+}) {
+  return (
+    <section aria-label={label} className="space-y-2 rounded-lg border p-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="font-semibold">{label}</h3>
+        <span className="text-xs text-muted-foreground">只读摘要</span>
+      </div>
+      {relation.site_log_id ? (
+        <dl className="grid gap-1 text-sm sm:grid-cols-2">
+          <div className="flex justify-between gap-2 rounded border px-2 py-1">
+            <dt className="text-muted-foreground">日志编号</dt>
+            <dd>
+              <Link
+                aria-label={`查看施工日志 ${relation.site_log_no ?? relation.site_log_id}`}
+                className="font-mono text-blue-600 underline"
+                href={`/site-logs?projectId=${encodeURIComponent(projectId)}&logId=${encodeURIComponent(relation.site_log_id)}`}
+              >
+                {relation.site_log_no ?? relation.site_log_id}
+              </Link>
+            </dd>
+          </div>
+          <div className="flex justify-between gap-2 rounded border px-2 py-1">
+            <dt className="text-muted-foreground">施工日期</dt>
+            <dd>{relation.site_log_date ?? "—"}</dd>
+          </div>
+          <div className="flex justify-between gap-2 rounded border px-2 py-1 sm:col-span-2">
+            <dt className="text-muted-foreground">施工部位</dt>
+            <dd>{relation.site_log_location || "—"}</dd>
+          </div>
+          <div className="flex justify-between gap-2 rounded border px-2 py-1 sm:col-span-2">
+            <dt className="text-muted-foreground">履约范围说明</dt>
+            <dd>{relation.description || "—"}</dd>
+          </div>
+        </dl>
+      ) : (
+        <p className="text-sm text-muted-foreground">该履约记录未关联施工日志。</p>
+      )}
+    </section>
+  );
+}
+
 export function SubcontractEntryExitSection(props: DataSectionProps) {
   const commonFields = partyAndContractFields(props.data);
   const relationContract = contractControl(props.data);
+  const siteLogOptions = useSiteLogOptions(props.projectId);
+  // 解除关联需要显式提交 null；统一在编辑提交时判定，避免把空串当作有效日志 ID。
+  const relationSiteLogField = field("site_log_id", "来源施工日志", {
+    type: "select",
+    options: siteLogOptions.logs.map((log) => ({
+      value: log.id,
+      label: `${log.log_no} ${log.log_date} ${log.construction_location}`,
+    })),
+  });
   const exitFieldsWithOptions = exitFields.map((item) =>
     item.name === "entry_id"
       ? {
@@ -800,6 +895,22 @@ export function SubcontractEntryExitSection(props: DataSectionProps) {
     { key: "schedule_planned_percent", header: "计划完成率" },
     { key: "schedule_actual_percent", header: "实际完成率" },
     { key: "description", header: "履约范围" },
+    {
+      key: "site_log_id",
+      header: "来源施工日志",
+      render: (record) =>
+        record.site_log_id ? (
+          <Link
+            aria-label={`查看施工日志 ${record.site_log_no ?? record.site_log_id}`}
+            className="font-mono text-blue-600 underline"
+            href={`/site-logs?projectId=${encodeURIComponent(props.projectId)}&logId=${encodeURIComponent(record.site_log_id)}`}
+          >
+            {record.site_log_no ?? record.site_log_id}
+          </Link>
+        ) : (
+          "—"
+        ),
+    },
   ];
   return (
     <section role="region" aria-label="进退场与履约范围" className="space-y-4">
@@ -887,10 +998,11 @@ export function SubcontractEntryExitSection(props: DataSectionProps) {
       />
       <ResourceSection
         title="履约范围关联"
-        description="关联 WBS、进度计划与进度任务，跟踪计划与实际履约范围。"
+        description="关联 WBS、进度计划与进度任务，跟踪计划与实际履约范围；可选关联本项目施工日志作为履约证据。"
+        notice="来源施工日志仅建立证据关联，不会据此确认工程量、生成结算或支付，也不会推进履约状态。"
         records={props.data.relations}
         columns={relationColumns}
-        fields={[...relationContract.fields, ...relationFields]}
+        fields={[...relationContract.fields, ...relationFields, relationSiteLogField]}
         fixed={relationContract.fixed}
         loading={props.loading}
         saving={props.saving}
@@ -906,11 +1018,27 @@ export function SubcontractEntryExitSection(props: DataSectionProps) {
                 schedule_plan_id: str(values.schedule_plan_id),
                 schedule_task_id: str(values.schedule_task_id),
                 description: str(values.description),
+                site_log_id: str(values.site_log_id) || null,
               }),
             "履约范围关联已创建",
           )
         }
+        update={(id, values) =>
+          props.run(
+            () =>
+              updateSubcontractRelation(props.projectId, id, {
+                description: str(values.description),
+                site_log_id: str(values.site_log_id) || null,
+              }),
+            "履约范围关联已更新",
+          )
+        }
       />
+      {siteLogOptions.error !== null ? (
+        <p role="alert" className="text-sm text-destructive">
+          施工日志选项加载失败：{describeApiError(siteLogOptions.error).description}
+        </p>
+      ) : null}
     </section>
   );
 }
@@ -1317,6 +1445,96 @@ function ArchiveTimeline({ archive }: { archive: SubcontractArchive }) {
   );
 }
 
+/**
+ * 履约记录证据详情：选择一条履约记录，展示其显式关联的来源施工日志摘要并支持跳转。
+ * 记录来源为当前项目 relations 列表，切换项目即重新加载，不残留其它项目记录。
+ */
+function RelationEvidencePanel({
+  projectId,
+  relations,
+  focusId,
+  loading,
+  error,
+}: {
+  projectId: string;
+  relations: readonly SubcontractRelation[];
+  focusId: string;
+  loading: boolean;
+  error: unknown;
+}) {
+  const [selectedId, setSelectedId] = useState(focusId);
+
+  useEffect(() => {
+    // 深链优先定位指定记录；未指定时默认展示当前项目第一条履约记录，避免空白面板。
+    setSelectedId(focusId || relations[0]?.id || "");
+  }, [focusId, projectId, relations]);
+
+  if (loading) return <p role="status">正在加载履约记录…</p>;
+  if (error !== null && error !== undefined) {
+    return (
+      <p role="alert" className="text-destructive">
+        履约记录加载失败：{describeApiError(error).description}
+      </p>
+    );
+  }
+  if (relations.length === 0) {
+    return <p className="text-sm text-muted-foreground">暂无履约记录，请先在「进退场与履约范围」新增履约范围。</p>;
+  }
+  const current = relations.find((item) => item.id === selectedId) ?? null;
+  const contractCode = (contractId: string) =>
+    relations.find((item) => item.contract_id === contractId)?.code ?? contractId;
+  return (
+    <div className="space-y-3">
+      <label className="flex flex-wrap items-center gap-2 text-sm">
+        选择履约记录
+        <select
+          aria-label="选择履约记录"
+          className="rounded border bg-background px-2 py-1 text-sm"
+          value={current?.id ?? ""}
+          onChange={(event) => setSelectedId(event.target.value)}
+        >
+          <option value="">请选择履约记录</option>
+          {relations.map((item) => (
+            <option key={item.id} value={item.id}>
+              {`${item.code}（合同 ${contractCode(item.contract_id)}）`}
+            </option>
+          ))}
+        </select>
+      </label>
+      {focusId && !relations.some((item) => item.id === focusId) ? (
+        <p role="alert" className="text-sm text-destructive">
+          未在当前项目找到指定的履约记录（{focusId}）。
+        </p>
+      ) : null}
+      {current ? (
+        <>
+          <dl className="grid gap-1 text-sm sm:grid-cols-2">
+            <div className="flex justify-between gap-2 rounded border px-2 py-1">
+              <dt className="text-muted-foreground">履约记录编号</dt>
+              <dd className="font-mono">{current.code}</dd>
+            </div>
+            <div className="flex justify-between gap-2 rounded border px-2 py-1">
+              <dt className="text-muted-foreground">WBS 任务</dt>
+              <dd>{current.wbs_task_name || "—"}</dd>
+            </div>
+            <div className="flex justify-between gap-2 rounded border px-2 py-1">
+              <dt className="text-muted-foreground">进度任务</dt>
+              <dd>{current.schedule_task_name || "—"}</dd>
+            </div>
+            <div className="flex justify-between gap-2 rounded border px-2 py-1">
+              <dt className="text-muted-foreground">履约范围说明</dt>
+              <dd>{current.description || "—"}</dd>
+            </div>
+          </dl>
+          <SourceSiteLogCard relation={current} projectId={projectId} />
+        </>
+      ) : (
+        <p className="text-sm text-muted-foreground">请选择履约记录查看来源施工日志。</p>
+      )}
+    </div>
+  );
+}
+
 export function SubcontractEvaluationArchiveSection(props: DataSectionProps) {
   const fields = evaluationFields.map((item) => {
     if (item.name === "contract_id") {
@@ -1417,6 +1635,16 @@ export function SubcontractEvaluationArchiveSection(props: DataSectionProps) {
           )
         }
       />
+      <div className="space-y-2 rounded-lg border p-4">
+        <h3 className="font-semibold">履约记录证据</h3>
+        <RelationEvidencePanel
+          projectId={props.projectId}
+          relations={props.data.relations}
+          focusId={props.focusRelationId ?? ""}
+          loading={Boolean(props.loading)}
+          error={props.error}
+        />
+      </div>
       <div className="space-y-2 rounded-lg border p-4">
         <label className="flex flex-wrap items-center gap-2 text-sm">
           选择档案单位

@@ -978,18 +978,20 @@ class RelationInput(BaseModel):
     description: str = Field(default="", max_length=2000)
     planned_percent: float = Field(default=0, ge=0, le=100)
     actual_percent: float = Field(default=0, ge=0, le=100)
+    site_log_id: str | None = Field(default=None, max_length=64)
     operator: str = Field(default="", max_length=100)
     idempotency_key: str | None = Field(default=None, max_length=100)
 
 
 class RelationPatch(BaseModel):
-    """履约范围关联局部更新。"""
+    """履约范围关联局部更新；显式传 null 表示解除施工日志关联。"""
 
     model_config = ConfigDict(extra="forbid")
 
     description: str | None = Field(default=None, max_length=2000)
     planned_percent: float | None = Field(default=None, ge=0, le=100)
     actual_percent: float | None = Field(default=None, ge=0, le=100)
+    site_log_id: str | None = Field(default=None, max_length=64)
 
 
 class SubcontractRelation(BaseModel):
@@ -1011,10 +1013,31 @@ class SubcontractRelation(BaseModel):
     description: str = ""
     planned_percent: float = 0.0
     actual_percent: float = 0.0
+    site_log_id: str | None = None
+    site_log_no: str | None = None
+    site_log_date: date | None = None
+    site_log_location: str | None = None
     note: str = ""
     idempotency_key: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class SubcontractPerformanceRecord(BaseModel):
+    """施工日志 -> 分包履约记录只读摘要；仅按显式 site_log_id 精确关联，不推断。"""
+
+    record_id: str
+    code: str
+    contract_id: str
+    contract_code: str = ""
+    party_id: str = ""
+    party_name: str = ""
+    record_date: date
+    description: str = ""
+    status: str = ""
+    wbs_task_name: str = ""
+    schedule_task_name: str = ""
+    created_at: datetime
 
 
 class IssueLinkInput(BaseModel):
@@ -1320,6 +1343,16 @@ class LaborPersonLookup(Protocol):
     def __call__(self, project_id: str, person_id: str) -> Any: ...
 
 
+class SiteLogLookup(Protocol):
+    def __call__(self, project_id: str, log_id: str) -> Any: ...
+
+
+class SiteLogPerformanceLookup(Protocol):
+    def __call__(
+        self, project_id: str, site_log_id: str
+    ) -> list[SubcontractPerformanceRecord]: ...
+
+
 # ---------------- Repository 协议 ----------------
 
 
@@ -1445,6 +1478,7 @@ class SubcontractRepository(Protocol):
     def update_relation(
         self, project_id: str, relation_id: str, data: RelationPatch
     ) -> SubcontractRelation: ...
+    def relation(self, project_id: str, relation_id: str) -> SubcontractRelation: ...
     def list_issue_links(
         self, project_id: str, *, contract_id: str | None = None, issue_kind: str | None = None
     ) -> list[SubcontractIssueLink]: ...
@@ -1515,6 +1549,7 @@ class InMemorySubcontractRepository:
         safety_issue_lookup: SafetyIssueLookup | None = None,
         labor_team_lookup: LaborTeamLookup | None = None,
         labor_person_lookup: LaborPersonLookup | None = None,
+        site_log_lookup: SiteLogLookup | None = None,
     ) -> None:
         self._clock = clock
         self._projects: dict[str, ProjectSubcontractData] = {}
@@ -1526,6 +1561,7 @@ class InMemorySubcontractRepository:
         self._safety = safety_issue_lookup
         self._labor_team = labor_team_lookup
         self._labor_person = labor_person_lookup
+        self._site_log = site_log_lookup
 
     # ---- 内部基础工具 ----
 
@@ -2934,13 +2970,47 @@ class InMemorySubcontractRepository:
             items = [i for i in items if i.contract_id == contract_id]
         return [self._copy(i) for i in sorted(items, key=lambda x: x.code)]
 
+    def _site_log_brief(self, project_id: str, site_log_id: str | None) -> dict[str, Any]:
+        """只读校验施工日志归属并取摘要字段；必须在 `_lock` 之外调用。
+
+        不持有本仓储业务锁，避免与施工日志仓储形成锁嵌套；Lookup 未装配时明确拒绝，
+        不静默接受无法校验的关联。仅校验日志存在且属于当前项目，不推断任何业务关系。
+        """
+        if not site_log_id:
+            return {"site_log_no": None, "site_log_date": None, "site_log_location": None}
+        if self._site_log is None:
+            raise BusinessRuleError("施工日志校验不可用，无法关联施工日志")
+        try:
+            log = self._site_log(project_id, site_log_id)
+        except (NotFoundError, ValueError) as exc:
+            raise BusinessRuleError("关联施工日志不存在或不属于当前项目") from exc
+        if log is None:
+            raise BusinessRuleError("关联施工日志不存在或不属于当前项目")
+        log_project = self._attr(log, "project_id", default=None)
+        if log_project is not None and log_project != project_id:
+            raise BusinessRuleError("关联施工日志不属于当前项目")
+        return {
+            "site_log_no": str(self._attr(log, "log_no", default="") or "") or None,
+            "site_log_date": self._attr(log, "log_date", default=None),
+            "site_log_location": str(
+                self._attr(log, "construction_location", default="") or ""
+            )
+            or None,
+        }
+
     def create_relation(self, project_id: str, data: RelationInput) -> SubcontractRelation:
+        # 先做跨仓储只读校验（不持锁），再进入临界区完成合同/幂等校验与写入。
+        site_log_brief = self._site_log_brief(project_id, data.site_log_id)
         with self._lock:
             pd = self._pd(project_id)
             cached = self._check_idem(pd, "relation:create", data.idempotency_key)
             if cached is not None:
                 return self._copy(cached[1])
             contract = self._contract_or_404(pd, data.contract_id)
+            if contract.project_id != project_id:
+                raise BusinessRuleError("履约记录所属分包合同不属于当前项目")
+            if contract.party_id not in pd.parties:
+                raise BusinessRuleError("履约记录所属分包单位不存在或不属于当前项目")
             if not (data.wbs_task_id or data.schedule_task_id or data.schedule_plan_id):
                 raise BusinessRuleError("至少关联一个 WBS 任务或施工计划任务")
             wbs_code = wbs_name = ""
@@ -2983,6 +3053,10 @@ class InMemorySubcontractRepository:
                 description=data.description,
                 planned_percent=data.planned_percent,
                 actual_percent=data.actual_percent,
+                site_log_id=data.site_log_id,
+                site_log_no=site_log_brief["site_log_no"],
+                site_log_date=site_log_brief["site_log_date"],
+                site_log_location=site_log_brief["site_log_location"],
                 note="进度为分包内部登记，不代表施工计划模块的正式实际进度",
                 idempotency_key=data.idempotency_key,
                 created_at=now,
@@ -3008,15 +3082,75 @@ class InMemorySubcontractRepository:
     def update_relation(
         self, project_id: str, relation_id: str, data: RelationPatch
     ) -> SubcontractRelation:
+        changes = data.model_dump(exclude_unset=True)
+        # 仅当显式传入 site_log_id 时才做跨仓储校验；未传保持原关联不变。
+        site_log_brief: dict[str, Any] | None = None
+        if "site_log_id" in changes:
+            site_log_brief = self._site_log_brief(project_id, changes["site_log_id"])
         with self._lock:
             pd = self._pd(project_id)
             record = pd.relations.get(relation_id)
             if record is None:
                 raise NotFoundError("关联记录不存在")
-            for key, value in data.model_dump(exclude_unset=True).items():
+            for key, value in changes.items():
+                if key == "site_log_id":
+                    continue
                 setattr(record, key, value)
+            if site_log_brief is not None:
+                record.site_log_id = changes["site_log_id"]
+                record.site_log_no = site_log_brief["site_log_no"]
+                record.site_log_date = site_log_brief["site_log_date"]
+                record.site_log_location = site_log_brief["site_log_location"]
             record.updated_at = self._now()
             return self._copy(record)
+
+    def relation(self, project_id: str, relation_id: str) -> SubcontractRelation:
+        with self._lock:
+            record = self._pd(project_id).relations.get(relation_id)
+            if record is None:
+                raise NotFoundError("关联记录不存在或不属于当前项目")
+            return self._copy(record)
+
+    def list_site_log_performance(
+        self, project_id: str, site_log_id: str
+    ) -> list[SubcontractPerformanceRecord]:
+        """施工日志反向只读摘要：仅按显式 site_log_id 精确匹配，严格项目隔离。
+
+        全程在本仓储 `_lock` 内完成纯本地读取与深拷贝，不回调任何其它仓储。
+        """
+        with self._lock:
+            pd = self._projects.get(project_id)
+            if pd is None:
+                return []
+            records: list[SubcontractPerformanceRecord] = []
+            for record in sorted(pd.relations.values(), key=lambda item: item.code):
+                if record.site_log_id != site_log_id:
+                    continue
+                contract = pd.contracts.get(record.contract_id)
+                party = pd.parties.get(contract.party_id) if contract is not None else None
+                record_date = record.site_log_date or record.created_at.date()
+                records.append(
+                    SubcontractPerformanceRecord(
+                        record_id=record.id,
+                        code=record.code,
+                        contract_id=record.contract_id,
+                        contract_code=contract.code if contract is not None else "",
+                        party_id=contract.party_id if contract is not None else "",
+                        party_name=(
+                            contract.party_name
+                            if contract is not None and contract.party_name
+                            else (party.name if party is not None else "")
+                        ),
+                        record_date=record_date,
+                        description=record.description,
+                        # 履约记录本身无独立状态机；取所属分包单位的现有状态，不新增或推进状态。
+                        status=party.status if party is not None else "",
+                        wbs_task_name=record.wbs_task_name,
+                        schedule_task_name=record.schedule_task_name,
+                        created_at=record.created_at,
+                    )
+                )
+            return [item.model_copy(deep=True) for item in records]
 
     def list_issue_links(
         self, project_id: str, *, contract_id: str | None = None, issue_kind: str | None = None

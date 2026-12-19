@@ -59,10 +59,12 @@ import {
   type QualitySafetyInput,
   type SiteLog,
   type SiteLogListQuery,
+  type SiteLogDetail,
   type SiteLogPageInfo,
   type SiteLogSafetyInspection,
   type SiteLogSafetyIssue,
   type SiteLogStatistics,
+  type SiteLogSubcontractRecord,
   type SiteLogTestingSample,
   type WorkItemInput,
 } from "@/lib/site-log-api";
@@ -99,7 +101,7 @@ export interface SiteLogListData {
 
 export interface SectionProps {
   projectId: string;
-  data: SiteLog | null;
+  data: SiteLogDetail | null;
   list: SiteLogListData;
   statistics: SiteLogStatistics | null;
   listQuery: SiteLogListQuery;
@@ -629,7 +631,90 @@ function SafetyIssuesCard({
   );
 }
 
-function OverviewSection({ data, statistics, error }: SectionProps) {
+/**
+ * 分包履约记录：仅展示显式 site_log_id 指向本日志的履约记录只读摘要。
+ * 加载失败与「无关联」必须区分，避免把接口异常误读成没有证据。
+ */
+// 履约状态沿用分包模块状态文案；未映射的新状态原样显示。
+const SUBCONTRACT_STATUS_LABELS: Record<string, string> = {
+  active: "生效",
+  inactive: "未生效",
+  pending: "待处理",
+  in_progress: "进行中",
+  completed: "已完成",
+  exited: "已退场",
+  disabled: "已停用",
+};
+function SubcontractRecordsCard({
+  items,
+  error,
+  projectId,
+}: {
+  items: SiteLogSubcontractRecord[];
+  error: unknown;
+  projectId: string;
+}) {
+  return (
+    <section aria-label="分包履约记录" className="space-y-3 rounded-lg border p-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="font-semibold">分包履约记录</h3>
+        <span className="text-xs text-muted-foreground">只读摘要 · {items.length} 条</span>
+      </div>
+      {error !== null ? (
+        <p role="alert" className="text-sm text-destructive">
+          分包履约记录加载失败：{describeApiError(error).description}
+        </p>
+      ) : items.length === 0 ? (
+        <p className="text-sm text-muted-foreground">该施工日志暂无关联的分包履约记录。</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table aria-label="关联分包履约记录" className="w-full text-sm">
+            <thead className="bg-muted text-left">
+              <tr>
+                <th className="p-2">履约记录编号</th>
+                <th className="p-2">分包合同</th>
+                <th className="p-2">分包单位</th>
+                <th className="p-2">履约日期</th>
+                <th className="p-2">施工内容 / 履约说明</th>
+                <th className="p-2">履约状态</th>
+                <th className="p-2">关联任务 / 施工部位</th>
+                <th className="p-2">创建时间</th>
+                <th className="p-2">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => (
+                <tr key={item.record_id} className="border-t">
+                  <td className="p-2 font-mono">{item.code}</td>
+                  <td className="p-2 font-mono">{item.contract_code || item.contract_id}</td>
+                  <td className="p-2">{item.party_name || item.party_id}</td>
+                  <td className="p-2">{item.record_date}</td>
+                  <td className="p-2">{item.description || "—"}</td>
+                  <td className="p-2">{SUBCONTRACT_STATUS_LABELS[item.status] ?? item.status}</td>
+                  <td className="p-2">{item.wbs_task_name || item.schedule_task_name || "—"}</td>
+                  <td className="p-2">{formatDateTime(item.created_at)}</td>
+                  <td className="p-2">
+                    <Link
+                      aria-label={`查看分包履约记录 ${item.code}`}
+                      className="text-blue-600 underline"
+                      href={`/subcontracts?projectId=${encodeURIComponent(
+                        projectId,
+                      )}&relationId=${encodeURIComponent(item.record_id)}`}
+                    >
+                      查看详情
+                    </Link>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function OverviewSection({ data, statistics, error, projectId }: SectionProps) {
   if (!data && !statistics) return <EmptyNotice />;
   return (
     <div className="space-y-4">
@@ -676,6 +761,11 @@ function OverviewSection({ data, statistics, error }: SectionProps) {
         <TestingSamplesCard samples={data.testing_samples ?? []} />
         <SafetyInspectionsCard items={data.safety_inspections ?? []} error={error} />
         <SafetyIssuesCard items={data.safety_issues ?? []} error={error} />
+        <SubcontractRecordsCard
+          items={data.subcontract_records ?? []}
+          error={error}
+          projectId={projectId}
+        />
         </>
       ) : (
         <EmptyNotice text="暂无施工日志，请先在「新建施工日志」分区创建，或在「日志列表」中选择。" />

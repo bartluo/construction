@@ -4770,6 +4770,22 @@ export interface SiteLogSafetyIssue {
   review_opinion: string | null;
 }
 
+/** 施工日志关联的分包履约记录只读摘要（来源：SiteLogDetail.subcontract_records）。 */
+export interface SiteLogSubcontractRecord {
+  record_id: string;
+  code: string;
+  contract_id: string;
+  contract_code: string;
+  party_id: string;
+  party_name: string;
+  record_date: string;
+  description: string;
+  status: string;
+  wbs_task_name: string;
+  schedule_task_name: string;
+  created_at: string;
+}
+
 export interface SafetyInspection {
   id: string;
   project_id: string;
@@ -9219,6 +9235,10 @@ export type SubcontractRelation = {
   planned_percent: number;
   actual_percent: number;
   description: string;
+  site_log_id: string | null;
+  site_log_no: string | null;
+  site_log_date: string | null;
+  site_log_location: string | null;
   note: string;
   idempotency_key: string | null;
   created_at: string;
@@ -9915,6 +9935,12 @@ export function listSubcontractRelations(projectId: string, filters: Subcontract
   );
 }
 
+export function getSubcontractRelation(projectId: string, relationId: string) {
+  return apiGet<SubcontractRelation>(
+    `${subcontractPath(projectId)}/relations/${encodeURIComponent(relationId)}`,
+  );
+}
+
 export function createSubcontractRelation(
   projectId: string,
   input: {
@@ -9924,6 +9950,7 @@ export function createSubcontractRelation(
     schedule_task_id?: string;
     planned_percent?: number;
     description?: string;
+    site_log_id?: string | null;
     operator?: string;
     idempotency_key?: string;
   },
@@ -9942,6 +9969,7 @@ export function updateSubcontractRelation(
     planned_percent?: number;
     actual_percent?: number;
     description?: string;
+    site_log_id?: string | null;
     operator?: string;
   },
 ) {

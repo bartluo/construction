@@ -561,6 +561,14 @@ def create_relation(
     return result(repo.create_relation(project_id, data))
 
 
+@router.get("/relations/{relation_id}", description=NOTICE)
+def get_relation(
+    project_id: str, relation_id: str, request: Request, repo: RepositoryDep
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.relation(project_id, relation_id))
+
+
 @router.patch("/relations/{relation_id}", description=NOTICE)
 def update_relation(
     project_id: str, relation_id: str, request: Request, repo: RepositoryDep, data: RelationPatch

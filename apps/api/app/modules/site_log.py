@@ -477,10 +477,28 @@ class SiteLogSafetyIssue(BaseModel):
     review_opinion: str | None = None
 
 
+class SiteLogSubcontractRecord(BaseModel):
+    """施工日志关联的分包履约记录只读摘要；仅按显式 site_log_id 精确匹配。"""
+
+    record_id: str
+    code: str
+    contract_id: str
+    contract_code: str = ""
+    party_id: str = ""
+    party_name: str = ""
+    record_date: date
+    description: str = ""
+    status: str = ""
+    wbs_task_name: str = ""
+    schedule_task_name: str = ""
+    created_at: datetime
+
+
 class SiteLogDetail(SiteLog):
     testing_samples: list[SiteLogTestingSample] = Field(default_factory=list)
     safety_inspections: list[SiteLogSafetyInspection] = Field(default_factory=list)
     safety_issues: list[SiteLogSafetyIssue] = Field(default_factory=list)
+    subcontract_records: list[SiteLogSubcontractRecord] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -578,6 +596,12 @@ class SafetyInspectionLookup(Protocol):
 
 class SiteLogSafetyIssueLookup(Protocol):
     def __call__(self, project_id: str, site_log_id: str) -> list[SiteLogSafetyIssue]: ...
+
+
+class SubcontractRecordLookup(Protocol):
+    def __call__(
+        self, project_id: str, site_log_id: str
+    ) -> list[SiteLogSubcontractRecord]: ...
 
 
 class ProjectExists(Protocol):
@@ -706,6 +730,7 @@ class InMemorySiteLogRepository:
         testing_sample_lookup: TestingSampleLookup | None = None,
         safety_inspection_lookup: SafetyInspectionLookup | None = None,
         site_log_safety_issue_lookup: SiteLogSafetyIssueLookup | None = None,
+        subcontract_record_lookup: SubcontractRecordLookup | None = None,
     ) -> None:
         self._lock = RLock()
         self._logs: dict[str, dict[str, SiteLog]] = {}
@@ -721,6 +746,7 @@ class InMemorySiteLogRepository:
         self._testing_sample_lookup = testing_sample_lookup
         self._safety_inspection_lookup = safety_inspection_lookup
         self._site_log_safety_issue_lookup = site_log_safety_issue_lookup
+        self._subcontract_record_lookup = subcontract_record_lookup
 
     # ---- bucket helpers ----
     def _bucket(self, project_id: str) -> dict[str, SiteLog]:
@@ -807,6 +833,16 @@ class InMemorySiteLogRepository:
                 seen_issue_ids.add(item.issue_id)
                 issue_summaries.append(item.model_copy(deep=True))
             detail.safety_issues = issue_summaries
+        if self._subcontract_record_lookup is not None:
+            records = self._subcontract_record_lookup(log.project_id, log.id)
+            seen_record_ids: set[str] = set()
+            record_summaries: list[SiteLogSubcontractRecord] = []
+            for record in records:
+                if record.record_id in seen_record_ids:
+                    continue
+                seen_record_ids.add(record.record_id)
+                record_summaries.append(record.model_copy(deep=True))
+            detail.subcontract_records = record_summaries
         return detail
 
     def _check_equipment(self, project_id: str, equipment_id: str | None) -> None:

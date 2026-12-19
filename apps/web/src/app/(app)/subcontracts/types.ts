@@ -93,6 +93,8 @@ export interface SectionProps {
   error?: unknown;
   onRetry?: () => void;
   run: RunAction;
+  /** 深链 ?relationId=：在履约记录证据区定位指定履约记录。 */
+  focusRelationId?: string;
 }
 
 export interface DataSectionProps extends SectionProps {

@@ -15,7 +15,7 @@ import {
   getSiteLog,
   getSiteLogStatistics,
   listSiteLogs,
-  type SiteLog,
+  type SiteLogDetail,
   type SiteLogListQuery,
   type SiteLogPageInfo,
   type SiteLogStatistics,
@@ -51,7 +51,7 @@ async function loadSiteLogData(
   selectedId: string,
   focusLogId: string,
   listQuery: SiteLogListQuery,
-): Promise<{ detail: SiteLog | null; list: SiteLogListData; statistics: SiteLogStatistics | null }> {
+): Promise<{ detail: SiteLogDetail | null; list: SiteLogListData; statistics: SiteLogStatistics | null }> {
   const [listEnvelope, statisticsEnvelope] = await Promise.all([
     listSiteLogs(projectId, listQuery),
     getSiteLogStatistics(projectId),
@@ -82,7 +82,7 @@ export function SiteLogsWorkspace() {
   const [projectRefresh, setProjectRefresh] = useState(0);
   const [projectId, setProjectId] = useState("");
 
-  const [data, setData] = useState<SiteLog | null>(null);
+  const [data, setData] = useState<SiteLogDetail | null>(null);
   const [listData, setListData] = useState<SiteLogListData>({ items: [], page: DEFAULT_PAGE });
   const [statistics, setStatistics] = useState<SiteLogStatistics | null>(null);
   const [listQuery, setListQuery] = useState<SiteLogListQuery>({ page: 1, limit: LIST_LIMIT });

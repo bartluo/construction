@@ -77,6 +77,26 @@ export function SubcontractWorkspace() {
   const [actionError, setActionError] = useState<unknown>(null);
   const [actionMessage, setActionMessage] = useState("");
   const [activeSection, setActiveSection] = useState<SubcontractSectionName>("分包总览");
+  const [focusRelationId, setFocusRelationId] = useState("");
+  // 深链带来的项目 ID 只用于首次定位，不作为「用户切换项目」处理。
+  const deepLinkProjectId = useRef("");
+
+  useEffect(() => {
+    // 来源追溯：施工日志详情「分包履约记录」链接携带 ?projectId=...&relationId=...，
+    // 进入后锁定对应项目并定位履约记录证据区，避免落到默认项目或第一条记录。
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const relationId = params.get("relationId");
+    const fromProjectId = params.get("projectId");
+    if (fromProjectId) {
+      deepLinkProjectId.current = fromProjectId;
+      setProjectId(fromProjectId);
+    }
+    if (relationId) {
+      setFocusRelationId(relationId);
+      setActiveSection("履约评价与档案");
+    }
+  }, []);
 
   useEffect(() => {
     let current = true;
@@ -99,10 +119,22 @@ export function SubcontractWorkspace() {
     };
   }, [projectRefresh]);
 
-  // 切换项目时先清空旧数据和提示，避免跨项目残留。
+  // 切换项目时先清空旧数据和提示，避免跨项目残留；深链定位也随之失效。
+  // 首次赋值（空串 → 项目）不清空，否则会抹掉 URL 深链定位到的分区和履约记录。
+  const previousProjectId = useRef<string | null>(null);
   useEffect(() => {
+    // 首次赋值项目（含 URL 深链指定项目）只记录基线，不按「切换项目」清空，
+    // 否则会抹掉深链定位到的分区和履约记录；之后用户切换项目才清空。
+    if (previousProjectId.current === null) {
+      previousProjectId.current = projectId;
+      return;
+    }
+    if (deepLinkProjectId.current === projectId) return;
+    if (previousProjectId.current === projectId) return;
+    previousProjectId.current = projectId;
     setData(emptySubcontractData);
     setActiveSection("分包总览");
+    setFocusRelationId("");
     setActionError(null);
     setActionMessage("");
   }, [projectId]);
@@ -232,6 +264,7 @@ export function SubcontractWorkspace() {
     error: loadError,
     onRetry: reload,
     run,
+    focusRelationId,
   };
 
   function renderSection() {

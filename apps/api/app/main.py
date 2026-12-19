@@ -69,14 +69,17 @@ from app.modules.settlement import (
 from app.modules.site_log import (
     InMemorySiteLogRepository,
     SafetyInspectionLookup,
+    SiteLog,
     SiteLogSafetyInspection,
     SiteLogSafetyIssue,
     SiteLogSafetyIssueLookup,
     SiteLogService,
+    SiteLogSubcontractRecord,
     SiteLogTestingSample,
+    SubcontractRecordLookup,
     TestingSampleLookup,
 )
-from app.modules.subcontract import InMemorySubcontractRepository
+from app.modules.subcontract import InMemorySubcontractRepository, SiteLogLookup
 from app.modules.testing import InMemoryTestingRepository, TestingService
 from app.modules.wbs import InMemoryTaskRepository, MaterialUsageBrief
 
@@ -312,6 +315,47 @@ def build_site_log_safety_issue_lookup(
                     review_opinion=review.opinion if review else None,
                 )
             )
+        return [item.model_copy(deep=True) for item in summaries]
+
+    return lookup
+
+
+def _site_log_raw_lookup(app: FastAPI) -> SiteLogLookup:
+    """分包模块只读校验施工日志：取原始只读快照，不回调本模块详情组装。"""
+
+    def lookup(project_id: str, log_id: str) -> SiteLog | None:
+        for item in app.state.site_log_repository.list_raw_logs(project_id):
+            if item.id == log_id:
+                return item.model_copy(deep=True)
+        return None
+
+    return lookup
+
+
+def build_subcontract_record_lookup(app: FastAPI) -> SubcontractRecordLookup:
+    """施工日志反向只读摘要：调用分包仓储的纯本地只读快照，不持有施工日志业务锁。"""
+
+    def lookup(project_id: str, site_log_id: str) -> list[SiteLogSubcontractRecord]:
+        records = app.state.subcontract_repository.list_site_log_performance(
+            project_id, site_log_id
+        )
+        summaries = [
+            SiteLogSubcontractRecord(
+                record_id=item.record_id,
+                code=item.code,
+                contract_id=item.contract_id,
+                contract_code=item.contract_code,
+                party_id=item.party_id,
+                party_name=item.party_name,
+                record_date=item.record_date,
+                description=item.description,
+                status=item.status,
+                wbs_task_name=item.wbs_task_name,
+                schedule_task_name=item.schedule_task_name,
+                created_at=item.created_at,
+            )
+            for item in records
+        ]
         return [item.model_copy(deep=True) for item in summaries]
 
     return lookup
@@ -587,6 +631,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         labor_person_lookup=lambda project_id, person_id: app.state.labor_repository.get_person(
             project_id, person_id
         ),
+        # 施工日志只读校验：取原始快照，不触发施工日志详情组装与 WBS 证据回调，避免锁嵌套
+        site_log_lookup=_site_log_raw_lookup(app),
     )
 
     # 资料模块：跨模块关联只通过只读查询校验项目归属，不修改其它模块存储
@@ -734,6 +780,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         testing_sample_lookup=build_testing_sample_lookup(app),
         safety_inspection_lookup=build_safety_inspection_lookup(app),
         site_log_safety_issue_lookup=build_site_log_safety_issue_lookup(app),
+        subcontract_record_lookup=build_subcontract_record_lookup(app),
     )
     app.state.site_log_service = SiteLogService(app.state.site_log_repository)
 

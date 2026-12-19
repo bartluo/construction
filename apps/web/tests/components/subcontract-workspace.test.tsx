@@ -43,6 +43,8 @@ const apiMocks = vi.hoisted(() => ({
   listSubcontractParties: vi.fn(),
   listSubcontractPayments: vi.fn(),
   listSubcontractRelations: vi.fn(),
+  // 来源施工日志下拉框：随项目加载，默认空列表。
+  listSiteLogs: vi.fn(),
   listSubcontractWarnings: vi.fn(),
   listSubcontractContracts: vi.fn(),
   reviewSubcontractChange: vi.fn(),
@@ -58,6 +60,13 @@ vi.mock("@/lib/api-client", () => ({
     title: "请求失败",
     description: error instanceof Error ? error.message : "未知错误",
   }),
+}));
+
+// 履约范围分区的「来源施工日志」下拉框通过 site-log-api 加载当前项目日志，
+// 本文件不验证该联动，这里返回空列表即可。
+vi.mock("@/lib/site-log-api", () => ({
+  // 履约范围分区的「来源施工日志」下拉框数据源；本文件不验证联动，统一返回空列表。
+  listSiteLogs: apiMocks.listSiteLogs,
 }));
 
 const SECTION_NAMES = [
@@ -515,6 +524,7 @@ function setProjectReadData(projectId: string) {
 }
 
 function setDefaults() {
+  apiMocks.listSiteLogs.mockResolvedValue(envelope({ items: [] }));
   apiMocks.listProjects.mockResolvedValue(
     envelope([
       { id: "p1", code: "PRJ-001", name: "示例项目", status: "active" },
