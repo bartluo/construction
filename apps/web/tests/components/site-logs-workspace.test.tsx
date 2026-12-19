@@ -80,6 +80,7 @@ function siteLog(projectId: string, overrides: Record<string, unknown> = {}) {
     status: "draft",
     wbs_task_ids: [],
     wbs_tasks: [],
+    testing_samples: [],
     work_items: [],
     labor_records: [],
     equipment_records: [],
@@ -90,6 +91,25 @@ function siteLog(projectId: string, overrides: Record<string, unknown> = {}) {
     events: [],
     created_at: "2026-12-17 08:00:00",
     updated_at: "2026-12-17 08:00:00",
+    ...overrides,
+  };
+}
+
+function testingSample(overrides: Record<string, unknown> = {}) {
+  return {
+    sample_id: "s1",
+    sample_no: "S-001",
+    sample_date: "2026-12-18",
+    sample_name: "梁混凝土试块",
+    specification: "C35",
+    batch_no: "B-001",
+    sample_quantity: "1.50",
+    unit: "组",
+    sample_location: "A区基坑",
+    material_id: "m1",
+    procurement_order_id: "po1",
+    status: "sampled",
+    sample_note: "东侧取样",
     ...overrides,
   };
 }
@@ -782,5 +802,70 @@ describe("施工日志工作台", () => {
     await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
     await openSection("材料使用记录");
     expect(await screen.findByText(/WBS 任务加载失败/)).toBeTruthy();
+  });
+
+  it("施工日志详情展示关联的试验检测取样记录", async () => {
+    mockProjectData("p1", { testing_samples: [testingSample()] });
+    await renderWorkspace();
+
+    expect(await screen.findByText("试验检测记录")).toBeTruthy();
+    expect(screen.getByText("S-001")).toBeTruthy();
+    expect(screen.getByText("2026-12-18")).toBeTruthy();
+    expect(screen.getByText("梁混凝土试块")).toBeTruthy();
+    expect(screen.getByText("C35")).toBeTruthy();
+    expect(screen.getByText("B-001")).toBeTruthy();
+    expect(screen.getByText("1.50 组")).toBeTruthy();
+    expect(screen.getByText("A区基坑")).toBeTruthy();
+    expect(screen.getByText("已取样")).toBeTruthy();
+    expect(screen.getByText("材料 m1 / 采购单 po1")).toBeTruthy();
+    expect(screen.getByText("东侧取样")).toBeTruthy();
+  });
+
+  it("施工日志详情展示多条取样记录并使用检测状态文案", async () => {
+    mockProjectData("p1", {
+      testing_samples: [
+        testingSample(),
+        testingSample({
+          sample_id: "s2",
+          sample_no: "S-002",
+          sample_name: "柱混凝土试块",
+          status: "reported",
+          material_id: null,
+          procurement_order_id: null,
+          sample_note: "",
+        }),
+      ],
+    });
+    await renderWorkspace();
+
+    expect(await screen.findByText("S-001")).toBeTruthy();
+    expect(screen.getByText("S-002")).toBeTruthy();
+    expect(screen.getByText("已取样")).toBeTruthy();
+    expect(screen.getByText("已报告")).toBeTruthy();
+    expect(screen.getByText("2 条")).toBeTruthy();
+  });
+
+  it("没有关联取样记录时展示明确空状态", async () => {
+    await renderWorkspace();
+    expect(await screen.findByText("试验检测记录")).toBeTruthy();
+    expect(screen.getByText(/暂无试验检测记录/)).toBeTruthy();
+    expect(screen.getByText("0 条")).toBeTruthy();
+  });
+
+  it("试验检测记录加载失败时展示真实错误而不是空数据", async () => {
+    siteLogMocks.getSiteLog.mockRejectedValue(new Error("试验检测摘要服务不可用"));
+    render(<SiteLogsWorkspace />);
+    const alert = await screen.findByText(/施工日志数据加载失败/);
+    expect(alert.textContent).toContain("试验检测摘要服务不可用");
+    expect(screen.queryByText(/暂无试验检测记录/)).toBeNull();
+  });
+
+  it("查看取样记录入口跳转到检测模块取样管理并携带样品 ID", async () => {
+    mockProjectData("p1", { testing_samples: [testingSample()] });
+    await renderWorkspace();
+    const link = await screen.findByRole("link", { name: "查看取样记录" });
+    expect(link.getAttribute("href")).toBe(
+      "/testing?section=%E5%8F%96%E6%A0%B7%E7%AE%A1%E7%90%86&sampleId=s1",
+    );
   });
 });

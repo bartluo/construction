@@ -922,11 +922,15 @@ class InMemoryTestingRepository:
                 raise BusinessRuleError("关联采购批次不存在或不属于当前项目") from exc
 
     def _check_site_log(self, project_id: str, log_id: str | None) -> None:
-        if log_id and self._site_log_lookup:
-            try:
-                self._site_log_lookup(project_id, log_id)
-            except NotFoundError as exc:
-                raise BusinessRuleError("关联施工日志不存在或不属于当前项目") from exc
+        if not log_id:
+            return
+        if not self._site_log_lookup:
+            # 无法校验施工日志存在性与项目归属时明确失败，不得静默接受非法关联
+            raise BusinessRuleError("施工日志校验不可用，无法关联施工日志")
+        try:
+            self._site_log_lookup(project_id, log_id)
+        except NotFoundError as exc:
+            raise BusinessRuleError("关联施工日志不存在或不属于当前项目") from exc
 
     def _check_quality(self, project_id: str, issue_id: str | None) -> None:
         if issue_id and self._quality_lookup:

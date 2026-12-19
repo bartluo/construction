@@ -59,7 +59,15 @@ async function loadTestingData(
   return { list: { items, page }, statistics: statisticsEnvelope.data };
 }
 
+function readDeepLink(): { section: string | null; sampleId: string | null } {
+  if (typeof window === "undefined") return { section: null, sampleId: null };
+  const params = new URLSearchParams(window.location.search);
+  return { section: params.get("section"), sampleId: params.get("sampleId") };
+}
+
 export function TestingWorkspace() {
+  const [deepLink] = useState(readDeepLink);
+  const linkedSection = TESTING_SECTIONS.find((section) => section === deepLink.section);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectsLoading, setProjectsLoading] = useState(true);
   const [projectsError, setProjectsError] = useState<unknown>(null);
@@ -83,7 +91,7 @@ export function TestingWorkspace() {
   const [actionError, setActionError] = useState<unknown>(null);
   const [actionMessage, setActionMessage] = useState("");
   const [activeSection, setActiveSection] = useState<(typeof TESTING_SECTIONS)[number]>(
-    "试验检测总览",
+    linkedSection ?? "试验检测总览",
   );
 
   useEffect(() => {
@@ -112,10 +120,10 @@ export function TestingWorkspace() {
     setListData({ items: [], page: DEFAULT_PAGE });
     setStatistics(null);
     setListQuery({ page: 1, limit: LIST_LIMIT });
-    setActiveSection("试验检测总览");
+    setActiveSection(linkedSection ?? "试验检测总览");
     setActionError(null);
     setActionMessage("");
-  }, [projectId]);
+  }, [projectId, linkedSection]);
 
   useEffect(() => {
     if (!projectId) {
@@ -183,6 +191,7 @@ export function TestingWorkspace() {
     onRetry: reload,
     onRefresh: reload,
     run,
+    highlightSampleId: deepLink.sampleId,
   };
   const ActiveSection = SECTION_COMPONENTS[activeSection];
 

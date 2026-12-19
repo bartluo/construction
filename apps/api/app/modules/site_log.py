@@ -417,8 +417,26 @@ class SiteLog(BaseModel):
     updated_at: datetime
 
 
+class SiteLogTestingSample(BaseModel):
+    """施工日志详情中的试验检测取样只读摘要（不表示正式检测报告或结论）。"""
+
+    sample_id: str
+    sample_no: str
+    sample_date: date
+    sample_name: str
+    specification: str
+    batch_no: str
+    sample_quantity: Decimal | None = None
+    unit: str
+    sample_location: str
+    material_id: str | None = None
+    procurement_order_id: str | None = None
+    status: str
+    sample_note: str
+
+
 class SiteLogDetail(SiteLog):
-    pass
+    testing_samples: list[SiteLogTestingSample] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +522,10 @@ class QualityIssueLookup(Protocol):
 
 class SafetyIssueLookup(Protocol):
     def __call__(self, project_id: str, issue_id: str) -> Any: ...
+
+
+class TestingSampleLookup(Protocol):
+    def __call__(self, project_id: str, site_log_id: str) -> list[SiteLogTestingSample]: ...
 
 
 class ProjectExists(Protocol):
@@ -629,6 +651,7 @@ class InMemorySiteLogRepository:
         material_lookup: MaterialLookup | None = None,
         quality_issue_lookup: QualityIssueLookup | None = None,
         safety_issue_lookup: SafetyIssueLookup | None = None,
+        testing_sample_lookup: TestingSampleLookup | None = None,
     ) -> None:
         self._lock = RLock()
         self._logs: dict[str, dict[str, SiteLog]] = {}
@@ -641,6 +664,7 @@ class InMemorySiteLogRepository:
         self._material_lookup = material_lookup
         self._quality_issue_lookup = quality_issue_lookup
         self._safety_issue_lookup = safety_issue_lookup
+        self._testing_sample_lookup = testing_sample_lookup
 
     # ---- bucket helpers ----
     def _bucket(self, project_id: str) -> dict[str, SiteLog]:
@@ -709,8 +733,12 @@ class InMemorySiteLogRepository:
             return self._require_log(project_id, log_id).model_copy(deep=True)
 
     def _detail(self, log: SiteLog) -> SiteLogDetail:
-        """锁外组装详情响应：此处才回调 WBS Lookup，此时不持有本仓储业务锁。"""
-        return SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        """锁外组装详情响应：此处才回调跨模块 Lookup，不持有本仓储业务锁。"""
+        detail = SiteLogDetail.model_validate(self._with_wbs_tasks(log).model_dump())
+        if self._testing_sample_lookup is not None:
+            samples = self._testing_sample_lookup(log.project_id, log.id)
+            detail.testing_samples = [item.model_copy(deep=True) for item in samples]
+        return detail
 
     def _check_equipment(self, project_id: str, equipment_id: str | None) -> None:
         if equipment_id and self._equipment_lookup:

@@ -2,6 +2,7 @@
 
 "use client";
 
+import Link from "next/link";
 import type { ComponentType, FormEvent, ReactNode } from "react";
 import { useEffect, useState } from "react";
 
@@ -46,6 +47,7 @@ import {
   type SiteLogListQuery,
   type SiteLogPageInfo,
   type SiteLogStatistics,
+  type SiteLogTestingSample,
   type WorkItemInput,
 } from "@/lib/site-log-api";
 
@@ -101,6 +103,17 @@ const STATUS_TONES: Record<string, StatusTone> = {
   submitted: "info",
   returned: "danger",
   archived: "success",
+};
+
+// 与检测模块取样状态文案保持一致，避免把取样记录解释为检测报告。
+const TESTING_SAMPLE_STATUS_LABELS: Record<string, string> = {
+  draft: "草稿",
+  sampled: "已取样",
+  submitted: "已送检",
+  testing: "检测中",
+  reported: "已报告",
+  cancelled: "已取消",
+  returned: "已退回",
 };
 
 const ACTION_LABELS: Record<string, string> = {
@@ -297,17 +310,96 @@ function RecordRow({ label, children }: { label: string; children: ReactNode }) 
 }
 
 /** 总览：当前日志基本要素 + 统计卡片。 */
+function TestingSamplesCard({ samples }: { samples: SiteLogTestingSample[] }) {
+  return (
+    <Card className="mt-5">
+      <CardHeader className="flex flex-row items-center justify-between gap-3">
+        <div>
+          <CardTitle>试验检测记录</CardTitle>
+          <p className="mt-1 text-xs text-muted-foreground">
+            仅显示通过 site_log_id 显式关联本日志的取样记录；取样记录不等同于检测报告。
+          </p>
+        </div>
+        <span className="text-xs text-muted-foreground">{samples.length} 条</span>
+      </CardHeader>
+      <CardContent>
+        {samples.length === 0 ? (
+          <EmptyNotice text="暂无试验检测记录：当前施工日志没有显式关联的取样记录，请到试验检测模块查看取样管理。" />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[980px] text-sm">
+              <thead className="text-left text-xs text-muted-foreground">
+                <tr>
+                  <th className="py-2 pr-3">样品编号</th>
+                  <th className="py-2 pr-3">取样日期</th>
+                  <th className="py-2 pr-3">样品名称</th>
+                  <th className="py-2 pr-3">规格型号</th>
+                  <th className="py-2 pr-3">批次</th>
+                  <th className="py-2 pr-3">取样数量</th>
+                  <th className="py-2 pr-3">取样地点</th>
+                  <th className="py-2 pr-3">样品状态</th>
+                  <th className="py-2 pr-3">关联材料 / 采购单</th>
+                  <th className="py-2 pr-3">备注</th>
+                  <th className="py-2">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {samples.map((sample) => {
+                  const related = [
+                    sample.material_id ? `材料 ${sample.material_id}` : "",
+                    sample.procurement_order_id ? `采购单 ${sample.procurement_order_id}` : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" / ");
+                  return (
+                    <tr key={sample.sample_id} className="border-t align-top">
+                      <td className="py-2 pr-3 font-medium">{sample.sample_no}</td>
+                      <td className="py-2 pr-3">{sample.sample_date}</td>
+                      <td className="py-2 pr-3">{sample.sample_name}</td>
+                      <td className="py-2 pr-3">{sample.specification || "—"}</td>
+                      <td className="py-2 pr-3">{sample.batch_no || "—"}</td>
+                      <td className="py-2 pr-3">
+                        {sample.sample_quantity || "—"}
+                        {sample.unit ? ` ${sample.unit}` : ""}
+                      </td>
+                      <td className="py-2 pr-3">{sample.sample_location || "—"}</td>
+                      <td className="py-2 pr-3">
+                        {TESTING_SAMPLE_STATUS_LABELS[sample.status] ?? sample.status}
+                      </td>
+                      <td className="py-2 pr-3">{related || "—"}</td>
+                      <td className="py-2 pr-3">{sample.sample_note || "—"}</td>
+                      <td className="py-2">
+                        <Link
+                          href={`/testing?section=${encodeURIComponent("取样管理")}&sampleId=${encodeURIComponent(sample.sample_id)}`}
+                          className="text-primary underline underline-offset-2"
+                        >
+                          查看取样记录
+                        </Link>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function OverviewSection({ data, statistics }: SectionProps) {
   if (!data && !statistics) return <EmptyNotice />;
   return (
     <div className="space-y-4">
       {data ? (
-        <Card>
-          <CardHeader className="flex-row items-center justify-between space-y-0">
-            <CardTitle className="text-base">{data.title}</CardTitle>
-            {statusNode(data.status)}
-          </CardHeader>
-          <CardContent className="space-y-1 text-sm">
+        <>
+          <Card>
+            <CardHeader className="flex-row items-center justify-between space-y-0">
+              <CardTitle className="text-base">{data.title}</CardTitle>
+              {statusNode(data.status)}
+            </CardHeader>
+            <CardContent className="space-y-1 text-sm">
             <p>
               <span className="text-muted-foreground">日志编号：</span>
               <span>{data.log_no}</span>
@@ -340,6 +432,8 @@ function OverviewSection({ data, statistics }: SectionProps) {
             ) : null}
           </CardContent>
         </Card>
+        <TestingSamplesCard samples={data.testing_samples ?? []} />
+        </>
       ) : (
         <EmptyNotice text="暂无施工日志，请先在「新建施工日志」分区创建，或在「日志列表」中选择。" />
       )}

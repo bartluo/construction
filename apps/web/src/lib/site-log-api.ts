@@ -121,6 +121,22 @@ export interface WbsTaskBrief {
   planned_end: string | null;
 }
 
+export interface SiteLogTestingSample {
+  sample_id: string;
+  sample_no: string;
+  sample_date: string;
+  sample_name: string;
+  specification: string;
+  batch_no: string;
+  sample_quantity: DecimalText | null;
+  unit: string;
+  sample_location: string;
+  material_id: string | null;
+  procurement_order_id: string | null;
+  status: string;
+  sample_note: string;
+}
+
 export interface SiteLog {
   id: string;
   project_id: string;
@@ -137,6 +153,7 @@ export interface SiteLog {
   status: SiteLogStatus;
   wbs_task_ids: string[];
   wbs_tasks: WbsTaskBrief[];
+  testing_samples: SiteLogTestingSample[];
   work_items: WorkItem[];
   labor_records: LaborRecord[];
   equipment_records: EquipmentRecord[];

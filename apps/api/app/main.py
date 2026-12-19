@@ -66,7 +66,12 @@ from app.modules.settlement import (
     UpstreamItem,
     UpstreamRecord,
 )
-from app.modules.site_log import InMemorySiteLogRepository, SiteLogService
+from app.modules.site_log import (
+    InMemorySiteLogRepository,
+    SiteLogService,
+    SiteLogTestingSample,
+    TestingSampleLookup,
+)
 from app.modules.subcontract import InMemorySubcontractRepository
 from app.modules.testing import InMemoryTestingRepository, TestingService
 from app.modules.wbs import InMemoryTaskRepository, MaterialUsageBrief
@@ -144,6 +149,41 @@ def build_equipment_usage_lookup(app: FastAPI) -> SiteLogEquipmentUsageLookup:
             for record in (getattr(log, "equipment_records", None) or [])
             if getattr(record, "equipment_id", None) == equipment_id
         ]
+
+    return lookup
+
+
+def build_testing_sample_lookup(app: FastAPI) -> TestingSampleLookup:
+    """施工日志详情 → 试验检测取样只读摘要。
+
+    只读取当前项目取样记录，严格按显式 site_log_id 精确匹配；不按日期、地点、
+    材料名等自由文本猜测，不修改样品/委托/报告/不合格记录，也不生成检测结论。
+    """
+
+    def lookup(project_id: str, site_log_id: str) -> list[SiteLogTestingSample]:
+        repo = getattr(app.state, "testing_repository", None)
+        if repo is None:
+            return []
+        summaries = [
+            SiteLogTestingSample(
+                sample_id=sample.id,
+                sample_no=sample.sample_no,
+                sample_date=sample.sample_date,
+                sample_name=sample.sample_name,
+                specification=sample.specification,
+                batch_no=sample.batch_no,
+                sample_quantity=sample.sample_quantity,
+                unit=sample.unit,
+                sample_location=sample.sample_location,
+                material_id=sample.material_id,
+                procurement_order_id=sample.procurement_order_id,
+                status=sample.status,
+                sample_note=sample.sample_note,
+            )
+            for sample in repo.list_samples(project_id)
+            if getattr(sample, "site_log_id", None) == site_log_id
+        ]
+        return [item.model_copy(deep=True) for item in summaries]
 
     return lookup
 
@@ -558,6 +598,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         safety_issue_lookup=lambda project_id, issue_id: app.state.safety_repository.get_issue(
             project_id, issue_id
         ),
+        testing_sample_lookup=build_testing_sample_lookup(app),
     )
     app.state.site_log_service = SiteLogService(app.state.site_log_repository)
 
@@ -572,7 +613,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         procurement_lookup=lambda project_id, order_id: app.state.procurement_repository.get_order(
             project_id, order_id
         ),
-        site_log_lookup=lambda project_id, log_id: app.state.site_log_repository.get_log(
+        # 取样关联校验使用原始日志快照，避免施工日志详情回调 Testing Lookup 形成锁环
+        site_log_lookup=lambda project_id, log_id: app.state.site_log_repository.get_raw_log(
             project_id, log_id
         ),
         quality_lookup=lambda project_id, issue_id: app.state.quality_repository.get_issue(

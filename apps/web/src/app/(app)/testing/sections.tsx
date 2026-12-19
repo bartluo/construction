@@ -115,6 +115,7 @@ export interface SectionProps {
   onRetry: () => void;
   onRefresh: () => void;
   run: Runner;
+  highlightSampleId?: string | null;
 }
 
 const PLAN_STATUS_LABELS: Record<string, string> = {
@@ -745,7 +746,7 @@ function StandardsSection({ projectId, run, saving }: SectionProps) {
  * 4. 取样管理
  * ------------------------------------------------------------------------- */
 
-function SamplesSection({ projectId, run, saving, list }: SectionProps) {
+function SamplesSection({ projectId, run, saving, list, highlightSampleId }: SectionProps) {
   const [plans, setPlans] = useState<TestingPlan[]>([]);
   const [samples, setSamples] = useState<Sample[]>([]);
   const [sampleName, setSampleName] = useState("");
@@ -869,12 +870,22 @@ function SamplesSection({ projectId, run, saving, list }: SectionProps) {
         </CardContent>
       </Card>
 
+      {highlightSampleId ? (
+        <p className="text-sm text-muted-foreground" data-testid="linked-sample-hint">
+          已定位来源施工日志关联的取样记录：{highlightSampleId}
+        </p>
+      ) : null}
+
       {samples.length === 0 ? (
         <EmptyHint />
       ) : (
         <div className="space-y-2">
           {samples.map((sample) => (
-            <Card key={sample.id}>
+            <Card
+              key={sample.id}
+              data-sample-id={sample.id}
+              className={sample.id === highlightSampleId ? "border-primary" : undefined}
+            >
               <CardContent className="flex flex-wrap items-start justify-between gap-3">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">

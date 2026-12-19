@@ -66,6 +66,7 @@ const siteLog = {
   status: "submitted" as const,
   wbs_task_ids: [],
   wbs_tasks: [],
+  testing_samples: [],
   work_items: [],
   labor_records: [],
   equipment_records: [],
