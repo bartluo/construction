@@ -136,3 +136,111 @@ apps/web/tests/components/site-logs-workspace.test.tsx | 165 ++++++++++
 - 关联仅作现场使用证据追溯，不触发库存、成本、结算联动；如需自动出库或成本归集，
   应在治理决策明确后另行立项。
 - CI 通过不代表获得数据库授权，数据库治理状态未发生任何改变。
+
+---
+
+# P1-INTEGRATION-006-FIX-01：递归调用与双仓库锁顺序修复
+
+- 基线提交：`9e50886f35c518ecece9341febfc8680f180b687`
+- 修复提交：`2bebc61`（`fix(integration): prevent wbs material lookup recursion and lock inversion`）
+
+## 问题
+
+1. **递归调用**：WBS `get()` → `_with_evidence()` → `material_usage_lookup()` →
+   `site_log_repository.list_logs()` → `_with_wbs_tasks()` → 再次调用 WBS Lookup。
+   施工日志已关联 WBS 任务时形成递归。
+2. **锁顺序冲突**：`set_material_records` 持有 SiteLog 仓储锁后调用 WBS 仓储校验任务；
+   WBS 仓储持锁组装证据时又反向访问 SiteLog 仓储，构成锁反转。
+
+## 修复内容
+
+### 1. 物料反向查询改用原始只读快照
+
+`SiteLogRepository` 协议新增两个原始读取接口：
+
+- `list_raw_logs(project_id)`：返回当前项目全部施工日志（不含 WBS 证据，按
+  `log_date`、`log_no` 降序）。
+- `get_raw_log(project_id, log_id)`：返回单份原始日志（不含 WBS 证据）。
+
+实现只读取原子替换的字典引用并做深拷贝，**不获取仓储锁、不修改任何数据**，
+也不会回调 WBS Lookup。`app/main.py` 中装配改为：
+
+| 回调 | 修复前 | 修复后 |
+| --- | --- | --- |
+| `site_logs_lookup` | `list_logs` | `list_raw_logs` |
+| `site_log_lookup` | `get_log` | `get_raw_log` |
+| `material_usage_lookup` | 遍历 `list_logs` | 遍历 `list_raw_logs` |
+
+物料摘要只依赖日志与物料记录本身，不再经过附加 WBS 证据的日志查询。
+
+### 2. 解除双仓库锁嵌套
+
+`set_material_records` 改为三阶段：
+
+1. **锁外只读校验**：校验项目、日志可写状态、物料存在性以及 WBS 任务存在性与项目归属。
+2. **锁内原子写入**：全部校验已通过，一次性替换 `material_records`，失败无部分写入。
+3. **锁外组装响应**：读取 WBS 证据生成 `SiteLogDetail`。
+
+由此 SiteLog → WBS 方向只在 SiteLog 未持锁时发生；WBS → SiteLog 方向的原始读取不获取
+SiteLog 锁，锁图无环。未删除任何锁，写入原子性、项目隔离与深拷贝保护保持不变。
+
+### 3. WBS 关联校验保持严格
+
+`_check_wbs` 在 WBS Lookup 不可用时**明确抛出** `BusinessRuleError`（422），不再静默
+接受未校验的任务 ID；任务不存在或不属于当前项目同样拒绝。修复递归未绕过任何校验。
+
+## 修改文件
+
+| 文件 | 变更范围 |
+| --- | --- |
+| `apps/api/app/modules/site_log.py` | 协议与实现新增 `list_raw_logs` / `get_raw_log`；`set_material_records` 三阶段改造；`_check_wbs` 严格化 |
+| `apps/api/app/main.py` | 三处仓储回调改接原始读取接口，附注释说明避免递归与锁反转 |
+| `apps/api/tests/test_site_log.py` | 新增 9 项 FIX-01 回归测试（含并发超时保护） |
+
+前端业务代码未修改。
+
+## 新增回归测试（9 项）
+
+| # | 测试 | 覆盖点 |
+| --- | --- | --- |
+| 1 | `test_task_detail_no_recursion_when_log_linked_to_task` | 已关联任务时查询详情不递归 |
+| 2 | `test_multi_logs_multi_tasks_material_summary` | 多日志多任务摘要正确 |
+| 3 | `test_material_summary_does_not_repeat_wbs_lookup` | 摘要查询期间 WBS Lookup 计数为 0 |
+| 4 | `test_concurrent_material_link_and_task_detail_no_deadlock` | 真实 `create_app()` 装配，12 写 + 8 读并发不死锁 |
+| 5 | `test_concurrent_log_list_and_task_detail_no_deadlock` | 日志列表与任务详情并发不死锁 |
+| 6 | `test_concurrent_results_keep_counts_and_isolation` | 并发后数量、关联、项目隔离正确 |
+| 7 | `test_link_rejected_when_wbs_lookup_unavailable` | Lookup 不可用时关联明确失败 |
+| 8 | `test_raw_snapshot_does_not_carry_wbs_evidence` | 原始快照不带 WBS 证据且为深拷贝 |
+
+并发测试统一使用 `_run_with_timeout`（`future.result(timeout=20)` +
+`executor.shutdown(wait=False)`），超时即 `pytest.fail`，不会永久挂起。
+
+## 验证结果
+
+| 项目 | 结果 |
+| --- | --- |
+| FIX-01 专项（`tests/test_site_log.py` 全量，含 9 项新增） | 通过 |
+| P1-006 原专项（`tests/test_site_log.py` + `tests/test_wbs.py`） | 通过 |
+| 后端全量 pytest（排除需真实 DB 的用例） | 通过 |
+| Ruff（`ruff check app tests`，行长 ≤ 100） | All checks passed |
+| Mypy（`mypy app`） | Success: no issues found in 58 source files |
+| 前端全量 Vitest | 26 files / 311 tests passed |
+| ESLint（`next lint`） | No ESLint warnings or errors |
+| TypeScript（`tsc --noEmit`） | 通过 |
+| Next.js production build | 成功 |
+
+## CI
+
+| Workflow | Run ID | 状态 |
+| --- | --- | --- |
+| backend-ci | 50457091846 | success |
+| frontend-ci | — | 本次提交未改动 `apps/web/**` 等触发路径，按 `paths` 规则未触发；本地已执行 Vitest / ESLint / TS / Build 全部通过 |
+
+## 治理边界确认
+
+- 仍使用 InMemory Repository；未新增 ORM、Alembic migration 或数据库表，未执行 DDL/DML。
+- 未连接业务 PostgreSQL 执行写操作。
+- GD-06、GD-07、G0、B1、B2、B3 状态未改变。
+- 未自动扣减库存，未生成出库、领料或库存变动记录。
+- 未修改成本、结算、WBS 进度或任务状态。
+- 前端交互与业务流程未改变。
