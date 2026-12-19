@@ -68,6 +68,8 @@ from app.modules.settlement import (
 )
 from app.modules.site_log import (
     InMemorySiteLogRepository,
+    SafetyInspectionLookup,
+    SiteLogSafetyInspection,
     SiteLogService,
     SiteLogTestingSample,
     TestingSampleLookup,
@@ -182,6 +184,38 @@ def build_testing_sample_lookup(app: FastAPI) -> TestingSampleLookup:
             )
             for sample in repo.list_samples(project_id)
             if getattr(sample, "site_log_id", None) == site_log_id
+        ]
+        return [item.model_copy(deep=True) for item in summaries]
+
+    return lookup
+
+
+def build_safety_inspection_lookup(app: FastAPI) -> SafetyInspectionLookup:
+    """施工日志详情 → 安全检查只读摘要。
+
+    只调用安全仓储现有只读列表接口，严格按显式 site_log_id 匹配；不调用任何详情回调，
+    不修改检查、隐患或整改记录，也不按日期、地点、检查人等字段推断关联。
+    """
+
+    def lookup(project_id: str, site_log_id: str) -> list[SiteLogSafetyInspection]:
+        repo = getattr(app.state, "safety_repository", None)
+        if repo is None:
+            return []
+        summaries = [
+            SiteLogSafetyInspection(
+                inspection_id=inspection.id,
+                code=inspection.code,
+                type=inspection.type,
+                title=inspection.title,
+                inspected_at=inspection.inspected_at,
+                location=inspection.location,
+                result=inspection.result,
+                status=getattr(inspection, "status", None),
+                inspector=inspection.inspector,
+                issue_count=inspection.issue_count,
+            )
+            for inspection in repo.list_inspections(project_id)
+            if getattr(inspection, "site_log_id", None) == site_log_id
         ]
         return [item.model_copy(deep=True) for item in summaries]
 
@@ -390,9 +424,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             project_id, log_id
         ),
     )
-    # 安全模块只通过只读查询关联 WBS 任务，不写入其它模块存储
+    # 安全模块只通过只读查询关联 WBS 任务与施工日志，不写入其它模块存储
     app.state.safety_repository = InMemorySafetyRepository(
         wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
+        # 施工日志校验使用原始快照，避免施工日志详情回调 Safety Lookup 形成锁环
+        site_log_lookup=lambda project_id, log_id: app.state.site_log_repository.get_raw_log(
+            project_id, log_id
+        ),
     )
     # 设备模块只通过只读查询关联 WBS、物料、后勤、安全数据，不写入其它模块存储
     app.state.equipment_repository = InMemoryEquipmentRepository(
@@ -599,6 +637,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             project_id, issue_id
         ),
         testing_sample_lookup=build_testing_sample_lookup(app),
+        safety_inspection_lookup=build_safety_inspection_lookup(app),
     )
     app.state.site_log_service = SiteLogService(app.state.site_log_repository)
 

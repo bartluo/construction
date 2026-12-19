@@ -23,6 +23,7 @@ import {
   type SafetyTraining,
   type WbsTask,
 } from "@/lib/api-client";
+import type { SiteLog } from "@/lib/site-log-api";
 
 export type RunAction = (action: () => Promise<unknown>, message?: string) => Promise<boolean>;
 
@@ -42,6 +43,7 @@ export interface SafetyData {
   drills: SafetyDrill[];
   events: SafetyEvent[];
   wbsTasks: WbsTask[];
+  siteLogs: SiteLog[];
 }
 
 export const emptySafetyData: SafetyData = {
@@ -60,6 +62,7 @@ export const emptySafetyData: SafetyData = {
   drills: [],
   events: [],
   wbsTasks: [],
+  siteLogs: [],
 };
 
 export const SAFETY_SECTIONS = [

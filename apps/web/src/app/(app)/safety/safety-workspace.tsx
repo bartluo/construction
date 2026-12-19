@@ -25,6 +25,7 @@ import {
   listWbsTasks,
   type Project,
 } from "@/lib/api-client";
+import { listSiteLogs } from "@/lib/site-log-api";
 
 import { SafetyInspectionsSection, SafetyIssuesSection, SafetyRectificationHandlingSection, SafetyRectificationNoticeSection, SafetyReviewsSection } from "./inspections-issues-sections";
 import {
@@ -71,6 +72,7 @@ export function SafetyWorkspace() {
   const [actionError, setActionError] = useState<unknown>(null);
   const [actionMessage, setActionMessage] = useState("");
   const [activeSection, setActiveSection] = useState<SafetySectionName>("安全总览");
+  const [focusInspectionId, setFocusInspectionId] = useState<string | null>(null);
 
   useEffect(() => {
     let current = true;
@@ -127,6 +129,7 @@ export function SafetyWorkspace() {
       listSafetyDrills(projectId),
       listSafetyEvents(projectId),
       listWbsTasks(projectId),
+      listSiteLogs(projectId, { page: 1, limit: 100 }),
     ])
       .then(
         ([
@@ -145,6 +148,7 @@ export function SafetyWorkspace() {
           drills,
           events,
           wbsTasks,
+          siteLogs,
         ]) => {
           if (!current) return;
           setData({
@@ -163,6 +167,7 @@ export function SafetyWorkspace() {
             drills: drills.data,
             events: events.data,
             wbsTasks: wbsTasks.data,
+            siteLogs: siteLogs.data.items,
           });
         },
       )
@@ -176,6 +181,15 @@ export function SafetyWorkspace() {
       current = false;
     };
   }, [projectId, month, refresh]);
+
+  // 施工日志详情深链：项目就绪后，携带 inspectionId 时直接定位对应安全检查记录。
+  useEffect(() => {
+    if (!projectId) return;
+    const focus = new URLSearchParams(window.location.search).get("inspectionId");
+    if (!focus) return;
+    setActiveSection("安全检查");
+    setFocusInspectionId(focus);
+  }, [projectId]);
 
   const reload = useCallback(() => setRefresh((value) => value + 1), []);
 
@@ -218,7 +232,14 @@ export function SafetyWorkspace() {
       case "危险源台账":
         return <SafetyHazardsSection {...common} data={data} onReload={reload} />;
       case "安全检查":
-        return <SafetyInspectionsSection {...common} data={data} onReload={reload} />;
+        return (
+          <SafetyInspectionsSection
+            {...common}
+            data={data}
+            onReload={reload}
+            initialInspectionId={focusInspectionId}
+          />
+        );
       case "安全隐患":
         return <SafetyIssuesSection {...common} data={data} onReload={reload} />;
       case "整改通知":

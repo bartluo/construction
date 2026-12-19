@@ -4731,6 +4731,19 @@ export interface SafetyInspectionItem extends SafetyInspectionItemInput {
   id: string;
 }
 
+export interface SiteLogSafetyInspection {
+  inspection_id: string;
+  code: string;
+  type: string;
+  title: string;
+  inspected_at: string;
+  location: string;
+  result: string;
+  status: string | null;
+  inspector: string;
+  issue_count: number;
+}
+
 export interface SafetyInspection {
   id: string;
   project_id: string;
@@ -4741,6 +4754,7 @@ export interface SafetyInspection {
   location: string;
   hazard_id: string | null;
   wbs_task_id: string | null;
+  site_log_id: string | null;
   inspector: string;
   inspected_at: string;
   items: SafetyInspectionItem[];
@@ -4760,6 +4774,7 @@ export interface SafetyInspectionInput {
   location?: string;
   hazard_id?: string | null;
   wbs_task_id?: string | null;
+  site_log_id?: string | null;
   inspector: string;
   inspected_at: string;
   items: SafetyInspectionItemInput[];
@@ -4775,6 +4790,7 @@ export interface SafetyInspectionPatch {
   location?: string;
   description?: string;
   attachments?: SafetyAttachment[];
+  site_log_id?: string | null;
 }
 
 export interface SafetyInspectionPlan {

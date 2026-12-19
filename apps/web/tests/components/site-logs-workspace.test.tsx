@@ -81,6 +81,7 @@ function siteLog(projectId: string, overrides: Record<string, unknown> = {}) {
     wbs_task_ids: [],
     wbs_tasks: [],
     testing_samples: [],
+    safety_inspections: [],
     work_items: [],
     labor_records: [],
     equipment_records: [],
@@ -110,6 +111,22 @@ function testingSample(overrides: Record<string, unknown> = {}) {
     procurement_order_id: "po1",
     status: "sampled",
     sample_note: "东侧取样",
+    ...overrides,
+  };
+}
+
+function safetyInspection(overrides: Record<string, unknown> = {}) {
+  return {
+    inspection_id: "in1",
+    code: "SIN-20261220-0001",
+    type: "daily",
+    title: "基坑日常检查",
+    inspected_at: "2026-12-20T08:30:00Z",
+    location: "A区基坑",
+    result: "qualified",
+    status: null,
+    inspector: "王五",
+    issue_count: 0,
     ...overrides,
   };
 }
@@ -186,6 +203,7 @@ async function openSection(name: string) {
 }
 
 beforeEach(() => {
+  window.history.pushState({}, "", "/");
   Object.values(siteLogMocks).forEach((mock) => mock.mockReset());
   apiMocks.listProjects.mockReset();
   apiMocks.listWbsTasks.mockReset();
@@ -217,6 +235,14 @@ describe("施工日志工作台", () => {
     const panel = screen.getByRole("tabpanel");
     expect(within(panel).getByText("SL-20261217-001")).toBeTruthy();
     expect(within(panel).getByText("3")).toBeTruthy();
+  });
+
+  it("深链按 projectId + logId 定位指定项目的施工日志", async () => {
+    window.history.pushState({}, "", "/site-logs?projectId=p2&logId=log-2");
+    mockProjectData("p2", { log_no: "SL-P2-DEEP" });
+    await renderWorkspace();
+    expect(await screen.findByText("SL-P2-DEEP")).toBeTruthy();
+    expect(siteLogMocks.getSiteLog).toHaveBeenCalledWith("p2", "log-2");
   });
 
   it("WBS 任务关联分区展示已关联任务并提供解除关联", async () => {
@@ -867,5 +893,56 @@ describe("施工日志工作台", () => {
     expect(link.getAttribute("href")).toBe(
       "/testing?section=%E5%8F%96%E6%A0%B7%E7%AE%A1%E7%90%86&sampleId=s1",
     );
+  });
+
+  it("施工日志详情展示单条关联安全检查记录", async () => {
+    mockProjectData("p1", {
+      safety_inspections: [safetyInspection({ issue_count: 2, status: "closed" })],
+    });
+    await renderWorkspace();
+    expect(await screen.findByText("SIN-20261220-0001")).toBeTruthy();
+    expect(screen.getByText("基坑日常检查")).toBeTruthy();
+    expect(screen.getByText("A区基坑")).toBeTruthy();
+    expect(screen.getByText("王五")).toBeTruthy();
+    expect(screen.getByText("2 项")).toBeTruthy();
+    expect(screen.getByText("closed")).toBeTruthy();
+    expect(screen.getByText(/1 条/)).toBeTruthy();
+  });
+
+  it("施工日志详情展示多条关联安全检查记录并携带定位参数跳转", async () => {
+    mockProjectData("p1", {
+      safety_inspections: [
+        safetyInspection(),
+        safetyInspection({
+          inspection_id: "in2",
+          code: "SIN-20261220-0002",
+          title: "临边防护复查",
+          type: "special",
+          result: "unqualified",
+          inspector: "李四",
+        }),
+      ],
+    });
+    await renderWorkspace();
+    expect(await screen.findByText("SIN-20261220-0001")).toBeTruthy();
+    expect(screen.getByText("SIN-20261220-0002")).toBeTruthy();
+    expect(screen.getByText(/2 条/)).toBeTruthy();
+    const link = screen.getByRole("link", { name: "查看安全检查 SIN-20261220-0002" });
+    expect(link.getAttribute("href")).toBe("/safety?inspectionId=in2");
+  });
+
+  it("没有关联安全检查记录时展示明确空状态", async () => {
+    await renderWorkspace();
+    expect(await screen.findByText("安全检查记录")).toBeTruthy();
+    expect(screen.getByText(/尚未关联安全检查记录/)).toBeTruthy();
+    expect(screen.getByText("0 条")).toBeTruthy();
+  });
+
+  it("安全检查摘要加载失败时展示真实错误而不是空数据", async () => {
+    siteLogMocks.getSiteLog.mockRejectedValue(new Error("安全检查摘要服务不可用"));
+    render(<SiteLogsWorkspace />);
+    const alert = await screen.findByText(/施工日志数据加载失败/);
+    expect(alert.textContent).toContain("安全检查摘要服务不可用");
+    expect(screen.queryByText(/尚未关联安全检查记录/)).toBeNull();
   });
 });

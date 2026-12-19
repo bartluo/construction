@@ -2,7 +2,8 @@
 
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -27,6 +28,7 @@ import {
   type SafetyIssue,
   type SafetyTimelineEvent,
 } from "@/lib/api-client";
+import type { SiteLog } from "@/lib/site-log-api";
 
 import {
   DetailPanel,
@@ -64,6 +66,10 @@ function isoDateTime(value: string): string {
   return value.length === 16 ? `${value}:00Z` : value;
 }
 
+function siteLogLabel(log: SiteLog): string {
+  return `${log.log_no}｜${log.log_date}｜${log.title}`;
+}
+
 /* ------------------------------ 安全检查 ------------------------------ */
 
 interface DraftItem {
@@ -73,7 +79,15 @@ interface DraftItem {
   standard: string;
 }
 
-export function SafetyInspectionsSection({ projectId, data, loading, saving, run, onReload }: DataSectionProps) {
+export function SafetyInspectionsSection({
+  projectId,
+  data,
+  loading,
+  saving,
+  run,
+  onReload,
+  initialInspectionId,
+}: DataSectionProps & { initialInspectionId?: string | null }) {
   const [title, setTitle] = useState("");
   const [type, setType] = useState("daily");
   const [area, setArea] = useState("");
@@ -81,6 +95,7 @@ export function SafetyInspectionsSection({ projectId, data, loading, saving, run
   const [inspector, setInspector] = useState("");
   const [inspectedAt, setInspectedAt] = useState(nowLocalInput());
   const [hazardId, setHazardId] = useState("");
+  const [siteLogId, setSiteLogId] = useState("");
   const [items, setItems] = useState<DraftItem[]>([
     { key: "1", name: "", result: "qualified", standard: "" },
   ]);
@@ -92,7 +107,9 @@ export function SafetyInspectionsSection({ projectId, data, loading, saving, run
   const [planInspector, setPlanInspector] = useState("");
 
   const [selected, setSelected] = useState<SafetyInspection | null>(null);
+  const [detailSiteLogId, setDetailSiteLogId] = useState("");
   const [detailError, setDetailError] = useState("");
+  const focusHandled = useRef<string | null>(null);
 
   const [convertIds, setConvertIds] = useState<string[]>([]);
   const [convertTitle, setConvertTitle] = useState("");
@@ -137,11 +154,13 @@ export function SafetyInspectionsSection({ projectId, data, loading, saving, run
           inspected_at: isoDateTime(inspectedAt),
           items: payload,
           hazard_id: hazardId || null,
+          site_log_id: siteLogId || null,
         }),
       "安全检查已提交",
     );
     if (ok) {
       setTitle("");
+      setSiteLogId("");
       setItems([{ key: String(Date.now()), name: "", result: "qualified", standard: "" }]);
       onReload();
     }
@@ -168,24 +187,46 @@ export function SafetyInspectionsSection({ projectId, data, loading, saving, run
     }
   }
 
-  async function openDetail(inspectionId: string) {
+  const openDetail = useCallback(async (inspectionId: string) => {
     setDetailError("");
     try {
       const response = await getSafetyInspection(projectId, inspectionId);
       setSelected(response.data);
+      setDetailSiteLogId(response.data.site_log_id ?? "");
       setConvertIds(response.data.items.filter((item) => item.result === "unqualified").map((item) => item.id));
       setConvertTitle(`${response.data.title} 不合格项整改`);
       setConvertUnit(response.data.items[0]?.name ? "" : "");
     } catch (cause) {
       setDetailError(errorText(cause));
     }
-  }
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!initialInspectionId || focusHandled.current === initialInspectionId) return;
+    focusHandled.current = initialInspectionId;
+    void openDetail(initialInspectionId);
+  }, [initialInspectionId, openDetail]);
 
   async function saveDescription() {
     if (!selected) return;
     const ok = await run(
       () => updateSafetyInspection(projectId, selected.id, { description: selected.description }),
       "检查说明已更新",
+    );
+    if (ok) {
+      onReload();
+      void openDetail(selected.id);
+    }
+  }
+
+  async function saveSiteLogLink() {
+    if (!selected) return;
+    const ok = await run(
+      () =>
+        updateSafetyInspection(projectId, selected.id, {
+          site_log_id: detailSiteLogId || null,
+        }),
+      "施工日志关联已更新",
     );
     if (ok) {
       onReload();
@@ -270,6 +311,17 @@ export function SafetyInspectionsSection({ projectId, data, loading, saving, run
                 {data.hazards.map((hazard) => (
                   <option key={hazard.id} value={hazard.id}>
                     {hazard.code} {hazard.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-sm md:col-span-2">
+              关联施工日志
+              <select aria-label="关联施工日志（检查）" className={`${FIELD} mt-1 w-full`} value={siteLogId} onChange={(e) => setSiteLogId(e.target.value)}>
+                <option value="">不关联</option>
+                {data.siteLogs.map((log) => (
+                  <option key={log.id} value={log.id}>
+                    {siteLogLabel(log)}
                   </option>
                 ))}
               </select>
@@ -430,6 +482,26 @@ export function SafetyInspectionsSection({ projectId, data, loading, saving, run
           <DetailRow label="结果">
             <StatusPill toneMap={ITEM_RESULT_TONES} labelMap={ITEM_RESULT_LABELS} status={selected.result} />
           </DetailRow>
+          <DetailRow label="来源施工日志">
+            {selected.site_log_id ? (
+              <div className="space-y-1">
+                <span>
+                  {(() => {
+                    const linked = data.siteLogs.find((log) => log.id === selected.site_log_id);
+                    return linked ? siteLogLabel(linked) : selected.site_log_id;
+                  })()}
+                </span>
+                <Link
+                  className="block text-blue-600 underline"
+                  href={`/site-logs?projectId=${encodeURIComponent(projectId)}&logId=${encodeURIComponent(selected.site_log_id)}`}
+                >
+                  查看施工日志详情
+                </Link>
+              </div>
+            ) : (
+              <span>未关联施工日志</span>
+            )}
+          </DetailRow>
           <table aria-label="检查项明细" className="w-full text-sm">
             <thead className="bg-muted text-left">
               <tr>
@@ -463,6 +535,29 @@ export function SafetyInspectionsSection({ projectId, data, loading, saving, run
           <Button type="button" size="sm" disabled={saving} onClick={() => void saveDescription()}>
             保存说明
           </Button>
+
+          <div className="space-y-2 rounded border p-3">
+            <h4 className="text-sm font-medium">施工日志关联（仅改变显式关联，不改变检查结论）</h4>
+            <label className="block text-sm">
+              关联施工日志
+              <select
+                aria-label="编辑关联施工日志"
+                className={`${FIELD} mt-1 w-full`}
+                value={detailSiteLogId}
+                onChange={(e) => setDetailSiteLogId(e.target.value)}
+              >
+                <option value="">不关联（解除关联）</option>
+                {data.siteLogs.map((log) => (
+                  <option key={log.id} value={log.id}>
+                    {siteLogLabel(log)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <Button type="button" size="sm" disabled={saving} onClick={() => void saveSiteLogLink()}>
+              保存关联
+            </Button>
+          </div>
 
           {unqualifiedItems.length > 0 ? (
             <div className="space-y-2 rounded border border-amber-500 p-3">

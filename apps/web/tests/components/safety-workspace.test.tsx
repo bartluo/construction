@@ -3,6 +3,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SafetyWorkspace } from "@/app/(app)/safety/safety-workspace";
 import * as api from "@/lib/api-client";
+import { listSiteLogs } from "@/lib/site-log-api";
+
+vi.mock("@/lib/site-log-api", () => ({
+  listSiteLogs: vi.fn(),
+}));
 
 vi.mock("@/lib/api-client", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/lib/api-client")>();
@@ -27,6 +32,8 @@ vi.mock("@/lib/api-client", async (importOriginal) => {
     createSafetyRisk: vi.fn(),
     updateSafetyRisk: vi.fn(),
     createSafetyInspection: vi.fn(),
+    getSafetyInspection: vi.fn(),
+    updateSafetyInspection: vi.fn(),
     createSafetyIssue: vi.fn(),
     getSafetyIssue: vi.fn(),
     getSafetyIssueTimeline: vi.fn(),
@@ -59,6 +66,18 @@ const project: api.Project = {
 };
 
 const secondProject: api.Project = { ...project, id: "p2", code: "PRJ-02", name: "第二个项目" };
+
+const siteLog = {
+  id: "log-1",
+  project_id: "p1",
+  log_no: "SL-20261220-001",
+  log_date: "2026-12-20",
+  title: "混凝土浇筑日志",
+  construction_location: "A区",
+  weather: "晴",
+  status: "submitted",
+  testing_samples: [],
+} as never;
 
 const wbsTask: api.WbsTask = {
   id: "t1",
@@ -233,6 +252,7 @@ const inspection: api.SafetyInspection = {
   result: "qualified",
   hazard_id: null,
   wbs_task_id: null,
+  site_log_id: null,
   note: "",
   idempotency_key: null,
   created_at: timestamp,
@@ -449,6 +469,7 @@ function setupApi() {
   vi.mocked(api.listSafetyDrills).mockResolvedValue(envelope([drill]));
   vi.mocked(api.listSafetyEvents).mockResolvedValue(envelope([event]));
   vi.mocked(api.listWbsTasks).mockResolvedValue(list([wbsTask]));
+  vi.mocked(listSiteLogs).mockResolvedValue({ data: { items: [siteLog] } } as never);
 }
 
 function tab(name: string) {
@@ -458,6 +479,7 @@ function tab(name: string) {
 describe("SafetyWorkspace", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.history.pushState({}, "", "/");
     setupApi();
   });
 
@@ -824,5 +846,83 @@ describe("SafetyWorkspace", () => {
     expect(api.createSafetyRisk).toHaveBeenCalledTimes(1);
     resolve(risk);
     await waitFor(() => expect(screen.getByText("安全风险已登记")).toBeTruthy());
+  });
+
+  it("创建安全检查时可以选择施工日志并回传显式关联", async () => {
+    vi.mocked(api.createSafetyInspection).mockResolvedValue(inspection);
+    render(<SafetyWorkspace />);
+    await screen.findByText("安全风险总数");
+    fireEvent.click(tab("安全检查"));
+    await screen.findByLabelText("关联施工日志（检查）");
+
+    fireEvent.change(screen.getByLabelText("检查主题"), { target: { value: "关联日志检查" } });
+    const createForm = screen.getByRole("button", { name: "添加检查项" }).closest("div")!.parentElement!;
+    fireEvent.change(within(createForm).getByLabelText("检查人"), { target: { value: "安全员" } });
+    fireEvent.change(within(createForm).getByLabelText("检查项 1"), { target: { value: "临边防护" } });
+    fireEvent.change(within(createForm).getByLabelText("关联施工日志（检查）"), { target: { value: "log-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交检查记录" }));
+
+    await waitFor(() =>
+      expect(api.createSafetyInspection).toHaveBeenCalledWith(
+        "p1",
+        expect.objectContaining({ site_log_id: "log-1" }),
+      ),
+    );
+  });
+
+  it("安全检查详情展示来源日志，并可修改或解除施工日志关联", async () => {
+    const linked = { ...inspection, site_log_id: "log-1" };
+    vi.mocked(api.getSafetyInspection).mockResolvedValue(envelope(linked));
+    vi.mocked(api.updateSafetyInspection).mockResolvedValue(linked);
+    render(<SafetyWorkspace />);
+    await screen.findByText("安全风险总数");
+    fireEvent.click(tab("安全检查"));
+    await screen.findByRole("button", { name: "详情" });
+    fireEvent.click(screen.getByRole("button", { name: "详情" }));
+
+    expect(await screen.findByText("SL-20261220-001｜2026-12-20｜混凝土浇筑日志")).toBeTruthy();
+    const link = screen.getByRole("link", { name: "查看施工日志详情" });
+    expect(link.getAttribute("href")).toBe("/site-logs?projectId=p1&logId=log-1");
+
+    const select = await screen.findByLabelText("编辑关联施工日志");
+    expect((select as HTMLSelectElement).value).toBe("log-1");
+    fireEvent.change(select, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存关联" }));
+
+    await waitFor(() =>
+      expect(api.updateSafetyInspection).toHaveBeenCalledWith(
+        "p1",
+        "in1",
+        expect.objectContaining({ site_log_id: null }),
+      ),
+    );
+  });
+
+  it("施工日志关联失败时展示真实错误信息", async () => {
+    vi.mocked(api.getSafetyInspection).mockResolvedValue(envelope({ ...inspection, site_log_id: "log-1" }));
+    vi.mocked(api.updateSafetyInspection).mockRejectedValue(
+      new Error("施工日志校验不可用，无法关联施工日志"),
+    );
+    render(<SafetyWorkspace />);
+    await screen.findByText("安全风险总数");
+    fireEvent.click(tab("安全检查"));
+    fireEvent.click(await screen.findByRole("button", { name: "详情" }));
+    const select = await screen.findByLabelText("编辑关联施工日志");
+    fireEvent.change(select, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存关联" }));
+
+    expect(
+      await screen.findByText(/操作失败：施工日志校验不可用，无法关联施工日志/),
+    ).toBeTruthy();
+  });
+
+  it("通过 inspectionId 深链直接定位安全检查详情", async () => {
+    window.history.pushState({}, "", "/safety?inspectionId=in1");
+    vi.mocked(api.getSafetyInspection).mockResolvedValue(
+      envelope({ ...inspection, site_log_id: "log-1" }),
+    );
+    render(<SafetyWorkspace />);
+    expect(await screen.findByText("安全检查详情 · SIN-20261201-0001")).toBeTruthy();
+    expect(api.getSafetyInspection).toHaveBeenCalledWith("p1", "in1");
   });
 });

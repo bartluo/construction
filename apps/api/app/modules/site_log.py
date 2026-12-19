@@ -435,8 +435,24 @@ class SiteLogTestingSample(BaseModel):
     sample_note: str
 
 
+class SiteLogSafetyInspection(BaseModel):
+    """施工日志详情中的安全检查只读摘要（不改变检查、隐患或整改状态）。"""
+
+    inspection_id: str
+    code: str
+    type: str
+    title: str
+    inspected_at: datetime
+    location: str
+    result: str
+    status: str | None = None
+    inspector: str
+    issue_count: int
+
+
 class SiteLogDetail(SiteLog):
     testing_samples: list[SiteLogTestingSample] = Field(default_factory=list)
+    safety_inspections: list[SiteLogSafetyInspection] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -526,6 +542,10 @@ class SafetyIssueLookup(Protocol):
 
 class TestingSampleLookup(Protocol):
     def __call__(self, project_id: str, site_log_id: str) -> list[SiteLogTestingSample]: ...
+
+
+class SafetyInspectionLookup(Protocol):
+    def __call__(self, project_id: str, site_log_id: str) -> list[SiteLogSafetyInspection]: ...
 
 
 class ProjectExists(Protocol):
@@ -652,6 +672,7 @@ class InMemorySiteLogRepository:
         quality_issue_lookup: QualityIssueLookup | None = None,
         safety_issue_lookup: SafetyIssueLookup | None = None,
         testing_sample_lookup: TestingSampleLookup | None = None,
+        safety_inspection_lookup: SafetyInspectionLookup | None = None,
     ) -> None:
         self._lock = RLock()
         self._logs: dict[str, dict[str, SiteLog]] = {}
@@ -665,6 +686,7 @@ class InMemorySiteLogRepository:
         self._quality_issue_lookup = quality_issue_lookup
         self._safety_issue_lookup = safety_issue_lookup
         self._testing_sample_lookup = testing_sample_lookup
+        self._safety_inspection_lookup = safety_inspection_lookup
 
     # ---- bucket helpers ----
     def _bucket(self, project_id: str) -> dict[str, SiteLog]:
@@ -738,6 +760,9 @@ class InMemorySiteLogRepository:
         if self._testing_sample_lookup is not None:
             samples = self._testing_sample_lookup(log.project_id, log.id)
             detail.testing_samples = [item.model_copy(deep=True) for item in samples]
+        if self._safety_inspection_lookup is not None:
+            inspections = self._safety_inspection_lookup(log.project_id, log.id)
+            detail.safety_inspections = [item.model_copy(deep=True) for item in inspections]
         return detail
 
     def _check_equipment(self, project_id: str, equipment_id: str | None) -> None:

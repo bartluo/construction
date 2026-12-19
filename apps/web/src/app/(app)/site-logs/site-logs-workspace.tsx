@@ -49,6 +49,7 @@ const DEFAULT_PAGE: SiteLogPageInfo = {
 async function loadSiteLogData(
   projectId: string,
   selectedId: string,
+  focusLogId: string,
   listQuery: SiteLogListQuery,
 ): Promise<{ detail: SiteLog | null; list: SiteLogListData; statistics: SiteLogStatistics | null }> {
   const [listEnvelope, statisticsEnvelope] = await Promise.all([
@@ -65,9 +66,7 @@ async function loadSiteLogData(
     next_cursor: listEnvelope.page?.next_cursor ?? DEFAULT_PAGE.next_cursor,
   };
   const nextId =
-    selectedId && items.some((item) => item.id === selectedId)
-      ? selectedId
-      : items[0]?.id ?? "";
+    focusLogId || (selectedId && items.some((item) => item.id === selectedId) ? selectedId : items[0]?.id ?? "");
   const detail = nextId ? (await getSiteLog(projectId, nextId)).data : null;
   return {
     detail,
@@ -88,6 +87,7 @@ export function SiteLogsWorkspace() {
   const [statistics, setStatistics] = useState<SiteLogStatistics | null>(null);
   const [listQuery, setListQuery] = useState<SiteLogListQuery>({ page: 1, limit: LIST_LIMIT });
   const [selectedId, setSelectedId] = useState("");
+  const [focusLogId, setFocusLogId] = useState("");
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<unknown>(null);
   const [refresh, setRefresh] = useState(0);
@@ -100,10 +100,15 @@ export function SiteLogsWorkspace() {
   );
 
   useEffect(() => {
-    // 来源追溯：班组详情「查看来源日志」链接携带 ?logId=...，进入后直接选中该日志。
+    // 来源追溯：安全检查详情「查看施工日志详情」链接携带 ?projectId=...&logId=...，
+    // 进入后锁定对应项目和日志，避免落到默认项目或第一页第一条日志。
     if (typeof window === "undefined") return;
-    const logId = new URLSearchParams(window.location.search).get("logId");
+    const params = new URLSearchParams(window.location.search);
+    const logId = params.get("logId");
+    const fromProjectId = params.get("projectId");
+    if (fromProjectId) setProjectId(fromProjectId);
     if (logId) {
+      setFocusLogId(logId);
       setSelectedId(logId);
       setActiveSection("总览");
     }
@@ -135,12 +140,12 @@ export function SiteLogsWorkspace() {
     setData(null);
     setListData({ items: [], page: DEFAULT_PAGE });
     setStatistics(null);
-    setSelectedId("");
+    setSelectedId(focusLogId);
     setListQuery({ page: 1, limit: LIST_LIMIT });
     setActiveSection("总览");
     setActionError(null);
     setActionMessage("");
-  }, [projectId]);
+  }, [projectId, focusLogId]);
 
   useEffect(() => {
     if (!projectId) {
@@ -154,7 +159,7 @@ export function SiteLogsWorkspace() {
     let current = true;
     setLoading(true);
     setLoadError(null);
-    loadSiteLogData(projectId, selectedId, listQuery)
+    loadSiteLogData(projectId, selectedId, focusLogId, listQuery)
       .then((result) => {
         if (!current) return;
         setListData(result.list);
@@ -173,7 +178,7 @@ export function SiteLogsWorkspace() {
     return () => {
       current = false;
     };
-  }, [projectId, refresh, selectedId, listQuery]);
+  }, [projectId, refresh, selectedId, focusLogId, listQuery]);
 
   const reload = useCallback(() => setRefresh((value) => value + 1), []);
 

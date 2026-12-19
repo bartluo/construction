@@ -446,6 +446,7 @@ class InspectionInput(_TimeAwareModel):
     location: str = Field(default="", max_length=300)
     hazard_id: str | None = None
     wbs_task_id: str | None = None
+    site_log_id: str | None = None
     inspector: str = Field(min_length=1, max_length=100)
     inspected_at: datetime
     items: list[InspectionItemInput] = Field(min_length=1)
@@ -460,6 +461,7 @@ class InspectionPatch(_TimeAwareModel):
     location: str | None = Field(default=None, max_length=300)
     description: str | None = Field(default=None, max_length=2000)
     attachments: list[Attachment] | None = None
+    site_log_id: str | None = None
 
 
 class Inspection(BaseModel):
@@ -472,6 +474,7 @@ class Inspection(BaseModel):
     location: str
     hazard_id: str | None = None
     wbs_task_id: str | None = None
+    site_log_id: str | None = None
     inspector: str
     inspected_at: datetime
     items: list[InspectionItem] = Field(default_factory=list)
@@ -1414,6 +1417,12 @@ class WbsLookup(Protocol):
     def __call__(self, project_id: str, task_id: str) -> Any: ...
 
 
+class SiteLogLookup(Protocol):
+    """施工日志原始快照只读查询：由 API 层注入，不触发施工日志详情回调。"""
+
+    def __call__(self, project_id: str, site_log_id: str) -> Any: ...
+
+
 def _contains(value: str, needle: str) -> bool:
     return needle.lower() in value.lower()
 
@@ -1421,7 +1430,11 @@ def _contains(value: str, needle: str) -> bool:
 class InMemorySafetyRepository:
     """进程内施工安全仓储：单锁保护全部读写，先校验后写入，历史只追加。"""
 
-    def __init__(self, wbs_lookup: WbsLookup | None = None) -> None:
+    def __init__(
+        self,
+        wbs_lookup: WbsLookup | None = None,
+        site_log_lookup: SiteLogLookup | None = None,
+    ) -> None:
         self._risks: dict[str, dict[str, Risk]] = {}
         self._hazards: dict[str, dict[str, Hazard]] = {}
         self._inspections: dict[str, dict[str, Inspection]] = {}
@@ -1437,6 +1450,7 @@ class InMemorySafetyRepository:
         self._sequences: dict[str, dict[str, int]] = {}
         self._lock = RLock()
         self._wbs_lookup = wbs_lookup
+        self._site_log_lookup = site_log_lookup
 
     # ---------- 内部工具 ----------
     def _rk(self, project_id: str) -> dict[str, Risk]:
@@ -1510,6 +1524,28 @@ class InMemorySafetyRepository:
             return
         if self._wbs_lookup(project_id, task_id) is None:
             raise BusinessRuleError("关联的 WBS 任务不存在", details=[{"field": "wbs_task_id"}])
+
+    def _require_site_log(self, project_id: str, site_log_id: str | None) -> None:
+        """施工日志关联只读校验：必须在仓储锁外调用，避免锁嵌套。"""
+        if not site_log_id:
+            return
+        if self._site_log_lookup is None:
+            raise BusinessRuleError(
+                "施工日志校验不可用，无法关联施工日志",
+                details=[{"field": "site_log_id"}],
+            )
+        try:
+            log = self._site_log_lookup(project_id, site_log_id)
+        except NotFoundError as exc:
+            raise BusinessRuleError(
+                "关联的施工日志不存在或不属于当前项目",
+                details=[{"field": "site_log_id"}],
+            ) from exc
+        if log is None or getattr(log, "project_id", project_id) != project_id:
+            raise BusinessRuleError(
+                "关联的施工日志不存在或不属于当前项目",
+                details=[{"field": "site_log_id"}],
+            )
 
     def _risk_or_404(self, project_id: str, risk_id: str) -> Risk:
         risk = self._rk(project_id).get(risk_id)
@@ -1972,6 +2008,7 @@ class InMemorySafetyRepository:
 
     def create_inspection(self, project_id: str, data: InspectionInput) -> Inspection:
         self._require_wbs(project_id, data.wbs_task_id)
+        self._require_site_log(project_id, data.site_log_id)
         with self._lock:
             self._check_hazard_ref(project_id, data.hazard_id)
             bucket = self._ins(project_id)
@@ -1997,6 +2034,7 @@ class InMemorySafetyRepository:
                 location=data.location,
                 hazard_id=data.hazard_id,
                 wbs_task_id=data.wbs_task_id,
+                site_log_id=data.site_log_id,
                 inspector=data.inspector,
                 inspected_at=_aware(data.inspected_at),
                 items=items,
@@ -2016,6 +2054,8 @@ class InMemorySafetyRepository:
     def update_inspection(
         self, project_id: str, inspection_id: str, data: InspectionPatch
     ) -> Inspection:
+        if "site_log_id" in data.model_fields_set:
+            self._require_site_log(project_id, data.site_log_id)
         with self._lock:
             inspection = self._inspection_or_404(project_id, inspection_id)
             updated = self._patched(inspection, data)

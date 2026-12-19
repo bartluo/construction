@@ -6,6 +6,11 @@ import Link from "next/link";
 import type { ComponentType, FormEvent, ReactNode } from "react";
 import { useEffect, useState } from "react";
 
+import {
+  INSPECTION_TYPE_LABELS,
+  ITEM_RESULT_LABELS,
+  ITEM_RESULT_TONES,
+} from "@/app/(app)/safety/types";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { FormField, formFieldInputClassName } from "@/components/ui/form-field";
@@ -46,10 +51,17 @@ import {
   type SiteLog,
   type SiteLogListQuery,
   type SiteLogPageInfo,
+  type SiteLogSafetyInspection,
   type SiteLogStatistics,
   type SiteLogTestingSample,
   type WorkItemInput,
 } from "@/lib/site-log-api";
+
+function formatDateTime(value: string): string {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return parsed.toLocaleString("zh-CN", { hour12: false });
+}
 
 export const SITE_LOG_SECTIONS = [
   "总览",
@@ -388,7 +400,81 @@ function TestingSamplesCard({ samples }: { samples: SiteLogTestingSample[] }) {
   );
 }
 
-function OverviewSection({ data, statistics }: SectionProps) {
+function SafetyInspectionsCard({
+  items,
+  error,
+}: {
+  items: SiteLogSafetyInspection[];
+  error: unknown;
+}) {
+  return (
+    <section className="space-y-3 rounded-lg border p-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="font-semibold">安全检查记录</h3>
+        <span className="text-xs text-muted-foreground">只读摘要 · {items.length} 条</span>
+      </div>
+      {error !== null ? (
+        <p role="alert" className="text-sm text-destructive">
+          安全检查记录加载失败：{describeApiError(error).description}
+        </p>
+      ) : items.length === 0 ? (
+        <p className="text-sm text-muted-foreground">该施工日志尚未关联安全检查记录。</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table aria-label="关联安全检查记录" className="w-full text-sm">
+            <thead className="bg-muted text-left">
+              <tr>
+                <th className="p-2">检查编号</th>
+                <th className="p-2">检查日期</th>
+                <th className="p-2">检查类型</th>
+                <th className="p-2">检查对象</th>
+                <th className="p-2">检查地点</th>
+                <th className="p-2">检查结果</th>
+                <th className="p-2">检查状态</th>
+                <th className="p-2">检查人</th>
+                <th className="p-2">关联隐患</th>
+                <th className="p-2">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => (
+                <tr key={item.inspection_id} className="border-t">
+                  <td className="p-2 font-mono">{item.code}</td>
+                  <td className="p-2">{formatDateTime(item.inspected_at)}</td>
+                  <td className="p-2">{INSPECTION_TYPE_LABELS[item.type] ?? item.type}</td>
+                  <td className="p-2">{item.title}</td>
+                  <td className="p-2">{item.location || "-"}</td>
+                  <td className="p-2">
+                    <StatusBadge
+                      label={ITEM_RESULT_LABELS[item.result] ?? item.result}
+                      tone={ITEM_RESULT_TONES[item.result] ?? "neutral"}
+                    />
+                  </td>
+                  <td className="p-2">
+                    <StatusBadge label={item.status ?? "无状态字段"} tone="neutral" />
+                  </td>
+                  <td className="p-2">{item.inspector}</td>
+                  <td className="p-2">{item.issue_count} 项</td>
+                  <td className="p-2">
+                    <Link
+                      aria-label={`查看安全检查 ${item.code}`}
+                      className="text-blue-600 underline"
+                      href={`/safety?inspectionId=${encodeURIComponent(item.inspection_id)}`}
+                    >
+                      查看详情
+                    </Link>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function OverviewSection({ data, statistics, error }: SectionProps) {
   if (!data && !statistics) return <EmptyNotice />;
   return (
     <div className="space-y-4">
@@ -433,6 +519,7 @@ function OverviewSection({ data, statistics }: SectionProps) {
           </CardContent>
         </Card>
         <TestingSamplesCard samples={data.testing_samples ?? []} />
+        <SafetyInspectionsCard items={data.safety_inspections ?? []} error={error} />
         </>
       ) : (
         <EmptyNotice text="暂无施工日志，请先在「新建施工日志」分区创建，或在「日志列表」中选择。" />

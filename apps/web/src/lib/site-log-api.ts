@@ -1,6 +1,13 @@
 /** 施工日志与现场日报 API 客户端。数量、温度等数字字段由后端返回字符串（DecimalText），前端只展示、不计算；表单输入一律以字符串提交。 */
 
-import { apiGetEnvelope, apiRequest, type ApiEnvelope } from "@/lib/api-client";
+import {
+  apiGetEnvelope,
+  apiRequest,
+  type ApiEnvelope,
+  type SiteLogSafetyInspection,
+} from "@/lib/api-client";
+
+export type { SiteLogSafetyInspection } from "@/lib/api-client";
 
 export type DecimalText = string;
 
@@ -154,6 +161,7 @@ export interface SiteLog {
   wbs_task_ids: string[];
   wbs_tasks: WbsTaskBrief[];
   testing_samples: SiteLogTestingSample[];
+  safety_inspections?: SiteLogSafetyInspection[];
   work_items: WorkItem[];
   labor_records: LaborRecord[];
   equipment_records: EquipmentRecord[];
@@ -164,6 +172,10 @@ export interface SiteLog {
   events: StatusEvent[];
   created_at: string;
   updated_at: string;
+}
+
+export interface SiteLogDetail extends SiteLog {
+  safety_inspections: SiteLogSafetyInspection[];
 }
 
 export interface SiteLogStatistics {
@@ -336,7 +348,7 @@ export function listSiteLogs(projectId: string, params: SiteLogListQuery = {}) {
 }
 
 export function getSiteLog(projectId: string, logId: string) {
-  return apiGetEnvelope<SiteLog>(
+  return apiGetEnvelope<SiteLogDetail>(
     `${siteLogPath(projectId)}/logs/${encodeURIComponent(logId)}`,
   );
 }
