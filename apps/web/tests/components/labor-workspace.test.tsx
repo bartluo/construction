@@ -46,6 +46,7 @@ const apiMocks = vi.hoisted(() => ({
   getLaborArchive: vi.fn(),
   getLaborOverview: vi.fn(),
   getLaborStatistics: vi.fn(),
+  getLaborTeam: vi.fn(),
   listLaborArchive: vi.fn(),
   listLaborAttendance: vi.fn(),
   listLaborCertificates: vi.fn(),
@@ -480,6 +481,7 @@ function setProjectReadData(projectId: string) {
   apiMocks.getLaborArchive.mockResolvedValue(envelope({} as unknown as LaborArchive));
   apiMocks.listTeamMembers.mockResolvedValue(envelope(data.persons));
   apiMocks.listTeamHistory.mockResolvedValue(envelope([]));
+  apiMocks.getLaborTeam.mockResolvedValue(envelope({ site_log_usages: [] }));
 
   return data;
 }
@@ -680,6 +682,45 @@ describe("LaborWorkspace", () => {
         expect.objectContaining({ leader: "赵六" }),
       );
     });
+  });
+
+  it("班组详情展示施工日志投入摘要与来源日志入口", async () => {
+    apiMocks.getLaborTeam.mockResolvedValue(
+      envelope({
+        site_log_usages: [
+          {
+            log_id: "log-9",
+            log_no: "SL-20260105-001",
+            log_date: "2026-01-05",
+            construction_location: "A区",
+            team: "钢筋班",
+            trade: "钢筋",
+            attendance_count: 12,
+            working_count: 10,
+            absence_count: 2,
+            work_content: "绑扎钢筋",
+            remark: "现场快照",
+          },
+        ],
+      }),
+    );
+    await renderLoaded();
+    const panel = openTab("班组管理");
+    fireEvent.click(within(panel).getByRole("button", { name: "分配人员" }));
+    await waitFor(() => expect(apiMocks.getLaborTeam).toHaveBeenCalledWith("p1", "team-1"));
+    expect(await within(panel).findByText("施工日志投入记录")).toBeTruthy();
+    expect(within(panel).getByText("SL-20260105-001")).toBeTruthy();
+    expect(within(panel).getByText("绑扎钢筋")).toBeTruthy();
+    const sourceLink = within(panel).getByRole("link", { name: "查看来源日志" });
+    expect(sourceLink.getAttribute("href")).toBe("/site-logs?logId=log-9");
+  });
+
+  it("班组详情无关联投入记录时展示空状态", async () => {
+    apiMocks.getLaborTeam.mockResolvedValue(envelope({ site_log_usages: [] }));
+    await renderLoaded();
+    const panel = openTab("班组管理");
+    fireEvent.click(within(panel).getByRole("button", { name: "分配人员" }));
+    expect(await within(panel).findByText("暂无关联的施工日志投入记录。")).toBeTruthy();
   });
 
   it("人员进场和人员退场在确认后调用验收接口", async () => {

@@ -44,7 +44,11 @@ from app.modules.change import InMemoryChangeRepository
 from app.modules.cost import InMemoryCostRepository
 from app.modules.document import InMemoryDocumentRepository
 from app.modules.equipment import InMemoryEquipmentRepository
-from app.modules.labor import InMemoryLaborRepository
+from app.modules.labor import (
+    InMemoryLaborRepository,
+    SiteLogLaborUsage,
+    SiteLogLaborUsageLookup,
+)
 from app.modules.logistics import InMemoryLogisticsRepository
 from app.modules.materials import InMemoryMaterialsRepository
 from app.modules.procurement import InMemoryProcurementRepository
@@ -71,6 +75,39 @@ def _resolve_request_id(header_value: str | None) -> str:
     if header_value and _REQUEST_ID_PATTERN.match(header_value):
         return header_value
     return new_request_id()
+
+
+def build_labor_usage_lookup(app: FastAPI) -> SiteLogLaborUsageLookup:
+    """劳务班组详情 → 施工日志人员投入只读摘要。
+
+    只访问施工日志原始只读快照（list_raw_logs），不附加 WBS 证据、不回调劳务仓储，
+    只统计当前项目且显式关联到该 team_id 的记录；自由文本记录不参与。
+    """
+
+    def lookup(project_id: str, team_id: str) -> list[SiteLogLaborUsage]:
+        repo = getattr(app.state, "site_log_repository", None)
+        if repo is None:
+            return []
+        return [
+            SiteLogLaborUsage(
+                log_id=getattr(log, "id", ""),
+                log_no=getattr(log, "log_no", ""),
+                log_date=getattr(log, "log_date", None),
+                construction_location=getattr(log, "construction_location", ""),
+                team=getattr(record, "team", ""),
+                trade=getattr(record, "trade", ""),
+                attendance_count=getattr(record, "attendance_count", 0),
+                working_count=getattr(record, "working_count", 0),
+                absence_count=getattr(record, "absence_count", 0),
+                work_content=getattr(record, "work_content", ""),
+                remark=getattr(record, "remark", ""),
+            )
+            for log in repo.list_raw_logs(project_id)
+            for record in (getattr(log, "labor_records", None) or [])
+            if getattr(record, "team_id", None) == team_id
+        ]
+
+    return lookup
 
 
 def build_document_link_resolver(
@@ -304,6 +341,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         safety_training_lookup=lambda project_id, training_id: (
             app.state.safety_repository.get_training(project_id, training_id)
         ),
+        site_log_labor_usage_lookup=build_labor_usage_lookup(app),
     )
     # 计划模块只通过只读查询关联 WBS 任务，不修改 WBS 或其它模块存储
     app.state.schedule_repository = InMemoryScheduleRepository(
@@ -462,6 +500,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ),
         labor_lookup=lambda project_id, person_id: app.state.labor_repository.get_person(
             project_id, person_id
+        ),
+        labor_company_lookup=lambda project_id, company_id: (
+            app.state.labor_repository.get_company(project_id, company_id)
+        ),
+        labor_team_lookup=lambda project_id, team_id: (
+            app.state.labor_repository.get_team(project_id, team_id)
         ),
         equipment_lookup=lambda project_id, equipment_id: (
             app.state.equipment_repository.get_equipment(project_id, equipment_id)

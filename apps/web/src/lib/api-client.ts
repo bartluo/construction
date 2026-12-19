@@ -7008,6 +7008,20 @@ export interface LaborCompanyPatch {
   note?: string | null;
 }
 
+export interface SiteLogLaborUsage {
+  log_id: string;
+  log_no: string;
+  log_date: string | null;
+  construction_location: string;
+  team: string;
+  trade: string;
+  attendance_count: number;
+  working_count: number;
+  absence_count: number;
+  work_content: string;
+  remark: string;
+}
+
 export interface LaborTeam {
   id: string;
   project_id: string;
@@ -7023,6 +7037,7 @@ export interface LaborTeam {
   status: LaborTeamStatus;
   note: string;
   status_events: LaborStatusEvent[];
+  site_log_usages: SiteLogLaborUsage[];
   idempotency_key: string | null;
   created_at: string;
   updated_at: string;
@@ -7660,6 +7675,12 @@ export function disableLaborCompany(
     `${laborPath(projectId)}/companies/${encodeURIComponent(companyId)}/disable`,
     "POST",
     input,
+  );
+}
+
+export function getLaborTeam(projectId: string, teamId: string) {
+  return apiGetEnvelope<LaborTeam>(
+    `${laborPath(projectId)}/teams/${encodeURIComponent(teamId)}`,
   );
 }
 

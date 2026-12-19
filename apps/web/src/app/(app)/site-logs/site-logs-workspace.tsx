@@ -100,6 +100,16 @@ export function SiteLogsWorkspace() {
   );
 
   useEffect(() => {
+    // 来源追溯：班组详情「查看来源日志」链接携带 ?logId=...，进入后直接选中该日志。
+    if (typeof window === "undefined") return;
+    const logId = new URLSearchParams(window.location.search).get("logId");
+    if (logId) {
+      setSelectedId(logId);
+      setActiveSection("总览");
+    }
+  }, []);
+
+  useEffect(() => {
     let current = true;
     setProjectsLoading(true);
     setProjectsError(null);

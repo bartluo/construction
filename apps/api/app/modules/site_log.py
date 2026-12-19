@@ -142,10 +142,15 @@ class WorkItemInput(_NormalizedInput):
 
 
 class LaborInput(_NormalizedInput):
-    """人员投入记录（当日现场快照，不修改劳务考勤）。"""
+    """人员投入记录（当日现场快照，不修改劳务考勤）。
+
+    company_id / team_id 为可选的劳务组织只读关联；未关联时保留原有自由文本录入。
+    """
 
     labor_company: str = Field(default="", max_length=200)
     team: str = Field(default="", max_length=200)
+    company_id: str | None = Field(default=None, max_length=64)
+    team_id: str | None = Field(default=None, max_length=64)
     trade: str = Field(default="", max_length=100)
     attendance_count: int = Field(default=0, ge=0)
     working_count: int = Field(default=0, ge=0)
@@ -299,6 +304,8 @@ class LaborRecord(BaseModel):
     id: str
     labor_company: str = ""
     team: str = ""
+    company_id: str | None = None
+    team_id: str | None = None
     trade: str = ""
     attendance_count: int = 0
     working_count: int = 0
@@ -475,6 +482,14 @@ class LaborLookup(Protocol):
     def __call__(self, project_id: str, person_id: str) -> Any: ...
 
 
+class LaborCompanyLookup(Protocol):
+    def __call__(self, project_id: str, company_id: str) -> Any: ...
+
+
+class LaborTeamLookup(Protocol):
+    def __call__(self, project_id: str, team_id: str) -> Any: ...
+
+
 class EquipmentLookup(Protocol):
     def __call__(self, project_id: str, equipment_id: str) -> Any: ...
 
@@ -608,6 +623,8 @@ class InMemorySiteLogRepository:
         project_exists: ProjectExists,
         wbs_lookup: WbsLookup | None = None,
         labor_lookup: LaborLookup | None = None,
+        labor_company_lookup: LaborCompanyLookup | None = None,
+        labor_team_lookup: LaborTeamLookup | None = None,
         equipment_lookup: EquipmentLookup | None = None,
         material_lookup: MaterialLookup | None = None,
         quality_issue_lookup: QualityIssueLookup | None = None,
@@ -618,6 +635,8 @@ class InMemorySiteLogRepository:
         self._project_exists = project_exists
         self._wbs_lookup = wbs_lookup
         self._labor_lookup = labor_lookup
+        self._labor_company_lookup = labor_company_lookup
+        self._labor_team_lookup = labor_team_lookup
         self._equipment_lookup = equipment_lookup
         self._material_lookup = material_lookup
         self._quality_issue_lookup = quality_issue_lookup
@@ -720,6 +739,47 @@ class InMemorySiteLogRepository:
                 self._safety_issue_lookup(project_id, issue_id)
             except NotFoundError as exc:
                 raise BusinessRuleError("关联安全隐患不存在或不属于当前项目") from exc
+
+    def _resolve_labor_org(self, project_id: str, item: LaborInput) -> LaborInput:
+        """锁外校验劳务组织关联并返回规范化后的输入，不修改劳务模块任何数据。"""
+        company_id = item.company_id
+        team_id = item.team_id
+        labor_company = item.labor_company
+        team = item.team
+        if company_id:
+            if not self._labor_company_lookup:
+                raise BusinessRuleError("劳务公司校验不可用，无法关联劳务公司")
+            try:
+                company = self._labor_company_lookup(project_id, company_id)
+            except NotFoundError as exc:
+                raise BusinessRuleError("关联劳务公司不存在或不属于当前项目") from exc
+            if not labor_company:
+                labor_company = getattr(company, "name", "")
+        if team_id:
+            if not self._labor_team_lookup:
+                raise BusinessRuleError("劳务班组校验不可用，无法关联劳务班组")
+            try:
+                team_obj = self._labor_team_lookup(project_id, team_id)
+            except NotFoundError as exc:
+                raise BusinessRuleError("关联劳务班组不存在或不属于当前项目") from exc
+            team_company_id = getattr(team_obj, "company_id", None)
+            if company_id:
+                if team_company_id != company_id:
+                    raise BusinessRuleError("劳务班组不属于所选劳务公司")
+            else:
+                company_id = team_company_id
+                if company_id and not labor_company:
+                    labor_company = getattr(team_obj, "company_name", "")
+            if not team:
+                team = getattr(team_obj, "name", "")
+        return item.model_copy(
+            update={
+                "company_id": company_id,
+                "team_id": team_id,
+                "labor_company": labor_company,
+                "team": team,
+            }
+        )
 
     # ---- CRUD ----
     def list_logs(
@@ -931,13 +991,19 @@ class InMemorySiteLogRepository:
     def set_labor_records(
         self, project_id: str, log_id: str, items: list[LaborInput]
     ) -> SiteLogDetail:
+        # 项目/日志存在性与可写状态在锁内先校验，随后释放锁再调用劳务 Lookup，
+        # 严格遵守「不持有 SiteLog 锁调用 Labor」的锁顺序约定；校验全部通过后再原子写入。
+        with self._lock:
+            self._require_project(project_id)
+            self._writable(self._require_log(project_id, log_id))
+        resolved = [self._resolve_labor_org(project_id, item) for item in items]
         with self._lock:
             self._require_project(project_id)
             log = self._require_log(project_id, log_id)
             self._writable(log)
             now = _now()
             log.labor_records = [
-                LaborRecord(id=_new_id("lb"), **item.model_dump()) for item in items
+                LaborRecord(id=_new_id("lb"), **item.model_dump()) for item in resolved
             ]
             log.updated_at = now
         return self._detail(self._locked(project_id, log_id))

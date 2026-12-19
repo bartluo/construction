@@ -334,6 +334,22 @@ class TeamPatch(BaseModel):
     note: str | None = Field(default=None, max_length=1000)
 
 
+class SiteLogLaborUsage(BaseModel):
+    """班组关联的现场施工日志人员投入只读摘要（来源施工日志，不修改考勤/工资/人员档案）。"""
+
+    log_id: str
+    log_no: str = ""
+    log_date: date | None = None
+    construction_location: str = ""
+    team: str = ""
+    trade: str = ""
+    attendance_count: int = 0
+    working_count: int = 0
+    absence_count: int = 0
+    work_content: str = ""
+    remark: str = ""
+
+
 class Team(BaseModel):
     id: str
     project_id: str
@@ -349,6 +365,7 @@ class Team(BaseModel):
     status: TeamStatus = "active"
     note: str = ""
     status_events: list[StatusEvent] = Field(default_factory=list)
+    site_log_usages: list[SiteLogLaborUsage] = Field(default_factory=list)
     idempotency_key: str | None = None
     created_at: datetime
     updated_at: datetime
@@ -981,6 +998,10 @@ class SafetyTrainingLookup(Protocol):
     def __call__(self, project_id: str, training_id: str) -> Any: ...
 
 
+class SiteLogLaborUsageLookup(Protocol):
+    def __call__(self, project_id: str, team_id: str) -> list[SiteLogLaborUsage]: ...
+
+
 # ---------------- Repository 协议 ----------------
 
 
@@ -1130,6 +1151,7 @@ class InMemoryLaborRepository:
         self,
         wbs_lookup: WbsLookup | None = None,
         safety_training_lookup: SafetyTrainingLookup | None = None,
+        site_log_labor_usage_lookup: SiteLogLaborUsageLookup | None = None,
     ) -> None:
         self._companies: dict[str, dict[str, LaborCompany]] = {}
         self._teams: dict[str, dict[str, Team]] = {}
@@ -1146,6 +1168,7 @@ class InMemoryLaborRepository:
         self._lock = RLock()
         self._wbs_lookup = wbs_lookup
         self._safety_training_lookup = safety_training_lookup
+        self._site_log_labor_usage_lookup = site_log_labor_usage_lookup
 
     # ---------- 内部工具 ----------
     def _co(self, project_id: str) -> dict[str, LaborCompany]:
@@ -1530,7 +1553,15 @@ class InMemoryLaborRepository:
 
     def get_team(self, project_id: str, team_id: str) -> Team:
         with self._lock:
-            return self._copy(self._team_or_404(project_id, team_id))
+            team = self._copy(self._team_or_404(project_id, team_id))
+        # 跨仓储反向查询在 Labor 锁释放后执行，避免 Labor 锁 → SiteLog 锁反转；
+        # 摘要由 Lookup 从施工日志原始只读快照构建，不回调劳务仓储，防止递归。
+        usages = (
+            self._site_log_labor_usage_lookup(project_id, team_id)
+            if self._site_log_labor_usage_lookup
+            else []
+        )
+        return team.model_copy(update={"site_log_usages": usages}, deep=True)
 
     def update_team(self, project_id: str, team_id: str, data: TeamPatch) -> Team:
         with self._lock:

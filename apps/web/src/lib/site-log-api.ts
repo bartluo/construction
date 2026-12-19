@@ -24,6 +24,8 @@ export interface LaborRecord {
   id: string;
   labor_company: string;
   team: string;
+  company_id: string | null;
+  team_id: string | null;
   trade: string;
   attendance_count: number;
   working_count: number;
@@ -219,6 +221,8 @@ export interface WorkItemInput {
 export interface LaborInput {
   labor_company?: string;
   team?: string;
+  company_id?: string | null;
+  team_id?: string | null;
   trade?: string;
   attendance_count?: number;
   working_count?: number;

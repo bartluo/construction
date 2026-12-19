@@ -25,7 +25,13 @@ const siteLogMocks = vi.hoisted(() => ({
   updateSiteLog: vi.fn(),
 }));
 
-const apiMocks = vi.hoisted(() => ({ listProjects: vi.fn(), listWbsTasks: vi.fn() }));
+const apiMocks = vi.hoisted(() => ({
+  listProjects: vi.fn(),
+  listWbsTasks: vi.fn(),
+  listLaborCompanies: vi.fn(),
+  listLaborTeams: vi.fn(),
+  getLaborTeam: vi.fn(),
+}));
 
 vi.mock("@/lib/site-log-api", () => siteLogMocks);
 
@@ -163,6 +169,12 @@ beforeEach(() => {
   Object.values(siteLogMocks).forEach((mock) => mock.mockReset());
   apiMocks.listProjects.mockReset();
   apiMocks.listWbsTasks.mockReset();
+  apiMocks.listLaborCompanies.mockReset();
+  apiMocks.listLaborTeams.mockReset();
+  apiMocks.getLaborTeam.mockReset();
+  apiMocks.listLaborCompanies.mockResolvedValue(envelope([]));
+  apiMocks.listLaborTeams.mockResolvedValue(envelope([]));
+  apiMocks.getLaborTeam.mockResolvedValue(envelope({ site_log_usages: [] }));
   apiMocks.listProjects.mockResolvedValue(
     envelope([
       { id: "p1", name: "一号项目", code: "P1" },
@@ -437,6 +449,175 @@ describe("施工日志工作台", () => {
     await renderWorkspace();
     await openSection("人员投入");
     expect(screen.getByText("暂无记录")).toBeTruthy();
+  });
+
+  const laborCompanies = [
+    {
+      id: "co-1",
+      project_id: "p1",
+      name: "劳务公司甲",
+      credit_code: "91110108MA01ABCD2K",
+      legal_person: "张三",
+      phone: "13800138000",
+      address: "北京市",
+      status: "active",
+      note: "",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    },
+    {
+      id: "co-2",
+      project_id: "p1",
+      name: "劳务公司乙",
+      credit_code: "91310101MA1FL2XY3P",
+      legal_person: "李四",
+      phone: "13900139000",
+      address: "上海市",
+      status: "active",
+      note: "",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    },
+  ];
+  const laborTeams = [
+    {
+      id: "tm-1",
+      project_id: "p1",
+      code: "T-01",
+      name: "钢筋班",
+      company_id: "co-1",
+      company_name: "劳务公司甲",
+      leader: "",
+      trade: "钢筋",
+      work_area: "",
+      planned_count: 0,
+      current_count: 0,
+      status: "active",
+      note: "",
+      status_events: [],
+      site_log_usages: [],
+      idempotency_key: null,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    },
+    {
+      id: "tm-2",
+      project_id: "p1",
+      code: "T-02",
+      name: "木工班",
+      company_id: "co-2",
+      company_name: "劳务公司乙",
+      leader: "",
+      trade: "木工",
+      work_area: "",
+      planned_count: 0,
+      current_count: 0,
+      status: "active",
+      note: "",
+      status_events: [],
+      site_log_usages: [],
+      idempotency_key: null,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    },
+  ];
+
+  async function openLaborWithRecords(logOverride: Record<string, unknown> = {}) {
+    mockProjectData("p1", {
+      labor_records: [
+        {
+          id: "lr-1",
+          labor_company: "劳务公司甲",
+          team: "钢筋班",
+          company_id: "co-1",
+          team_id: "tm-1",
+          trade: "钢筋工",
+          attendance_count: 10,
+          working_count: 10,
+          absence_count: 0,
+          work_content: "绑扎钢筋",
+          remark: "",
+          ...logOverride,
+        },
+      ],
+    });
+    apiMocks.listLaborCompanies.mockResolvedValue(envelope(laborCompanies));
+    apiMocks.listLaborTeams.mockResolvedValue(envelope(laborTeams));
+    await renderWorkspace();
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    await openSection("人员投入");
+    return (await screen.findByRole("group", { name: "人员记录 1" }));
+  }
+
+  it("人员投入可选择劳务公司与班组并回显已有组织", async () => {
+    const row = await openLaborWithRecords();
+    const companySelect = within(row).getByLabelText("劳务公司") as HTMLSelectElement;
+    const teamSelect = within(row).getByLabelText("劳务班组") as HTMLSelectElement;
+    expect(companySelect.value).toBe("co-1");
+    expect(teamSelect.value).toBe("tm-1");
+    expect(within(row).getByRole("option", { name: "劳务公司甲" })).toBeTruthy();
+    expect(within(row).getByRole("option", { name: "钢筋班" })).toBeTruthy();
+  });
+
+  it("切换劳务公司后班组选项按公司过滤", async () => {
+    const row = await openLaborWithRecords();
+    const companySelect = within(row).getByLabelText("劳务公司") as HTMLSelectElement;
+    fireEvent.change(companySelect, { target: { value: "co-2" } });
+    const teamSelect = within(row).getByLabelText("劳务班组") as HTMLSelectElement;
+    const optionNames = Array.from(teamSelect.options).map((option) => option.textContent);
+    expect(optionNames).toContain("木工班");
+    expect(optionNames).not.toContain("钢筋班");
+    expect(teamSelect.value).toBe("");
+  });
+
+  it("解除组织关联时提交 null 并保留记录字段", async () => {
+    const row = await openLaborWithRecords();
+    fireEvent.change(within(row).getByLabelText("劳务公司"), { target: { value: "" } });
+    siteLogMocks.setLaborRecords.mockResolvedValue(envelope([]));
+    fireEvent.click(screen.getByRole("button", { name: "保存人员投入" }));
+    await waitFor(() =>
+      expect(siteLogMocks.setLaborRecords).toHaveBeenCalledWith(
+        "p1",
+        "log-1",
+        expect.arrayContaining([
+          expect.objectContaining({ company_id: null, team_id: null, labor_company: "劳务公司甲" }),
+        ]),
+      ),
+    );
+  });
+
+  it("保存失败时展示后端真实错误", async () => {
+    const row = await openLaborWithRecords();
+    fireEvent.change(within(row).getByLabelText("出勤人数"), { target: { value: "12" } });
+    siteLogMocks.setLaborRecords.mockRejectedValue(new Error("劳务班组不属于所选劳务公司"));
+    fireEvent.click(screen.getByRole("button", { name: "保存人员投入" }));
+    expect(await screen.findByText(/劳务班组不属于所选劳务公司/)).toBeTruthy();
+  });
+
+  it("未关联时继续支持自由文本录入", async () => {
+    mockProjectData("p1", {
+      labor_records: [
+        {
+          id: "lr-1",
+          labor_company: "自由公司",
+          team: "自由班组",
+          trade: "钢筋工",
+          attendance_count: 5,
+          working_count: 5,
+          absence_count: 0,
+          work_content: "现场记录",
+          remark: "",
+        },
+      ],
+    });
+    await renderWorkspace();
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
+    await openSection("人员投入");
+    const row = await screen.findByRole("group", { name: "人员记录 1" });
+    expect((within(row).getByLabelText("劳务公司") as HTMLSelectElement).value).toBe("");
+    expect((within(row).getByLabelText("班组（文本）") as HTMLInputElement).value).toBe("自由班组");
   });
 
   it("材料使用记录每条可选择本项目 WBS 施工任务并回显", async () => {

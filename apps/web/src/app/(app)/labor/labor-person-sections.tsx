@@ -15,6 +15,7 @@ import {
   createLaborPerson,
   createLaborTeam,
   disableLaborPerson,
+  getLaborTeam,
   listTeamHistory,
   listTeamMembers,
   transferOutTeamMember,
@@ -28,6 +29,7 @@ import {
   type LaborExitInput,
   type LaborPersonInput,
   type LaborTeamInput,
+  type SiteLogLaborUsage,
 } from "@/lib/api-client";
 
 import {
@@ -278,6 +280,7 @@ export function LaborTeamSection({ projectId, data, saving, run }: DataSectionPr
   const [leader, setLeader] = useState("");
   const [members, setMembers] = useState<unknown[]>([]);
   const [history, setHistory] = useState<unknown[]>([]);
+  const [usages, setUsages] = useState<SiteLogLaborUsage[]>([]);
   const [detailError, setDetailError] = useState<unknown>(null);
   const [detailRefresh, setDetailRefresh] = useState(0);
   const [error, setError] = useState<unknown>(null);
@@ -287,11 +290,16 @@ export function LaborTeamSection({ projectId, data, saving, run }: DataSectionPr
     if (!activeTeamId) return;
     let current = true;
     setDetailError(null);
-    Promise.all([listTeamMembers(projectId, activeTeamId), listTeamHistory(projectId, activeTeamId)])
-      .then(([memberResponse, historyResponse]) => {
+    Promise.all([
+      listTeamMembers(projectId, activeTeamId),
+      listTeamHistory(projectId, activeTeamId),
+      getLaborTeam(projectId, activeTeamId),
+    ])
+      .then(([memberResponse, historyResponse, teamResponse]) => {
         if (!current) return;
         setMembers(memberResponse.data);
         setHistory(historyResponse.data as unknown[]);
+        setUsages(teamResponse.data.site_log_usages ?? []);
       })
       .catch((cause: unknown) => {
         if (current) setDetailError(cause);
@@ -558,6 +566,50 @@ export function LaborTeamSection({ projectId, data, saving, run }: DataSectionPr
                 <tr>
                   <td className="p-2 text-muted-foreground" colSpan={3}>
                     暂无变更历史。
+                  </td>
+                </tr>
+              ) : null}
+            </Table>
+          </div>
+          <div className="mt-4">
+            <h4 className="mb-2 text-sm font-semibold">施工日志投入记录</h4>
+            <Table
+              head={[
+                "日期",
+                "日志编号",
+                "施工地点",
+                "工种",
+                "出勤人数",
+                "实际作业人数",
+                "缺勤人数",
+                "工作内容",
+                "来源日志",
+              ]}
+            >
+              {usages.map((usage) => (
+                <tr key={`usage-${usage.log_id}`} className="border-t">
+                  <td className="p-2">{textValue(usage.log_date)}</td>
+                  <td className="p-2">{textValue(usage.log_no)}</td>
+                  <td className="p-2">{textValue(usage.construction_location)}</td>
+                  <td className="p-2">{textValue(usage.trade)}</td>
+                  <td className="p-2">{usage.attendance_count}</td>
+                  <td className="p-2">{usage.working_count}</td>
+                  <td className="p-2">{usage.absence_count}</td>
+                  <td className="p-2">{textValue(usage.work_content)}</td>
+                  <td className="p-2">
+                    <a
+                      href={`/site-logs?logId=${encodeURIComponent(usage.log_id)}`}
+                      className="text-xs text-blue-700 underline"
+                    >
+                      查看来源日志
+                    </a>
+                  </td>
+                </tr>
+              ))}
+              {usages.length === 0 ? (
+                <tr>
+                  <td className="p-2 text-muted-foreground" colSpan={9}>
+                    暂无关联的施工日志投入记录。
                   </td>
                 </tr>
               ) : null}

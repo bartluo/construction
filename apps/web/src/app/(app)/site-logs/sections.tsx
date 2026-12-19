@@ -9,7 +9,17 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { FormField, formFieldInputClassName } from "@/components/ui/form-field";
 import { StatusBadge, type StatusTone } from "@/components/ui/status-badge";
-import { describeApiError, listWbsTasks, type WbsTask } from "@/lib/api-client";
+import {
+  describeApiError,
+  getLaborTeam,
+  listLaborCompanies,
+  listLaborTeams,
+  listWbsTasks,
+  type LaborCompany,
+  type LaborTeam,
+  type SiteLogLaborUsage,
+  type WbsTask,
+} from "@/lib/api-client";
 import {
   addAttachment,
   addWorkItem,
@@ -800,6 +810,8 @@ function WorkItemsSection({ projectId, data, run, saving }: SectionProps) {
 interface LaborDraft {
   labor_company: string;
   team: string;
+  company_id: string;
+  team_id: string;
   trade: string;
   attendance_count: string;
   working_count: string;
@@ -812,6 +824,8 @@ function emptyLaborDraft(): LaborDraft {
   return {
     labor_company: "",
     team: "",
+    company_id: "",
+    team_id: "",
     trade: "",
     attendance_count: "",
     working_count: "",
@@ -825,6 +839,9 @@ function laborToInput(draft: LaborDraft): LaborInput {
   return {
     labor_company: toInput(draft.labor_company),
     team: toInput(draft.team),
+    // 解除关联时明确提交 null，未选择组织时同样提交 null
+    company_id: draft.company_id === "" ? null : draft.company_id,
+    team_id: draft.team_id === "" ? null : draft.team_id,
     trade: toInput(draft.trade),
     attendance_count: toNumber(draft.attendance_count),
     working_count: toNumber(draft.working_count),
@@ -834,14 +851,19 @@ function laborToInput(draft: LaborDraft): LaborInput {
   };
 }
 
-/** 人员投入：行内编辑，整表 PUT 覆盖。 */
+/** 人员投入：行内编辑，整表 PUT 覆盖；劳务公司/班组下拉来自劳务管理 API。 */
 function LaborSection({ projectId, data, run, saving }: SectionProps) {
   const [drafts, setDrafts] = useState<LaborDraft[]>([]);
+  const [companies, setCompanies] = useState<LaborCompany[]>([]);
+  const [allTeams, setAllTeams] = useState<LaborTeam[]>([]);
+  const [orgError, setOrgError] = useState<unknown>(null);
   useEffect(() => {
     setDrafts(
       (data?.labor_records ?? []).map((record) => ({
         labor_company: record.labor_company,
         team: record.team,
+        company_id: record.company_id ?? "",
+        team_id: record.team_id ?? "",
         trade: record.trade,
         attendance_count: textOrEmpty(record.attendance_count),
         working_count: textOrEmpty(record.working_count),
@@ -852,11 +874,35 @@ function LaborSection({ projectId, data, run, saving }: SectionProps) {
     );
   }, [data]);
 
+  useEffect(() => {
+    let active = true;
+    setOrgError(null);
+    Promise.all([listLaborCompanies(projectId), listLaborTeams(projectId)])
+      .then(([companyRes, teamRes]) => {
+        if (!active) return;
+        setCompanies(companyRes.data);
+        setAllTeams(teamRes.data);
+      })
+      .catch((cause: unknown) => {
+        if (active) setOrgError(cause);
+      });
+    return () => {
+      active = false;
+    };
+  }, [projectId]);
+
   if (!data) return <EmptyNotice />;
 
   const update = (index: number, key: keyof LaborDraft, value: string) => {
     setDrafts((current) =>
-      current.map((draft, i) => (i === index ? { ...draft, [key]: value } : draft)),
+      current.map((draft, i) => {
+        if (i !== index) return draft;
+        if (key === "company_id") {
+          // 切换公司时清空班组关联与自由文本，避免归属不一致
+          return { ...draft, company_id: value, team_id: "", team: "" };
+        }
+        return { ...draft, [key]: value };
+      }),
     );
   };
 
@@ -864,35 +910,69 @@ function LaborSection({ projectId, data, run, saving }: SectionProps) {
     run(() => setLaborRecords(projectId, data.id, drafts.map(laborToInput)));
   };
 
+  const companyOptions = [
+    { value: "", label: "不关联（自由文本）" },
+    ...companies.map((company) => ({ value: company.id, label: company.name })),
+  ];
+
   return (
     <div className="space-y-4">
+      {orgError ? (
+        <p className="text-sm text-destructive">
+          劳务组织加载失败：{describeApiError(orgError).description}
+        </p>
+      ) : null}
       {drafts.length === 0 ? <EmptyNotice /> : null}
-      {drafts.map((draft, index) => (
-        <RecordRow key={`labor-${index}`} label={`人员记录 ${index + 1}`}>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            <TextField id={`labor-company-${index}`} label="劳务公司" value={draft.labor_company} onChange={(value) => update(index, "labor_company", value)} />
-            <TextField id={`labor-team-${index}`} label="班组" value={draft.team} onChange={(value) => update(index, "team", value)} />
-            <TextField id={`labor-trade-${index}`} label="工种" value={draft.trade} onChange={(value) => update(index, "trade", value)} />
-            <TextField id={`labor-attendance-${index}`} label="出勤人数" value={draft.attendance_count} onChange={(value) => update(index, "attendance_count", value)} />
-            <TextField id={`labor-working-${index}`} label="出勤工日" value={draft.working_count} onChange={(value) => update(index, "working_count", value)} />
-            <TextField id={`labor-absence-${index}`} label="缺勤人数" value={draft.absence_count} onChange={(value) => update(index, "absence_count", value)} />
-            <TextareaField id={`labor-work-content-${index}`} label="工作内容" value={draft.work_content} onChange={(value) => update(index, "work_content", value)} />
-            <TextareaField id={`labor-remark-${index}`} label="备注" value={draft.remark} onChange={(value) => update(index, "remark", value)} />
-          </div>
-          <div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              aria-label={`删除人员记录 ${index + 1}`}
-              disabled={saving}
-              onClick={() => setDrafts((current) => current.filter((_, i) => i !== index))}
-            >
-              删除该行
-            </Button>
-          </div>
-        </RecordRow>
-      ))}
+      {drafts.map((draft, index) => {
+        const teamOptions = [
+          { value: "", label: "不关联（自由文本）" },
+          ...allTeams
+            .filter((team) =>
+              draft.company_id === "" ? true : team.company_id === draft.company_id,
+            )
+            .map((team) => ({ value: team.id, label: team.name })),
+        ];
+        return (
+          <RecordRow key={`labor-${index}`} label={`人员记录 ${index + 1}`}>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              <SelectField
+                id={`labor-company-id-${index}`}
+                label="劳务公司"
+                value={draft.company_id}
+                options={companyOptions}
+                onChange={(value) => update(index, "company_id", value)}
+              />
+              <SelectField
+                id={`labor-team-id-${index}`}
+                label="劳务班组"
+                value={draft.team_id}
+                options={teamOptions}
+                onChange={(value) => update(index, "team_id", value)}
+              />
+              <TextField id={`labor-company-${index}`} label="劳务公司（文本）" value={draft.labor_company} onChange={(value) => update(index, "labor_company", value)} />
+              <TextField id={`labor-team-${index}`} label="班组（文本）" value={draft.team} onChange={(value) => update(index, "team", value)} />
+              <TextField id={`labor-trade-${index}`} label="工种" value={draft.trade} onChange={(value) => update(index, "trade", value)} />
+              <TextField id={`labor-attendance-${index}`} label="出勤人数" value={draft.attendance_count} onChange={(value) => update(index, "attendance_count", value)} />
+              <TextField id={`labor-working-${index}`} label="出勤工日" value={draft.working_count} onChange={(value) => update(index, "working_count", value)} />
+              <TextField id={`labor-absence-${index}`} label="缺勤人数" value={draft.absence_count} onChange={(value) => update(index, "absence_count", value)} />
+              <TextareaField id={`labor-work-content-${index}`} label="工作内容" value={draft.work_content} onChange={(value) => update(index, "work_content", value)} />
+              <TextareaField id={`labor-remark-${index}`} label="备注" value={draft.remark} onChange={(value) => update(index, "remark", value)} />
+            </div>
+            <div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-label={`删除人员记录 ${index + 1}`}
+                disabled={saving}
+                onClick={() => setDrafts((current) => current.filter((_, i) => i !== index))}
+              >
+                删除该行
+              </Button>
+            </div>
+          </RecordRow>
+        );
+      })}
       <div className="flex gap-2">
         <Button type="button" variant="outline" disabled={saving} onClick={() => setDrafts((current) => [...current, emptyLaborDraft()])}>
           添加一行
