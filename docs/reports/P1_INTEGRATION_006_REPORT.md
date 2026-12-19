@@ -244,3 +244,89 @@ SiteLog 锁，锁图无环。未删除任何锁，写入原子性、项目隔离
 - 未自动扣减库存，未生成出库、领料或库存变动记录。
 - 未修改成本、结算、WBS 进度或任务状态。
 - 前端交互与业务流程未改变。
+
+---
+
+# FIX-02：原始日志快照并发安全
+
+- 提交：`7d87692`（`fix(integration): make raw site log snapshots concurrency-safe`）
+- 基线：`67e46a6aeabfa73e00723c749fe6db88c7f024c5`（FIX-01 完成点）
+- 分支：`main`
+
+## 问题
+
+FIX-01 为避免双仓储锁反转，将 `list_raw_logs()` / `get_raw_log()` 改为不获取仓储锁的
+「无锁读取」。但日志字典与 `SiteLog` 对象仍会被并发写入修改：字典迭代期间可能被改动、
+深拷贝期间对象字段可能被替换，导致快照字段混搭、结果无一致性保证。Python 字典读取的
+原子性不等于业务对象快照的线程安全。
+
+## 实现（方案 B：统一锁顺序）
+
+不采用「独立快照锁 + 写入额外维护快照」的方案 A（双锁不互斥、且存在业务写成功而快照未
+更新的风险），改用方案 B，让原始快照读取重新获得可靠同步保护：
+
+- `list_raw_logs()` / `get_raw_log()` 重新在仓储业务主锁 `_lock` 内完成项目校验、字典
+  读取、排序与深拷贝，与业务写入严格互斥，深拷贝期间对象不会被并发修改。
+- 全面核查 `InMemorySiteLogRepository` 中所有跨仓储回调点（WBS / 物料 / 设备 / 质量 /
+  安全 Lookup），统一改为在 `_lock` 之外发起：
+  - 新增 `_locked()` 在锁内返回日志深拷贝；新增 `_detail()` 在锁外组装 `SiteLogDetail`
+    并回调 WBS。
+  - `list_logs` / `get_log` / `link_wbs_tasks` / `unlink_wbs_task` / `create_log` /
+    `update_log` / 状态流转 / 施工内容 / 人员设备 / 物料 / 质量安全 / 协同 / 附件等
+    全部改为「锁内纯本地读写 + 锁外 WBS 校验与响应组装」。
+- 锁图无环：WBS 持锁调用本仓储原始快照（获取 `_lock`）时，不存在任何持有 `_lock`
+  并反向等待 WBS 锁的路径，故不产生锁反转或死锁；同时原始快照与写入共用 `_lock`，
+  一致性有保证。
+
+## 并发测试（新增 10 项，均含超时保护，使用真实 Repository / `create_app()`）
+
+| # | 测试 | 覆盖 |
+| --- | --- | --- |
+| 1 | `test_snapshot_reads_stable_while_creating_logs` | 多线程新增日志 + 读快照，无字典迭代异常 |
+| 2 | `test_snapshot_not_torn_by_concurrent_material_replacement` | 确定性交错：深拷贝期间整批替换物料，快照仍是替换前完整状态、无字段混搭 |
+| 3 | `test_snapshot_fields_consistent_while_updating_materials` | 多线程修改物料记录，快照字段一致 |
+| 4 | `test_snapshot_complete_while_status_and_attachments_change` | 多线程修改状态/附件，快照完整 |
+| 5 | `test_snapshot_fully_isolated_from_internal_objects` | 快照对象与仓储内部对象完全隔离 |
+| 6 | `test_snapshot_stable_during_mixed_concurrent_operations` | 并发新增/修改/删除期间快照稳定 |
+| 7 | `test_concurrent_snapshot_read_and_log_writes_no_deadlock` | 快照读取与日志写入并发不死锁 |
+| 8 | `test_concurrent_snapshot_heavy_task_detail_no_deadlock` | 施工日志列表与 WBS 任务详情并发不死锁 |
+| 9 | `test_concurrent_snapshot_matches_stored_materials` | 并发后 WBS 物料摘要与真实物料记录一致 |
+| 10 | `test_concurrent_snapshots_keep_project_isolation` | 多项目并发时快照严格项目隔离 |
+
+测试 2 做了修复前/修复后对照：在当前实现下通过；仅回退 `site_log.py` 至 FIX-01 基线后
+该用例稳定失败（快照读到替换后的 `['钢筋B', '混凝土B']`），证明用例能真实复现无锁读取
+的数据竞争。其余并发用例统一使用超时机制（`future.result(timeout)` / `join(timeout)`），
+超时即 `pytest.fail`，不会永久挂起。
+
+## 验证结果
+
+| 项目 | 结果 |
+| --- | --- |
+| FIX-02 快照专项（`-k snapshot`，10 项） | 通过 |
+| 修复前对照（测试 2 回退基线应失败） | 符合预期（失败） |
+| FIX-01 全部回归 + P1-006 原专项（`test_site_log.py` + `test_wbs.py`） | 通过（129 项） |
+| 后端全量 pytest（排除需真实 DB 的用例） | 通过（298 项） |
+| Ruff（`ruff check app tests`） | All checks passed |
+| Mypy（`mypy app`） | Success: no issues found in 58 source files |
+| 前端全量 Vitest | 26 files / 311 tests passed |
+| ESLint（`next lint`） | No ESLint warnings or errors |
+| TypeScript（`tsc --noEmit`） | 通过 |
+| Next.js production build | 成功 |
+
+## CI
+
+| Workflow | Run ID | 状态 |
+| --- | --- | --- |
+| backend-ci | 50462586535 | success |
+| frontend-ci | — | 本次提交未改动 `apps/web/**` 等触发路径，按 `paths` 规则未触发；本地已执行 Vitest / ESLint / TS / Build 全部通过 |
+
+## 治理边界确认
+
+- 仍使用 InMemory Repository；未新增 ORM、Alembic migration 或数据库表，未执行 DDL/DML。
+- 未连接业务 PostgreSQL 执行写操作。
+- GD-06、GD-07、G0、B1、B2、B3 状态未改变。
+- 未自动扣减库存，未生成出库、领料或库存变动记录。
+- 未修改成本、结算、WBS 进度或任务状态。
+- 前端交互与业务流程未改变。
+
+本阶段实现与验证已完成，等待负责人最终验收，不自行宣布关闭阶段。
