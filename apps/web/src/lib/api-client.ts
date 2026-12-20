@@ -1523,6 +1523,11 @@ export interface MaterialLinkView {
   available_quantity: string;
   consumed_quantity: string;
   remaining_quantity: string;
+  material_receipt_status: string;
+  material_receipt_reversed: boolean;
+  material_receipt_quantity: string;
+  material_receipt_consumed_quantity: string;
+  material_receipt_remaining_quantity: string;
 }
 
 export interface MaterialReceiptBrief {

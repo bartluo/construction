@@ -141,6 +141,11 @@ function linkView(overrides: Record<string, unknown> = {}) {
     available_quantity: "8.000",
     consumed_quantity: "3.000",
     remaining_quantity: "5.000",
+    material_receipt_status: "confirmed",
+    material_receipt_reversed: false,
+    material_receipt_quantity: "3.000",
+    material_receipt_consumed_quantity: "3.000",
+    material_receipt_remaining_quantity: "0.000",
     ...overrides,
   };
 }
@@ -396,6 +401,56 @@ describe("采购订单详情展示入库关联", () => {
 });
 
 describe("材料入库单详情展示采购来源", () => {
+  it("入库单已冲销时关联上明确标记，仍展示占用", async () => {
+    mockMaterials();
+    mocked.getMaterialReceiptProcurementSource.mockResolvedValue(
+      envelope(
+        procurementSource({
+          acceptances: [
+            {
+              acceptance_id: "acc-1",
+              accepted_on: "2026-03-06",
+              result: "accepted",
+              lines: [linkView({ material_receipt_reversed: true })],
+            },
+          ],
+        }),
+      ),
+    );
+    const region = await openMaterialSource();
+    expect(await within(region).findByText("入库单已冲销")).toBeTruthy();
+    expect(within(region).getByText(/剩余可入库 5/)).toBeTruthy();
+  });
+
+  it("展示入库单明细数量与明细剩余可关联数量", async () => {
+    mockMaterials();
+    mocked.getMaterialReceiptProcurementSource.mockResolvedValue(
+      envelope(
+        procurementSource({
+          acceptances: [
+            {
+              acceptance_id: "acc-1",
+              accepted_on: "2026-03-06",
+              result: "accepted",
+              lines: [
+                linkView({
+                  material_receipt_quantity: "6.000",
+                  material_receipt_consumed_quantity: "3.000",
+                  material_receipt_remaining_quantity: "3.000",
+                }),
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    const region = await openMaterialSource();
+    const detail = await within(region).findByText(/入库单 rc-1/);
+    const row = detail.closest("li") ?? detail;
+    expect(row.textContent).toContain("明细数量 6 吨");
+    expect(row.textContent).toContain("明细剩余可关联 3");
+  });
+
   it("展示采购订单编号、供应商、到货批次与验收数量", async () => {
     mockMaterials();
     mocked.getMaterialReceiptProcurementSource.mockResolvedValue(envelope(procurementSource()));

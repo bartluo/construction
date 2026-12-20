@@ -15,7 +15,15 @@
     已入库数量 = 关联到该验收明细、且入库单未冲销的有效入库数量（草稿单计入占用）
     剩余可入库 = 可入库数量 - 已入库数量
 
+    入库单明细数量 = 入库单中 material_id 完全一致的明细数量之和
+    入库单剩余可关联 = 入库单明细数量 - 该入库单同一材料上全部有效关联数量之和
+
+登记数量必须同时不超过「采购验收剩余可入库」与「入库单明细剩余可关联」。
+
 拒收数量、未验收数量（到货登记量 - 验收量）均不计入可入库数量。
+
+退货口径限制：采购退货 ``ReturnRecord`` 没有状态字段，登记即生效并同步扣减订单合格
+数量，因此全部已登记退货都计入扣减；系统中不存在「未生效退货」可区分。
 """
 
 from __future__ import annotations
@@ -32,6 +40,7 @@ from app.core.exceptions import BusinessRuleError, ConflictError, NotFoundError
 from app.modules.materials import (
     QUANTITY_UNIT,
     ZERO_QUANTITY,
+    DocumentLine,
     Material,
     MaterialsRepository,
 )
@@ -131,6 +140,11 @@ class LinkView(BaseModel):
     available_quantity: Decimal
     consumed_quantity: Decimal
     remaining_quantity: Decimal
+    material_receipt_status: str = ""
+    material_receipt_reversed: bool = False
+    material_receipt_quantity: Decimal = ZERO_QUANTITY
+    material_receipt_consumed_quantity: Decimal = ZERO_QUANTITY
+    material_receipt_remaining_quantity: Decimal = ZERO_QUANTITY
 
 
 class AcceptanceSummary(BaseModel):
@@ -245,6 +259,49 @@ def _active_links(records: list[LinkRecord]) -> list[LinkRecord]:
     return [item for item in records if item.status == "active"]
 
 
+def _receipt_lines(receipt: MaterialReceipt, material_id: str) -> list[DocumentLine]:
+    """返回入库单中 material_id 完全一致的明细（多行时全部返回，不做文本匹配）。"""
+    return [line for line in receipt.lines if line.material_id == material_id]
+
+
+def receipt_material_quantities(
+    receipt: MaterialReceipt, material_id: str, records: list[LinkRecord]
+) -> tuple[Decimal, Decimal, Decimal]:
+    """返回 (入库单该材料明细数量, 已被关联占用数量, 剩余可关联数量)。
+
+    占用按「同一入库单 + 同一材料」累计，不同验收记录关联到同一入库单时合并计算。
+    """
+    lines = _receipt_lines(receipt, material_id)
+    if not lines:
+        raise BusinessRuleError(
+            f"入库单 {receipt.code} 不包含物料 {material_id}，不能作为该材料的入库凭据"
+        )
+    total = _quantity(sum((line.quantity for line in lines), ZERO_QUANTITY))
+    consumed = _quantity(
+        sum(
+            (
+                item.quantity
+                for item in _active_links(records)
+                if item.material_receipt_id == receipt.id and item.material_id == material_id
+            ),
+            ZERO_QUANTITY,
+        )
+    )
+    return total, consumed, _quantity(total - consumed)
+
+
+def _ensure_receipt_linkable(receipt: MaterialReceipt) -> None:
+    """校验入库单可作为有效入库凭据：草稿未入库、已冲销均不可建立新关联。"""
+    if receipt.reversal_id is not None:
+        raise BusinessRuleError(
+            f"入库单 {receipt.code} 已冲销，不能作为采购来源关联的入库凭据"
+        )
+    if receipt.status != "confirmed":
+        raise BusinessRuleError(
+            f"入库单 {receipt.code} 尚未确认入库，不能作为采购来源关联的入库凭据"
+        )
+
+
 # ---------------------------------------------------------------------------
 # 关联仓储
 # ---------------------------------------------------------------------------
@@ -320,6 +377,7 @@ class InMemoryProcurementMaterialLinkRepository:
             if order_line is None:
                 raise BusinessRuleError("采购明细不属于该采购订单")
             unit_name = self._ensure_unit(order_line.unit, material)
+            _ensure_receipt_linkable(material_receipt)
             _, _, available = acceptance_quantities(source, data.acceptance_id, data.order_line_id)
             consumed = _quantity(
                 sum(
@@ -333,11 +391,23 @@ class InMemoryProcurementMaterialLinkRepository:
                 )
             )
             remaining = _quantity(available - consumed)
+            receipt_total, _, receipt_remaining = receipt_material_quantities(
+                material_receipt, data.material_id, bucket
+            )
             quantity = _quantity(data.quantity)
             if remaining <= ZERO_QUANTITY:
                 raise BusinessRuleError("该验收明细已无可入库数量")
             if quantity > remaining:
                 raise BusinessRuleError(f"入库数量 {quantity} 超过剩余可入库数量 {remaining}")
+            if receipt_remaining <= ZERO_QUANTITY:
+                raise BusinessRuleError(
+                    f"入库单 {material_receipt.code} 该材料明细已无可关联数量"
+                )
+            if quantity > receipt_remaining:
+                raise BusinessRuleError(
+                    f"入库数量 {quantity} 超过入库单 {material_receipt.code} 该材料明细"
+                    f"剩余可关联数量 {receipt_remaining}（明细数量 {receipt_total}）"
+                )
             record = find_acceptance(source, data.acceptance_id)
             entry = LinkRecord(
                 id=uuid4().hex,
@@ -436,7 +506,11 @@ class ProcurementMaterialLinkService:
         for record in receipt.acceptances:
             lines: list[LinkView] = []
             for item in record.lines:
-                lines.extend(self._views(receipt, record, item["order_line_id"], records))
+                lines.extend(
+                    self._views(
+                        receipt, record, item["order_line_id"], records, project_id=project_id
+                    )
+                )
             for view in lines:
                 views.append(view)
                 if view.material_receipt_id not in receipt_ids:
@@ -467,6 +541,8 @@ class ProcurementMaterialLinkService:
         record: AcceptanceRecord,
         order_line_id: str,
         records: list[LinkRecord],
+        *,
+        project_id: str,
     ) -> list[LinkView]:
         """每条关联生成一个视图：一张验收记录可对应多张材料入库单。"""
         matching = [
@@ -476,33 +552,66 @@ class ProcurementMaterialLinkService:
         ]
         accepted, returned, available = acceptance_quantities(receipt, record.id, order_line_id)
         consumed = _quantity(sum((item.quantity for item in matching), ZERO_QUANTITY))
-        return [
-            LinkView(
-                link_id=item.id,
-                acceptance_id=record.id,
-                accepted_on=record.accepted_on.isoformat(),
-                acceptance_result=record.result,
-                order_id=item.order_id,
-                order_code=item.order_code,
-                order_line_id=order_line_id,
-                order_line_no=item.order_line_no,
-                order_line_name=item.order_line_name,
-                unit=item.unit,
-                procurement_receipt_id=receipt.id,
-                batch_no=receipt.batch_no,
-                material_receipt_id=item.material_receipt_id,
-                material_id=item.material_id,
-                material_code=item.material_code,
-                material_name=item.material_name,
-                quantity=item.quantity,
-                accepted_quantity=accepted,
-                returned_quantity=returned,
-                available_quantity=available,
-                consumed_quantity=consumed,
-                remaining_quantity=_quantity(available - consumed),
+        views: list[LinkView] = []
+        for item in matching:
+            receipt_status, receipt_reversed, receipt_total, receipt_remaining = (
+                self._receipt_line_state(project_id, item, records)
             )
-            for item in matching
-        ]
+            views.append(
+                LinkView(
+                    link_id=item.id,
+                    acceptance_id=record.id,
+                    accepted_on=record.accepted_on.isoformat(),
+                    acceptance_result=record.result,
+                    order_id=item.order_id,
+                    order_code=item.order_code,
+                    order_line_id=order_line_id,
+                    order_line_no=item.order_line_no,
+                    order_line_name=item.order_line_name,
+                    unit=item.unit,
+                    procurement_receipt_id=receipt.id,
+                    batch_no=receipt.batch_no,
+                    material_receipt_id=item.material_receipt_id,
+                    material_id=item.material_id,
+                    material_code=item.material_code,
+                    material_name=item.material_name,
+                    quantity=item.quantity,
+                    accepted_quantity=accepted,
+                    returned_quantity=returned,
+                    available_quantity=available,
+                    consumed_quantity=consumed,
+                    remaining_quantity=_quantity(available - consumed),
+                    material_receipt_status=receipt_status,
+                    material_receipt_reversed=receipt_reversed,
+                    material_receipt_quantity=receipt_total,
+                    material_receipt_consumed_quantity=_quantity(receipt_total - receipt_remaining),
+                    material_receipt_remaining_quantity=receipt_remaining,
+                )
+            )
+        return views
+
+    def _receipt_line_state(
+        self, project_id: str, item: LinkRecord, records: list[LinkRecord]
+    ) -> tuple[str, bool, Decimal, Decimal]:
+        """返回关联所在入库单的 (状态, 是否冲销, 该材料明细数量, 剩余可关联数量)。
+
+        入库单不可用时全部返回 0，如实标记为不可用，不猜测数量。
+        """
+        try:
+            material_receipt = self._materials.get_receipt(project_id, item.material_receipt_id)
+            if material_receipt.project_id != project_id:
+                return "", False, ZERO_QUANTITY, ZERO_QUANTITY
+            total, _, remaining = receipt_material_quantities(
+                material_receipt, item.material_id, records
+            )
+        except (NotFoundError, BusinessRuleError):
+            return "", False, ZERO_QUANTITY, ZERO_QUANTITY
+        return (
+            material_receipt.status,
+            material_receipt.reversal_id is not None,
+            total,
+            remaining,
+        )
 
     def _brief(
         self, project_id: str, receipt_id: str, views: list[LinkView]
@@ -583,7 +692,7 @@ class ProcurementMaterialLinkService:
                 order_code=order.code,
                 supplier_name=order.supplier_name,
             )
-        acceptances = self._source_acceptances(source, records)
+        acceptances = self._source_acceptances(project_id, source, records)
         lines = [
             {
                 "line_no": str(line.line_no),
@@ -612,13 +721,17 @@ class ProcurementMaterialLinkService:
         )
 
     def _source_acceptances(
-        self, source: ProcurementReceipt, records: list[LinkRecord]
+        self, project_id: str, source: ProcurementReceipt, records: list[LinkRecord]
     ) -> list[AcceptanceSummary]:
         summaries: list[AcceptanceSummary] = []
         for record in source.acceptances:
             lines: list[LinkView] = []
             for item in record.lines:
-                lines.extend(self._views(source, record, item["order_line_id"], records))
+                lines.extend(
+                    self._views(
+                        source, record, item["order_line_id"], records, project_id=project_id
+                    )
+                )
             summaries.append(
                 AcceptanceSummary(
                     acceptance_id=record.id,

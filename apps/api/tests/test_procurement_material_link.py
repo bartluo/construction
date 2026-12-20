@@ -256,7 +256,8 @@ def _material_receipt(
     material_id: str,
     quantity: str,
     *,
-    confirm: bool = False,
+    confirm: bool = True,
+    lines: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     document = _data(
         client.post(
@@ -266,7 +267,7 @@ def _material_receipt(
                 "date": "2026-01-17",
                 "supplier": "华东钢材",
                 "operator": "张三",
-                "lines": [{"material_id": material_id, "quantity": quantity}],
+                "lines": lines or [{"material_id": material_id, "quantity": quantity}],
             },
         ),
         201,
@@ -274,6 +275,58 @@ def _material_receipt(
     if confirm:
         document = _data(client.post(_murl(project_id, f"/receipts/{document['id']}/confirm")))
     return document
+
+
+def _second_acceptance(
+    client: TestClient,
+    project_id: str,
+    order: dict[str, Any],
+    *,
+    received: str,
+    accepted: str,
+) -> tuple[str, str, str]:
+    """在订单上登记一个新到货批次并验收，返回 (验收记录 ID, 订单 ID, 订单明细 ID)。
+
+    同一到货批次只允许验收一次，因此「不同验收记录竞争同一入库单明细」需要两个批次。
+    订单剩余可到货数量不足时新建一条独立订单链，保证只读关联规则才是被测对象。
+    """
+    current = _data(client.get(_purl(project_id, f"/orders/{order['id']}")))
+    remaining = Decimal(str(current["lines"][0]["quantity"])) - Decimal(
+        str(current["lines"][0]["received_quantity"])
+    )
+    if remaining < Decimal(received):
+        chain = _order_chain(
+            client, project_id, quantity=received, unit=current["lines"][0]["unit"]
+        )
+        current = chain["order"]
+    order_line_id = current["lines"][0]["id"]
+    receipt = _data(
+        client.post(
+            _purl(project_id, f"/orders/{current['id']}/receipts"),
+            json={
+                "received_on": "2026-01-18",
+                "delivery_no": f"DN-{uuid4().hex[:6]}",
+                "lines": [{"order_line_id": order_line_id, "received_quantity": received}],
+            },
+        ),
+        201,
+    )
+    accepted_receipt = _data(
+        client.post(
+            _purl(project_id, f"/receipts/{receipt['id']}/acceptance"),
+            json={
+                "accepted_on": "2026-01-19",
+                "lines": [
+                    {
+                        "order_line_id": order_line_id,
+                        "accepted_quantity": accepted,
+                        "rejected_quantity": "0",
+                    }
+                ],
+            },
+        )
+    )
+    return str(accepted_receipt["acceptances"][0]["id"]), str(current["id"]), order_line_id
 
 
 def _link(
@@ -1054,3 +1107,417 @@ def test_quantity_rule_clamps_negative_available() -> None:
     assert accepted == Decimal("1.000")
     assert returned == Decimal("2.000")
     assert available == Decimal("0.000")
+
+
+# ---------------------------------------------------------------------------
+# FIX-01：关联必须落在入库单真实存在的材料明细上，并受入库单数量与状态约束
+# ---------------------------------------------------------------------------
+
+
+def _other_material(client: TestClient, project_id: str, category_id: str) -> dict[str, Any]:
+    """同项目中的另一种物料，用于验证不能拿别的材料明细冒充入库凭据。"""
+    unit = _data(
+        client.post(
+            _murl(project_id, "/units"), json={"code": f"U-{uuid4().hex[:8]}", "name": UNIT_NAME}
+        ),
+        201,
+    )
+    return _data(
+        client.post(
+            _murl(project_id, "/materials"),
+            json={
+                "name": "水泥",
+                "category_id": category_id,
+                "unit_id": unit["id"],
+                "specification": "P.O42.5",
+            },
+        ),
+        201,
+    )
+
+
+def test_material_not_in_receipt_lines_rejected(ctx: dict[str, Any]) -> None:
+    """1. 入库单不包含指定 material_id 时拒绝关联，不按名称或规格猜测。"""
+    client, project_id = ctx["client"], ctx["project_id"]
+    material = ctx["material"]
+    category_id = _data(client.get(_murl(project_id, "/materials")))[0]["category_id"]
+    other = _other_material(client, project_id, category_id)
+    document = _material_receipt(
+        client, project_id, ctx["warehouse"]["id"], material["id"], "5"
+    )
+    response = _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=ctx["acceptance_id"],
+        order_line_id=ctx["order_line_id"],
+        material_id=other["id"],
+        quantity="3",
+        status_code=422,
+    )
+    assert "不包含物料" in response.text
+
+
+def test_link_quantity_over_receipt_line_rejected(ctx: dict[str, Any]) -> None:
+    """2. 关联数量超过入库单明细数量时拒绝（验收可入库数量仍足够）。"""
+    client, project_id = ctx["client"], ctx["project_id"]
+    material_id = ctx["material"]["id"]
+    document = _material_receipt(client, project_id, ctx["warehouse"]["id"], material_id, "2")
+    response = _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=ctx["acceptance_id"],
+        order_line_id=ctx["order_line_id"],
+        material_id=material_id,
+        quantity="3",
+        status_code=422,
+    )
+    assert "剩余可关联数量" in response.text
+
+
+def test_cumulative_links_over_receipt_line_rejected(ctx: dict[str, Any]) -> None:
+    """3. 同一入库单同一材料的多条关联累计超过明细数量时拒绝。"""
+    client, project_id = ctx["client"], ctx["project_id"]
+    material_id = ctx["material"]["id"]
+    document = _material_receipt(client, project_id, ctx["warehouse"]["id"], material_id, "5")
+    _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=ctx["acceptance_id"],
+        order_line_id=ctx["order_line_id"],
+        material_id=material_id,
+        quantity="3",
+    )
+    second_acceptance, _, second_line = _second_acceptance(
+        client, project_id, ctx["order"], received="5", accepted="5"
+    )
+    response = _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=second_acceptance,
+        order_line_id=second_line,
+        material_id=material_id,
+        quantity="3",
+        status_code=422,
+    )
+    assert "剩余可关联数量" in response.text
+    # 剩余 2 仍然可以关联，说明累计口径正确
+    _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=second_acceptance,
+        order_line_id=second_line,
+        material_id=material_id,
+        quantity="2",
+    )
+
+
+def test_two_acceptances_compete_for_same_receipt_line(ctx: dict[str, Any]) -> None:
+    """4. 两条不同验收记录竞争同一入库单明细：累计不能超量，且不会各自占满。"""
+    client, project_id = ctx["client"], ctx["project_id"]
+    material_id = ctx["material"]["id"]
+    document = _material_receipt(client, project_id, ctx["warehouse"]["id"], material_id, "6")
+    second_acceptance, _, second_line = _second_acceptance(
+        client, project_id, ctx["order"], received="6", accepted="6"
+    )
+    _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=ctx["acceptance_id"],
+        order_line_id=ctx["order_line_id"],
+        material_id=material_id,
+        quantity="4",
+    )
+    rejected = _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=second_acceptance,
+        order_line_id=second_line,
+        material_id=material_id,
+        quantity="4",
+        status_code=422,
+    )
+    assert "剩余可关联数量" in rejected.text
+    source = _source(client, project_id, document["id"])
+    assert source["is_procurement"] is True
+    line = source["acceptances"][0]["lines"][0]
+    assert line["material_receipt_quantity"] == "6.000"
+    assert line["material_receipt_consumed_quantity"] == "4.000"
+    assert line["material_receipt_remaining_quantity"] == "2.000"
+
+
+def test_concurrent_acceptances_cannot_exceed_receipt_line() -> None:
+    """5. 不同验收记录并发指向同一入库单同一材料：累计不突破入库单明细数量。"""
+    from app.main import create_app  # noqa: F401  # 复用装配，确保 Lookup 与线上一致
+
+    ctx_data = _concurrent_ctx()
+    client = ctx_data["client"]
+    project_id, receipt_id = ctx_data["project_id"], ctx_data["receipt_id"]
+    acceptance_ids, order_line_id, material_id = (
+        ctx_data["acceptance_ids"],
+        ctx_data["order_line_id"],
+        ctx_data["material_id"],
+    )
+
+    def submit(index: int) -> int:
+        return _link(
+            client,
+            project_id,
+            material_receipt_id=receipt_id,
+            acceptance_id=acceptance_ids[index],
+            order_line_id=order_line_id,
+            material_id=material_id,
+            quantity="4",
+            status_code=0,
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=len(acceptance_ids)) as pool:
+        results = list(pool.map(submit, range(len(acceptance_ids))))
+    # 入库单明细只有 6，每次 4：最多成功 1 次，其余全部因累计超量被拒绝
+    assert results.count(201) == 1
+    assert all(code in (201, 409, 422) for code in results)
+    source = _source(client, project_id, receipt_id)
+    consumed = sum(
+        Decimal(line["material_receipt_consumed_quantity"])
+        for line in source["acceptances"][0]["lines"]
+        if line["material_receipt_id"] == receipt_id
+    )
+    assert consumed <= Decimal("6")
+
+
+def _concurrent_ctx() -> dict[str, Any]:
+    """构造一张入库单 + 多条不同到货批次的验收记录，用于并发竞争测试。"""
+    client = _client()
+    project_id = _project(client, code=f"P-{uuid4().hex[:6]}")
+    chain = _order_chain(client, project_id, quantity="40")
+    materials = _material_setup(client, project_id)
+    order_line_id = chain["order_line"]["id"]
+    acceptance_ids = [
+        _second_acceptance(client, project_id, chain["order"], received="10", accepted="10")[0]
+        for _ in range(4)
+    ]
+    document = _material_receipt(
+        client, project_id, materials["warehouse"]["id"], materials["material"]["id"], "6"
+    )
+    return {
+        "client": client,
+        "project_id": project_id,
+        "receipt_id": document["id"],
+        "acceptance_ids": acceptance_ids,
+        "order_line_id": order_line_id,
+        "material_id": materials["material"]["id"],
+    }
+
+
+def test_draft_receipt_cannot_be_linked(ctx: dict[str, Any]) -> None:
+    """6. 草稿（未确认）入库单不能建立关联。"""
+    client, project_id = ctx["client"], ctx["project_id"]
+    material_id = ctx["material"]["id"]
+    document = _material_receipt(
+        client, project_id, ctx["warehouse"]["id"], material_id, "3", confirm=False
+    )
+    assert document["status"] == "draft"
+    response = _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=ctx["acceptance_id"],
+        order_line_id=ctx["order_line_id"],
+        material_id=material_id,
+        quantity="3",
+        status_code=422,
+    )
+    assert "尚未确认入库" in response.text
+
+
+def test_reversed_receipt_cannot_be_linked(ctx: dict[str, Any]) -> None:
+    """7. 已冲销入库单不能作为新关联的有效入库凭据。"""
+    client, project_id = ctx["client"], ctx["project_id"]
+    material_id = ctx["material"]["id"]
+    document = _material_receipt(client, project_id, ctx["warehouse"]["id"], material_id, "3")
+    reversed_doc = _data(client.post(_murl(project_id, f"/receipts/{document['id']}/reverse")))
+    assert reversed_doc["reversal_id"]
+    response = _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=ctx["acceptance_id"],
+        order_line_id=ctx["order_line_id"],
+        material_id=material_id,
+        quantity="3",
+        status_code=422,
+    )
+    assert "已冲销" in response.text
+
+
+def test_reversed_receipt_keeps_procurement_consumption(ctx: dict[str, Any]) -> None:
+    """8. 已有入库单关联在冲销后仍占用采购验收数量，并在查询中如实展示冲销状态。"""
+    client, project_id = ctx["client"], ctx["project_id"]
+    material_id = ctx["material"]["id"]
+    document = _material_receipt(client, project_id, ctx["warehouse"]["id"], material_id, "8")
+    _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=ctx["acceptance_id"],
+        order_line_id=ctx["order_line_id"],
+        material_id=material_id,
+        quantity="8",
+    )
+    _data(client.post(_murl(project_id, f"/receipts/{document['id']}/reverse")))
+    line = _summaries(client, project_id, ctx["order"]["id"])[0]["acceptances"][0]["lines"][0]
+    assert line["material_receipt_reversed"] is True
+    assert line["remaining_quantity"] == "0.000"
+    assert line["consumed_quantity"] == "8.000"
+
+
+def test_confirmed_return_deducts_available_quantity(ctx: dict[str, Any]) -> None:
+    """9. 已登记（生效）退货正确扣减可入库数量。"""
+    client, project_id = ctx["client"], ctx["project_id"]
+    _data(
+        client.post(
+            _purl(project_id, f"/receipts/{ctx['procurement_receipt']['id']}/returns"),
+            json={
+                "returned_on": "2026-01-18",
+                "reason": "规格不符",
+                "lines": [{"order_line_id": ctx["order_line_id"], "quantity": "3"}],
+            },
+        )
+    )
+    material_id = ctx["material"]["id"]
+    document = _material_receipt(client, project_id, ctx["warehouse"]["id"], material_id, "8")
+    response = _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=ctx["acceptance_id"],
+        order_line_id=ctx["order_line_id"],
+        material_id=material_id,
+        quantity="6",
+        status_code=422,
+    )
+    assert "超过剩余可入库数量" in response.text
+    _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=ctx["acceptance_id"],
+        order_line_id=ctx["order_line_id"],
+        material_id=material_id,
+        quantity="5",
+    )
+    line = _summaries(client, project_id, ctx["order"]["id"])[0]["acceptances"][0]["lines"][0]
+    assert line["returned_quantity"] == "3.000"
+    assert line["available_quantity"] == "5.000"
+
+
+def test_pending_return_not_deducted() -> None:
+    """10. 退货模型无状态字段，登记即生效：不存在「未确认退货」，全部计入扣减。
+
+    本用例断言当前真实口径（登记即扣减），并在报告中如实标记模型限制。
+    """
+    client = _client()
+    project_id = _project(client, code=f"P-{uuid4().hex[:6]}")
+    chain = _order_chain(client, project_id)
+    accepted_receipt = _register_and_accept(
+        client, project_id, chain["order"], received="10", accepted="8", rejected="2"
+    )
+    order_line_id = chain["order_line"]["id"]
+    returned = _data(
+        client.post(
+            _purl(project_id, f"/receipts/{accepted_receipt['id']}/returns"),
+            json={
+                "returned_on": "2026-01-20",
+                "reason": "抽检不合格",
+                "lines": [{"order_line_id": order_line_id, "quantity": "1"}],
+            },
+        )
+    )
+    # 退货登记接口没有「待确认」步骤，登记即生效，因此不存在可区分的未生效退货
+    return_records = returned["returns"]
+    assert len(return_records) == 1
+    assert set(return_records[0]) == {"id", "returned_on", "reason", "lines", "created_at"}
+    materials = _material_setup(client, project_id)
+    acceptance_id = accepted_receipt["acceptances"][0]["id"]
+    document = _material_receipt(
+        client, project_id, materials["warehouse"]["id"], materials["material"]["id"], "7"
+    )
+    _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=acceptance_id,
+        order_line_id=order_line_id,
+        material_id=materials["material"]["id"],
+        quantity="7",
+    )
+    line = _summaries(client, project_id, chain["order"]["id"])[0]["acceptances"][0]["lines"][0]
+    assert line["returned_quantity"] == "1.000"
+    assert line["available_quantity"] == "7.000"
+    assert line["remaining_quantity"] == "0.000"
+
+
+def test_non_procurement_receipt_unaffected(ctx: dict[str, Any]) -> None:
+    """11. 普通非采购入库单：可正常创建与确认，采购来源返回非采购来源。"""
+    client, project_id = ctx["client"], ctx["project_id"]
+    material_id = ctx["material"]["id"]
+    document = _material_receipt(client, project_id, ctx["warehouse"]["id"], material_id, "3")
+    assert document["status"] == "confirmed"
+    source = _source(client, project_id, document["id"])
+    assert source["is_procurement"] is False
+    assert source["lookup_available"] is True
+
+
+def test_cross_project_isolation_still_holds(ctx: dict[str, Any]) -> None:
+    """12. 跨项目隔离仍然有效：不能把另一项目的入库单作为本项目采购的入库凭据。"""
+    client, project_id = ctx["client"], ctx["project_id"]
+    other_project = _project(client, code=f"P-{uuid4().hex[:6]}")
+    other_materials = _material_setup(client, other_project)
+    document = _material_receipt(
+        client,
+        other_project,
+        other_materials["warehouse"]["id"],
+        other_materials["material"]["id"],
+        "3",
+    )
+    response = _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=ctx["acceptance_id"],
+        order_line_id=ctx["order_line_id"],
+        material_id=other_materials["material"]["id"],
+        quantity="3",
+        status_code=404,
+    )
+    assert response.status_code == 404
+
+
+def test_link_query_does_not_change_stock(ctx: dict[str, Any]) -> None:
+    """13. 查询关联不改变库存数量与库存流水。"""
+    client, project_id = ctx["client"], ctx["project_id"]
+    material_id = ctx["material"]["id"]
+    document = _material_receipt(client, project_id, ctx["warehouse"]["id"], material_id, "5")
+    _link(
+        client,
+        project_id,
+        material_receipt_id=document["id"],
+        acceptance_id=ctx["acceptance_id"],
+        order_line_id=ctx["order_line_id"],
+        material_id=material_id,
+        quantity="3",
+    )
+    before = _data(client.get(_murl(project_id, "/stocks")))
+    movements_before = _data(client.get(_murl(project_id, "/movements")))
+    _summaries(client, project_id, ctx["order"]["id"])
+    _source(client, project_id, document["id"])
+    after = _data(client.get(_murl(project_id, "/stocks")))
+    movements_after = _data(client.get(_murl(project_id, "/movements")))
+    assert after == before
+    assert len(movements_after) == len(movements_before)

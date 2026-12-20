@@ -131,12 +131,20 @@ export function ProcurementSourcePanel({
                 <li key={line.link_id} className="rounded border p-2">
                   <div>
                     验收 {record.accepted_on} · {line.order_line_name}
+                    {line.material_receipt_reversed ? (
+                      <StatusBadge label="入库单已冲销" tone="danger" />
+                    ) : null}
                   </div>
                   <div className="text-muted-foreground">
                     验收合格 {formatQuantity(line.accepted_quantity)} {line.unit} · 已退货{" "}
                     {formatQuantity(line.returned_quantity)} · 本次入库{" "}
                     {formatQuantity(line.quantity)} · 剩余可入库{" "}
                     {formatQuantity(line.remaining_quantity)}
+                  </div>
+                  <div className="text-muted-foreground">
+                    入库单 {line.material_receipt_id} · 明细数量{" "}
+                    {formatQuantity(line.material_receipt_quantity)} {line.unit} · 明细剩余可关联{" "}
+                    {formatQuantity(line.material_receipt_remaining_quantity)}
                   </div>
                 </li>
               )),
