@@ -126,9 +126,12 @@ function allocation(overrides: Record<string, unknown> = {}) {
 }
 
 function totals(overrides: Record<string, unknown> = {}) {
+  const allocated = (overrides.allocated_quantity as string | undefined) ?? "0.000";
   return {
     total_quantity: "8.000",
-    allocated_quantity: "0.000",
+    allocated_quantity: allocated,
+    valid_allocated_quantity: allocated,
+    invalid_allocated_quantity: "0.000",
     remaining_quantity: "8.000",
     allocation_count: 0,
     status: "unallocated",
@@ -179,9 +182,10 @@ describe("出库流水入库来源分配面板", () => {
   it("未分配时展示出库数量、累计分配与剩余未分配", async () => {
     stubFetch(() => jsonResponse({ data: outboundSources() }));
     render(<OutboundSourceAllocationPanel projectId={PROJECT} movementId="mv-out-1" />);
-    expect(await screen.findByText("剩余未分配")).toBeInTheDocument();
-    expect(screen.getByText("累计分配")).toBeInTheDocument();
-    expect(screen.getByText("未分配")).toBeInTheDocument();
+    expect(await screen.findByText("未覆盖出库量")).toBeInTheDocument();
+    expect(screen.getByText("已登记分配总量")).toBeInTheDocument();
+    expect(screen.getByText("有效来源分配")).toBeInTheDocument();
+    expect(screen.getByText("失效来源分配")).toBeInTheDocument();
     expect(
       screen.getByText("该出库流水尚未登记入库来源分配，不能追溯到材料入库单。"),
     ).toBeInTheDocument();
@@ -239,6 +243,36 @@ describe("出库流水入库来源分配面板", () => {
     render(<OutboundSourceAllocationPanel projectId={PROJECT} movementId="mv-out-1" />);
     expect(await screen.findByText("全部分配")).toBeInTheDocument();
     expect(screen.getAllByTestId("allocated-row")).toHaveLength(2);
+  });
+
+  it("有效与失效来源混合时分别展示登记总量、有效量、失效量与未覆盖量", async () => {
+    stubFetch(() =>
+      jsonResponse({
+        data: outboundSources({
+          totals: totals({
+            allocated_quantity: "10.000",
+            valid_allocated_quantity: "5.000",
+            invalid_allocated_quantity: "5.000",
+            remaining_quantity: "5.000",
+            allocation_count: 2,
+            status: "partial",
+          }),
+          allocations: [allocation()],
+        }),
+      }),
+    );
+    render(<OutboundSourceAllocationPanel projectId={PROJECT} movementId="mv-out-1" />);
+    const dl = (await screen.findByText("已登记分配总量")).closest("dl");
+    expect(dl).not.toBeNull();
+    const value = (term: string) =>
+      within(dl as HTMLElement)
+        .getByText(term)
+        .closest("div")
+        ?.querySelector("dd")?.textContent;
+    expect(value("已登记分配总量")).toBe("10.000");
+    expect(value("有效来源分配")).toBe("5.000");
+    expect(value("失效来源分配")).toBe("5.000");
+    expect(value("未覆盖出库量")).toBe("5.000");
   });
 
   it("已分配来源提供入库单与采购订单深链", async () => {
@@ -433,6 +467,10 @@ describe("施工日志完整来源链", () => {
   const baseLink = {
     allocated_quantity: "0.000",
     unallocated_quantity: "8.000",
+    total_allocated_quantity: "0.000",
+    valid_allocated_quantity: "0.000",
+    invalid_allocated_quantity: "0.000",
+    uncovered_quantity: "8.000",
     allocation_status: "unallocated",
     sources: [],
     traceable: false,
@@ -446,6 +484,10 @@ describe("施工日志完整来源链", () => {
           ...baseLink,
           allocated_quantity: "8.000",
           unallocated_quantity: "0.000",
+          total_allocated_quantity: "8.000",
+          valid_allocated_quantity: "8.000",
+          invalid_allocated_quantity: "0.000",
+          uncovered_quantity: "0.000",
           allocation_status: "full",
           sources: [
             {
@@ -494,6 +536,10 @@ describe("施工日志完整来源链", () => {
           ...baseLink,
           allocated_quantity: "5.000",
           unallocated_quantity: "3.000",
+          total_allocated_quantity: "5.000",
+          valid_allocated_quantity: "5.000",
+          invalid_allocated_quantity: "0.000",
+          uncovered_quantity: "3.000",
           allocation_status: "partial",
           untraceable_reason: "出库来源分配尚未覆盖全部出库数量",
         }),
@@ -501,8 +547,35 @@ describe("施工日志完整来源链", () => {
     );
     render(<SiteLogMaterialTracePanel projectId={PROJECT} siteLogId="log-1" />);
     expect(await screen.findByText("部分分配入库来源")).toBeInTheDocument();
-    expect(screen.getByText(/仍有 3.000 未分配入库来源/)).toBeInTheDocument();
+    expect(screen.getByText(/仍有 3.000 出库数量未覆盖/)).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /材料入库单/ })).toBeNull();
+  });
+
+  it("有效5、失效5、未覆盖5 时分别展示四量且不认定完整追溯", async () => {
+    stubFetch(() =>
+      jsonResponse({
+        data: siteLogTrace({
+          ...baseLink,
+          allocated_quantity: "5.000",
+          unallocated_quantity: "5.000",
+          total_allocated_quantity: "10.000",
+          valid_allocated_quantity: "5.000",
+          invalid_allocated_quantity: "5.000",
+          uncovered_quantity: "5.000",
+          allocation_status: "partial",
+          untraceable_reason: "出库流水的入库来源分配部分失效，失效数量不计入可核实来源",
+        }),
+      }),
+    );
+    render(<SiteLogMaterialTracePanel projectId={PROJECT} siteLogId="log-1" />);
+    const quantities = await screen.findByTestId("usage-link-quantities");
+    expect(quantities).toHaveTextContent("已登记分配总量 10.000");
+    expect(quantities).toHaveTextContent("有效来源分配 5.000");
+    expect(quantities).toHaveTextContent("失效来源分配 5.000");
+    expect(quantities).toHaveTextContent("未覆盖出库量 5.000");
+    expect(screen.getByText("部分分配入库来源")).toBeInTheDocument();
+    expect(screen.queryByText("全部分配入库来源")).toBeNull();
+    expect(screen.getByText(/不可核实：出库流水的入库来源分配部分失效/)).toBeInTheDocument();
   });
 
   it("来源冲销失效时展示失效状态与原因", async () => {
@@ -574,7 +647,9 @@ describe("材料入库单反向出库去向", () => {
                 untraceable_reason: "",
               },
             ],
-            allocated_quantity: "5.000",
+            allocated_quantity: "10.000",
+            valid_allocated_quantity: "5.000",
+            invalid_allocated_quantity: "5.000",
           },
         });
       }
@@ -595,7 +670,10 @@ describe("材料入库单反向出库去向", () => {
     const link = within(summary).getByRole("link", { name: "出库流水 ISS-0001" });
     expect(link).toHaveAttribute("href", `/materials?projectId=${PROJECT}&movementId=mv-out-1`);
     expect(within(summary).getByText("来源可核实")).toBeInTheDocument();
-    expect(within(summary).getByText(/累计已分配 5.000/)).toBeInTheDocument();
+    const totalsBlock = screen.getByTestId("receipt-allocation-totals");
+    expect(totalsBlock).toHaveTextContent("已登记分配总量 10.000");
+    expect(totalsBlock).toHaveTextContent("有效来源分配 5.000");
+    expect(totalsBlock).toHaveTextContent("失效来源分配 5.000");
   });
 
   it("无出库去向时显示空状态", async () => {

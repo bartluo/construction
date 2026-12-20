@@ -316,10 +316,16 @@ class AllocationView(BaseModel):
 
 
 class AllocationTotals(BaseModel):
-    """出库/入库流水的累计与剩余数量。"""
+    """出库/入库流水的累计与剩余数量。
+
+    `allocated_quantity` 为已登记分配总量（含失效来源）；有效与失效来源分别展示，
+    不能把登记总量当作有效来源数量。
+    """
 
     total_quantity: Decimal = ZERO_QUANTITY
     allocated_quantity: Decimal = ZERO_QUANTITY
+    valid_allocated_quantity: Decimal = ZERO_QUANTITY
+    invalid_allocated_quantity: Decimal = ZERO_QUANTITY
     remaining_quantity: Decimal = ZERO_QUANTITY
     allocation_count: int = 0
     status: Literal["unallocated", "partial", "full"] = "unallocated"
@@ -390,6 +396,8 @@ class ReceiptAllocationSummary(BaseModel):
     inbound_movements: list[InboundCandidate] = Field(default_factory=list)
     destinations: list[InboundDestinationRow] = Field(default_factory=list)
     allocated_quantity: Decimal = ZERO_QUANTITY
+    valid_allocated_quantity: Decimal = ZERO_QUANTITY
+    invalid_allocated_quantity: Decimal = ZERO_QUANTITY
 
 
 class ProjectAllocationSummary(BaseModel):
@@ -404,15 +412,19 @@ class ProjectAllocationSummary(BaseModel):
     traceable_allocation_count: int = 0
     invalid_allocation_count: int = 0
     invalid_inbound_movement_count: int = 0
+    valid_allocated_quantity: Decimal = ZERO_QUANTITY
+    invalid_allocated_quantity: Decimal = ZERO_QUANTITY
+    uncovered_outbound_quantity: Decimal = ZERO_QUANTITY
 
 
 class WbsMaterialSourceRow(BaseModel):
-    """WBS 任务的材料来源分配汇总行。"""
+    """WBS 任务的材料来源分配汇总行。`allocated_quantity` 只累计有效来源。"""
 
     material_id: str
     material_code: str = ""
     material_name: str = ""
     allocated_quantity: Decimal = ZERO_QUANTITY
+    invalid_allocated_quantity: Decimal = ZERO_QUANTITY
     receipt_ids: list[str] = Field(default_factory=list)
     order_ids: list[str] = Field(default_factory=list)
     allocation_count: int = 0
@@ -430,6 +442,8 @@ class WbsAllocationSummary(BaseModel):
     wbs_task_name: str = ""
     rows: list[WbsMaterialSourceRow] = Field(default_factory=list)
     total_allocated: Decimal = ZERO_QUANTITY
+    total_invalid_allocated: Decimal = ZERO_QUANTITY
+    invalid_allocation_count: int = 0
     unallocated_outbound_count: int = 0
 
 
@@ -470,17 +484,25 @@ def _receipt_brief(receipt: Receipt, material_id: str) -> ReceiptBrief:
     )
 
 
-def _totals(total: Decimal, allocated: Decimal, count: int) -> AllocationTotals:
-    if allocated <= ZERO_QUANTITY:
+def _totals(
+    total: Decimal,
+    valid: Decimal,
+    invalid: Decimal,
+    count: int,
+) -> AllocationTotals:
+    """登记总量 = 有效 + 失效；剩余量按有效来源计算，超额时如实为负。"""
+    if valid + invalid <= ZERO_QUANTITY:
         status: Literal["unallocated", "partial", "full"] = "unallocated"
-    elif allocated >= total:
+    elif valid >= total and invalid <= ZERO_QUANTITY:
         status = "full"
     else:
         status = "partial"
     return AllocationTotals(
         total_quantity=_quantize(total),
-        allocated_quantity=_quantize(allocated),
-        remaining_quantity=_quantize(total - allocated),
+        allocated_quantity=_quantize(valid + invalid),
+        valid_allocated_quantity=_quantize(valid),
+        invalid_allocated_quantity=_quantize(invalid),
+        remaining_quantity=_quantize(total - valid),
         allocation_count=count,
         status=status,
     )
@@ -637,14 +659,18 @@ class InventorySourceAllocationService:
         movements = self._materials.list_movements(project_id)
         by_id = {item.id: item for item in movements}
         allocations = self._allocations.list_by_outbound(project_id, outbound.id)
-        total_allocated = sum((item.allocated_quantity for item in allocations), ZERO_QUANTITY)
+        views = [
+            self._view(project_id, item, by_id.get(item.inbound_movement_id))
+            for item in allocations
+        ]
+        valid = sum((item.allocated_quantity for item in views if item.traceable), ZERO_QUANTITY)
+        invalid = sum(
+            (item.allocated_quantity for item in views if not item.traceable), ZERO_QUANTITY
+        )
         return OutboundSources(
             outbound_movement=_movement_brief(outbound),
-            totals=_totals(outbound.quantity, total_allocated, len(allocations)),
-            allocations=[
-                self._view(project_id, item, by_id.get(item.inbound_movement_id))
-                for item in allocations
-            ],
+            totals=_totals(outbound.quantity, valid, invalid, len(allocations)),
+            allocations=views,
             candidates=self._candidates(project_id, outbound, movements, allocations),
         )
 
@@ -666,7 +692,6 @@ class InventorySourceAllocationService:
             if receipt is not None:
                 procurement = self._procurement(project_id, receipt.receipt_id)
         records = self._allocations.list_by_inbound(project_id, inbound.id)
-        total_allocated = sum((item.allocated_quantity for item in records), ZERO_QUANTITY)
         rows = [
             InboundDestinationRow(
                 allocation_id=item.id,
@@ -683,11 +708,15 @@ class InventorySourceAllocationService:
             )
             for item in records
         ]
+        valid = sum((item.allocated_quantity for item in rows if item.traceable), ZERO_QUANTITY)
+        invalid = sum(
+            (item.allocated_quantity for item in rows if not item.traceable), ZERO_QUANTITY
+        )
         return InboundDestinations(
             inbound_movement=_movement_brief(inbound),
             receipt=receipt,
             procurement=procurement,
-            totals=_totals(inbound.quantity, total_allocated, len(records)),
+            totals=_totals(inbound.quantity, valid, invalid, len(records)),
             destinations=rows,
         )
 
@@ -760,6 +789,12 @@ class InventorySourceAllocationService:
             allocated_quantity=_quantize(
                 sum((item.allocated_quantity for item in rows), ZERO_QUANTITY)
             ),
+            valid_allocated_quantity=_quantize(
+                sum((item.allocated_quantity for item in rows if item.traceable), ZERO_QUANTITY)
+            ),
+            invalid_allocated_quantity=_quantize(
+                sum((item.allocated_quantity for item in rows if not item.traceable), ZERO_QUANTITY)
+            ),
         )
 
     def project_summary(self, project_id: str) -> ProjectAllocationSummary:
@@ -773,21 +808,26 @@ class InventorySourceAllocationService:
             if item.direction == "out" and item.document_type in OUTBOUND_ALLOCATABLE_TYPES
         ]
         full = partial = unallocated = 0
+        uncovered_total = ZERO_QUANTITY
         for movement in outbound:
-            allocated = sum(
-                (
-                    item.allocated_quantity
-                    for item in records
-                    if item.outbound_movement_id == movement.id
-                ),
-                ZERO_QUANTITY,
+            views = [
+                self._view(project_id, item, by_id.get(item.inbound_movement_id))
+                for item in records
+                if item.outbound_movement_id == movement.id
+            ]
+            valid = sum(
+                (item.allocated_quantity for item in views if item.traceable), ZERO_QUANTITY
             )
-            if allocated <= ZERO_QUANTITY:
+            invalid = sum(
+                (item.allocated_quantity for item in views if not item.traceable), ZERO_QUANTITY
+            )
+            if valid + invalid <= ZERO_QUANTITY:
                 unallocated += 1
-            elif allocated >= movement.quantity:
+            elif valid >= movement.quantity and invalid <= ZERO_QUANTITY:
                 full += 1
             else:
                 partial += 1
+            uncovered_total += movement.quantity - valid
         views = [
             self._view(project_id, item, by_id.get(item.inbound_movement_id)) for item in records
         ]
@@ -811,6 +851,16 @@ class InventorySourceAllocationService:
             traceable_allocation_count=sum(1 for item in views if item.traceable),
             invalid_allocation_count=sum(1 for item in views if not item.traceable),
             invalid_inbound_movement_count=invalid_inbound,
+            valid_allocated_quantity=_quantize(
+                sum((item.allocated_quantity for item in views if item.traceable), ZERO_QUANTITY)
+            ),
+            invalid_allocated_quantity=_quantize(
+                sum(
+                    (item.allocated_quantity for item in views if not item.traceable),
+                    ZERO_QUANTITY,
+                )
+            ),
+            uncovered_outbound_quantity=_quantize(uncovered_total),
         )
 
     def wbs_summary(self, project_id: str, wbs_task_id: str) -> WbsAllocationSummary:
@@ -824,7 +874,10 @@ class InventorySourceAllocationService:
 
         # 施工日志使用记录 → 出库流水（显式关联）→ 入库流水（显式分配）
         rows: dict[str, WbsMaterialSourceRow] = {}
+        invalid_rows: dict[str, WbsMaterialSourceRow] = {}
         unallocated = 0
+        invalid_count = 0
+        invalid_total = ZERO_QUANTITY
         seen_outbound: set[str] = set()
         for log in self._site_logs.list_raw_logs(project_id):
             for usage in log.material_records:
@@ -841,7 +894,21 @@ class InventorySourceAllocationService:
                     for record in records:
                         inbound = movements.get(record.inbound_movement_id)
                         view = self._view(project_id, record, inbound)
+                        # 失效来源仍单独计数，不进入有效来源汇总
                         if not view.traceable:
+                            invalid_count += 1
+                            invalid_total += record.allocated_quantity
+                            invalid_row = invalid_rows.setdefault(
+                                record.material_id,
+                                WbsMaterialSourceRow(
+                                    material_id=record.material_id,
+                                    material_code=record.material_code,
+                                    material_name=record.material_name,
+                                ),
+                            )
+                            invalid_row.invalid_allocated_quantity = _quantize(
+                                invalid_row.invalid_allocated_quantity + record.allocated_quantity
+                            )
                             continue
                         row = rows.setdefault(
                             record.material_id,
@@ -861,6 +928,17 @@ class InventorySourceAllocationService:
                         if order_id and order_id not in row.order_ids:
                             row.order_ids.append(order_id)
 
+        for material_id, invalid_row in invalid_rows.items():
+            row = rows.setdefault(
+                material_id,
+                WbsMaterialSourceRow(
+                    material_id=invalid_row.material_id,
+                    material_code=invalid_row.material_code,
+                    material_name=invalid_row.material_name,
+                ),
+            )
+            row.invalid_allocated_quantity = invalid_row.invalid_allocated_quantity
+
         result_rows = list(rows.values())
         return WbsAllocationSummary(
             wbs_task_id=task.id,
@@ -870,5 +948,7 @@ class InventorySourceAllocationService:
             total_allocated=_quantize(
                 sum((item.allocated_quantity for item in result_rows), ZERO_QUANTITY)
             ),
+            total_invalid_allocated=_quantize(invalid_total),
+            invalid_allocation_count=invalid_count,
             unallocated_outbound_count=unallocated,
         )

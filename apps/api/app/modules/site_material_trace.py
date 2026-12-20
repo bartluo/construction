@@ -68,6 +68,8 @@ REASON_ISSUE_SOURCE_INVALID = "出库流水的入库来源分配已失效（来�
 REASON_RECEIPT_REVERSED = "材料入库单已冲销，入库凭据不再有效"
 REASON_NO_PROCUREMENT = "该入库单未登记采购来源关联，无法追溯到采购订单"
 REASON_MOVEMENT_MISSING = "关联的库存流水不存在或不属于当前项目"
+REASON_ISSUE_PARTIAL_INVALID = "出库流水的入库来源分配部分失效，失效数量不计入可核实来源"
+REASON_ISSUE_UNCOVERED = "出库流水的有效入库来源分配未覆盖全部出库数量"
 
 
 def _quantize(value: Decimal) -> Decimal:
@@ -365,6 +367,10 @@ class UsageLinkTrace(BaseModel):
     allocated_quantity: Decimal = ZERO_QUANTITY
     unallocated_quantity: Decimal = ZERO_QUANTITY
     allocation_status: Literal["unallocated", "partial", "full", "invalid"] = "unallocated"
+    total_allocated_quantity: Decimal = ZERO_QUANTITY
+    valid_allocated_quantity: Decimal = ZERO_QUANTITY
+    invalid_allocated_quantity: Decimal = ZERO_QUANTITY
+    uncovered_quantity: Decimal = ZERO_QUANTITY
     sources: list[AllocationSourceTrace] = Field(default_factory=list)
     traceable: bool = False
     untraceable_reason: str = ""
@@ -763,20 +769,29 @@ class SiteMaterialTraceService:
             self._allocation_source_trace(project_id, item, movements.get(item.inbound_movement_id))
             for item in allocations
         ]
-        allocated = sum((item.allocated_quantity for item in allocations), ZERO_QUANTITY)
-        base.sources = sources
-        base.allocated_quantity = _quantize(allocated)
-        base.unallocated_quantity = _quantize(movement.quantity - allocated)
+        total_allocated = sum((item.allocated_quantity for item in allocations), ZERO_QUANTITY)
         valid = [item for item in sources if item.traceable]
+        invalid = [item for item in sources if not item.traceable]
+        valid_allocated = sum((item.allocated_quantity for item in valid), ZERO_QUANTITY)
+        invalid_allocated = sum((item.allocated_quantity for item in invalid), ZERO_QUANTITY)
+        # 未覆盖量按有效来源计算；为负表示登记总量超出出库数量，如实展示不截断。
+        uncovered = movement.quantity - valid_allocated
+        base.sources = sources
+        base.allocated_quantity = _quantize(valid_allocated)
+        base.total_allocated_quantity = _quantize(total_allocated)
+        base.valid_allocated_quantity = _quantize(valid_allocated)
+        base.invalid_allocated_quantity = _quantize(invalid_allocated)
+        base.unallocated_quantity = _quantize(uncovered)
+        base.uncovered_quantity = _quantize(uncovered)
         if not valid:
             base.allocation_status = "invalid"
             base.untraceable_reason = REASON_ISSUE_SOURCE_INVALID
             return base
-        if allocated >= movement.quantity:
+        # 只有「有效来源覆盖全部出库数量」且「不存在失效来源」时才认定完整可追溯。
+        if valid_allocated >= movement.quantity and not invalid:
             base.allocation_status = "full"
-        elif allocated > ZERO_QUANTITY:
+        else:
             base.allocation_status = "partial"
-        # 只有全部出库数量都由有效来源分配覆盖时，才认定来源可核实
         base.receipt = next((item.receipt for item in valid if item.receipt is not None), None)
         base.procurement = next(
             (item.procurement for item in valid if item.procurement.available),
@@ -784,8 +799,10 @@ class SiteMaterialTraceService:
         )
         if base.allocation_status == "full":
             base.traceable = True
-        else:
-            base.untraceable_reason = "出库流水的入库来源分配尚未覆盖全部出库数量"
+            return base
+        base.untraceable_reason = (
+            REASON_ISSUE_PARTIAL_INVALID if invalid else REASON_ISSUE_UNCOVERED
+        )
         return base
 
     def _allocation_source_trace(

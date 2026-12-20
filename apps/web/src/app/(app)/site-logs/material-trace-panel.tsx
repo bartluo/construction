@@ -254,13 +254,16 @@ export function allocationStatusTone(
 }
 
 function usageLinkStatusHint(link: UsageLinkTrace): string {
+  const invalid = link.invalid_allocated_quantity ?? "0";
   switch (link.allocation_status) {
     case "unallocated":
       return "该出库流水尚未登记任何入库来源分配，无法追溯到材料入库单。";
     case "partial":
-      return `已分配 ${link.allocated_quantity}，仍有 ${link.unallocated_quantity} 未分配入库来源，未覆盖全部出库数量前不视为可追溯。`;
+      return link.uncovered_quantity && Number(link.uncovered_quantity) > 0
+        ? `有效来源仅覆盖 ${link.valid_allocated_quantity ?? link.allocated_quantity}，仍有 ${link.uncovered_quantity} 出库数量未覆盖，未覆盖全部出库数量前不视为可追溯。`
+        : `有效来源未覆盖全部出库数量（失效来源 ${invalid} 不计入有效覆盖），不视为可追溯。`;
     case "invalid":
-      return "已登记的入库来源已失效（冲销或入库单不可用），需重新分配。";
+      return "已登记的入库来源已失效（冲销或入库单不可用），失效数量不计入可核实来源，需重新分配。";
     default:
       return "已登记的入库来源覆盖全部出库数量。";
   }
@@ -296,13 +299,19 @@ function UsageLinkBlock({
           tone={allocationStatusTone(link.allocation_status)}
         />
       </div>
-      <div className="text-muted-foreground">
+      <div className="text-muted-foreground" data-testid="usage-link-quantities">
         仓库 {link.warehouse_name || link.warehouse_id}
         {link.movement?.reference_document_code
           ? ` · 领料单 ${link.movement.reference_document_code}`
           : ""}
-        {` · 已分配 ${link.allocated_quantity} · 未分配 ${link.unallocated_quantity}`}
+        {` · 已登记分配总量 ${link.total_allocated_quantity ?? link.allocated_quantity}`}
+        {` · 有效来源分配 ${link.valid_allocated_quantity ?? link.allocated_quantity}`}
+        {` · 失效来源分配 ${link.invalid_allocated_quantity ?? "0"}`}
+        {` · 未覆盖出库量 ${link.uncovered_quantity ?? link.unallocated_quantity}`}
       </div>
+      {link.allocation_status !== "full" ? (
+        <div className="text-amber-700">来源分配：{usageLinkStatusHint(link)}</div>
+      ) : null}
       {link.sources.length > 0 ? (
         <ul className="mt-1 space-y-1" data-testid="allocation-sources">
           {link.sources.map((source) => (
@@ -314,9 +323,7 @@ function UsageLinkBlock({
             />
           ))}
         </ul>
-      ) : (
-        <div className="text-amber-700">来源分配：{usageLinkStatusHint(link)}</div>
-      )}
+      ) : null}
       {!link.traceable && link.untraceable_reason ? (
         <div className="text-amber-700">不可核实：{link.untraceable_reason}</div>
       ) : null}
@@ -493,8 +500,11 @@ function ReceiptAllocationSummaryBlock({
   return (
     <div className="space-y-1" data-testid="receipt-allocation-summary">
       <div className="font-medium">出库去向（显式来源分配）</div>
-      <div className="text-muted-foreground">
-        入库流水 {summary.inbound_movements.length} 条 · 累计已分配 {summary.allocated_quantity}
+      <div className="text-muted-foreground" data-testid="receipt-allocation-totals">
+        入库流水 {summary.inbound_movements.length} 条
+        {` · 已登记分配总量 ${summary.allocated_quantity}`}
+        {` · 有效来源分配 ${summary.valid_allocated_quantity ?? summary.allocated_quantity}`}
+        {` · 失效来源分配 ${summary.invalid_allocated_quantity ?? "0"}`}
       </div>
       {summary.destinations.length === 0 ? (
         <p className="text-muted-foreground">该入库单的入库流水尚未被任何出库流水分配为来源。</p>
@@ -630,17 +640,25 @@ function OutboundSourceAllocationBody({
         </span>
         <StatusBadge label={TOTALS_STATUS_LABELS[totals.status]} tone={totalsTone(totals.status)} />
       </div>
-      <dl className="grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-4">
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-5">
         <div>
           <dt className="text-muted-foreground">出库数量</dt>
           <dd>{totals.total_quantity}</dd>
         </div>
         <div>
-          <dt className="text-muted-foreground">累计分配</dt>
+          <dt className="text-muted-foreground">已登记分配总量</dt>
           <dd>{totals.allocated_quantity}</dd>
         </div>
         <div>
-          <dt className="text-muted-foreground">剩余未分配</dt>
+          <dt className="text-muted-foreground">有效来源分配</dt>
+          <dd>{totals.valid_allocated_quantity ?? totals.allocated_quantity}</dd>
+        </div>
+        <div>
+          <dt className="text-muted-foreground">失效来源分配</dt>
+          <dd>{totals.invalid_allocated_quantity ?? "0"}</dd>
+        </div>
+        <div>
+          <dt className="text-muted-foreground">未覆盖出库量</dt>
           <dd>{totals.remaining_quantity}</dd>
         </div>
         <div>

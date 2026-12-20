@@ -1674,6 +1674,10 @@ export interface UsageLinkTrace {
   procurement: TraceProcurement;
   allocated_quantity: string;
   unallocated_quantity: string;
+  total_allocated_quantity?: string;
+  valid_allocated_quantity?: string;
+  invalid_allocated_quantity?: string;
+  uncovered_quantity?: string;
   allocation_status: "unallocated" | "partial" | "full" | "invalid";
   sources: AllocationSourceTrace[];
   traceable: boolean;
@@ -1797,6 +1801,8 @@ export function getProjectMaterialTrace(projectId: string) {
 export interface AllocationTotals {
   total_quantity: string;
   allocated_quantity: string;
+  valid_allocated_quantity?: string;
+  invalid_allocated_quantity?: string;
   remaining_quantity: string;
   allocation_count: number;
   status: "unallocated" | "partial" | "full";
@@ -1878,6 +1884,8 @@ export interface ReceiptAllocationSummary {
   inbound_movements: InboundCandidate[];
   destinations: InboundDestinationRow[];
   allocated_quantity: string;
+  valid_allocated_quantity?: string;
+  invalid_allocated_quantity?: string;
 }
 
 export interface ProjectAllocationSummary {
@@ -1890,6 +1898,9 @@ export interface ProjectAllocationSummary {
   traceable_allocation_count: number;
   invalid_allocation_count: number;
   invalid_inbound_movement_count: number;
+  valid_allocated_quantity?: string;
+  invalid_allocated_quantity?: string;
+  uncovered_outbound_quantity?: string;
 }
 
 export interface WbsMaterialSourceRow {
@@ -1897,6 +1908,7 @@ export interface WbsMaterialSourceRow {
   material_code: string;
   material_name: string;
   allocated_quantity: string;
+  invalid_allocated_quantity?: string;
   receipt_ids: string[];
   order_ids: string[];
   allocation_count: number;
@@ -1908,6 +1920,8 @@ export interface WbsAllocationSummary {
   wbs_task_name: string;
   rows: WbsMaterialSourceRow[];
   total_allocated: string;
+  total_invalid_allocated?: string;
+  invalid_allocation_count?: number;
   unallocated_outbound_count: number;
 }
 
