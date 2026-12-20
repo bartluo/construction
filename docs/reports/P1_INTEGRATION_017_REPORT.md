@@ -250,6 +250,7 @@ Frontend CI 首轮在 `site-logs-workspace.test.tsx` / `testing-workspace.test.t
 
 - 功能修复提交：`fix(integration): exclude invalid allocations from traceable quantities` → `47033ee`
 - 报告提交：`docs(reports): record fix-01 invalid allocation trace correction` → `242f1cb`
-- 测试稳定性提交：`test(web): stabilize tabpanel assertions against async reload races` → `2b4f608`（最新 HEAD）
+- 测试稳定性提交：`test(web): stabilize tabpanel assertions against async reload races` → `2b4f608`
+- 报告补充提交：`docs(reports): record fix-01 ci results and test stabilization` → `6402515`（最新 HEAD，纯文档）
 - Backend CI：Run `50627636823`（commit `242f1cb`）success，jobs `worker-test` / `api-test` / `compose-validate` 均 success。
 - Frontend CI：首轮 Run `50627636866` failure（上述既有 tabpanel 竞态，与本修复断言无关）；修正后 Run `50628854316`（commit `2b4f608`）success，job `web-check` success。
