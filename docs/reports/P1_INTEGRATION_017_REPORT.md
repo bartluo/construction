@@ -254,3 +254,62 @@ Frontend CI 首轮在 `site-logs-workspace.test.tsx` / `testing-workspace.test.t
 - 报告补充提交：`docs(reports): record fix-01 ci results and test stabilization` → `6402515`（最新 HEAD，纯文档）
 - Backend CI：Run `50627636823`（commit `242f1cb`）success，jobs `worker-test` / `api-test` / `compose-validate` 均 success。
 - Frontend CI：首轮 Run `50627636866` failure（上述既有 tabpanel 竞态，与本修复断言无关）；修正后 Run `50628854316`（commit `2b4f608`）success，job `web-check` success。
+
+## 12. FIX-02：来源分配有效性判定补齐 `record.status` 与入库方向
+
+### 12.1 问题
+
+FIX-01 让数量口径区分了有效与失效来源，但有效性判定本身不完整：`site_material_trace.py` 的 `_allocation_source_trace()` 只检查「入库流水存在 + `document_type == "receipt"` + 入库单未冲销」，**未检查分配记录 `record.status`**，也未校验入库方向；`inventory_source_allocation.py` 的 `_view()` 同样未检查 `record.status` 与方向。结果是 `status="source_invalid"` 的历史分配在追溯与分配查询中仍可能被判为有效，导致出库详情、入库详情、项目汇总、WBS 汇总与施工日志追溯口径不一致。
+
+### 12.2 修复内容
+
+`_allocation_source_trace()`（追溯服务）判定顺序：
+
+1. `record.status != "active"` → 失效，原因 `REASON_ALLOCATION_INACTIVE`（“入库来源分配记录状态不是 active，已标记失效”）。
+2. 入库流水不存在 / 不属于本项目 → 失效，原因 `REASON_ISSUE_SOURCE_INVALID`。
+3. 入库流水 `document_type != "receipt"` 或方向不是入库 → 失效，原因 `REASON_ISSUE_SOURCE_INVALID`。
+4. 入库单不存在 → 失效（原有）。
+5. 入库单已冲销 → 失效，原因 `REASON_RECEIPT_REVERSED`（原有）。
+6. 以上全部通过才 `traceable=True`。
+
+失效来源的 `status` 统一回写为 `source_invalid`，与分配查询服务的视图一致。
+
+`_view()`（分配查询服务）同步补齐：先判 `record.status != "active"`（`REASON_ALLOCATION_INACTIVE`），再判入库流水存在性（`REASON_INBOUND_MISSING`），再判 `document_type != INBOUND_ALLOCATABLE_TYPE` 或方向非入库（`REASON_SOURCE_INVALID`），随后沿用原有冲销判定。出库详情、入库详情、项目汇总、WBS 汇总、入库单反向去向均经 `_view()` 取数，施工日志追溯使用同一判定顺序，五处口径一致。
+
+FIX-01 数量口径保持不变：登记总量 = 有效量 + 失效量；有效量只累计 `traceable=True` 的来源；失效量独立统计；未覆盖量 = 出库数量 − 有效量；有效量覆盖全部出库数量且无失效来源才为 `full`。`source_invalid` 记录既不计入有效量，也不能让出库状态成为 `full` 或让施工日志追溯成为 `traceable`。
+
+### 12.3 新增测试
+
+`apps/api/tests/test_inventory_source_allocation.py` 新增 10 项（FY01–FY10）：
+
+1. active + 有效入库流水 + 未冲销入库单 → 有效来源、`full`、`traceable=True`。
+2. `source_invalid` + 其他条件全部有效 → 仍为失效来源，`status="source_invalid"` 且原因为 `REASON_ALLOCATION_INACTIVE`。
+3. `source_invalid` 不计入 `valid_allocated_quantity`（有效 5 / 登记 10）。
+4. `source_invalid` 计入 `invalid_allocated_quantity`（失效 5、未覆盖 5）。
+5. `source_invalid` 使出库分配状态为 `partial`，不得为 `full`。
+6. `source_invalid` 使施工日志追溯 `traceable=False`，原因为「部分失效」。
+7. 项目汇总不将 `source_invalid` 计入有效数量（有效 5 / 失效 5 / 完整分配出库数 0 / 未覆盖 5）。
+8. WBS 汇总不将 `source_invalid` 计入有效数量（`total_allocated=5`、`total_invalid_allocated=5`）。
+9. 入库单反向去向正确显示 `source_invalid` 与失效合计。
+10. 多次查询不修改原始分配记录、库存流水与入库单。
+
+测试通过测试专用辅助函数直接把已登记分配记录置为 `source_invalid`，模拟历史失效数据，复用既有夹具与 InMemory 仓储，未引入新的业务抽象。
+
+### 12.4 验证结果
+
+- 后端专项 `tests/test_inventory_source_allocation.py` + `tests/test_site_material_trace.py`：**89 项全部通过**（含 FIX-02 新增 10 项）。
+- 后端全量：**962 项全部通过**（排除项：`tests/test_b1_database.py`、`tests/test_infra_connections.py`、`tests/test_health.py::test_readiness_checks_real_dependencies`）。
+- `ruff check app tests`：All checks passed；`mypy app`：Success（63 文件）。
+- 前端全量：**32 个文件 / 449 项全部通过**；`tsc --noEmit`、`eslint src tests`、`next build` 均通过（本次未改动前端代码）。
+
+### 12.5 提交与 CI
+
+- 功能修复提交：`fix(integration): reject inactive source allocations in trace` → `2bf77a4`（修改 `apps/api/app/modules/site_material_trace.py`、`apps/api/app/modules/inventory_source_allocation.py`、`apps/api/tests/test_inventory_source_allocation.py`）。
+- Backend CI：Run `50631296901`（commit `2bf77a4`）success，jobs `worker-test` / `api-test` / `compose-validate` 均 success。
+- Frontend CI：本次仅改动后端文件，前端 workflow 未触发；最后一次前端 CI 为 Run `50628854316`（commit `2b4f608`）success。
+
+### 12.6 边界
+
+- 未删除历史分配记录，未自动重新分配；未修改库存流水、入库单、出库单、施工日志与 WBS 数据。
+- 未改动 P1-INTEGRATION-001 至 016 已关闭模块；未新增 ORM、Alembic migration 或业务表字段；未执行业务库 DDL/DML；继续使用 InMemory Repository。
+- GD-06、GD-07、G0、B1/B2/B3 治理状态不变。
