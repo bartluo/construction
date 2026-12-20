@@ -10198,6 +10198,17 @@ export type DocumentSiteLogBrief = {
   project_id: string;
 };
 
+/** 资料详情反向只读摘要中的工程变更（来源：GET /documents/{id}/change-records）。 */
+export type DocumentChangeLink = {
+  change_id: string;
+  code: string;
+  title: string;
+  change_type: string;
+  status: string;
+  proposed_on: string | null;
+  project_id: string;
+};
+
 /** 施工日志反向只读摘要中的工程资料（来源：SiteLogDetail.documents）。 */
 export type SiteLogDocumentSummary = {
   document_id: string;
@@ -10340,6 +10351,13 @@ export function getDocumentRecord(projectId: string, documentId: string) {
 export function getDocumentSiteLog(projectId: string, documentId: string) {
   return apiGetEnvelope<DocumentSiteLogBrief | null>(
     `${documentPath(projectId)}/${encodeURIComponent(documentId)}/site-log`,
+  );
+}
+
+/** 资料详情反向关联工程变更：未被引用时返回空数组，查询失败由 apiGetEnvelope 抛出。 */
+export function getDocumentChangeRecords(projectId: string, documentId: string) {
+  return apiGetEnvelope<DocumentChangeLink[]>(
+    `${documentPath(projectId)}/${encodeURIComponent(documentId)}/change-records`,
   );
 }
 

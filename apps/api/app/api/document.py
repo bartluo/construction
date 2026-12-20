@@ -467,6 +467,15 @@ def document_site_log(
     return result(repo.document_site_log(project_id, document_id))
 
 
+@router.get("/{document_id}/change-records", description=NOTICE)
+def document_change_records(
+    project_id: str, document_id: str, request: Request, repo: RepositoryDep
+) -> dict[str, Any]:
+    """关联工程变更：按工程变更附件中的 document_id 精确反向查询，不推断关联。"""
+    _ensure_project(request, project_id)
+    return result(repo.document_change_records(project_id, document_id))
+
+
 @router.get("/{document_id}", description=NOTICE)
 def get_document(
     project_id: str, document_id: str, request: Request, repo: RepositoryDep

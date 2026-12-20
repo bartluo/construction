@@ -30,6 +30,7 @@ import {
   type ResourceFieldValues,
 } from "./resource-section";
 import { SourceSiteLogCard, useSiteLogOptions } from "./site-log-evidence";
+import { SourceChangeCard } from "./change-evidence";
 import {
   confidentialityOf,
   labelOf,
@@ -557,7 +558,10 @@ function DocumentEvidencePanel({
         </p>
       ) : null}
       {selected ? (
-        <SourceSiteLogCard key={selected.id} projectId={projectId} documentId={selected.id} />
+        <>
+          <SourceSiteLogCard key={selected.id} projectId={projectId} documentId={selected.id} />
+          <SourceChangeCard key={`change-${selected.id}`} projectId={projectId} documentId={selected.id} />
+        </>
       ) : null}
     </section>
   );

@@ -11,6 +11,7 @@ const apiMocks = vi.hoisted(() => ({
   checkDocumentArchive: vi.fn(),
   createDocumentRecord: vi.fn(),
   getDocumentSiteLog: vi.fn(),
+  getDocumentChangeRecords: vi.fn(),
   getDocumentStatistics: vi.fn(),
   listArchiveRecords: vi.fn(),
   listBorrowRecords: vi.fn(),
@@ -219,6 +220,7 @@ function setDocumentDefaults() {
   apiMocks.listProjects.mockResolvedValue(projects());
   setDocumentData("p1", [documentRecord("p1")]);
   apiMocks.getDocumentSiteLog.mockResolvedValue(envelope(null));
+  apiMocks.getDocumentChangeRecords.mockResolvedValue(envelope([]));
   for (const mock of [
     apiMocks.createDocumentRecord,
     apiMocks.updateDocumentRecord,

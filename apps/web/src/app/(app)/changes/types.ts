@@ -67,6 +67,8 @@ export interface SectionProps {
   error: unknown;
   onRetry: () => void;
   run: RunAction;
+  /** 深链定位的工程变更：详情关联资料区优先展示该变更，目标不存在时明确提示。 */
+  focusChangeId?: string;
 }
 
 const LABELS: Record<string, string> = {

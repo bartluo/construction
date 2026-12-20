@@ -551,6 +551,20 @@ export interface ChangeLink {
   record_name: string;
 }
 
+/** 工程变更详情回显的关联工程资料只读摘要；available=false 表示资料已缺失或不可读取。 */
+export interface DocumentAttachmentSummary {
+  document_id: string;
+  document_code: string;
+  document_name: string;
+  category_name: string;
+  status: string;
+  archived: boolean;
+  archived_date: string | null;
+  attachment_count: number;
+  note: string;
+  available: boolean;
+}
+
 export interface ChangeDetail {
   change: ChangeRecord;
   visits: VisitRecord[];
@@ -562,6 +576,7 @@ export interface ChangeDetail {
   links: ChangeLink[];
   events: StatusEvent[];
   cost_links: CostLinkRecord[];
+  documents: DocumentAttachmentSummary[];
 }
 
 export interface ChangeSearchInput {

@@ -767,6 +767,26 @@ class DocumentSiteLogLookup(Protocol):
     def __call__(self, project_id: str, site_log_id: str) -> list[SiteLogDocumentLink]: ...
 
 
+class DocumentChangeLink(BaseModel):
+    """资料详情反向只读摘要中的一条工程变更；字段全部来自现有工程变更记录。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    change_id: str
+    code: str = ""
+    title: str = ""
+    change_type: str = ""
+    status: str = ""
+    proposed_on: date | None = None
+    project_id: str = ""
+
+
+class DocumentChangeLookup(Protocol):
+    """工程变更反向只读摘要：按显式 document_id 精确匹配当前项目变更引用。"""
+
+    def __call__(self, project_id: str, document_id: str) -> list[DocumentChangeLink]: ...
+
+
 # ---------------- Repository Protocol ----------------
 
 
@@ -908,6 +928,9 @@ class DocumentRepository(Protocol):
     def document_site_log(
         self, project_id: str, document_id: str
     ) -> DocumentSiteLogBrief | None: ...
+    def document_change_records(
+        self, project_id: str, document_id: str
+    ) -> list[DocumentChangeLink]: ...
 
 
 # ---------------- 进程内存实现 ----------------
@@ -950,12 +973,15 @@ class InMemoryDocumentRepository:
         clock: Callable[[], datetime] = _now,
         link_resolver: Callable[[str, LinkModule, str], tuple[str, str] | None] | None = None,
         site_log_lookup: SiteLogBriefLookup | None = None,
+        change_lookup: DocumentChangeLookup | None = None,
     ) -> None:
         self._clock = clock
         # 跨模块关联只做只读查询：(project_id, module, record_id) -> (code, name) 或 None
         self._link_resolver = link_resolver
         # 施工日志只读校验：在业务锁之外调用，未装配时拒绝登记关联
         self._site_log_lookup = site_log_lookup
+        # 工程变更反向只读摘要：在业务锁之外调用，未装配时明确报错
+        self._change_lookup = change_lookup
         self._projects: dict[str, ProjectDocumentData] = {}
         self._lock = RLock()
 
@@ -2479,3 +2505,21 @@ class InMemoryDocumentRepository:
             return None
         brief = self._site_log_lookup(project_id, site_log_id)
         return None if brief is None else brief.model_copy(deep=True)
+
+    def document_change_records(
+        self, project_id: str, document_id: str
+    ) -> list[DocumentChangeLink]:
+        """资料详情反向关联工程变更：锁内校验资料归属并释放锁，再调用变更只读查询。
+
+        反向关系来自工程变更已保存的 AttachmentRef.document_id，本模块不另存
+        change_id 字段。未装配查询时明确失败，不伪装成“无关联”。
+        """
+        with self._lock:
+            record = self._document_or_404(self._pd(project_id), document_id)
+            resolved_id = record.id
+        if self._change_lookup is None:
+            raise BusinessRuleError("工程变更反向查询不可用：未装配关联工程变更查询")
+        summaries = self._change_lookup(project_id, resolved_id)
+        return [
+            item.model_copy(deep=True) for item in summaries if item.project_id == project_id
+        ]

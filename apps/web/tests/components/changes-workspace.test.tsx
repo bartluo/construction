@@ -14,6 +14,7 @@ const changeMocks = vi.hoisted(() => ({
   createQuantity: vi.fn(),
   createVisitRecord: vi.fn(),
   getArchiveCheck: vi.fn(),
+  getChangeDetail: vi.fn(),
   getChangeStatistics: vi.fn(),
   getChangeWarnings: vi.fn(),
   getImplementation: vi.fn(),
@@ -192,6 +193,24 @@ function statistics() {
 /** 按项目返回聚合数据，供项目切换断言使用。 */
 function mockProjectData(projectId: string) {
   changeMocks.listChangeRecords.mockResolvedValue(envelope([changeRecord(projectId)]));
+  // 关联工程资料摘要来自变更详情；默认无关联，专项测试单独注入。
+  changeMocks.getChangeDetail.mockImplementation((_pid: string, changeId: string) =>
+    Promise.resolve(
+      envelope({
+        change: { id: changeId },
+        visits: [],
+        assessments: [],
+        quantities: [],
+        costs: [],
+        impacts: [],
+        implementation: null,
+        links: [],
+        events: [],
+        cost_links: [],
+        documents: [],
+      }),
+    ),
+  );
   changeMocks.listVisitRecords.mockResolvedValue(envelope([visitRecord(projectId)]));
   changeMocks.listQuantities.mockResolvedValue(envelope([]));
   changeMocks.listCosts.mockResolvedValue(envelope([]));

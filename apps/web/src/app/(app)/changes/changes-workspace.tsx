@@ -118,6 +118,8 @@ export function ChangeWorkspace() {
   const [actionError, setActionError] = useState<unknown>(null);
   const [actionMessage, setActionMessage] = useState("");
   const [activeSection, setActiveSection] = useState<ChangeSectionName>("变更总览");
+  // 深链 ?changeId=：进入关联资料区并定位目标变更；目标不存在时由分区明确提示。
+  const [focusChangeId, setFocusChangeId] = useState("");
 
   useEffect(() => {
     let current = true;
@@ -140,12 +142,32 @@ export function ChangeWorkspace() {
     };
   }, [projectRefresh]);
 
-  // 切换项目时清空旧项目数据与提示，避免跨项目残留。
+  // 深链 ?projectId=&changeId=：进入后锁定目标项目并定位该变更的关联资料证据区。
+  const deepLinkProjectId = useRef("");
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const changeId = params.get("changeId");
+    const fromProjectId = params.get("projectId");
+    if (fromProjectId) {
+      deepLinkProjectId.current = fromProjectId;
+      setProjectId(fromProjectId);
+    }
+    if (changeId) {
+      setFocusChangeId(changeId);
+      setActiveSection("关联资料与归档");
+    }
+  }, []);
+
+  // 切换项目时清空旧项目数据与提示，避免跨项目残留；深链目标属于当前项目时保留定位。
   useEffect(() => {
     setData(emptyChangeData);
-    setActiveSection("变更总览");
     setActionError(null);
     setActionMessage("");
+    if (deepLinkProjectId.current && projectId && projectId !== deepLinkProjectId.current) {
+      setFocusChangeId("");
+      setActiveSection("变更总览");
+    }
   }, [projectId]);
 
   useEffect(() => {
@@ -208,6 +230,7 @@ export function ChangeWorkspace() {
     error: loadError,
     onRetry: reload,
     run,
+    focusChangeId,
   };
   const ActiveSection = SECTION_COMPONENTS[activeSection];
 

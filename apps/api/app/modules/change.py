@@ -27,6 +27,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.exceptions import BusinessRuleError, ConflictError, NotFoundError
+from app.modules.document import DocumentRecord
 
 # ---------------- 枚举 ----------------
 ChangeType = Literal[
@@ -847,6 +848,47 @@ class ChangeWarning(BaseModel):
     days_overdue: int = 0
 
 
+class DocumentAttachmentSummary(BaseModel):
+    """工程变更详情回显的关联工程资料只读摘要。
+
+    字段全部来自资料档案与变更已保存的 AttachmentRef；资料已被删除或不再
+    属于当前项目时以 available=False 明确标记，不保留旧编号/名称冒充真实资料。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    document_code: str = ""
+    document_name: str = ""
+    category_name: str = ""
+    status: str = ""
+    archived: bool = False
+    archived_date: date | None = None
+    attachment_count: int = 0
+    note: str = ""
+    available: bool = True
+
+
+class DocumentChangeBrief(BaseModel):
+    """资料详情反向只读摘要中的一条工程变更；不修改工程变更任何字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    change_id: str
+    code: str = ""
+    title: str = ""
+    change_type: str = ""
+    status: str = ""
+    proposed_on: date | None = None
+    project_id: str = ""
+
+
+class DocumentRecordLookup(Protocol):
+    """资料模块只读查询：返回资料档案只读快照或 None，不得回调工程变更详情组装。"""
+
+    def __call__(self, project_id: str, document_id: str) -> DocumentRecord | None: ...
+
+
 class ChangeLink(BaseModel):
     """跨模块只读关联：只回显上游名称，不修改上游模块数据。"""
 
@@ -872,6 +914,7 @@ class ChangeDetail(BaseModel):
     links: list[ChangeLink] = Field(default_factory=list)
     events: list[StatusEvent] = Field(default_factory=list)
     cost_links: list[CostLinkRecord] = Field(default_factory=list)
+    documents: list[DocumentAttachmentSummary] = Field(default_factory=list)
 
 
 # ---------------- 内部存储 ----------------
@@ -994,6 +1037,9 @@ class ChangeRepository(Protocol):
     ) -> list[StatusEvent]: ...
     def list_visits_of_change(self, project_id: str, change_id: str) -> list[VisitRecord]: ...
     def list_cost_links(self, project_id: str) -> list[CostLinkRecord]: ...
+    def list_document_change_briefs(
+        self, project_id: str, document_id: str
+    ) -> list[DocumentChangeBrief]: ...
 
 
 # 关联字段 → 上游模块（用于只读校验与详情回显）
@@ -1029,11 +1075,14 @@ class InMemoryChangeRepository:
         *,
         clock: Callable[[], datetime] = _now,
         link_resolver: Callable[[str, str, str], tuple[str, str] | None] | None = None,
+        document_lookup: DocumentRecordLookup | None = None,
     ) -> None:
         self._lock = RLock()
         self._data: dict[str, _ProjectChangeData] = {}
         self._clock = clock
         self._link_resolver = link_resolver
+        # 关联工程资料摘要只读查询：在业务锁之外调用，未装配时按不可用处理
+        self._document_lookup = document_lookup
 
     # ---------------- 内部辅助 ----------------
     def _pd(self, project_id: str) -> _ProjectChangeData:
@@ -2528,6 +2577,7 @@ class InMemoryChangeRepository:
 
     # ---------------- 详情 ----------------
     def change_detail(self, project_id: str, change_id: str) -> ChangeDetail:
+        # 锁内只取变更数据快照并释放锁，跨模块资料查询在锁外执行，避免双仓储锁嵌套。
         with self._lock:
             pd = self._pd(project_id)
             change = self._change_or_404(pd, change_id)
@@ -2548,22 +2598,24 @@ class InMemoryChangeRepository:
             if implementation is not None:
                 entity_ids.add(implementation.id)
             events = [self._copy(e) for e in pd.events if e.entity_id in entity_ids]
-            links = self._change_links(change_copy)
             cost_links = [
                 self._copy(link) for link in pd.cost_links.values() if link.source_id in entity_ids
             ]
-            return ChangeDetail(
-                change=change_copy,
-                visits=visits,
-                assessments=assessments,
-                quantities=quantities,
-                costs=costs,
-                impacts=impacts,
-                implementation=self._copy(implementation) if implementation else None,
-                links=links,
-                events=events,
-                cost_links=cost_links,
-            )
+        links = self._change_links(change_copy)
+        documents = self._document_summaries(project_id, change_copy.attachments)
+        return ChangeDetail(
+            change=change_copy,
+            visits=visits,
+            assessments=assessments,
+            quantities=quantities,
+            costs=costs,
+            impacts=impacts,
+            implementation=self._copy(implementation) if implementation else None,
+            links=links,
+            events=events,
+            cost_links=cost_links,
+            documents=documents,
+        )
 
     def _change_links(self, change: ChangeRecord) -> list[ChangeLink]:
         links: list[ChangeLink] = []
@@ -2600,3 +2652,71 @@ class InMemoryChangeRepository:
                 )
             )
         return links
+
+    def _document_summaries(
+        self, project_id: str, attachments: list[AttachmentRef]
+    ) -> list[DocumentAttachmentSummary]:
+        """关联工程资料摘要：只按附件中显式 document_id 查询，不按文本推断关联。
+
+        锁内已持有附件快照；此处逐个调用资料模块只读查询，只读且不修改资料档案。
+        未装配查询或资料不可读取时标记 available=False 并保留已登记的引用标识，
+        不伪造分类、状态与附件数量。
+        """
+        summaries: list[DocumentAttachmentSummary] = []
+        for ref in attachments:
+            record: DocumentRecord | None = None
+            if self._document_lookup is not None:
+                record = self._document_lookup(project_id, ref.document_id)
+            if record is None or record.project_id != project_id:
+                summaries.append(
+                    DocumentAttachmentSummary(
+                        document_id=ref.document_id,
+                        document_code=ref.document_code,
+                        document_name=ref.document_name,
+                        note=ref.note,
+                        available=False,
+                    )
+                )
+                continue
+            summaries.append(
+                DocumentAttachmentSummary(
+                    document_id=record.id,
+                    document_code=record.code,
+                    document_name=record.name,
+                    category_name=record.category_name,
+                    status=record.status,
+                    archived=record.archived_date is not None or record.status == "archived",
+                    archived_date=record.archived_date,
+                    attachment_count=len(record.attachments),
+                    note=ref.note,
+                    available=True,
+                )
+            )
+        return [item.model_copy(deep=True) for item in summaries]
+
+    def list_document_change_briefs(
+        self, project_id: str, document_id: str
+    ) -> list[DocumentChangeBrief]:
+        """资料侧反向只读摘要：按 attachments 中的 document_id 精确匹配当前项目变更。
+
+        纯本地读取，不调用任何外部 Lookup，也不修改工程变更记录；返回深拷贝。
+        """
+        if not document_id:
+            return []
+        with self._lock:
+            summaries = [
+                DocumentChangeBrief(
+                    change_id=change.id,
+                    code=change.code,
+                    title=change.title,
+                    change_type=change.change_type,
+                    status=change.status,
+                    proposed_on=change.proposed_on,
+                    project_id=change.project_id,
+                )
+                for change in self._pd(project_id).changes.values()
+                if change.project_id == project_id
+                and any(ref.document_id == document_id for ref in change.attachments)
+            ]
+        summaries.sort(key=lambda item: (item.proposed_on or date.min, item.code))
+        return [item.model_copy(deep=True) for item in summaries]

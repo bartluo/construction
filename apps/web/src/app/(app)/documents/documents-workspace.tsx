@@ -276,7 +276,11 @@ export function DocumentWorkspace() {
             className={`${FIELD_CLASS} ml-2`}
             value={projectId}
             disabled={projectsLoading || projectsError !== null}
-            onChange={(event) => setProjectId(event.target.value)}
+            onChange={(event) => {
+              // 与 projectId 同批清空，避免新项目首帧渲染旧项目资料
+              setData(emptyDocumentData);
+              setProjectId(event.target.value);
+            }}
           >
             <option value="">请选择项目</option>
             {projects.map((item) => (

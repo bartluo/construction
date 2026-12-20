@@ -40,9 +40,16 @@ from app.core.state import AppState, state_holder
 from app.infrastructure.db import create_engine, create_session_factory
 from app.infrastructure.redis_client import create_redis_client
 from app.infrastructure.storage import build_storage
-from app.modules.change import InMemoryChangeRepository
+from app.modules.change import (
+    DocumentChangeBrief,
+    DocumentRecordLookup,
+    InMemoryChangeRepository,
+)
 from app.modules.cost import InMemoryCostRepository
 from app.modules.document import (
+    DocumentChangeLink,
+    DocumentChangeLookup,
+    DocumentRecord,
     DocumentSiteLogBrief,
     InMemoryDocumentRepository,
     SiteLogBriefLookup,
@@ -410,6 +417,42 @@ def build_site_log_document_lookup(app: FastAPI) -> DocumentSummaryLookup:
     return lookup
 
 
+def build_change_document_lookup(app: FastAPI) -> DocumentRecordLookup:
+    """工程变更关联资料摘要：取资料档案只读快照，不回调资料详情组装与关联解析。"""
+
+    def lookup(project_id: str, document_id: str) -> DocumentRecord | None:
+        try:
+            return app.state.document_repository.get_document(project_id, document_id)
+        except NotFoundError:
+            return None
+
+    return lookup
+
+
+def build_document_change_lookup(app: FastAPI) -> DocumentChangeLookup:
+    """资料反向关联工程变更：调用变更仓储的纯本地只读快照，不持有资料业务锁。"""
+
+    def lookup(project_id: str, document_id: str) -> list[DocumentChangeLink]:
+        briefs: list[DocumentChangeBrief] = (
+            app.state.change_repository.list_document_change_briefs(project_id, document_id)
+        )
+        summaries = [
+            DocumentChangeLink(
+                change_id=item.change_id,
+                code=item.code,
+                title=item.title,
+                change_type=item.change_type,
+                status=item.status,
+                proposed_on=item.proposed_on,
+                project_id=item.project_id,
+            )
+            for item in briefs
+        ]
+        return [item.model_copy(deep=True) for item in summaries]
+
+    return lookup
+
+
 def build_document_link_resolver(
     app: FastAPI,
 ) -> Callable[[str, str, str], tuple[str, str] | None]:
@@ -688,10 +731,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.document_repository = InMemoryDocumentRepository(
         link_resolver=build_document_link_resolver(app),
         site_log_lookup=build_document_site_log_lookup(app),
+        change_lookup=build_document_change_lookup(app),
     )
     # 变更模块：WBS / 计划 / 合同 / 成本科目 / 分包 / 资料 均只读校验
+    # 资料摘要只读取资料仓储快照，不触发资料模块的反向变更查询，避免锁嵌套
     app.state.change_repository = InMemoryChangeRepository(
         link_resolver=build_change_link_resolver(app),
+        document_lookup=build_change_document_lookup(app),
     )
 
     # 结算模块只读取上游展示字段与状态，不修改任何上游模块数据

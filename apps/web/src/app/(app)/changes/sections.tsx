@@ -2,7 +2,7 @@
 
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import {
   ASSESSMENT_TYPE_OPTIONS,
@@ -41,6 +41,7 @@ import {
   type VisitRecord,
 } from "@/lib/change-api";
 
+import { ChangeDocumentEvidenceCard } from "./document-evidence";
 import {
   ResourceSection,
   type FieldConfig,
@@ -859,9 +860,19 @@ export function ImplementationSection({ projectId, data, run, ...rest }: Section
 }
 
 // ---------------- 11. 关联资料与归档 ----------------
-export function ArchiveSection({ projectId, data, run, ...rest }: SectionProps) {
+export function ArchiveSection({ projectId, data, run, focusChangeId, ...rest }: SectionProps) {
   const [check, setCheck] = useState<ArchiveCheck | null>(null);
   const [target, setTarget] = useState("");
+  const [selectedId, setSelectedId] = useState("");
+  const fallbackId = data.changes[0]?.id ?? "";
+  const initialId = focusChangeId || fallbackId;
+  const selected = data.changes.find((item) => item.id === selectedId);
+  const deepLinkMissing = Boolean(
+    focusChangeId && !data.changes.some((item) => item.id === focusChangeId),
+  );
+  useEffect(() => {
+    setSelectedId(initialId);
+  }, [initialId]);
   return (
     <div className="space-y-4">
       <ResourceSection<ChangeRecord>
@@ -895,6 +906,38 @@ export function ArchiveSection({ projectId, data, run, ...rest }: SectionProps) 
         emptyText="暂无变更记录"
         {...rest}
       />
+
+      <section role="region" aria-label="变更关联资料" className="space-y-2 rounded-lg border p-4">
+        <h2 className="text-lg font-semibold">变更关联资料</h2>
+        <label className="grid gap-1 text-sm">
+          <span>选择工程变更</span>
+          <select
+            aria-label="选择工程变更"
+            className="rounded border bg-background px-2 py-1 text-sm"
+            value={selectedId}
+            onChange={(event) => setSelectedId(event.target.value)}
+          >
+            {data.changes.length === 0 ? <option value="">暂无变更记录</option> : null}
+            {data.changes.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.code} {item.title}
+              </option>
+            ))}
+          </select>
+        </label>
+        {deepLinkMissing ? (
+          <p role="alert" className="text-sm text-destructive">
+            {`未在当前项目找到指定的工程变更（${focusChangeId}）。`}
+          </p>
+        ) : null}
+        {selected ? (
+          <ChangeDocumentEvidenceCard
+            key={selected.id}
+            projectId={projectId}
+            changeId={selected.id}
+          />
+        ) : null}
+      </section>
 
       <section role="region" aria-label="归档完整性检查" className="space-y-2 rounded-lg border p-4">
         <h2 className="text-lg font-semibold">归档完整性检查</h2>
