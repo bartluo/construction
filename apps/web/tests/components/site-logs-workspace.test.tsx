@@ -223,7 +223,7 @@ async function renderWorkspace() {
   render(<SiteLogsWorkspace />);
   await screen.findByRole("tablist", { name: "施工日志与现场日报分区" });
   await waitFor(() => expect(screen.queryByText("正在加载施工日志…")).toBeNull());
-  expect(await screen.findByRole("tabpanel")).toHaveAttribute("id", "site-log-panel");
+  await waitFor(() => expect(screen.getByRole("tabpanel")).toHaveAttribute("id", "site-log-panel"));
 }
 
 async function openSection(name: string) {
@@ -263,9 +263,11 @@ describe("施工日志工作台", () => {
     await renderWorkspace();
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([...SECTION_NAMES]);
     expect(screen.getByRole("tab", { name: "总览" })).toHaveAttribute("aria-selected", "true");
-    const panel = screen.getByRole("tabpanel");
-    expect(within(panel).getByText("SL-20261217-001")).toBeTruthy();
-    expect(within(panel).getByText("3")).toBeTruthy();
+    await waitFor(() => {
+      const panel = screen.getByRole("tabpanel");
+      expect(within(panel).getByText("SL-20261217-001")).toBeTruthy();
+      expect(within(panel).getByText("3")).toBeTruthy();
+    });
   });
 
   it("深链按 projectId + logId 定位指定项目的施工日志", async () => {

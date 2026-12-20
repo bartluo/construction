@@ -226,7 +226,7 @@ async function renderWorkspace() {
   render(<TestingWorkspace />);
   await screen.findByRole("tablist", { name: "工程试验与检测管理分区" });
   await waitFor(() => expect(screen.queryByText("正在加载试验检测数据…")).toBeNull());
-  expect(screen.getByRole("tabpanel")).toHaveAttribute("id", "testing-panel");
+  await waitFor(() => expect(screen.getByRole("tabpanel")).toHaveAttribute("id", "testing-panel"));
 }
 
 async function openSection(name: string) {
@@ -258,10 +258,12 @@ describe("工程试验与检测工作台", () => {
     await renderWorkspace();
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([...SECTION_NAMES]);
     expect(screen.getByRole("tab", { name: "试验检测总览" })).toHaveAttribute("aria-selected", "true");
-    const panel = screen.getByRole("tabpanel");
-    expect(within(panel).getByText("检测计划")).toBeTruthy();
-    expect(within(panel).getByText("合格率")).toBeTruthy();
-    expect(within(panel).getByText(/100.00%/)).toBeTruthy();
+    await waitFor(() => {
+      const panel = screen.getByRole("tabpanel");
+      expect(within(panel).getByText("检测计划")).toBeTruthy();
+      expect(within(panel).getByText("合格率")).toBeTruthy();
+      expect(within(panel).getByText(/100.00%/)).toBeTruthy();
+    });
   });
 
   it("切换项目后清空旧数据并重新加载对应项目", async () => {
