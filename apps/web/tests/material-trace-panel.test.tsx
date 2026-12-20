@@ -127,7 +127,9 @@ describe("施工日志材料来源追溯面板", () => {
   });
 
   it("请求路径携带项目与日志标识", async () => {
-    const fetchMock = vi.fn(() => Promise.resolve(jsonResponse({ data: siteLogTrace() })));
+    const fetchMock = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) =>
+      Promise.resolve(jsonResponse({ data: siteLogTrace() })),
+    );
     vi.stubGlobal("fetch", fetchMock);
     render(<SiteLogMaterialTracePanel projectId={PROJECT} siteLogId="log-1" />);
     await screen.findByText(/LOG-0001/);
