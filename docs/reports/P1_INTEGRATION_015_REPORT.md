@@ -155,3 +155,143 @@
 - 关联记录的撤销 / 解绑接口尚未提供。
 - 关联记录仍在内存中，未持久化；与采购、材料现有内存数据同生命周期。
 - 采购订单、到货批次、验收记录、入库单之间的**状态联动**（如入库后自动回写采购到货状态）未实现，本阶段不修改采购与库存状态机。
+
+---
+
+# P1-INTEGRATION-015-FIX-01 采购来源关联的入库单明细数量校验修复
+
+## F1. 基线与提交
+
+| 项目 | 值 |
+| --- | --- |
+| 修复基线（origin/main） | `35859926b1ef5772aac3fc58a0f3acac91cf9727` |
+| 功能修复提交 | `ba3bec6b119299f64a9e0b8a7fed14b395e33618` — `fix(integration): validate procurement material receipt link quantities` |
+| 报告提交 | `docs(reports): record procurement material link validation fix`（SHA 见 `git log -1 --grep` 或仓库提交历史） |
+
+开始前执行 `git fetch origin --prune`，确认 origin/main 停留在 `3585992`、工作区干净。
+
+## F2. 原缺陷
+
+`InMemoryProcurementMaterialLinkRepository.create()` 读取了材料入库单、材料档案与采购验收记录，但只以**采购验收可入库数量**作为上限，没有回到入库单本身校验：
+
+1. `data.material_id` 是否真实存在于该入库单的 `lines` 中——任意材料都能挂到任意入库单上；
+2. 关联数量是否超过入库单对应材料明细的实际数量——入库单入库 3 吨也能关联 100 吨；
+3. 同一入库单、同一材料的多条关联是否累计超量——多张验收记录可以各自占满同一入库单的全部数量；
+4. 入库单是否处于可用状态——草稿入库单、已冲销入库单都能被当成已入库凭据。
+
+结果是关联记录可能无法反映材料入库单的真实内容，双向只读摘要会把不存在的入库关系当成事实展示。
+
+## F3. 修复方案
+
+全部改动集中在 `apps/api/app/modules/procurement_material_link.py`，未触碰采购与材料模块的状态机、ORM、migration 与业务表字段。
+
+| 缺陷 | 修复 |
+| --- | --- |
+| 材料明细不存在 | 新增 `_receipt_lines(receipt, material_id)`，只按 `DocumentLine.material_id` 精确比对，不做名称/编码/规格文本匹配；无明细抛 `BusinessRuleError`（422）「入库单 X 不包含物料 Y，不能作为该材料的入库凭据」 |
+| 入库单数量上限 | 新增 `receipt_material_quantities(receipt, material_id, records)`，返回 `(明细数量, 已占用, 剩余可关联)`；`create()` 在验收剩余量校验之后追加校验 `quantity ≤ 入库单剩余可关联`，超出时错误文案区分「剩余可关联数量」与「该材料明细已无可关联数量」 |
+| 累计超量 | 占用口径为「同一入库单 + 同一 `material_id` 的全部 active 关联」，与验收记录无关，因此不同验收记录共享同一上限 |
+| 不可用入库单 | 新增 `_ensure_receipt_linkable(receipt)`：`reversal_id is not None` → 422「已冲销」；`status != "confirmed"` → 422「尚未确认入库」 |
+
+最终约束：关联数量必须同时满足「≤ 采购验收剩余可入库数量」与「≤ 材料入库单对应材料明细剩余可关联数量」，任一不满足即 422。
+
+## F4. 入库单材料明细与数量上限的计算口径
+
+```
+入库单材料明细数量   = 入库单 lines 中 material_id 完全一致的所有明细 quantity 之和
+入库单已占用数量     = 该入库单、该 material_id 上 status=active 的关联 quantity 之和
+入库单剩余可关联数量 = 入库单材料明细数量 − 入库单已占用数量
+```
+
+- 同一材料在一张入库单出现多行时按行求和，不做文本合并。
+- 已冲销入库单上的历史关联仍为 `active`，因此继续占用入库单数量与采购验收可入库数量——遵循原设计「冲销不释放采购验收占用量」。
+- 单位换算不参与该口径：关联写入前已要求采购明细单位与材料单位名称一致，因此可直接比较数量。
+
+## F5. 入库单状态与退货状态的真实判断依据
+
+材料入库单（`apps/api/app/modules/materials.py`，`Receipt`）：状态机只有 `draft` / `confirmed` 两值，冲销通过 `reversal_id / reversal_code / reversed_at` 标记，冲销后 `status` 仍为 `confirmed`。因此：
+
+- 有效入库凭据 = `reversal_id is None` **且** `status == "confirmed"`。
+- 未新增任何状态值，未修改材料状态机。
+
+采购退货（`apps/api/app/modules/procurement.py`，`ReturnRecord`）：字段仅 `id / returned_on / reason / lines / created_at`，**没有 status、confirmed_at 等生效标记**；退货登记接口 `POST /receipts/{id}/returns` 没有确认步骤，登记即同步扣减订单行 `accepted_quantity`、累加 `rejected_quantity`，并写入该批次的 `returns`。因此：
+
+- **无法验证**「未确认退货不提前扣减」——当前模型中不存在可区分的未生效退货，系统里所有退货记录登记即生效，这与原实现 `_returned_quantity()` 的口径一致（`可入库 = max(0, 合格 − 已退货)`）。
+- 若后续需要「退货草稿 / 待确认」语义，必须新增退货状态字段与确认流程，属于模型变更，不在本轮范围内。
+- 专项测试 `test_pending_return_not_deducted` 如实记录该限制：断言退货记录仅含上述 5 个字段（无状态字段），并验证登记后可用量立即从 8 降为 7。
+
+## F6. 并发安全
+
+- 跨仓储读取（采购仓储、材料仓储）仍在关联仓储 `RLock` **之外**取得深拷贝快照，不引入跨仓储锁嵌套。
+- 验收剩余量校验、入库单剩余可关联校验、重复关联判断与写入全部在同一把 `RLock` 内完成，读到的占用是锁内一致快照。
+- 专项测试覆盖两类竞争：
+  - `test_concurrent_acceptances_cannot_exceed_receipt_line`：4 个**不同验收记录**并发关联同一入库单同一材料（明细数量 6，每次 4），断言恰有 1 个 201、其余 422，且入库单已占用 ≤ 6；
+  - 原有 `test_concurrent_duplicate_link_safe`：6 个相同载荷并发，仅 1 个 201，其余 409。
+- `test_two_acceptances_compete_for_same_receipt_line`：两条不同验收记录先后申请同一入库单明细，第二条因累计超量被 422 拒绝。
+
+## F7. 测试结果（已验证）
+
+### 后端（`apps/api`）
+
+| 范围 | 命令 | 结果 |
+| --- | --- | --- |
+| 修复专项 | `pytest tests/test_procurement_material_link.py` | 40 passed（原 27 + 新增 13） |
+| 回归（procurement / materials） | `pytest tests/test_procurement.py tests/test_materials.py` | 48 passed |
+| 全量 | `pytest`（排除项见 F9） | 873 passed, 0 failed, 0 error |
+
+新增 13 项专项测试：
+
+| # | 测试 | 验证点 |
+| --- | --- | --- |
+| 1 | `test_material_not_in_receipt_lines_rejected` | 入库单不含指定 `material_id` → 422 |
+| 2 | `test_link_quantity_over_receipt_line_rejected` | 超过入库单明细数量 → 422 |
+| 3 | `test_cumulative_links_over_receipt_line_rejected` | 同一入库单同一材料多条关联累计超量 → 422 |
+| 4 | `test_two_acceptances_compete_for_same_receipt_line` | 两条不同验收记录先后竞争同一入库单明细，累计不超量 |
+| 5 | `test_concurrent_acceptances_cannot_exceed_receipt_line` | 4 个不同验收记录并发竞争，恰 1 个成功，占用 ≤ 明细数量 |
+| 6 | `test_draft_receipt_cannot_be_linked` | 草稿入库单 → 422「尚未确认入库」 |
+| 7 | `test_reversed_receipt_cannot_be_linked` | 已冲销入库单 → 422「已冲销」 |
+| 8 | `test_reversed_receipt_keeps_procurement_consumption` | 冲销后历史关联仍占用采购验收量，摘要如实展示冲销状态 |
+| 9 | `test_confirmed_return_deducts_available_quantity` | 生效退货正确扣减可入库数量 |
+| 10 | `test_pending_return_not_deducted` | 退货模型无状态字段（限制记录见 F5），登记后立即扣减 |
+| 11 | `test_non_procurement_receipt_unaffected` | 普通非采购入库单既有功能不受影响 |
+| 12 | `test_cross_project_isolation_still_holds` | 跨项目关联仍被拒绝 |
+| 13 | `test_link_query_does_not_change_stock` | 查询关联前后 `/stocks` 与 `/movements` 不变 |
+
+原有 27 项全部保留并通过，未降低任何断言标准。
+
+### 前端（`apps/web`）
+
+| 范围 | 命令 | 结果 |
+| --- | --- | --- |
+| 专项 | `vitest run tests/components/procurement-material-link.test.tsx` | 18 passed（原 16 + 新增 2） |
+| 全量 | `vitest run` | 411 passed（30 个测试文件） |
+
+新增 2 项：材料侧采购来源关联行在入库单已冲销时显示「入库单已冲销」徽标且仍展示占用量；关联行展示入库单明细数量与明细剩余可关联数量。`MaterialLinkView` 类型同步补充 `material_receipt_status / material_receipt_reversed / material_receipt_quantity / material_receipt_consumed_quantity / material_receipt_remaining_quantity`。
+
+说明：`tests/components/changes-workspace.test.tsx`、`tests/components/settlements-workspace.test.tsx` 在多次并行全量运行中出现过偶发失败（`tabpanel` 等待时序），与本次改动文件无关；隔离运行与后续全量运行均通过，最终记录为 411 passed。
+
+## F8. 静态检查（已验证）
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| Ruff | `python -m ruff check app tests` | All checks passed |
+| Mypy | `python -m mypy app` | Success: no issues found in 59 source files |
+| TypeScript | `tsc --noEmit` | 通过 |
+| ESLint | `eslint src tests` | 通过 |
+| Next.js production build | `next build` | 通过 |
+
+## F9. 未执行项与无法验证项
+
+- **未执行**：`tests/test_b1_database.py`、`tests/test_infra_connections.py`、`tests/test_health.py::test_readiness_checks_real_dependencies`（需真实业务库/外部基础设施，本地缺失），不计入通过数。
+- **无法验证**：「未确认退货不提前扣减」——当前采购退货模型无状态字段、无确认流程（见 F5），只能断言该限制存在，不能构造该场景。
+- **未执行**：任何业务数据库 DDL/DML；未连接业务库做写操作。
+- 未新增 ORM、migration 或业务表字段；关联数据仍保存在进程内 InMemory Repository。
+
+## F10. CI
+
+| 工作流 | Run ID | 结论 | Job |
+| --- | --- | --- | --- |
+| backend-ci | 50581077138 | success | api-test => success；worker-test => success；compose-validate => success |
+| frontend-ci | 50581077156 | success | web-check => success |
+
+（本次报告提交为 docs-only，按仓库规则不触发 CI。）
+
