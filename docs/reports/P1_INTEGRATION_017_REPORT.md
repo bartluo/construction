@@ -241,3 +241,15 @@ python -m pytest tests -q --ignore=tests/test_b1_database.py --ignore=tests/test
 ### 11.5 边界
 
 与第 9 节一致：继续 InMemory Repository，未新增 ORM / migration / 业务表字段，未执行业务库 DDL/DML；GD-06、GD-07、G0、B1/B2/B3 治理状态不变。
+
+### 11.6 测试稳定性修正
+
+Frontend CI 首轮在 `site-logs-workspace.test.tsx` / `testing-workspace.test.tsx` 出现既有用例偶发失败（`Unable to find an accessible element with the role "tabpanel"`）：用例在数据异步重载窗口内同步读取 `tabpanel`。修正为在 `waitFor` 内断言 tabpanel 及其内容，仅调整测试等待方式，未改产品代码与断言语义。
+
+### 11.7 提交与 CI
+
+- 功能修复提交：`fix(integration): exclude invalid allocations from traceable quantities` → `47033ee`
+- 报告提交：`docs(reports): record fix-01 invalid allocation trace correction` → `242f1cb`
+- 测试稳定性提交：`test(web): stabilize tabpanel assertions against async reload races` → `2b4f608`（最新 HEAD）
+- Backend CI：Run `50627636823`（commit `242f1cb`）success，jobs `worker-test` / `api-test` / `compose-validate` 均 success。
+- Frontend CI：首轮 Run `50627636866` failure（上述既有 tabpanel 竞态，与本修复断言无关）；修正后 Run `50628854316`（commit `2b4f608`）success，job `web-check` success。
