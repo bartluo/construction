@@ -49,6 +49,7 @@ import {
   type StockMovementFilters,
 } from "@/lib/api-client";
 
+import { ReceiptUsageDestinationsPanel } from "../site-logs/material-trace-panel";
 import { ProcurementSourcePanel } from "../procurement/material-link-panel";
 
 import {
@@ -543,6 +544,7 @@ export function ReceiptsSection({
             <DocumentLines lines={detail.lines} quantityLabel="入库数量" />
           </div>
           <ProcurementSourcePanel projectId={projectId} receiptId={detail.id} />
+          <ReceiptUsageDestinationsPanel projectId={projectId} receiptId={detail.id} />
         </DetailPanel>
       ) : null}
       <ConfirmDialog

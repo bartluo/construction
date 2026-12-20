@@ -70,6 +70,8 @@ import {
   type WorkItemInput,
 } from "@/lib/site-log-api";
 
+import { SiteLogMaterialTracePanel } from "./material-trace-panel";
+
 function formatDateTime(value: string): string {
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return value;
@@ -1749,6 +1751,7 @@ function MaterialSection({ projectId, data, run, saving }: SectionProps) {
           保存材料记录
         </Button>
       </div>
+      <SiteLogMaterialTracePanel projectId={projectId} siteLogId={data.id} />
     </div>
   );
 }

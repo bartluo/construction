@@ -29,6 +29,7 @@ from app.api.safety import router as safety_router
 from app.api.schedule import router as schedule_router
 from app.api.settlement import router as settlement_router
 from app.api.site_log import router as site_log_router
+from app.api.site_material_trace import router as site_material_trace_router
 from app.api.subcontract import router as subcontract_router
 from app.api.testing import router as testing_router
 from app.api.wbs import router as wbs_router
@@ -95,6 +96,10 @@ from app.modules.site_log import (
     SiteLogTestingSample,
     SubcontractRecordLookup,
     TestingSampleLookup,
+)
+from app.modules.site_material_trace import (
+    InMemoryMaterialUsageLinkRepository,
+    SiteMaterialTraceService,
 )
 from app.modules.subcontract import InMemorySubcontractRepository, SiteLogLookup
 from app.modules.testing import InMemoryTestingRepository, TestingService
@@ -896,6 +901,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.site_log_service = SiteLogService(app.state.site_log_repository)
 
+    # 现场物料消耗全链路追溯：只保存「使用记录 ↔ 库存出库流水」的显式关联登记，
+    # 追溯查询全部只读，不改变库存、施工日志或采购状态
+    app.state.site_material_usage_link_repository = InMemoryMaterialUsageLinkRepository(
+        projects=app.state.project_repository,
+        site_logs=app.state.site_log_repository,
+        materials=app.state.materials_repository,
+    )
+    app.state.site_material_trace_service = SiteMaterialTraceService(
+        links=app.state.site_material_usage_link_repository,
+        projects=app.state.project_repository,
+        site_logs=app.state.site_log_repository,
+        materials=app.state.materials_repository,
+        procurement=app.state.procurement_repository,
+        wbs=app.state.task_repository,
+        procurement_links=app.state.procurement_material_link_service,
+    )
+
     # 试验与检测：关联上游数据仅只读校验项目归属，不修改任何上游台账；
     # 不替代第三方检测机构，不伪造检测报告，不自动扣减库存或修改验收结果
     app.state.testing_repository = InMemoryTestingRepository(
@@ -962,6 +984,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(settlement_router, prefix="/api/v1")
     app.include_router(reporting_router, prefix="/api/v1")
     app.include_router(site_log_router, prefix="/api/v1")
+    app.include_router(site_material_trace_router, prefix="/api/v1")
     app.include_router(testing_router, prefix="/api/v1")
     return app
 

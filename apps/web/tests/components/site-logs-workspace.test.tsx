@@ -37,6 +37,8 @@ vi.mock("@/lib/site-log-api", () => siteLogMocks);
 
 vi.mock("@/lib/api-client", () => ({
   ...apiMocks,
+  getSiteLogMaterialTrace: () => new Promise(() => {}),
+  getReceiptUsageDestinations: () => new Promise(() => {}),
   describeApiError: (error: unknown) => ({
     title: "请求失败",
     description: error instanceof Error ? error.message : "未知错误",

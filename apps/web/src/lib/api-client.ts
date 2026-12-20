@@ -1592,6 +1592,181 @@ export function getMaterialReceiptProcurementSource(projectId: string, receiptId
   );
 }
 
+// ---------------- 现场物料来源追溯（只读） ----------------
+
+export interface TraceMovement {
+  movement_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  warehouse_id: string;
+  warehouse_code: string;
+  warehouse_name: string;
+  direction: string;
+  quantity: string;
+  date: string;
+  document_type: string;
+  document_id: string;
+  document_code: string;
+  reference_document_type: string | null;
+  reference_document_id: string | null;
+  reference_document_code: string | null;
+}
+
+export interface TraceReceipt {
+  receipt_id: string;
+  code: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  date: string;
+  supplier: string;
+  status: string;
+  reversed: boolean;
+  reversal_code: string | null;
+  quantity: string;
+}
+
+export interface TraceProcurement {
+  available: boolean;
+  order_id: string;
+  order_code: string;
+  supplier_name: string;
+  procurement_receipt_id: string;
+  batch_no: number;
+  received_on: string;
+  acceptances: Array<Record<string, unknown>>;
+  message: string;
+}
+
+export interface UsageLinkTrace {
+  link_id: string;
+  usage_record_id: string;
+  movement_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  linked_quantity: string;
+  movement: TraceMovement | null;
+  receipt: TraceReceipt | null;
+  procurement: TraceProcurement;
+  traceable: boolean;
+  untraceable_reason: string;
+}
+
+export interface UsageTrace {
+  usage_record_id: string;
+  material_id: string | null;
+  material_code: string;
+  material_name: string;
+  specification: string;
+  unit: string;
+  usage_location: string;
+  wbs_task_id: string | null;
+  used_quantity: string | null;
+  issued_quantity: string;
+  difference_quantity: string | null;
+  traceable: boolean;
+  untraceable_reason: string;
+  links: UsageLinkTrace[];
+}
+
+export interface SiteLogTrace {
+  site_log_id: string;
+  log_no: string;
+  log_date: string;
+  status: string;
+  title: string;
+  construction_location: string;
+  wbs_tasks: Array<{ id: string; code: string; name: string }>;
+  usages: UsageTrace[];
+  traceable: boolean;
+  untraceable_reason: string;
+}
+
+export interface WbsUsageRow {
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  unit: string;
+  used_quantity: string;
+  issued_quantity: string;
+  difference_quantity: string;
+  usage_count: number;
+  untraceable_count: number;
+}
+
+export interface WbsTraceSummary {
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  rows: WbsUsageRow[];
+  total_used: string;
+  total_issued: string;
+}
+
+export interface ProjectTraceSummary {
+  usage_record_count: number;
+  traceable_usage_count: number;
+  untraceable_usage_count: number;
+  total_used: string;
+  total_issued: string;
+  difference_quantity: string;
+  materials: WbsUsageRow[];
+}
+
+export interface ReceiptUsageRow {
+  movement_id: string;
+  movement_document_type: string;
+  movement_document_code: string;
+  quantity: string;
+  usage_record_id: string;
+  site_log_id: string;
+  log_no: string;
+  log_date: string;
+  wbs_task_id: string | null;
+  used_quantity: string | null;
+  link_id: string;
+  linked_quantity: string;
+}
+
+export interface ReceiptUsageDestinations {
+  receipt_id: string;
+  code: string;
+  material_id: string;
+  status: string;
+  reversed: boolean;
+  lines: ReceiptUsageRow[];
+  unlinked_movement_count: number;
+}
+
+function materialTracePath(projectId: string) {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/material-trace`;
+}
+
+export function getSiteLogMaterialTrace(projectId: string, siteLogId: string) {
+  return apiGetEnvelope<SiteLogTrace>(
+    `${materialTracePath(projectId)}/site-logs/${encodeURIComponent(siteLogId)}`,
+  );
+}
+
+export function getReceiptUsageDestinations(projectId: string, receiptId: string) {
+  return apiGetEnvelope<ReceiptUsageDestinations>(
+    `${materialTracePath(projectId)}/receipts/${encodeURIComponent(receiptId)}`,
+  );
+}
+
+export function getWbsMaterialTrace(projectId: string, wbsTaskId: string) {
+  return apiGetEnvelope<WbsTraceSummary>(
+    `${materialTracePath(projectId)}/wbs/${encodeURIComponent(wbsTaskId)}`,
+  );
+}
+
+export function getProjectMaterialTrace(projectId: string) {
+  return apiGetEnvelope<ProjectTraceSummary>(materialTracePath(projectId));
+}
+
 export function updateProcurementOrder(
   projectId: string,
   orderId: string,
