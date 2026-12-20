@@ -70,6 +70,26 @@ export function DocumentWorkspace() {
   const [actionError, setActionError] = useState<unknown>(null);
   const [actionMessage, setActionMessage] = useState("");
   const [activeSection, setActiveSection] = useState<DocumentSectionName>("资料总览");
+  const [focusDocumentId, setFocusDocumentId] = useState("");
+  // 深链带来的项目 ID 只用于首次定位，不作为「用户切换项目」处理。
+  const deepLinkProjectId = useRef("");
+
+  useEffect(() => {
+    // 来源追溯：施工日志详情「关联工程资料」链接携带 ?projectId=...&documentId=...，
+    // 进入后锁定对应项目并定位资料关联证据区，避免落到默认项目或第一条资料。
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const documentId = params.get("documentId");
+    const fromProjectId = params.get("projectId");
+    if (fromProjectId) {
+      deepLinkProjectId.current = fromProjectId;
+      setProjectId(fromProjectId);
+    }
+    if (documentId) {
+      setFocusDocumentId(documentId);
+      setActiveSection("资料档案");
+    }
+  }, []);
 
   useEffect(() => {
     let current = true;
@@ -92,10 +112,20 @@ export function DocumentWorkspace() {
     };
   }, [projectRefresh]);
 
-  // 切换项目时先清空旧项目数据与提示，避免跨项目残留。
+  // 切换项目时先清空旧项目数据与提示，避免跨项目残留；深链定位也随之失效。
+  // 首次赋值（空串 → 项目）不清空，否则会抹掉 URL 深链定位到的分区和资料。
+  const previousProjectId = useRef<string | null>(null);
   useEffect(() => {
+    if (previousProjectId.current === null) {
+      previousProjectId.current = projectId;
+      return;
+    }
+    if (deepLinkProjectId.current === projectId) return;
+    if (previousProjectId.current === projectId) return;
+    previousProjectId.current = projectId;
     setData(emptyDocumentData);
     setActiveSection("资料总览");
+    setFocusDocumentId("");
     setActionError(null);
     setActionMessage("");
   }, [projectId]);
@@ -193,6 +223,7 @@ export function DocumentWorkspace() {
     error: loadError,
     onRetry: reload,
     run,
+    focusDocumentId,
   };
 
   function renderSection() {

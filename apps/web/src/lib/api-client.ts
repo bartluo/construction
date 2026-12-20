@@ -10141,6 +10141,7 @@ export type DocumentRecord = {
   safety_record_id: string | null;
   equipment_record_id: string | null;
   labor_record_id: string | null;
+  site_log_id: string | null;
   current_version: number;
   status: string;
   attachments: DocumentAttachment[];
@@ -10182,8 +10183,33 @@ export type DocumentRecordInput = {
   received_date?: string | null;
   confidentiality?: string | null;
   keywords?: string[];
+  site_log_id?: string | null;
   note?: string | null;
   idempotency_key?: string | null;
+};
+
+/** 资料详情回显的来源施工日志只读摘要（来源：GET /documents/{id}/site-log）。 */
+export type DocumentSiteLogBrief = {
+  log_id: string;
+  log_no: string;
+  log_date: string | null;
+  construction_location: string;
+  content_summary: string;
+  project_id: string;
+};
+
+/** 施工日志反向只读摘要中的工程资料（来源：SiteLogDetail.documents）。 */
+export type SiteLogDocumentSummary = {
+  document_id: string;
+  code: string;
+  doc_number: string;
+  name: string;
+  category_name: string;
+  status: string;
+  attachment_count: number;
+  attachment_name: string;
+  archived_date: string | null;
+  created_at: string;
 };
 
 export type DocumentOperationInput = {
@@ -10307,6 +10333,13 @@ export function listDocumentRecords(projectId: string, filters: DocumentFilters 
 export function getDocumentRecord(projectId: string, documentId: string) {
   return apiGetEnvelope<DocumentRecord>(
     `${documentPath(projectId)}/${encodeURIComponent(documentId)}`,
+  );
+}
+
+/** 资料详情来源施工日志：未关联或日志已不可见时返回 null。 */
+export function getDocumentSiteLog(projectId: string, documentId: string) {
+  return apiGetEnvelope<DocumentSiteLogBrief | null>(
+    `${documentPath(projectId)}/${encodeURIComponent(documentId)}/site-log`,
   );
 }
 

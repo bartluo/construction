@@ -459,6 +459,14 @@ def document_links(
     return result(repo.document_links(project_id, document_id))
 
 
+@router.get("/{document_id}/site-log", description=NOTICE)
+def document_site_log(
+    project_id: str, document_id: str, request: Request, repo: RepositoryDep
+) -> dict[str, Any]:
+    _ensure_project(request, project_id)
+    return result(repo.document_site_log(project_id, document_id))
+
+
 @router.get("/{document_id}", description=NOTICE)
 def get_document(
     project_id: str, document_id: str, request: Request, repo: RepositoryDep

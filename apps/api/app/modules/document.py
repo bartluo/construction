@@ -567,6 +567,7 @@ class DocumentInput(BaseModel):
     safety_record_id: str | None = Field(default=None, max_length=100)
     equipment_record_id: str | None = Field(default=None, max_length=100)
     labor_record_id: str | None = Field(default=None, max_length=100)
+    site_log_id: str | None = Field(default=None, max_length=100)
     note: str = Field(default="", max_length=1000)
     idempotency_key: str | None = Field(default=None, max_length=100)
 
@@ -588,6 +589,7 @@ class DocumentPatch(BaseModel):
     received_date: date | None = None
     confidentiality: Confidentiality | None = None
     keywords: list[str] | None = Field(default=None, max_length=20)
+    site_log_id: str | None = Field(default=None, max_length=100)
     note: str | None = Field(default=None, max_length=1000)
 
 
@@ -618,6 +620,7 @@ class DocumentRecord(BaseModel):
     safety_record_id: str | None = None
     equipment_record_id: str | None = None
     labor_record_id: str | None = None
+    site_log_id: str | None = None
     current_version: int = 1
     status: DocumentStatus = "draft"
     attachments: list[DocumentAttachment] = Field(default_factory=list)
@@ -720,6 +723,48 @@ class DocumentLink(BaseModel):
     name: str
     code: str = ""
     exists: bool = True
+
+
+class DocumentSiteLogBrief(BaseModel):
+    """资料详情回显的来源施工日志只读摘要；不修改施工日志任何字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    log_id: str
+    log_no: str = ""
+    log_date: date | None = None
+    construction_location: str = ""
+    content_summary: str = ""
+    project_id: str = ""
+
+
+class SiteLogDocumentLink(BaseModel):
+    """施工日志反向只读摘要中的一份工程资料；字段全部来自现有资料档案模型。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    code: str = ""
+    doc_number: str = ""
+    name: str = ""
+    category_name: str = ""
+    status: str = ""
+    attachment_count: int = 0
+    attachment_name: str = ""
+    archived_date: date | None = None
+    created_at: datetime
+
+
+class SiteLogBriefLookup(Protocol):
+    """资料模块只读校验施工日志：返回摘要或 None，不得回调施工日志详情。"""
+
+    def __call__(self, project_id: str, site_log_id: str) -> DocumentSiteLogBrief | None: ...
+
+
+class DocumentSiteLogLookup(Protocol):
+    """施工日志反向只读摘要：按显式 site_log_id 精确匹配当前项目资料。"""
+
+    def __call__(self, project_id: str, site_log_id: str) -> list[SiteLogDocumentLink]: ...
 
 
 # ---------------- Repository Protocol ----------------
@@ -857,6 +902,12 @@ class DocumentRepository(Protocol):
     def statistics(self, project_id: str) -> DocumentStatistics: ...
     def warnings(self, project_id: str) -> list[DocumentWarning]: ...
     def document_links(self, project_id: str, document_id: str) -> list[DocumentLink]: ...
+    def list_site_log_documents(
+        self, project_id: str, site_log_id: str
+    ) -> list[SiteLogDocumentLink]: ...
+    def document_site_log(
+        self, project_id: str, document_id: str
+    ) -> DocumentSiteLogBrief | None: ...
 
 
 # ---------------- 进程内存实现 ----------------
@@ -898,10 +949,13 @@ class InMemoryDocumentRepository:
         *,
         clock: Callable[[], datetime] = _now,
         link_resolver: Callable[[str, LinkModule, str], tuple[str, str] | None] | None = None,
+        site_log_lookup: SiteLogBriefLookup | None = None,
     ) -> None:
         self._clock = clock
         # 跨模块关联只做只读查询：(project_id, module, record_id) -> (code, name) 或 None
         self._link_resolver = link_resolver
+        # 施工日志只读校验：在业务锁之外调用，未装配时拒绝登记关联
+        self._site_log_lookup = site_log_lookup
         self._projects: dict[str, ProjectDocumentData] = {}
         self._lock = RLock()
 
@@ -1314,8 +1368,27 @@ class InMemoryDocumentRepository:
             if record_id:
                 self._resolve_link(project_id, module, record_id)
 
+    def _site_log_brief(self, project_id: str, site_log_id: str | None) -> None:
+        """只读校验施工日志归属；必须在 `_lock` 之外调用。
+
+        不持有本仓储业务锁，避免与施工日志仓储形成锁嵌套；Lookup 未装配时明确拒绝，
+        不静默接受无法校验的关联。仅校验日志存在且属于当前项目，不按日期、标题、
+        地点或文件名推断任何关联。
+        """
+        if not site_log_id:
+            return
+        if self._site_log_lookup is None:
+            raise BusinessRuleError("施工日志校验不可用，无法关联施工日志")
+        brief = self._site_log_lookup(project_id, site_log_id)
+        if brief is None:
+            raise BusinessRuleError("关联施工日志不存在或不属于当前项目")
+        if brief.project_id and brief.project_id != project_id:
+            raise BusinessRuleError("关联施工日志不属于当前项目")
+
     def create_document(self, project_id: str, data: DocumentInput) -> DocumentRecord:
         doc_number = data.doc_number.strip()
+        # 跨仓储只读校验放在临界区之外，避免与施工日志仓储形成锁嵌套。
+        self._site_log_brief(project_id, data.site_log_id)
         with self._lock:
             pd = self._pd(project_id)
             cached = self._check_idem(pd, "document:create", data.idempotency_key)
@@ -1349,6 +1422,7 @@ class InMemoryDocumentRepository:
                 safety_record_id=data.safety_record_id,
                 equipment_record_id=data.equipment_record_id,
                 labor_record_id=data.labor_record_id,
+                site_log_id=data.site_log_id,
                 current_version=1,
                 status="draft",
                 note=data.note,
@@ -1369,6 +1443,9 @@ class InMemoryDocumentRepository:
     def update_document(
         self, project_id: str, document_id: str, data: DocumentPatch
     ) -> DocumentRecord:
+        # 仅在显式提交 site_log_id 时校验（含显式 null 解除关联），未传字段保持原关联。
+        if "site_log_id" in data.model_fields_set:
+            self._site_log_brief(project_id, data.site_log_id)
         with self._lock:
             pd = self._pd(project_id)
             record = self._document_or_404(pd, document_id)
@@ -2358,3 +2435,47 @@ class InMemoryDocumentRepository:
                 )
             )
         return links
+
+    def list_site_log_documents(
+        self, project_id: str, site_log_id: str
+    ) -> list[SiteLogDocumentLink]:
+        """施工日志反向只读摘要：仅按显式 site_log_id 精确匹配当前项目资料，不推断关联。
+
+        纯本地读取，不调用任何外部 Lookup，也不修改资料档案；返回深拷贝。
+        """
+        if not site_log_id:
+            return []
+        with self._lock:
+            records = [
+                item
+                for item in self._pd(project_id).documents.values()
+                if item.project_id == project_id and item.site_log_id == site_log_id
+            ]
+            summaries = [
+                SiteLogDocumentLink(
+                    document_id=item.id,
+                    code=item.code,
+                    doc_number=item.doc_number,
+                    name=item.name,
+                    category_name=item.category_name,
+                    status=item.status,
+                    attachment_count=len(item.attachments),
+                    attachment_name=item.attachments[-1].file.name if item.attachments else "",
+                    archived_date=item.archived_date,
+                    created_at=item.created_at,
+                )
+                for item in records
+            ]
+        return [item.model_copy(deep=True) for item in summaries]
+
+    def document_site_log(
+        self, project_id: str, document_id: str
+    ) -> DocumentSiteLogBrief | None:
+        """资料详情回显来源施工日志：锁内取资料快照并释放锁，再调用外部 Lookup。"""
+        with self._lock:
+            record = self._document_or_404(self._pd(project_id), document_id)
+            site_log_id = record.site_log_id
+        if not site_log_id or self._site_log_lookup is None:
+            return None
+        brief = self._site_log_lookup(project_id, site_log_id)
+        return None if brief is None else brief.model_copy(deep=True)

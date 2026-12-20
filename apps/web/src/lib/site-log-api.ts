@@ -4,12 +4,14 @@ import {
   apiGetEnvelope,
   apiRequest,
   type ApiEnvelope,
+  type SiteLogDocumentSummary,
   type SiteLogSafetyInspection,
   type SiteLogSafetyIssue,
   type SiteLogSubcontractRecord,
 } from "@/lib/api-client";
 
 export type {
+  SiteLogDocumentSummary,
   SiteLogSafetyInspection,
   SiteLogSafetyIssue,
   SiteLogSubcontractRecord,
@@ -185,6 +187,7 @@ export interface SiteLogDetail extends SiteLog {
   safety_inspections: SiteLogSafetyInspection[];
   safety_issues: SiteLogSafetyIssue[];
   subcontract_records: SiteLogSubcontractRecord[];
+  documents: SiteLogDocumentSummary[];
 }
 
 export interface SiteLogStatistics {

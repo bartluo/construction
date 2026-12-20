@@ -2,6 +2,9 @@
 
 /** 工程资料与档案管理分区：D1 覆盖资料总览、资料分类与目录、资料档案。 */
 
+import Link from "next/link";
+import { useEffect, useState } from "react";
+
 import {
   createDocumentCategory,
   createDocumentDirectory,
@@ -26,6 +29,7 @@ import {
   type ResourceColumn,
   type ResourceFieldValues,
 } from "./resource-section";
+import { SourceSiteLogCard, useSiteLogOptions } from "./site-log-evidence";
 import {
   confidentialityOf,
   labelOf,
@@ -296,7 +300,17 @@ export function DocumentCategoryDirectorySection({ projectId, data, saving, load
 }
 
 /** 资料档案：CRUD、筛选与审批状态机动作。 */
-export function DocumentRecordSection({ projectId, data, saving, loading, error, onRetry, run }: SectionProps) {
+export function DocumentRecordSection({
+  projectId,
+  data,
+  saving,
+  loading,
+  error,
+  onRetry,
+  run,
+  focusDocumentId,
+}: SectionProps) {
+  const siteLogs = useSiteLogOptions(projectId);
   const categoryOptions = data.categories
     .filter((item) => item.status === "active")
     .map((item) => ({ value: item.id, label: item.name }));
@@ -313,6 +327,21 @@ export function DocumentRecordSection({ projectId, data, saving, loading, error,
     { key: "responsible_dept", header: "责任部门" },
     { key: "confidentiality", header: "保密级别", render: (r) => confidentialityOf(r.confidentiality) },
     { key: "status", header: "状态", render: (r) => labelOf(r.status) },
+    {
+      key: "site_log_id",
+      header: "来源施工日志",
+      render: (r) =>
+        r.site_log_id ? (
+          <Link
+            className="text-primary underline"
+            href={`/site-logs?projectId=${encodeURIComponent(projectId)}&logId=${encodeURIComponent(r.site_log_id)}`}
+          >
+            查看施工日志
+          </Link>
+        ) : (
+          "—"
+        ),
+    },
   ];
 
   const fields: FieldConfig[] = [
@@ -339,6 +368,12 @@ export function DocumentRecordSection({ projectId, data, saving, loading, error,
       ],
     },
     { name: "description", label: "资料描述" },
+    {
+      name: "site_log_id",
+      label: "来源施工日志",
+      type: "select",
+      options: [{ value: "", label: "不关联施工日志" }, ...siteLogs.options],
+    },
     { name: "note", label: "备注" },
   ];
 
@@ -393,9 +428,10 @@ export function DocumentRecordSection({ projectId, data, saving, loading, error,
   ];
 
   return (
-    <ResourceSection<DocumentRecord>
-      title="资料档案"
-      description="工程资料档案的登记、编辑与审批；编号在项目范围内唯一，审核中与已归档资料不可修改。"
+    <div className="space-y-4">
+      <ResourceSection<DocumentRecord>
+        title="资料档案"
+        description="工程资料档案的登记、编辑与审批；编号在项目范围内唯一，审核中与已归档资料不可修改。"
       notice="内部归档检查与状态仅为项目内部管理，不代表城建档案馆或主管部门验收。"
       records={data.documents}
       columns={columns}
@@ -422,6 +458,7 @@ export function DocumentRecordSection({ projectId, data, saving, loading, error,
               received_date: optStr(values, "received_date"),
               confidentiality: optStr(values, "confidentiality"),
               description: optStr(values, "description"),
+              site_log_id: optStr(values, "site_log_id"),
               note: optStr(values, "note"),
             }),
           "资料档案已登记",
@@ -442,6 +479,7 @@ export function DocumentRecordSection({ projectId, data, saving, loading, error,
               received_date: optStr(values, "received_date"),
               confidentiality: optStr(values, "confidentiality"),
               description: optStr(values, "description"),
+              site_log_id: optStr(values, "site_log_id"),
               note: optStr(values, "note"),
             }),
           "资料档案已更新",
@@ -460,7 +498,68 @@ export function DocumentRecordSection({ projectId, data, saving, loading, error,
         )
       }
       emptyText="暂无资料档案，请先登记。"
-    />
+      />
+      {siteLogs.error ? (
+        <p role="alert" className="text-sm text-destructive">
+          施工日志选项加载失败：{siteLogs.error}
+        </p>
+      ) : null}
+      <DocumentEvidencePanel
+        projectId={projectId}
+        records={data.documents}
+        focusDocumentId={focusDocumentId}
+      />
+    </div>
+  );
+}
+
+/** 资料详情来源施工日志：支持深链定位，未关联/加载失败/无数据严格区分。 */
+function DocumentEvidencePanel({
+  projectId,
+  records,
+  focusDocumentId,
+}: {
+  projectId: string;
+  records: DocumentRecord[];
+  focusDocumentId?: string;
+}) {
+  const initial = focusDocumentId || records[0]?.id || "";
+  const [selectedId, setSelectedId] = useState(initial);
+  useEffect(() => {
+    setSelectedId(focusDocumentId || records[0]?.id || "");
+  }, [focusDocumentId, records]);
+  const selected = records.find((item) => item.id === selectedId);
+  const missing = Boolean(focusDocumentId && !records.some((item) => item.id === focusDocumentId));
+
+  return (
+    <section aria-label="资料关联证据" className="space-y-3 rounded border p-4">
+      <h3 className="font-medium">资料关联证据</h3>
+      <p className="text-sm text-muted-foreground">来源施工日志为只读关联，不代表资料审批或归档状态。</p>
+      <label className="grid gap-1 text-sm">
+        <span>选择资料</span>
+        <select
+          aria-label="选择资料"
+          className="rounded border px-2 py-1"
+          value={selectedId}
+          onChange={(event) => setSelectedId(event.target.value)}
+        >
+          {records.length === 0 ? <option value="">暂无资料档案</option> : null}
+          {records.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.doc_number} {item.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {missing ? (
+        <p role="alert" className="text-sm text-destructive">
+          未在当前项目找到指定的资料（{focusDocumentId}）。
+        </p>
+      ) : null}
+      {selected ? (
+        <SourceSiteLogCard key={selected.id} projectId={projectId} documentId={selected.id} />
+      ) : null}
+    </section>
   );
 }
 

@@ -42,7 +42,12 @@ from app.infrastructure.redis_client import create_redis_client
 from app.infrastructure.storage import build_storage
 from app.modules.change import InMemoryChangeRepository
 from app.modules.cost import InMemoryCostRepository
-from app.modules.document import InMemoryDocumentRepository
+from app.modules.document import (
+    DocumentSiteLogBrief,
+    InMemoryDocumentRepository,
+    SiteLogBriefLookup,
+    SiteLogDocumentLink,
+)
 from app.modules.equipment import (
     InMemoryEquipmentRepository,
     SiteLogEquipmentUsage,
@@ -67,6 +72,7 @@ from app.modules.settlement import (
     UpstreamRecord,
 )
 from app.modules.site_log import (
+    DocumentSummaryLookup,
     InMemorySiteLogRepository,
     SafetyInspectionLookup,
     SiteLog,
@@ -361,6 +367,49 @@ def build_subcontract_record_lookup(app: FastAPI) -> SubcontractRecordLookup:
     return lookup
 
 
+def build_document_site_log_lookup(app: FastAPI) -> SiteLogBriefLookup:
+    """资料模块只读校验施工日志：取原始只读快照，不回调施工日志详情组装。"""
+
+    def lookup(project_id: str, site_log_id: str) -> DocumentSiteLogBrief | None:
+        for item in app.state.site_log_repository.list_raw_logs(project_id):
+            if item.id != site_log_id:
+                continue
+            if item.project_id != project_id:
+                return None
+            return DocumentSiteLogBrief(
+                log_id=item.id,
+                log_no=item.log_no,
+                log_date=item.log_date,
+                construction_location=item.construction_location,
+                content_summary=_site_log_content_summary(item),
+                project_id=item.project_id,
+            )
+        return None
+
+    return lookup
+
+
+def _site_log_content_summary(log: SiteLog) -> str:
+    """施工内容摘要：优先取日志概述，其次取首条工序内容，只读拼接已有字段。"""
+    overview = (log.overview or "").strip()
+    if overview:
+        return overview[:200]
+    for item in log.work_items:
+        content = (item.content or "").strip()
+        if content:
+            return content[:200]
+    return ""
+
+
+def build_site_log_document_lookup(app: FastAPI) -> DocumentSummaryLookup:
+    """施工日志反向只读摘要：调用资料仓储的纯本地只读快照，不持有施工日志业务锁。"""
+
+    def lookup(project_id: str, site_log_id: str) -> list[SiteLogDocumentLink]:
+        return app.state.document_repository.list_site_log_documents(project_id, site_log_id)
+
+    return lookup
+
+
 def build_document_link_resolver(
     app: FastAPI,
 ) -> Callable[[str, str, str], tuple[str, str] | None]:
@@ -638,6 +687,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 资料模块：跨模块关联只通过只读查询校验项目归属，不修改其它模块存储
     app.state.document_repository = InMemoryDocumentRepository(
         link_resolver=build_document_link_resolver(app),
+        site_log_lookup=build_document_site_log_lookup(app),
     )
     # 变更模块：WBS / 计划 / 合同 / 成本科目 / 分包 / 资料 均只读校验
     app.state.change_repository = InMemoryChangeRepository(
@@ -781,6 +831,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         safety_inspection_lookup=build_safety_inspection_lookup(app),
         site_log_safety_issue_lookup=build_site_log_safety_issue_lookup(app),
         subcontract_record_lookup=build_subcontract_record_lookup(app),
+        document_lookup=build_site_log_document_lookup(app),
     )
     app.state.site_log_service = SiteLogService(app.state.site_log_repository)
 

@@ -63,6 +63,8 @@ export interface SectionProps {
   error?: unknown;
   onRetry?: () => void;
   run: RunAction;
+  /** 深链带来的资料定位：资料详情来源日志跳转后直接选中该资料。 */
+  focusDocumentId?: string;
 }
 
 export const DOCUMENT_STATUS_LABELS: Record<string, string> = {

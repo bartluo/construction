@@ -31,6 +31,8 @@ const apiMocks = vi.hoisted(() => ({
   listDocumentVersions: vi.fn(),
   listDocumentWarnings: vi.fn(),
   getDocumentStatistics: vi.fn(),
+  getDocumentSiteLog: vi.fn(),
+  listSiteLogs: vi.fn(),
   searchDocumentRecords: vi.fn(),
   listIncomingRecords: vi.fn(),
   listOutgoingRecords: vi.fn(),
@@ -54,6 +56,11 @@ vi.mock("@/lib/api-client", () => ({
     description: error instanceof Error ? error.message : "未知错误",
   }),
 }));
+
+vi.mock("@/lib/site-log-api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/site-log-api")>();
+  return { ...actual, listSiteLogs: apiMocks.listSiteLogs };
+});
 
 const SECTION_NAMES = [
   "资料总览",
@@ -160,6 +167,7 @@ function mockDocumentData(projectId: string, status = "draft") {
         safety_record_id: null,
         equipment_record_id: null,
         labor_record_id: null,
+        site_log_id: null,
         current_version: 1,
         status,
         attachments: [],
@@ -173,6 +181,8 @@ function mockDocumentData(projectId: string, status = "draft") {
   );
 
   apiMocks.listDocumentEvents.mockResolvedValue(envelope([statusEvent("create", "draft")]));
+  apiMocks.getDocumentSiteLog.mockResolvedValue(envelope(null));
+  apiMocks.listSiteLogs.mockResolvedValue(envelope({ items: [] }));
 
   apiMocks.listIncomingRecords.mockResolvedValue(
     envelope([
@@ -368,6 +378,7 @@ function mockDocumentData(projectId: string, status = "draft") {
         safety_record_id: null,
         equipment_record_id: null,
         labor_record_id: null,
+        site_log_id: null,
         current_version: 1,
         status,
         attachments: [],

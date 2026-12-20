@@ -33,6 +33,7 @@ import {
   type LaborCompany,
   type LaborTeam,
   type SiteLogLaborUsage,
+  type SiteLogDocumentSummary,
   type WbsTask,
 } from "@/lib/api-client";
 import {
@@ -714,6 +715,87 @@ function SubcontractRecordsCard({
   );
 }
 
+const DOCUMENT_STATUS_LABELS: Record<string, string> = {
+  draft: "草稿",
+  submitted: "已提交",
+  reviewing: "审核中",
+  approved: "已通过",
+  rejected: "已退回",
+  archived: "已归档",
+  voided: "已作废",
+};
+
+function LinkedDocumentsCard({
+  items,
+  error,
+  projectId,
+}: {
+  items: SiteLogDocumentSummary[];
+  error: unknown;
+  projectId: string;
+}) {
+  return (
+    <section aria-label="关联工程资料" className="space-y-3 rounded-lg border p-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="font-semibold">关联工程资料</h3>
+        <span className="text-xs text-muted-foreground">只读摘要 · {items.length} 条</span>
+      </div>
+      {error !== null ? (
+        <p role="alert" className="text-sm text-destructive">
+          关联工程资料加载失败：{describeApiError(error).description}
+        </p>
+      ) : items.length === 0 ? (
+        <p className="text-sm text-muted-foreground">该施工日志暂无关联的工程资料。</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table aria-label="关联工程资料" className="w-full text-sm">
+            <thead className="bg-muted text-left">
+              <tr>
+                <th className="p-2">资料编号</th>
+                <th className="p-2">资料名称</th>
+                <th className="p-2">资料类别</th>
+                <th className="p-2">附件</th>
+                <th className="p-2">资料状态</th>
+                <th className="p-2">归档日期</th>
+                <th className="p-2">创建时间</th>
+                <th className="p-2">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => (
+                <tr key={item.document_id} className="border-t">
+                  <td className="p-2 font-mono">{item.doc_number || item.code}</td>
+                  <td className="p-2">{item.name}</td>
+                  <td className="p-2">{item.category_name || "—"}</td>
+                  <td className="p-2">
+                    {item.attachment_count > 0
+                      ? `${item.attachment_name || "附件"}（${item.attachment_count}）`
+                      : "—"}
+                  </td>
+                  <td className="p-2">{DOCUMENT_STATUS_LABELS[item.status] ?? item.status}</td>
+                  <td className="p-2">{item.archived_date ?? "—"}</td>
+                  <td className="p-2">{formatDateTime(item.created_at)}</td>
+                  <td className="p-2">
+                    <Link
+                      aria-label={`查看工程资料 ${item.doc_number || item.code}`}
+                      className="text-blue-600 underline"
+                      href={`/documents?projectId=${encodeURIComponent(
+                        projectId,
+                      )}&documentId=${encodeURIComponent(item.document_id)}`}
+                    >
+                      查看详情
+                    </Link>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function OverviewSection({ data, statistics, error, projectId }: SectionProps) {
   if (!data && !statistics) return <EmptyNotice />;
   return (
@@ -763,6 +845,11 @@ function OverviewSection({ data, statistics, error, projectId }: SectionProps) {
         <SafetyIssuesCard items={data.safety_issues ?? []} error={error} />
         <SubcontractRecordsCard
           items={data.subcontract_records ?? []}
+          error={error}
+          projectId={projectId}
+        />
+        <LinkedDocumentsCard
+          items={data.documents ?? []}
           error={error}
           projectId={projectId}
         />

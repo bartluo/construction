@@ -1047,7 +1047,7 @@ describe("施工日志工作台", () => {
     await renderWorkspace();
     expect(await screen.findByText("安全隐患与整改进展")).toBeTruthy();
     expect(screen.getByText(/暂无关联的安全隐患/)).toBeTruthy();
-    expect(within(screen.getByRole("tabpanel")).getAllByText("只读摘要 · 0 条").length).toBe(3);
+    expect(within(screen.getByRole("tabpanel")).getAllByText("只读摘要 · 0 条").length).toBe(4);
   });
 
   it("安全隐患摘要加载失败时展示真实错误而不是空数据", async () => {

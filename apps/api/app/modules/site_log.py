@@ -19,6 +19,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, model_validator
 
 from app.core.exceptions import BusinessRuleError, ConflictError, NotFoundError
+from app.modules.document import SiteLogDocumentLink
 
 # ---------------------------------------------------------------------------
 # 数值与校验辅助
@@ -499,6 +500,7 @@ class SiteLogDetail(SiteLog):
     safety_inspections: list[SiteLogSafetyInspection] = Field(default_factory=list)
     safety_issues: list[SiteLogSafetyIssue] = Field(default_factory=list)
     subcontract_records: list[SiteLogSubcontractRecord] = Field(default_factory=list)
+    documents: list[SiteLogDocumentLink] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -602,6 +604,10 @@ class SubcontractRecordLookup(Protocol):
     def __call__(
         self, project_id: str, site_log_id: str
     ) -> list[SiteLogSubcontractRecord]: ...
+
+
+class DocumentSummaryLookup(Protocol):
+    def __call__(self, project_id: str, site_log_id: str) -> list[SiteLogDocumentLink]: ...
 
 
 class ProjectExists(Protocol):
@@ -731,6 +737,7 @@ class InMemorySiteLogRepository:
         safety_inspection_lookup: SafetyInspectionLookup | None = None,
         site_log_safety_issue_lookup: SiteLogSafetyIssueLookup | None = None,
         subcontract_record_lookup: SubcontractRecordLookup | None = None,
+        document_lookup: DocumentSummaryLookup | None = None,
     ) -> None:
         self._lock = RLock()
         self._logs: dict[str, dict[str, SiteLog]] = {}
@@ -747,6 +754,7 @@ class InMemorySiteLogRepository:
         self._safety_inspection_lookup = safety_inspection_lookup
         self._site_log_safety_issue_lookup = site_log_safety_issue_lookup
         self._subcontract_record_lookup = subcontract_record_lookup
+        self._document_lookup = document_lookup
 
     # ---- bucket helpers ----
     def _bucket(self, project_id: str) -> dict[str, SiteLog]:
@@ -843,6 +851,16 @@ class InMemorySiteLogRepository:
                 seen_record_ids.add(record.record_id)
                 record_summaries.append(record.model_copy(deep=True))
             detail.subcontract_records = record_summaries
+        if self._document_lookup is not None:
+            documents = self._document_lookup(log.project_id, log.id)
+            seen_document_ids: set[str] = set()
+            document_summaries: list[SiteLogDocumentLink] = []
+            for document in documents:
+                if document.document_id in seen_document_ids:
+                    continue
+                seen_document_ids.add(document.document_id)
+                document_summaries.append(document.model_copy(deep=True))
+            detail.documents = document_summaries
         return detail
 
     def _check_equipment(self, project_id: str, equipment_id: str | None) -> None:
