@@ -70,6 +70,7 @@ REASON_NO_PROCUREMENT = "该入库单未登记采购来源关联，无法追溯�
 REASON_MOVEMENT_MISSING = "关联的库存流水不存在或不属于当前项目"
 REASON_ISSUE_PARTIAL_INVALID = "出库流水的入库来源分配部分失效，失效数量不计入可核实来源"
 REASON_ISSUE_UNCOVERED = "出库流水的有效入库来源分配未覆盖全部出库数量"
+REASON_ALLOCATION_INACTIVE = "入库来源分配记录状态不是 active，已标记失效"
 
 
 def _quantize(value: Decimal) -> Decimal:
@@ -826,7 +827,16 @@ class SiteMaterialTraceService:
             note=record.note,
             created_at=record.created_at.isoformat(),
         )
-        if inbound is None or inbound.document_type != "receipt":
+        if record.status != "active":
+            trace.status = "source_invalid"
+            trace.untraceable_reason = REASON_ALLOCATION_INACTIVE
+            return trace
+        if inbound is None:
+            trace.status = "source_invalid"
+            trace.untraceable_reason = REASON_ISSUE_SOURCE_INVALID
+            return trace
+        if inbound.document_type != "receipt" or inbound.direction != "in":
+            trace.status = "source_invalid"
             trace.untraceable_reason = REASON_ISSUE_SOURCE_INVALID
             return trace
         trace.inbound_movement = MovementTrace(
@@ -850,6 +860,7 @@ class SiteMaterialTraceService:
         try:
             receipt = self._materials.get_receipt(project_id, inbound.document_id)
         except NotFoundError:
+            trace.status = "source_invalid"
             trace.untraceable_reason = REASON_ISSUE_SOURCE_INVALID
             return trace
         trace.receipt = self._receipt_trace(receipt, inbound.material_id)

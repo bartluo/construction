@@ -61,6 +61,7 @@ REASON_OUTBOUND_EXCEEDED = "累计分配数量超过出库流水的有效出库�
 REASON_INBOUND_EXCEEDED = "累计分配数量超过入库流水的有效可分配数量"
 REASON_DUPLICATE = "该出库流水已分配给此入库流水，不允许重复分配"
 REASON_SOURCE_INVALID = "来源入库流水已失效（冲销、调拨、盘点或退料），分配不可追溯"
+REASON_ALLOCATION_INACTIVE = "来源分配记录状态不是 active，已标记失效"
 
 
 def _quantize(value: Decimal) -> Decimal:
@@ -574,12 +575,16 @@ class InventorySourceAllocationService:
             note=record.note,
             created_at=record.created_at.isoformat(),
         )
+        if record.status != "active":
+            view.status = "source_invalid"
+            view.untraceable_reason = REASON_ALLOCATION_INACTIVE
+            return view
         if inbound is None:
             view.status = "source_invalid"
             view.untraceable_reason = REASON_INBOUND_MISSING
             return view
         view.inbound_movement = _movement_brief(inbound)
-        if inbound.document_type != INBOUND_ALLOCATABLE_TYPE:
+        if inbound.document_type != INBOUND_ALLOCATABLE_TYPE or inbound.direction != "in":
             view.status = "source_invalid"
             view.untraceable_reason = REASON_SOURCE_INVALID
             return view

@@ -25,7 +25,11 @@ from app.modules.inventory_source_allocation import (
     REASON_OUTBOUND_EXCEEDED,
 )
 from app.modules.site_material_trace import (
+    REASON_ALLOCATION_INACTIVE as REASON_TRACE_ALLOCATION_INACTIVE,
+)
+from app.modules.site_material_trace import (
     REASON_ISSUE_NO_INBOUND,
+    REASON_ISSUE_PARTIAL_INVALID,
     REASON_RECEIPT_REVERSED,
 )
 
@@ -1592,3 +1596,192 @@ def test_fix01_regression_valid_then_reverse(client: TestClient) -> None:
     assert link["uncovered_quantity"] == "5.000"
     assert link["allocation_status"] != "full"
     assert link["traceable"] is False
+
+
+def _mark_source_invalid(client: TestClient, project_id: str, allocation_id: str) -> None:
+    """直接把已登记分配记录置为 source_invalid，模拟历史失效数据（仅测试使用）。"""
+    repo = client.app.state.inventory_source_allocation_repository
+    bucket = repo._records[project_id]
+    for index, record in enumerate(bucket):
+        if record.id == allocation_id:
+            bucket[index] = record.model_copy(update={"status": "source_invalid"})
+            return
+    raise AssertionError(f"未找到分配记录 {allocation_id}")
+
+
+def _fix02_scenario(client: TestClient, project_id: str) -> dict[str, Any]:
+    ctx = _fix01_scenario(client, project_id)
+    ctx["allocation_a"] = _allocate(
+        client,
+        project_id,
+        outbound_movement_id=ctx["movement"]["id"],
+        inbound_movement_id=ctx["inbound_a"]["id"],
+        quantity="5",
+    )
+    ctx["allocation_b"] = _allocate(
+        client,
+        project_id,
+        outbound_movement_id=ctx["movement"]["id"],
+        inbound_movement_id=ctx["inbound_b"]["id"],
+        quantity="5",
+    )
+    return ctx
+
+
+def test_fix02_active_source_is_traceable(client: TestClient) -> None:
+    """active + 有效入库流水 + 未冲销入库单：有效来源。"""
+    project_id = _project(client, "FY01")
+    ctx = _fix02_scenario(client, project_id)
+    link, _, _ = _trace_link(
+        client,
+        project_id,
+        material_id=ctx["material"]["id"],
+        movement_id=ctx["movement"]["id"],
+        quantity="10",
+    )
+    assert all(source["traceable"] for source in link["sources"])
+    assert link["valid_allocated_quantity"] == "10.000"
+    assert link["allocation_status"] == "full"
+    assert link["traceable"] is True
+
+
+def test_fix02_source_invalid_record_rejected(client: TestClient) -> None:
+    """source_invalid + 其他条件全部有效：仍然必须是失效来源并给出原因。"""
+    project_id = _project(client, "FY02")
+    ctx = _fix02_scenario(client, project_id)
+    _mark_source_invalid(client, project_id, ctx["allocation_b"]["id"])
+    link, _, _ = _trace_link(
+        client,
+        project_id,
+        material_id=ctx["material"]["id"],
+        movement_id=ctx["movement"]["id"],
+        quantity="10",
+    )
+    invalid_source = next(
+        source for source in link["sources"] if source["allocation_id"] == ctx["allocation_b"]["id"]
+    )
+    assert invalid_source["traceable"] is False
+    assert invalid_source["status"] == "source_invalid"
+    assert invalid_source["untraceable_reason"] == REASON_TRACE_ALLOCATION_INACTIVE
+    assert all(source["traceable"] for source in link["sources"] if source is not invalid_source)
+
+
+def test_fix02_source_invalid_excluded_from_valid_quantity(client: TestClient) -> None:
+    project_id = _project(client, "FY03")
+    ctx = _fix02_scenario(client, project_id)
+    _mark_source_invalid(client, project_id, ctx["allocation_b"]["id"])
+    link, _, _ = _trace_link(
+        client,
+        project_id,
+        material_id=ctx["material"]["id"],
+        movement_id=ctx["movement"]["id"],
+        quantity="10",
+    )
+    assert link["valid_allocated_quantity"] == "5.000"
+    assert link["total_allocated_quantity"] == "10.000"
+
+
+def test_fix02_source_invalid_counted_as_invalid_quantity(client: TestClient) -> None:
+    project_id = _project(client, "FY04")
+    ctx = _fix02_scenario(client, project_id)
+    _mark_source_invalid(client, project_id, ctx["allocation_b"]["id"])
+    link, _, _ = _trace_link(
+        client,
+        project_id,
+        material_id=ctx["material"]["id"],
+        movement_id=ctx["movement"]["id"],
+        quantity="10",
+    )
+    assert link["invalid_allocated_quantity"] == "5.000"
+    assert link["uncovered_quantity"] == "5.000"
+    assert link["total_allocated_quantity"] == "10.000"
+
+
+def test_fix02_source_invalid_blocks_full_status(client: TestClient) -> None:
+    project_id = _project(client, "FY05")
+    ctx = _fix02_scenario(client, project_id)
+    _mark_source_invalid(client, project_id, ctx["allocation_b"]["id"])
+    sources = _data(client.get(_aurl(project_id, f"/outbounds/{ctx['movement']['id']}")))
+    assert sources["totals"]["status"] == "partial"
+    assert sources["totals"]["valid_allocated_quantity"] == "5.000"
+    assert sources["totals"]["invalid_allocated_quantity"] == "5.000"
+    assert sources["totals"]["remaining_quantity"] == "5.000"
+    invalid_row = next(
+        item for item in sources["allocations"] if item["id"] == ctx["allocation_b"]["id"]
+    )
+    assert invalid_row["status"] == "source_invalid"
+    assert invalid_row["traceable"] is False
+
+
+def test_fix02_source_invalid_blocks_traceability(client: TestClient) -> None:
+    project_id = _project(client, "FY06")
+    ctx = _fix02_scenario(client, project_id)
+    _mark_source_invalid(client, project_id, ctx["allocation_b"]["id"])
+    link, _, _ = _trace_link(
+        client,
+        project_id,
+        material_id=ctx["material"]["id"],
+        movement_id=ctx["movement"]["id"],
+        quantity="10",
+    )
+    assert link["traceable"] is False
+    assert link["allocation_status"] == "partial"
+    assert link["untraceable_reason"] == REASON_ISSUE_PARTIAL_INVALID
+
+
+def test_fix02_project_summary_excludes_source_invalid(client: TestClient) -> None:
+    project_id = _project(client, "FY07")
+    ctx = _fix02_scenario(client, project_id)
+    _mark_source_invalid(client, project_id, ctx["allocation_b"]["id"])
+    summary = _data(client.get(_aurl(project_id)))
+    assert summary["valid_allocated_quantity"] == "5.000"
+    assert summary["invalid_allocated_quantity"] == "5.000"
+    assert summary["fully_allocated_outbound_count"] == 0
+    assert summary["uncovered_outbound_quantity"] == "5.000"
+
+
+def test_fix02_wbs_summary_excludes_source_invalid(client: TestClient) -> None:
+    project_id = _project(client, "FY08")
+    ctx = _fix02_scenario(client, project_id)
+    _mark_source_invalid(client, project_id, ctx["allocation_b"]["id"])
+    _, task_id, _ = _trace_link(
+        client,
+        project_id,
+        material_id=ctx["material"]["id"],
+        movement_id=ctx["movement"]["id"],
+        quantity="10",
+    )
+    summary = _data(client.get(_aurl(project_id, f"/wbs/{task_id}")))
+    assert summary["total_allocated"] == "5.000"
+    assert summary["total_invalid_allocated"] == "5.000"
+    assert summary["rows"][0]["allocated_quantity"] == "5.000"
+    assert summary["rows"][0]["invalid_allocated_quantity"] == "5.000"
+
+
+def test_fix02_receipt_summary_marks_source_invalid(client: TestClient) -> None:
+    project_id = _project(client, "FY09")
+    ctx = _fix02_scenario(client, project_id)
+    _mark_source_invalid(client, project_id, ctx["allocation_b"]["id"])
+    summary = _data(client.get(_aurl(project_id, f"/receipts/{ctx['receipt_b']['id']}")))
+    assert summary["allocated_quantity"] == "5.000"
+    assert summary["valid_allocated_quantity"] == "0.000"
+    assert summary["invalid_allocated_quantity"] == "5.000"
+    assert summary["destinations"][0]["status"] == "source_invalid"
+    assert summary["destinations"][0]["traceable"] is False
+
+
+def test_fix02_query_keeps_original_records(client: TestClient) -> None:
+    project_id = _project(client, "FY10")
+    ctx = _fix02_scenario(client, project_id)
+    _mark_source_invalid(client, project_id, ctx["allocation_b"]["id"])
+    before_allocations = _data(client.get(_aurl(project_id, "/allocations")))
+    before_movements = _movement_count(client, project_id)
+    before_receipt = _data(client.get(_murl(project_id, f"/receipts/{ctx['receipt_b']['id']}")))
+    _data(client.get(_aurl(project_id, f"/outbounds/{ctx['movement']['id']}")))
+    _data(client.get(_aurl(project_id, f"/inbounds/{ctx['inbound_b']['id']}")))
+    _data(client.get(_aurl(project_id)))
+    after_allocations = _data(client.get(_aurl(project_id, "/allocations")))
+    after_receipt = _data(client.get(_murl(project_id, f"/receipts/{ctx['receipt_b']['id']}")))
+    assert after_allocations == before_allocations
+    assert _movement_count(client, project_id) == before_movements
+    assert after_receipt == before_receipt
