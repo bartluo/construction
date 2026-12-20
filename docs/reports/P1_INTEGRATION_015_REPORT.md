@@ -8,7 +8,7 @@
 | 分支 | main |
 | 起始基线（origin/main） | `e0a5f43609fff0f176ae05c0fad81d21d2e70e29` |
 | 功能提交 | `a84035d0bd7ec2d7a10943b4518d1862f1df3efe` — `feat(integration): link procurement acceptance with material receipts` |
-| 报告提交 | `docs(reports): add procurement material receipt integration report` |
+| 报告提交 | `e0cb3cd5e8488f9b4c4ea1d4f2fa9e63f706fa73` — `docs(reports): add procurement material receipt integration report` |
 
 开始前执行了 `git fetch origin --prune`，确认工作区干净、本地 main 与 origin/main 一致、远程未前进，因此以 `e0a5f43` 为实际基线。功能提交已推送，`origin/main` = `a84035d0bd7ec2d7a10943b4518d1862f1df3efe`。
 
