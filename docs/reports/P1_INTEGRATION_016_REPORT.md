@@ -145,7 +145,7 @@
 | `6d35cb7` | frontend-ci | 50597124307 | success | web-check success |
 | `6d35cb7` | backend-ci | 未触发 | — | 该提交仅改动前端测试文件，workflow 未运行；后端 CI 结论以 `b4eb359` 的 50596840183 为准 |
 
-说明：`b4eb359` 的前端失败为测试代码类型标注问题，不影响功能实现；已通过 `6d35cb7` 修复并以 50597124307 复验成功。修复后本地以 `tsc --noEmit --incremental false` 全量复检通过。
+说明：`b4eb359` 的前端失败为测试代码类型标注问题，不影响功能实现；已通过 `6d35cb7` 修复并以 50597124307 复验成功。修复后本地以 `tsc --noEmit --incremental false` 全量复检通过。报告提交 `d4736c5` 仅含文档，workflow 未触发（`gh run list --commit d4736c5` 为空），不改变上述结论。
 
 ## 11. 数据库边界及未执行项
 
