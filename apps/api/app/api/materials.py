@@ -32,6 +32,7 @@ from app.modules.materials import (
     WarehouseInput,
     WarehousePatch,
 )
+from app.modules.procurement_material_link import ProcurementMaterialLinkService
 
 NOTICE = "DEMO ONLY: no authentication or permissions; data is runtime-only and lost on restart."
 
@@ -463,6 +464,16 @@ def get_receipt(
     return result(repo.get_receipt(project_id, receipt_id))
 
 
+@router.get("/receipts/{receipt_id}/procurement-source", description=NOTICE)
+def get_receipt_procurement_source(
+    project_id: str, receipt_id: str, request: Request
+) -> dict[str, Any]:
+    """材料侧只读查询：入库单的采购来源。非采购来源返回 is_procurement=False。"""
+    projects_repository(request).get(project_id)
+    service: ProcurementMaterialLinkService = request.app.state.procurement_material_link_service
+    return result(service.material_source(project_id, receipt_id))
+
+
 @router.patch("/receipts/{receipt_id}", description=NOTICE)
 def update_receipt(
     project_id: str,
@@ -684,9 +695,7 @@ def list_alerts(
     _ensure_project(request, project_id)
     return _page(
         request,
-        repo.list_alerts(
-            project_id, warehouse_id=warehouse_id, category_id=category_id
-        ),
+        repo.list_alerts(project_id, warehouse_id=warehouse_id, category_id=category_id),
         limit=limit,
         page=page,
         cursor=cursor,

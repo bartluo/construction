@@ -49,6 +49,8 @@ import {
   type StockMovementFilters,
 } from "@/lib/api-client";
 
+import { ProcurementSourcePanel } from "../procurement/material-link-panel";
+
 import {
   DOCUMENT_STATUS_LABELS,
   DOCUMENT_STATUS_TONES,
@@ -289,7 +291,8 @@ export function ReceiptsSection({
   run,
   onRetry,
   error,
-}: DocumentSectionProps<MaterialReceipt>) {
+  initialDetailId = "",
+}: DocumentSectionProps<MaterialReceipt> & { initialDetailId?: string }) {
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("");
@@ -300,8 +303,13 @@ export function ReceiptsSection({
   const [form, setForm] = useState<ReceiptForm | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [formError, setFormError] = useState("");
-  const [detailId, setDetailId] = useState("");
+  const [detailId, setDetailId] = useState(initialDetailId);
   const [pending, setPending] = useState<{ item: MaterialReceipt; action: "confirm" | "reverse" } | null>(null);
+
+  // 深链或项目切换：跟随外部指定重新定位入库单详情。
+  useEffect(() => {
+    setDetailId(initialDetailId);
+  }, [initialDetailId, projectId]);
 
   const filtered = useMemo(
     () =>
@@ -534,6 +542,7 @@ export function ReceiptsSection({
             <h4 className="text-sm font-medium">明细</h4>
             <DocumentLines lines={detail.lines} quantityLabel="入库数量" />
           </div>
+          <ProcurementSourcePanel projectId={projectId} receiptId={detail.id} />
         </DetailPanel>
       ) : null}
       <ConfirmDialog

@@ -63,6 +63,7 @@ export function ProcurementWorkspace() {
   const [projectsError, setProjectsError] = useState<unknown>(null);
   const [projectRefresh, setProjectRefresh] = useState(0);
   const [projectId, setProjectId] = useState("");
+  const [linkedOrderId, setLinkedOrderId] = useState("");
 
   const [data, setData] = useState<ProcurementData>(emptyData);
   const [loading, setLoading] = useState(false);
@@ -74,6 +75,12 @@ export function ProcurementWorkspace() {
 
   useEffect(() => {
     let current = true;
+    // 深链：从材料入库单详情跳转过来时直接定位项目与订单。
+    const params = new URLSearchParams(window.location.search);
+    const linkedProject = params.get("projectId") ?? "";
+    const linkedOrder = params.get("orderId") ?? "";
+    if (linkedProject) setProjectId(linkedProject);
+    if (linkedOrder) setLinkedOrderId(linkedOrder);
     setProjectsLoading(true);
     setProjectsError(null);
     listProjects({ page: 1, limit: 100 })
@@ -282,6 +289,7 @@ export function ProcurementWorkspace() {
             saving={saving}
             run={run}
             onRetry={reload}
+            initialOrderId={linkedOrderId}
           />
           <LedgerSection
             projectId={projectId}

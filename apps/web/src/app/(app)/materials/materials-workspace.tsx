@@ -72,6 +72,21 @@ export function MaterialsWorkspace() {
   const [actionError, setActionError] = useState<unknown>(null);
   const [actionMessage, setActionMessage] = useState("");
   const [activeSection, setActiveSection] = useState<MaterialSectionName>("物料总览");
+  const [linkedReceiptId, setLinkedReceiptId] = useState("");
+  const [linkedReceiptProjectId, setLinkedReceiptProjectId] = useState("");
+
+  // 深链：从采购订单详情跳转过来时，直接定位项目并打开入库单详情。
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const linkedProject = params.get("projectId") ?? "";
+    const linkedReceipt = params.get("receiptId") ?? "";
+    if (linkedProject) setProjectId(linkedProject);
+    if (linkedReceipt) {
+      setLinkedReceiptId(linkedReceipt);
+      setLinkedReceiptProjectId(linkedProject);
+      setActiveSection("入库管理");
+    }
+  }, []);
 
   useEffect(() => {
     let current = true;
@@ -95,10 +110,15 @@ export function MaterialsWorkspace() {
   }, [projectRefresh]);
 
   useEffect(() => {
-    setActiveSection("物料总览");
+    // 深链入库单只属于其来源项目；项目切换后必须清除，避免用旧项目单号查询新项目。
+    if (linkedReceiptId && linkedReceiptProjectId !== projectId) {
+      setLinkedReceiptId("");
+      return;
+    }
+    if (!linkedReceiptId) setActiveSection("物料总览");
     setActionError(null);
     setActionMessage("");
-  }, [projectId]);
+  }, [projectId, linkedReceiptId, linkedReceiptProjectId]);
 
   useEffect(() => {
     if (!projectId) {
@@ -219,7 +239,7 @@ export function MaterialsWorkspace() {
       case "库存查询":
         return <StocksSection {...common} stocks={data.stocks} warehouses={data.warehouses} materials={data.materials} categories={data.categories} units={data.units} />;
       case "入库管理":
-        return <ReceiptsSection {...common} rows={data.receipts} warehouses={data.warehouses} materials={data.materials} />;
+        return <ReceiptsSection {...common} rows={data.receipts} warehouses={data.warehouses} materials={data.materials} initialDetailId={linkedReceiptProjectId === projectId ? linkedReceiptId : ""} />;
       case "出库管理":
         return <IssuesSection {...common} rows={data.issues} warehouses={data.warehouses} materials={data.materials} />;
       case "仓库调拨":

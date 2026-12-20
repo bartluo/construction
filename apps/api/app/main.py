@@ -68,6 +68,10 @@ from app.modules.labor import (
 from app.modules.logistics import InMemoryLogisticsRepository
 from app.modules.materials import InMemoryMaterialsRepository
 from app.modules.procurement import InMemoryProcurementRepository
+from app.modules.procurement_material_link import (
+    InMemoryProcurementMaterialLinkRepository,
+    ProcurementMaterialLinkService,
+)
 from app.modules.projects import InMemoryProjectRepository
 from app.modules.quality import InMemoryQualityRepository
 from app.modules.safety import InMemorySafetyRepository
@@ -433,8 +437,8 @@ def build_document_change_lookup(app: FastAPI) -> DocumentChangeLookup:
     """资料反向关联工程变更：调用变更仓储的纯本地只读快照，不持有资料业务锁。"""
 
     def lookup(project_id: str, document_id: str) -> list[DocumentChangeLink]:
-        briefs: list[DocumentChangeBrief] = (
-            app.state.change_repository.list_document_change_briefs(project_id, document_id)
+        briefs: list[DocumentChangeBrief] = app.state.change_repository.list_document_change_briefs(
+            project_id, document_id
         )
         summaries = [
             DocumentChangeLink(
@@ -644,6 +648,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.cost_repository = InMemoryCostRepository()
     app.state.procurement_repository = InMemoryProcurementRepository()
     app.state.materials_repository = InMemoryMaterialsRepository()
+    # 采购验收与材料入库关联只保存关联登记，双向查询全部只读，不改变库存或采购状态
+    app.state.procurement_material_link_repository = InMemoryProcurementMaterialLinkRepository(
+        projects=app.state.project_repository,
+        procurement=app.state.procurement_repository,
+        materials=app.state.materials_repository,
+    )
+    app.state.procurement_material_link_service = ProcurementMaterialLinkService(
+        links=app.state.procurement_material_link_repository,
+        procurement=app.state.procurement_repository,
+        materials=app.state.materials_repository,
+    )
     app.state.logistics_repository = InMemoryLogisticsRepository()
     # 质量模块只通过只读查询关联 WBS 任务与物料档案，不写入其它模块存储
     app.state.quality_repository = InMemoryQualityRepository(
@@ -849,17 +864,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 施工日志：关联上游数据仅只读校验项目归属，不修改任何上游台账
     app.state.site_log_repository = InMemorySiteLogRepository(
         project_exists=lambda project_id: app.state.project_repository.get(project_id) is not None,
-        wbs_lookup=lambda project_id, task_id: (
-            app.state.task_repository.get_raw(project_id, task_id)
+        wbs_lookup=lambda project_id, task_id: app.state.task_repository.get_raw(
+            project_id, task_id
         ),
         labor_lookup=lambda project_id, person_id: app.state.labor_repository.get_person(
             project_id, person_id
         ),
-        labor_company_lookup=lambda project_id, company_id: (
-            app.state.labor_repository.get_company(project_id, company_id)
+        labor_company_lookup=lambda project_id, company_id: app.state.labor_repository.get_company(
+            project_id, company_id
         ),
-        labor_team_lookup=lambda project_id, team_id: (
-            app.state.labor_repository.get_team(project_id, team_id)
+        labor_team_lookup=lambda project_id, team_id: app.state.labor_repository.get_team(
+            project_id, team_id
         ),
         equipment_lookup=lambda project_id, equipment_id: (
             app.state.equipment_repository.get_equipment(project_id, equipment_id)

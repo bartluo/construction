@@ -32,6 +32,7 @@ import {
   today,
 } from "./shared";
 import { badge, type RunAction } from "./types";
+import { OrderMaterialLinksPanel } from "./material-link-panel";
 
 interface ReceiptsSectionProps {
   projectId: string;
@@ -41,6 +42,7 @@ interface ReceiptsSectionProps {
   saving: boolean;
   run: RunAction;
   onRetry: () => void;
+  initialOrderId?: string;
 }
 
 interface ReceiptDraftLine {
@@ -79,8 +81,9 @@ export function ReceiptsSection({
   saving,
   run,
   onRetry,
+  initialOrderId = "",
 }: ReceiptsSectionProps) {
-  const [orderId, setOrderId] = useState("");
+  const [orderId, setOrderId] = useState(initialOrderId);
   const [detail, setDetail] = useState<OrderDetail | null>(null);
   const [detailError, setDetailError] = useState<unknown>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -113,6 +116,11 @@ export function ReceiptsSection({
   const [returnError, setReturnError] = useState("");
 
   const [scope, setScope] = useState<"order" | "all">("order");
+
+  // 深链或项目切换：跟随外部指定重新定位订单，避免沿用上一项目的订单。
+  useEffect(() => {
+    setOrderId(initialOrderId);
+  }, [initialOrderId, projectId]);
 
   useEffect(() => {
     if (!orderId) {
@@ -402,6 +410,7 @@ export function ReceiptsSection({
           <p className="text-xs text-muted-foreground">
             订单金额 {formatMoney(detail.total_amount)} · 待验收说明：{detail.pending_reason || "无"}
           </p>
+          <OrderMaterialLinksPanel projectId={projectId} orderId={detail.id} />
           {registeredBatch ? (
             <p role="status" className="text-sm text-emerald-700">
               已登记待验收批次 {registeredBatch.batch_no}，共 {registeredBatch.lines.length} 条明细；请继续执行验收。

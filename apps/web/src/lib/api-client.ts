@@ -1499,6 +1499,94 @@ export function getProcurementOrder(projectId: string, orderId: string) {
   return apiGetEnvelope<OrderDetail>(`${procurementPath(projectId)}/orders/${orderId}`);
 }
 
+/** 采购明细与材料入库明细的关联视图（只读）。 */
+export interface MaterialLinkView {
+  link_id: string;
+  acceptance_id: string;
+  accepted_on: string;
+  acceptance_result: LineResult;
+  order_id: string;
+  order_code: string;
+  order_line_id: string;
+  order_line_no: number;
+  order_line_name: string;
+  unit: string;
+  procurement_receipt_id: string;
+  batch_no: number;
+  material_receipt_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  quantity: string;
+  accepted_quantity: string;
+  returned_quantity: string;
+  available_quantity: string;
+  consumed_quantity: string;
+  remaining_quantity: string;
+}
+
+export interface MaterialReceiptBrief {
+  receipt_id: string;
+  code: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  date: string;
+  status: string;
+  reversed: boolean;
+  reversal_code: string;
+  lines: Array<Record<string, string>>;
+  links: MaterialLinkView[];
+  available: boolean;
+  error_code: string;
+  message: string;
+}
+
+export interface AcceptanceLinkSummary {
+  acceptance_id: string;
+  accepted_on: string;
+  result: string;
+  lines: MaterialLinkView[];
+}
+
+export interface ProcurementLinkSummary {
+  procurement_receipt_id: string;
+  order_id: string;
+  order_code: string;
+  batch_no: number;
+  receipt_status: string;
+  received_on: string;
+  acceptances: AcceptanceLinkSummary[];
+  material_receipts: MaterialReceiptBrief[];
+  lookup_available: boolean;
+}
+
+export interface MaterialProcurementSource {
+  material_receipt_id: string;
+  is_procurement: boolean;
+  lookup_available: boolean;
+  message: string;
+  order_id: string;
+  order_code: string;
+  supplier_name: string;
+  procurement_receipt_id: string;
+  batch_no: number;
+  received_on: string;
+  lines: Array<Record<string, string>>;
+  acceptances: AcceptanceLinkSummary[];
+}
+
+export function getOrderMaterialLinks(projectId: string, orderId: string) {
+  return apiGetEnvelope<ProcurementLinkSummary[]>(
+    `${procurementPath(projectId)}/orders/${encodeURIComponent(orderId)}/material-links`,
+  );
+}
+
+export function getMaterialReceiptProcurementSource(projectId: string, receiptId: string) {
+  return apiGetEnvelope<MaterialProcurementSource>(
+    `${materialsPath(projectId)}/receipts/${encodeURIComponent(receiptId)}/procurement-source`,
+  );
+}
+
 export function updateProcurementOrder(
   projectId: string,
   orderId: string,

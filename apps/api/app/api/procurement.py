@@ -25,6 +25,11 @@ from app.modules.procurement import (
     SupplierInput,
     SupplierPatch,
 )
+from app.modules.procurement_material_link import (
+    LinkInput,
+    LinkRepository,
+    ProcurementMaterialLinkService,
+)
 from app.modules.projects import ProjectRepository
 
 router = APIRouter(prefix="/projects/{project_id}/procurement", tags=["demo procurement"])
@@ -34,8 +39,18 @@ def repository(request: Request) -> ProcurementRepository:
     return request.app.state.procurement_repository
 
 
+def link_service(request: Request) -> ProcurementMaterialLinkService:
+    return request.app.state.procurement_material_link_service
+
+
+def link_repository(request: Request) -> LinkRepository:
+    return request.app.state.procurement_material_link_repository
+
+
 RepositoryDep = Annotated[ProcurementRepository, Depends(repository)]
 ProjectRepositoryDep = Annotated[ProjectRepository, Depends(project_repository)]
+LinkServiceDep = Annotated[ProcurementMaterialLinkService, Depends(link_service)]
+LinkRepositoryDep = Annotated[LinkRepository, Depends(link_repository)]
 
 
 def _ensure_project(project_id: str, projects: ProjectRepository) -> None:
@@ -355,9 +370,7 @@ def list_receipts(
     return paginate(repo.list_receipts(project_id, order_id=order_id), limit, page, cursor)
 
 
-@router.post(
-    "/orders/{order_id}/receipts", status_code=status.HTTP_201_CREATED, description=NOTICE
-)
+@router.post("/orders/{order_id}/receipts", status_code=status.HTTP_201_CREATED, description=NOTICE)
 def register_receipt(
     project_id: str,
     order_id: str,
@@ -391,6 +404,30 @@ def register_return(
 ) -> dict[str, Any]:
     _ensure_project(project_id, projects)
     return result(repo.register_return(project_id, receipt_id, data))
+
+
+@router.get("/orders/{order_id}/material-links", description=NOTICE)
+def list_order_material_links(
+    project_id: str,
+    order_id: str,
+    service: LinkServiceDep,
+    projects: ProjectRepositoryDep,
+) -> dict[str, Any]:
+    """采购侧只读查询：该订单每个到货批次的验收记录及对应材料入库单。"""
+    _ensure_project(project_id, projects)
+    return result(service.procurement_summaries(project_id, order_id))
+
+
+@router.post("/material-links", status_code=status.HTTP_201_CREATED, description=NOTICE)
+def create_material_link(
+    project_id: str,
+    data: LinkInput,
+    links: LinkRepositoryDep,
+    projects: ProjectRepositoryDep,
+) -> dict[str, Any]:
+    """登记验收明细与材料入库单的关联。写入前完成项目、映射、单位与数量校验。"""
+    _ensure_project(project_id, projects)
+    return result(links.create(project_id, data))
 
 
 # ---------------- 采购台账 ----------------
