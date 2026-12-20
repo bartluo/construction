@@ -44,12 +44,16 @@ from app.modules.materials import (
     QUANTITY_UNIT,
     ZERO_QUANTITY,
     MaterialsRepository,
+    Receipt,
 )
 from app.modules.materials import (
     Movement as StockMovement,
 )
 from app.modules.procurement import ProcurementRepository
-from app.modules.procurement_material_link import ProcurementMaterialLinkService
+from app.modules.procurement_material_link import (
+    MaterialProcurementSource,
+    ProcurementMaterialLinkService,
+)
 from app.modules.projects import ProjectRepository
 from app.modules.site_log import MaterialUseRecord, SiteLogRepository
 from app.modules.wbs import TaskRepository
@@ -59,7 +63,8 @@ LinkStatus = Literal["active"]
 REASON_NO_MATERIAL = "使用记录未登记物料ID，无法定位物料来源"
 REASON_NO_LINK = "该使用记录未登记任何库存出库关联，无法证明出库来源"
 REASON_REVERSED_MOVEMENT = "关联的库存流水为入库冲销流水，不能作为现场消耗来源"
-REASON_ISSUE_NO_INBOUND = "出库流水来自领料单，领料单未登记入库凭据，无法追溯到材料入库单"
+REASON_ISSUE_NO_INBOUND = "出库流水未登记任何入库来源分配，无法追溯到材料入库单"
+REASON_ISSUE_SOURCE_INVALID = "出库流水的入库来源分配已失效（来源入库单冲销或来源流水无效）"
 REASON_RECEIPT_REVERSED = "材料入库单已冲销，入库凭据不再有效"
 REASON_NO_PROCUREMENT = "该入库单未登记采购来源关联，无法追溯到采购订单"
 REASON_MOVEMENT_MISSING = "关联的库存流水不存在或不属于当前项目"
@@ -67,6 +72,33 @@ REASON_MOVEMENT_MISSING = "关联的库存流水不存在或不属于当前项�
 
 def _quantize(value: Decimal) -> Decimal:
     return value.quantize(QUANTITY_UNIT, rounding=ROUND_HALF_UP)
+
+
+# ---------------------------------------------------------------------------
+# 出库来源分配（P1-INTEGRATION-017）：仅以结构化协议引用，避免与分配模块循环导入。
+# 真实的分配仓储由 ``app.modules.inventory_source_allocation`` 实现，接口保持一致。
+# ---------------------------------------------------------------------------
+
+
+class AllocationRecordLike(Protocol):
+    id: str
+    project_id: str
+    outbound_movement_id: str
+    inbound_movement_id: str
+    receipt_id: str
+    material_id: str
+    material_code: str
+    material_name: str
+    warehouse_id: str
+    warehouse_name: str
+    allocated_quantity: Decimal
+    status: str
+    note: str
+    created_at: datetime
+
+
+class AllocationRepositoryLike(Protocol):
+    def list_by_outbound(self, project_id: str, movement_id: str) -> list[AllocationRecordLike]: ...
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +324,29 @@ class ProcurementTrace(BaseModel):
     message: str = ""
 
 
+class AllocationSourceTrace(BaseModel):
+    """一条显式「出库流水 ↔ 入库流水」来源分配在追溯链中的视图（P1-INTEGRATION-017）。"""
+
+    allocation_id: str
+    outbound_movement_id: str
+    inbound_movement_id: str
+    receipt_id: str
+    material_id: str
+    material_code: str = ""
+    material_name: str = ""
+    warehouse_id: str = ""
+    warehouse_name: str = ""
+    allocated_quantity: Decimal = ZERO_QUANTITY
+    status: str = "active"
+    note: str = ""
+    created_at: str = ""
+    inbound_movement: MovementTrace | None = None
+    receipt: ReceiptTrace | None = None
+    procurement: ProcurementTrace = Field(default_factory=ProcurementTrace)
+    traceable: bool = False
+    untraceable_reason: str = ""
+
+
 class UsageLinkTrace(BaseModel):
     """一条「使用记录 ↔ 库存流水」关联的完整追溯结果。"""
 
@@ -307,6 +362,10 @@ class UsageLinkTrace(BaseModel):
     movement: MovementTrace | None = None
     receipt: ReceiptTrace | None = None
     procurement: ProcurementTrace = Field(default_factory=ProcurementTrace)
+    allocated_quantity: Decimal = ZERO_QUANTITY
+    unallocated_quantity: Decimal = ZERO_QUANTITY
+    allocation_status: Literal["unallocated", "partial", "full", "invalid"] = "unallocated"
+    sources: list[AllocationSourceTrace] = Field(default_factory=list)
     traceable: bool = False
     untraceable_reason: str = ""
 
@@ -429,6 +488,7 @@ class SiteMaterialTraceService:
         procurement: ProcurementRepository,
         wbs: TaskRepository,
         procurement_links: ProcurementMaterialLinkService,
+        allocations: AllocationRepositoryLike,
     ) -> None:
         self._links = links
         self._projects = projects
@@ -437,6 +497,7 @@ class SiteMaterialTraceService:
         self._procurement = procurement
         self._wbs = wbs
         self._procurement_links = procurement_links
+        self._allocations = allocations
 
     # -- 公共入口 ----------------------------------------------------------
 
@@ -665,9 +726,8 @@ class SiteMaterialTraceService:
         if movement.document_type in ("receipt_reverse", "transfer"):
             base.untraceable_reason = REASON_REVERSED_MOVEMENT
             return base
-        if movement.document_type == "issue":
-            base.untraceable_reason = REASON_ISSUE_NO_INBOUND
-            return base
+        if movement.document_type in ("issue", "requisition"):
+            return self._issue_link_trace(project_id, base, movement)
         if movement.document_type != "receipt":
             base.untraceable_reason = (
                 f"出库流水来源单据类型 {movement.document_type} 不在追溯范围内"
@@ -678,11 +738,119 @@ class SiteMaterialTraceService:
         except NotFoundError:
             base.untraceable_reason = "出库流水引用的材料入库单不存在"
             return base
+        base.receipt = self._receipt_trace(receipt, movement.material_id)
+        source = self._procurement_links.material_source(project_id, receipt.id)
+        base.procurement = self._procurement_trace(source)
+        if base.receipt.reversed:
+            base.untraceable_reason = REASON_RECEIPT_REVERSED
+            return base
+        base.traceable = True
+        return base
+
+    def _issue_link_trace(
+        self,
+        project_id: str,
+        base: UsageLinkTrace,
+        movement: StockMovement,
+    ) -> UsageLinkTrace:
+        """领料出库流水：来源链只由显式分配记录成立，不做任何猜测。"""
+        allocations = self._allocations.list_by_outbound(project_id, movement.id)
+        if not allocations:
+            base.untraceable_reason = REASON_ISSUE_NO_INBOUND
+            return base
+        movements = {item.id: item for item in self._materials.list_movements(project_id)}
+        sources = [
+            self._allocation_source_trace(project_id, item, movements.get(item.inbound_movement_id))
+            for item in allocations
+        ]
+        allocated = sum((item.allocated_quantity for item in allocations), ZERO_QUANTITY)
+        base.sources = sources
+        base.allocated_quantity = _quantize(allocated)
+        base.unallocated_quantity = _quantize(movement.quantity - allocated)
+        valid = [item for item in sources if item.traceable]
+        if not valid:
+            base.allocation_status = "invalid"
+            base.untraceable_reason = REASON_ISSUE_SOURCE_INVALID
+            return base
+        if allocated >= movement.quantity:
+            base.allocation_status = "full"
+        elif allocated > ZERO_QUANTITY:
+            base.allocation_status = "partial"
+        # 只有全部出库数量都由有效来源分配覆盖时，才认定来源可核实
+        base.receipt = next((item.receipt for item in valid if item.receipt is not None), None)
+        base.procurement = next(
+            (item.procurement for item in valid if item.procurement.available),
+            ProcurementTrace(message=REASON_NO_PROCUREMENT),
+        )
+        if base.allocation_status == "full":
+            base.traceable = True
+        else:
+            base.untraceable_reason = "出库流水的入库来源分配尚未覆盖全部出库数量"
+        return base
+
+    def _allocation_source_trace(
+        self,
+        project_id: str,
+        record: AllocationRecordLike,
+        inbound: StockMovement | None,
+    ) -> AllocationSourceTrace:
+        trace = AllocationSourceTrace(
+            allocation_id=record.id,
+            outbound_movement_id=record.outbound_movement_id,
+            inbound_movement_id=record.inbound_movement_id,
+            receipt_id=record.receipt_id,
+            material_id=record.material_id,
+            material_code=record.material_code,
+            material_name=record.material_name,
+            warehouse_id=record.warehouse_id,
+            warehouse_name=record.warehouse_name,
+            allocated_quantity=record.allocated_quantity,
+            status=record.status,
+            note=record.note,
+            created_at=record.created_at.isoformat(),
+        )
+        if inbound is None or inbound.document_type != "receipt":
+            trace.untraceable_reason = REASON_ISSUE_SOURCE_INVALID
+            return trace
+        trace.inbound_movement = MovementTrace(
+            movement_id=inbound.id,
+            material_id=inbound.material_id,
+            material_code=inbound.material_code,
+            material_name=inbound.material_name,
+            warehouse_id=inbound.warehouse_id,
+            warehouse_code=inbound.warehouse_code,
+            warehouse_name=inbound.warehouse_name,
+            direction=inbound.direction,
+            quantity=inbound.quantity,
+            date=inbound.date.isoformat(),
+            document_type=inbound.document_type,
+            document_id=inbound.document_id,
+            document_code=inbound.document_code,
+            reference_document_type=inbound.reference_document_type,
+            reference_document_id=inbound.reference_document_id,
+            reference_document_code=inbound.reference_document_code,
+        )
+        try:
+            receipt = self._materials.get_receipt(project_id, inbound.document_id)
+        except NotFoundError:
+            trace.untraceable_reason = REASON_ISSUE_SOURCE_INVALID
+            return trace
+        trace.receipt = self._receipt_trace(receipt, inbound.material_id)
+        source = self._procurement_links.material_source(project_id, receipt.id)
+        trace.procurement = self._procurement_trace(source)
+        if trace.receipt.reversed:
+            trace.status = "source_invalid"
+            trace.untraceable_reason = REASON_RECEIPT_REVERSED
+            return trace
+        trace.traceable = True
+        return trace
+
+    def _receipt_trace(self, receipt: Receipt, material_id: str) -> ReceiptTrace:
         quantity = sum(
-            (line.quantity for line in receipt.lines if line.material_id == movement.material_id),
+            (line.quantity for line in receipt.lines if line.material_id == material_id),
             ZERO_QUANTITY,
         )
-        base.receipt = ReceiptTrace(
+        return ReceiptTrace(
             receipt_id=receipt.id,
             code=receipt.code,
             warehouse_id=receipt.warehouse_id,
@@ -694,25 +862,20 @@ class SiteMaterialTraceService:
             reversal_code=receipt.reversal_code,
             quantity=_quantize(quantity),
         )
-        source = self._procurement_links.material_source(project_id, receipt.id)
-        if source.is_procurement:
-            base.procurement = ProcurementTrace(
-                available=True,
-                order_id=source.order_id,
-                order_code=source.order_code,
-                supplier_name=source.supplier_name,
-                procurement_receipt_id=source.procurement_receipt_id,
-                batch_no=source.batch_no,
-                received_on=source.received_on,
-                acceptances=[item.model_dump(mode="json") for item in source.acceptances],
-            )
-        else:
-            base.procurement = ProcurementTrace(message=REASON_NO_PROCUREMENT)
-        if base.receipt.reversed:
-            base.untraceable_reason = REASON_RECEIPT_REVERSED
-            return base
-        base.traceable = True
-        return base
+
+    def _procurement_trace(self, source: MaterialProcurementSource) -> ProcurementTrace:
+        if not source.is_procurement:
+            return ProcurementTrace(message=REASON_NO_PROCUREMENT)
+        return ProcurementTrace(
+            available=True,
+            order_id=source.order_id,
+            order_code=source.order_code,
+            supplier_name=source.supplier_name,
+            procurement_receipt_id=source.procurement_receipt_id,
+            batch_no=source.batch_no,
+            received_on=source.received_on,
+            acceptances=[item.model_dump(mode="json") for item in source.acceptances],
+        )
 
     def _wbs_rows(self, project_id: str, wbs_task_id: str) -> list[WbsUsageRow]:
         all_links = self._links.list_all(project_id)

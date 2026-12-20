@@ -18,6 +18,7 @@ from app.api.cost import router as cost_router
 from app.api.document import router as document_router
 from app.api.equipment import router as equipment_router
 from app.api.health import router as health_router
+from app.api.inventory_source_allocation import router as inventory_source_allocation_router
 from app.api.labor import router as labor_router
 from app.api.logistics import router as logistics_router
 from app.api.materials import router as materials_router
@@ -60,6 +61,10 @@ from app.modules.equipment import (
     InMemoryEquipmentRepository,
     SiteLogEquipmentUsage,
     SiteLogEquipmentUsageLookup,
+)
+from app.modules.inventory_source_allocation import (
+    InMemoryInventorySourceAllocationRepository,
+    InventorySourceAllocationService,
 )
 from app.modules.labor import (
     InMemoryLaborRepository,
@@ -908,6 +913,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         site_logs=app.state.site_log_repository,
         materials=app.state.materials_repository,
     )
+    # 库存出库来源分配（P1-INTEGRATION-017）：显式登记「出库流水 → 入库流水」关系，
+    # 查询只读；不写库存流水、入库单、出库单或施工日志
+    app.state.inventory_source_allocation_repository = (
+        InMemoryInventorySourceAllocationRepository(materials=app.state.materials_repository)
+    )
+    app.state.inventory_source_allocation_service = InventorySourceAllocationService(
+        allocations=app.state.inventory_source_allocation_repository,
+        projects=app.state.project_repository,
+        materials=app.state.materials_repository,
+        procurement_links=app.state.procurement_material_link_service,
+        usage_links=app.state.site_material_usage_link_repository,
+        site_logs=app.state.site_log_repository,
+        wbs=app.state.task_repository,
+    )
     app.state.site_material_trace_service = SiteMaterialTraceService(
         links=app.state.site_material_usage_link_repository,
         projects=app.state.project_repository,
@@ -916,6 +935,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         procurement=app.state.procurement_repository,
         wbs=app.state.task_repository,
         procurement_links=app.state.procurement_material_link_service,
+        allocations=app.state.inventory_source_allocation_repository,
     )
 
     # 试验与检测：关联上游数据仅只读校验项目归属，不修改任何上游台账；
@@ -985,6 +1005,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(reporting_router, prefix="/api/v1")
     app.include_router(site_log_router, prefix="/api/v1")
     app.include_router(site_material_trace_router, prefix="/api/v1")
+    app.include_router(inventory_source_allocation_router, prefix="/api/v1")
     app.include_router(testing_router, prefix="/api/v1")
     return app
 

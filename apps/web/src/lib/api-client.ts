@@ -1638,6 +1638,27 @@ export interface TraceProcurement {
   message: string;
 }
 
+export interface AllocationSourceTrace {
+  allocation_id: string;
+  outbound_movement_id: string;
+  inbound_movement_id: string;
+  receipt_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  allocated_quantity: string;
+  status: string;
+  note: string;
+  created_at: string;
+  inbound_movement: TraceMovement | null;
+  receipt: TraceReceipt | null;
+  procurement: TraceProcurement;
+  traceable: boolean;
+  untraceable_reason: string;
+}
+
 export interface UsageLinkTrace {
   link_id: string;
   usage_record_id: string;
@@ -1651,6 +1672,10 @@ export interface UsageLinkTrace {
   movement: TraceMovement | null;
   receipt: TraceReceipt | null;
   procurement: TraceProcurement;
+  allocated_quantity: string;
+  unallocated_quantity: string;
+  allocation_status: "unallocated" | "partial" | "full" | "invalid";
+  sources: AllocationSourceTrace[];
   traceable: boolean;
   untraceable_reason: string;
 }
@@ -1765,6 +1790,176 @@ export function getWbsMaterialTrace(projectId: string, wbsTaskId: string) {
 
 export function getProjectMaterialTrace(projectId: string) {
   return apiGetEnvelope<ProjectTraceSummary>(materialTracePath(projectId));
+}
+
+// ---------------- 库存出库来源分配（P1-INTEGRATION-017） ----------------
+
+export interface AllocationTotals {
+  total_quantity: string;
+  allocated_quantity: string;
+  remaining_quantity: string;
+  allocation_count: number;
+  status: "unallocated" | "partial" | "full";
+}
+
+export interface AllocationView {
+  id: string;
+  outbound_movement_id: string;
+  inbound_movement_id: string;
+  receipt_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  allocated_quantity: string;
+  status: string;
+  note: string;
+  created_at: string;
+  inbound_movement: TraceMovement | null;
+  receipt: TraceReceipt | null;
+  procurement: TraceProcurement;
+  traceable: boolean;
+  untraceable_reason: string;
+}
+
+export interface InboundCandidate {
+  movement_id: string;
+  document_code: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  date: string;
+  quantity: string;
+  allocated_quantity: string;
+  remaining_quantity: string;
+  receipt_id: string;
+  receipt_code: string;
+  receipt_status: string;
+  status: "allocatable" | "invalid";
+  invalid_reason: string;
+}
+
+export interface OutboundSources {
+  outbound_movement: TraceMovement;
+  totals: AllocationTotals;
+  allocations: AllocationView[];
+  candidates: InboundCandidate[];
+}
+
+export interface InboundDestinationRow {
+  allocation_id: string;
+  outbound_movement_id: string;
+  outbound_document_type: string;
+  outbound_document_code: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  allocated_quantity: string;
+  status: string;
+  traceable: boolean;
+  untraceable_reason: string;
+}
+
+export interface InboundDestinations {
+  inbound_movement: TraceMovement;
+  receipt: TraceReceipt | null;
+  procurement: TraceProcurement;
+  totals: AllocationTotals;
+  destinations: InboundDestinationRow[];
+}
+
+export interface ReceiptAllocationSummary {
+  receipt_id: string;
+  code: string;
+  reversed: boolean;
+  inbound_movements: InboundCandidate[];
+  destinations: InboundDestinationRow[];
+  allocated_quantity: string;
+}
+
+export interface ProjectAllocationSummary {
+  outbound_movement_count: number;
+  allocatable_outbound_count: number;
+  fully_allocated_outbound_count: number;
+  partially_allocated_outbound_count: number;
+  unallocated_outbound_count: number;
+  allocation_count: number;
+  traceable_allocation_count: number;
+  invalid_allocation_count: number;
+  invalid_inbound_movement_count: number;
+}
+
+export interface WbsMaterialSourceRow {
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  allocated_quantity: string;
+  receipt_ids: string[];
+  order_ids: string[];
+  allocation_count: number;
+}
+
+export interface WbsAllocationSummary {
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  rows: WbsMaterialSourceRow[];
+  total_allocated: string;
+  unallocated_outbound_count: number;
+}
+
+export interface AllocationInput {
+  outbound_movement_id: string;
+  inbound_movement_id: string;
+  allocated_quantity: string;
+  note?: string;
+}
+
+function allocationsPath(projectId: string) {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/inventory-allocations`;
+}
+
+export function getOutboundSources(projectId: string, movementId: string) {
+  return apiGetEnvelope<OutboundSources>(
+    `${allocationsPath(projectId)}/outbounds/${encodeURIComponent(movementId)}`,
+  );
+}
+
+export function getInboundDestinations(projectId: string, movementId: string) {
+  return apiGetEnvelope<InboundDestinations>(
+    `${allocationsPath(projectId)}/inbounds/${encodeURIComponent(movementId)}`,
+  );
+}
+
+export function getReceiptAllocationSummary(projectId: string, receiptId: string) {
+  return apiGetEnvelope<ReceiptAllocationSummary>(
+    `${allocationsPath(projectId)}/receipts/${encodeURIComponent(receiptId)}`,
+  );
+}
+
+export function getWbsAllocationSummary(projectId: string, wbsTaskId: string) {
+  return apiGetEnvelope<WbsAllocationSummary>(
+    `${allocationsPath(projectId)}/wbs/${encodeURIComponent(wbsTaskId)}`,
+  );
+}
+
+export function getProjectAllocationSummary(projectId: string) {
+  return apiGetEnvelope<ProjectAllocationSummary>(allocationsPath(projectId));
+}
+
+export async function createAllocation(
+  projectId: string,
+  body: AllocationInput,
+  options: ApiClientOptions = {},
+) {
+  return apiRequest<ApiEnvelope<AllocationView>>(`${allocationsPath(projectId)}/allocations`, {
+    ...options,
+    method: "POST",
+    body,
+  });
 }
 
 export function updateProcurementOrder(

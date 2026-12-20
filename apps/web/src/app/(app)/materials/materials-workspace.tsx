@@ -74,17 +74,25 @@ export function MaterialsWorkspace() {
   const [activeSection, setActiveSection] = useState<MaterialSectionName>("物料总览");
   const [linkedReceiptId, setLinkedReceiptId] = useState("");
   const [linkedReceiptProjectId, setLinkedReceiptProjectId] = useState("");
+  const [linkedMovementId, setLinkedMovementId] = useState("");
+  const [linkedMovementProjectId, setLinkedMovementProjectId] = useState("");
 
   // 深链：从采购订单详情跳转过来时，直接定位项目并打开入库单详情。
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const linkedProject = params.get("projectId") ?? "";
     const linkedReceipt = params.get("receiptId") ?? "";
+    const linkedMovement = params.get("movementId") ?? "";
     if (linkedProject) setProjectId(linkedProject);
     if (linkedReceipt) {
       setLinkedReceiptId(linkedReceipt);
       setLinkedReceiptProjectId(linkedProject);
       setActiveSection("入库管理");
+    }
+    if (linkedMovement) {
+      setLinkedMovementId(linkedMovement);
+      setLinkedMovementProjectId(linkedProject);
+      setActiveSection("库存流水");
     }
   }, []);
 
@@ -115,10 +123,15 @@ export function MaterialsWorkspace() {
       setLinkedReceiptId("");
       return;
     }
-    if (!linkedReceiptId) setActiveSection("物料总览");
+    // 深链库存流水同理：切换项目后丢弃旧项目的流水 ID，由用户在新项目中重新选择。
+    if (linkedMovementId && linkedMovementProjectId && linkedMovementProjectId !== projectId) {
+      setLinkedMovementId("");
+      return;
+    }
+    if (!linkedReceiptId && !linkedMovementId) setActiveSection("物料总览");
     setActionError(null);
     setActionMessage("");
-  }, [projectId, linkedReceiptId, linkedReceiptProjectId]);
+  }, [projectId, linkedReceiptId, linkedReceiptProjectId, linkedMovementId, linkedMovementProjectId]);
 
   useEffect(() => {
     if (!projectId) {
@@ -251,7 +264,7 @@ export function MaterialsWorkspace() {
       case "项目领用与退库":
         return <RequisitionsSection {...common} requisitions={data.requisitions} returns={data.returns} summary={data.requisitionSummary ?? { requisition_count: 0, confirmed_count: 0, draft_count: 0, total_quantity: "0" }} warehouses={data.warehouses} materials={data.materials} />;
       case "库存流水":
-        return <MovementsSection {...common} rows={data.movements} warehouses={data.warehouses} materials={data.materials} />;
+        return <MovementsSection {...common} rows={data.movements} warehouses={data.warehouses} materials={data.materials} initialDetailId={linkedMovementProjectId === projectId ? linkedMovementId : ""} />;
     }
   }
 

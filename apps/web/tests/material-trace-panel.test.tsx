@@ -76,6 +76,10 @@ function usage(overrides: Record<string, unknown> = {}) {
           acceptances: [],
           message: "无显式入库关联",
         },
+        allocated_quantity: "0.000",
+        unallocated_quantity: "8.000",
+        allocation_status: "unallocated",
+        sources: [],
         traceable: false,
         untraceable_reason: "领料出库流水未关联材料入库单",
       },
@@ -96,6 +100,69 @@ function siteLogTrace(overrides: Record<string, unknown> = {}) {
     usages: [usage()],
     traceable: false,
     untraceable_reason: "存在未建立出库关联或来源不可核实的物料使用记录",
+    ...overrides,
+  };
+}
+
+function receiptBrief() {
+  return {
+    receipt_id: "rc-9",
+    code: "RC-0009",
+    warehouse_id: "wh-1",
+    warehouse_name: "一号库",
+    date: "2026-02-01",
+    supplier: "供应商甲",
+    status: "confirmed",
+    reversed: false,
+    reversal_code: null,
+    quantity: "10.000",
+  };
+}
+
+function procurementSource() {
+  return {
+    available: true,
+    order_id: "order-9",
+    order_code: "PO-0009",
+    supplier_name: "供应商甲",
+    procurement_receipt_id: "pr-9",
+    batch_no: 1,
+    received_on: "2026-02-01",
+    acceptances: [{ link_id: "acc-1" }],
+    message: "",
+  };
+}
+
+function allocationSource(overrides: Record<string, unknown> = {}) {
+  return {
+    allocation_id: "al-1",
+    outbound_movement_id: "mv-1",
+    inbound_movement_id: "mv-in-1",
+    receipt_id: "rc-9",
+    material_id: "mat-1",
+    material_code: "MAT-0001",
+    material_name: "钢筋",
+    warehouse_id: "wh-1",
+    warehouse_name: "一号库",
+    allocated_quantity: "8.000",
+    status: "active",
+    note: "",
+    created_at: "2026-02-05T00:00:00Z",
+    inbound_movement: movement({
+      movement_id: "mv-in-1",
+      direction: "in",
+      document_type: "receipt",
+      document_id: "rc-9",
+      document_code: "RC-0009",
+      quantity: "10.000",
+      reference_document_type: null,
+      reference_document_id: null,
+      reference_document_code: null,
+    }),
+    receipt: receiptBrief(),
+    procurement: procurementSource(),
+    traceable: true,
+    untraceable_reason: "",
     ...overrides,
   };
 }
@@ -192,12 +259,12 @@ describe("施工日志材料来源追溯面板", () => {
     render(<SiteLogMaterialTracePanel projectId={PROJECT} siteLogId="log-1" />);
     expect(await screen.findByText(/ISS-0001/)).toBeInTheDocument();
     expect(screen.getByText(/领料单 RQ-0001/)).toBeInTheDocument();
-    expect(screen.getByText(/采购段：无显式入库关联/)).toBeInTheDocument();
+    expect(screen.getByText(/来源分配：该出库流水尚未登记任何入库来源分配/)).toBeInTheDocument();
     expect(screen.getByText(/不可核实：领料出库流水未关联材料入库单/)).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /材料入库单/ })).toBeNull();
   });
 
-  it("有入库单与采购订单时提供深链", async () => {
+  it("显式来源分配成立时展示入库单与采购订单深链", async () => {
     const link = usage().links[0] as Record<string, unknown>;
     vi.stubGlobal(
       "fetch",
@@ -214,29 +281,12 @@ describe("施工日志材料来源追溯面板", () => {
                   links: [
                     {
                       ...link,
-                      receipt: {
-                        receipt_id: "rc-9",
-                        code: "RC-0009",
-                        warehouse_id: "wh-1",
-                        warehouse_name: "一号库",
-                        date: "2026-02-01",
-                        supplier: "供应商甲",
-                        status: "confirmed",
-                        reversed: false,
-                        reversal_code: null,
-                        quantity: "10.000",
-                      },
-                      procurement: {
-                        available: true,
-                        order_id: "order-9",
-                        order_code: "PO-0009",
-                        supplier_name: "供应商甲",
-                        procurement_receipt_id: "pr-9",
-                        batch_no: 1,
-                        received_on: "2026-02-01",
-                        acceptances: [{ link_id: "acc-1" }],
-                        message: "",
-                      },
+                      receipt: receiptBrief(),
+                      procurement: procurementSource(),
+                      allocated_quantity: "8.000",
+                      unallocated_quantity: "0.000",
+                      allocation_status: "full",
+                      sources: [allocationSource()],
                       traceable: true,
                       untraceable_reason: "",
                     },
@@ -255,6 +305,8 @@ describe("施工日志材料来源追溯面板", () => {
     );
     const orderLink = screen.getByRole("link", { name: "采购订单 PO-0009" });
     expect(orderLink).toHaveAttribute("href", `/procurement?projectId=${PROJECT}&orderId=order-9`);
+    expect(screen.getByText("全部分配入库来源")).toBeInTheDocument();
+    expect(screen.getByText("来源有效")).toBeInTheDocument();
   });
 
   it("无物料使用记录时显示空状态", async () => {
@@ -306,46 +358,64 @@ describe("材料入库单使用去向面板", () => {
     vi.restoreAllMocks();
   });
 
+  /** 入库单详情面板同时查询「使用去向」与「出库去向」，这里按 URL 分流。 */
+  function stubReceiptFetch(
+    usageBody: unknown,
+    summaryBody: unknown = {
+      receipt_id: "rc-1",
+      code: "RC-0001",
+      reversed: false,
+      inbound_movements: [],
+      destinations: [],
+      allocated_quantity: "0.000",
+    },
+    summaryStatus = 200,
+  ) {
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/inventory-allocations/receipts/")) {
+        return Promise.resolve(jsonResponse({ data: summaryBody }, summaryStatus));
+      }
+      return Promise.resolve(jsonResponse({ data: usageBody }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
   it("加载中显示明确状态", () => {
     vi.stubGlobal("fetch", () => new Promise(() => {}));
     render(<ReceiptUsageDestinationsPanel projectId={PROJECT} receiptId="rc-1" />);
-    expect(screen.getByRole("status")).toHaveTextContent("正在加载使用去向");
+    expect(screen.getAllByRole("status")[0]).toHaveTextContent("正在加载使用去向");
   });
 
   it("无使用去向时明确说明入库不等于消耗", async () => {
-    vi.stubGlobal("fetch", () => Promise.resolve(jsonResponse({ data: destinations() })));
+    stubReceiptFetch(destinations());
     render(<ReceiptUsageDestinationsPanel projectId={PROJECT} receiptId="rc-1" />);
     expect(await screen.findByText(/不能视为已被消耗/)).toBeInTheDocument();
     expect(screen.getByText(/另有 2 条入库流水未关联任何使用记录/)).toBeInTheDocument();
   });
 
   it("展示使用去向并可跳回施工日志", async () => {
-    vi.stubGlobal(
-      "fetch",
-      () =>
-        Promise.resolve(
-          jsonResponse({
-            data: destinations({
-              lines: [
-                {
-                  movement_id: "mv-1",
-                  movement_document_type: "issue",
-                  movement_document_code: "ISS-0001",
-                  quantity: "8.000",
-                  usage_record_id: "use-1",
-                  site_log_id: "log-1",
-                  log_no: "LOG-0001",
-                  log_date: "2026-02-05",
-                  wbs_task_id: "task-1",
-                  used_quantity: "8.00",
-                  link_id: "link-1",
-                  linked_quantity: "8.000",
-                },
-              ],
-              unlinked_movement_count: 0,
-            }),
-          }),
-        ),
+    stubReceiptFetch(
+      destinations({
+        lines: [
+          {
+            movement_id: "mv-1",
+            movement_document_type: "issue",
+            movement_document_code: "ISS-0001",
+            quantity: "8.000",
+            usage_record_id: "use-1",
+            site_log_id: "log-1",
+            log_no: "LOG-0001",
+            log_date: "2026-02-05",
+            wbs_task_id: "task-1",
+            used_quantity: "8.00",
+            link_id: "link-1",
+            linked_quantity: "8.000",
+          },
+        ],
+        unlinked_movement_count: 0,
+      }),
     );
     render(<ReceiptUsageDestinationsPanel projectId={PROJECT} receiptId="rc-1" />);
     const link = await screen.findByRole("link", { name: "施工日志 LOG-0001" });
@@ -354,10 +424,7 @@ describe("材料入库单使用去向面板", () => {
   });
 
   it("已冲销入库单显示冲销标记", async () => {
-    vi.stubGlobal(
-      "fetch",
-      () => Promise.resolve(jsonResponse({ data: destinations({ reversed: true }) })),
-    );
+    stubReceiptFetch(destinations({ reversed: true }));
     render(<ReceiptUsageDestinationsPanel projectId={PROJECT} receiptId="rc-1" />);
     expect(await screen.findByText("已冲销")).toBeInTheDocument();
   });
@@ -375,17 +442,31 @@ describe("材料入库单使用去向面板", () => {
   });
 
   it("切换入库单后丢弃旧单据的迟到响应", async () => {
-    const resolvers: Array<(value: Response) => void> = [];
-    vi.stubGlobal(
-      "fetch",
-      () => new Promise<Response>((resolve) => resolvers.push(resolve)),
-    );
+    const usageResolvers: Array<(value: Response) => void> = [];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/inventory-allocations/receipts/")) {
+        return Promise.resolve(
+          jsonResponse({
+            data: {
+              receipt_id: "rc",
+              code: "RC",
+              reversed: false,
+              inbound_movements: [],
+              destinations: [],
+              allocated_quantity: "0.000",
+            },
+          }),
+        );
+      }
+      return new Promise<Response>((resolve) => usageResolvers.push(resolve));
+    });
     const { rerender } = render(<ReceiptUsageDestinationsPanel projectId={PROJECT} receiptId="rc-1" />);
     rerender(<ReceiptUsageDestinationsPanel projectId={PROJECT} receiptId="rc-2" />);
-    await waitFor(() => expect(resolvers).toHaveLength(2));
-    resolvers[1](jsonResponse({ data: destinations({ code: "RC-NEW" }) }));
+    await waitFor(() => expect(usageResolvers).toHaveLength(2));
+    usageResolvers[1](jsonResponse({ data: destinations({ code: "RC-NEW" }) }));
     expect(await screen.findByText(/RC-NEW/)).toBeInTheDocument();
-    resolvers[0](jsonResponse({ data: destinations({ code: "RC-OLD" }) }));
+    usageResolvers[0](jsonResponse({ data: destinations({ code: "RC-OLD" }) }));
     await waitFor(() => expect(screen.queryByText(/RC-OLD/)).toBeNull());
   });
 });

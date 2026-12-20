@@ -5,11 +5,22 @@ import { useEffect, useState } from "react";
 
 import { StatusBadge } from "@/components/ui/status-badge";
 import {
+  createAllocation,
   describeApiError,
+  getOutboundSources,
+  getReceiptAllocationSummary,
   getReceiptUsageDestinations,
   getSiteLogMaterialTrace,
+  toApiClientError,
+  type AllocationSourceTrace,
+  type AllocationTotals,
+  type AllocationView,
+  type InboundCandidate,
+  type OutboundSources,
+  type ReceiptAllocationSummary,
   type ReceiptUsageDestinations,
   type SiteLogTrace,
+  type UsageLinkTrace,
   type UsageTrace,
 } from "@/lib/api-client";
 
@@ -214,68 +225,176 @@ function UsageBlock({ projectId, usage }: { projectId: string; usage: UsageTrace
       ) : (
         <ul className="space-y-1">
           {usage.links.map((link) => (
-            <li key={link.link_id} className="rounded bg-muted/40 p-2" data-testid="usage-link">
-              <div className="flex flex-wrap items-center gap-2">
-                <span>库存流水</span>
-                {link.movement ? (
-                  <span>
-                    {link.movement.document_code} · {link.movement.date} ·{" "}
-                    {formatTraceQuantity(link.movement.quantity, usage.unit)}
-                  </span>
-                ) : (
-                  <span className="text-destructive">流水 {link.movement_id} 已不存在</span>
-                )}
-                <span className="text-muted-foreground">
-                  关联数量 {formatTraceQuantity(link.linked_quantity, usage.unit)}
-                </span>
-              </div>
-              <div className="text-muted-foreground">
-                仓库 {link.warehouse_name || link.warehouse_id}
-                {link.movement?.reference_document_code
-                  ? ` · 领料单 ${link.movement.reference_document_code}`
-                  : ""}
-              </div>
-              {link.receipt ? (
-                <div>
-                  <Link
-                    className="text-primary underline-offset-2 hover:underline"
-                    href={receiptHref(projectId, link.receipt.receipt_id)}
-                  >
-                    材料入库单 {link.receipt.code}
-                  </Link>
-                  <span className="text-muted-foreground">
-                    {" "}
-                    · {link.receipt.warehouse_name} · {link.receipt.date}
-                  </span>
-                  {link.receipt.reversed ? <StatusBadge label="入库单已冲销" tone="danger" /> : null}
-                </div>
-              ) : null}
-              {link.procurement.available ? (
-                <div>
-                  <Link
-                    className="text-primary underline-offset-2 hover:underline"
-                    href={orderHref(projectId, link.procurement.order_id)}
-                  >
-                    采购订单 {link.procurement.order_code}
-                  </Link>
-                  <span className="text-muted-foreground">
-                    {" "}
-                    · {link.procurement.supplier_name || "—"} · 第 {link.procurement.batch_no} 批 ·{" "}
-                    {link.procurement.received_on} · 验收 {link.procurement.acceptances.length} 条
-                  </span>
-                </div>
-              ) : link.procurement.message ? (
-                <div className="text-muted-foreground">采购段：{link.procurement.message}</div>
-              ) : null}
-              {!link.traceable && link.untraceable_reason ? (
-                <div className="text-amber-700">不可核实：{link.untraceable_reason}</div>
-              ) : null}
-            </li>
+            <UsageLinkBlock
+              key={link.link_id}
+              projectId={projectId}
+              unit={usage.unit}
+              link={link}
+            />
           ))}
         </ul>
       )}
     </li>
   );
+}
+
+const ALLOCATION_STATUS_LABELS: Record<UsageLinkTrace["allocation_status"], string> = {
+  unallocated: "未分配入库来源",
+  partial: "部分分配入库来源",
+  full: "全部分配入库来源",
+  invalid: "来源已失效",
+};
+
+export function allocationStatusTone(
+  status: UsageLinkTrace["allocation_status"],
+): "success" | "warning" | "danger" {
+  if (status === "full") return "success";
+  if (status === "invalid") return "danger";
+  return "warning";
+}
+
+function usageLinkStatusHint(link: UsageLinkTrace): string {
+  switch (link.allocation_status) {
+    case "unallocated":
+      return "该出库流水尚未登记任何入库来源分配，无法追溯到材料入库单。";
+    case "partial":
+      return `已分配 ${link.allocated_quantity}，仍有 ${link.unallocated_quantity} 未分配入库来源，未覆盖全部出库数量前不视为可追溯。`;
+    case "invalid":
+      return "已登记的入库来源已失效（冲销或入库单不可用），需重新分配。";
+    default:
+      return "已登记的入库来源覆盖全部出库数量。";
+  }
+}
+
+/** 施工日志追溯中的单条出库流水：先展示出库流水，再展示显式来源分配及其采购链。 */
+function UsageLinkBlock({
+  projectId,
+  unit,
+  link,
+}: {
+  projectId: string;
+  unit: string;
+  link: UsageLinkTrace;
+}) {
+  return (
+    <li className="rounded bg-muted/40 p-2" data-testid="usage-link">
+      <div className="flex flex-wrap items-center gap-2">
+        <span>出库流水</span>
+        {link.movement ? (
+          <span>
+            {link.movement.document_code} · {link.movement.date} ·{" "}
+            {formatTraceQuantity(link.movement.quantity, unit)}
+          </span>
+        ) : (
+          <span className="text-destructive">流水 {link.movement_id} 已不存在</span>
+        )}
+        <span className="text-muted-foreground">
+          关联数量 {formatTraceQuantity(link.linked_quantity, unit)}
+        </span>
+        <StatusBadge
+          label={ALLOCATION_STATUS_LABELS[link.allocation_status]}
+          tone={allocationStatusTone(link.allocation_status)}
+        />
+      </div>
+      <div className="text-muted-foreground">
+        仓库 {link.warehouse_name || link.warehouse_id}
+        {link.movement?.reference_document_code
+          ? ` · 领料单 ${link.movement.reference_document_code}`
+          : ""}
+        {` · 已分配 ${link.allocated_quantity} · 未分配 ${link.unallocated_quantity}`}
+      </div>
+      {link.sources.length > 0 ? (
+        <ul className="mt-1 space-y-1" data-testid="allocation-sources">
+          {link.sources.map((source) => (
+            <AllocationSourceRow
+              key={source.allocation_id}
+              projectId={projectId}
+              unit={unit}
+              source={source}
+            />
+          ))}
+        </ul>
+      ) : (
+        <div className="text-amber-700">来源分配：{usageLinkStatusHint(link)}</div>
+      )}
+      {!link.traceable && link.untraceable_reason ? (
+        <div className="text-amber-700">不可核实：{link.untraceable_reason}</div>
+      ) : null}
+    </li>
+  );
+}
+
+function AllocationSourceRow({
+  projectId,
+  unit,
+  source,
+}: {
+  projectId: string;
+  unit: string;
+  source: AllocationSourceTrace;
+}) {
+  return (
+    <li className="rounded border p-2" data-testid="allocation-source">
+      <div className="flex flex-wrap items-center gap-2">
+        <span>来源分配</span>
+        <span className="text-muted-foreground">{source.allocation_id}</span>
+        <span>入库流水 {source.inbound_movement?.document_code ?? source.inbound_movement_id}</span>
+        <span>分配数量 {formatTraceQuantity(source.allocated_quantity, unit)}</span>
+        <StatusBadge
+          label={source.status === "active" ? "来源有效" : "来源失效"}
+          tone={source.status === "active" ? "success" : "danger"}
+        />
+      </div>
+      {source.receipt ? (
+        <div>
+          <Link
+            className="text-primary underline-offset-2 hover:underline"
+            href={receiptHref(projectId, source.receipt.receipt_id)}
+          >
+            材料入库单 {source.receipt.code}
+          </Link>
+          <span className="text-muted-foreground">
+            {" "}
+            · {source.receipt.warehouse_name} · {source.receipt.date} · 原始数量{" "}
+            {source.receipt.quantity}
+          </span>
+          {source.receipt.reversed ? <StatusBadge label="入库单已冲销" tone="danger" /> : null}
+        </div>
+      ) : (
+        <div className="text-destructive">入库单 {source.receipt_id} 已不存在</div>
+      )}
+      {source.procurement.available ? (
+        <div>
+          <Link
+            className="text-primary underline-offset-2 hover:underline"
+            href={orderHref(projectId, source.procurement.order_id)}
+          >
+            采购订单 {source.procurement.order_code}
+          </Link>
+          <span className="text-muted-foreground">
+            {" "}
+            · {source.procurement.supplier_name || "—"} · 第 {source.procurement.batch_no} 批 ·{" "}
+            {source.procurement.received_on} · 验收 {source.procurement.acceptances.length} 条
+          </span>
+        </div>
+      ) : source.procurement.message ? (
+        <div className="text-muted-foreground">采购段：{source.procurement.message}</div>
+      ) : null}
+      {!source.traceable && source.untraceable_reason ? (
+        <div className="text-amber-700">不可核实：{source.untraceable_reason}</div>
+      ) : null}
+    </li>
+  );
+}
+
+const TOTALS_STATUS_LABELS: Record<AllocationTotals["status"], string> = {
+  unallocated: "未分配",
+  partial: "部分分配",
+  full: "全部分配",
+};
+
+export function totalsTone(status: AllocationTotals["status"]): "success" | "warning" {
+  return status === "full" ? "success" : "warning";
 }
 
 /**
@@ -306,6 +425,7 @@ export function ReceiptUsageDestinationsPanel({
         </span>
         {destinations.reversed ? <StatusBadge label="已冲销" tone="danger" /> : null}
       </div>
+      <ReceiptAllocationSummaryBlock projectId={projectId} receiptId={receiptId} />
       {destinations.lines.length === 0 ? (
         <p className="text-muted-foreground">
           该入库单暂无已登记的现场使用去向：入库流水与施工日志使用记录之间没有显式出库关联，不能视为已被消耗。
@@ -337,5 +457,337 @@ export function ReceiptUsageDestinationsPanel({
         </p>
       ) : null}
     </Shell>
+  );
+}
+
+/**
+ * 入库单「出库去向」（只读反向来源追溯）。
+ *
+ * 只有显式登记「出库流水 ← 入库流水」来源分配的流水才会出现在去向中，不按数量/名称推断。
+ */
+function ReceiptAllocationSummaryBlock({
+  projectId,
+  receiptId,
+}: {
+  projectId: string;
+  receiptId: string;
+}) {
+  const state = useTraceQuery<ReceiptAllocationSummary>(projectId, receiptId, () =>
+    getReceiptAllocationSummary(projectId, receiptId),
+  );
+  if (state.phase === "loading") {
+    return (
+      <p role="status" className="text-muted-foreground">
+        正在加载入库来源分配去向…
+      </p>
+    );
+  }
+  if (state.phase === "error") {
+    return (
+      <p role="alert" className="text-destructive">
+        入库来源分配去向加载失败：{state.message}
+      </p>
+    );
+  }
+  const summary = state.data;
+  return (
+    <div className="space-y-1" data-testid="receipt-allocation-summary">
+      <div className="font-medium">出库去向（显式来源分配）</div>
+      <div className="text-muted-foreground">
+        入库流水 {summary.inbound_movements.length} 条 · 累计已分配 {summary.allocated_quantity}
+      </div>
+      {summary.destinations.length === 0 ? (
+        <p className="text-muted-foreground">该入库单的入库流水尚未被任何出库流水分配为来源。</p>
+      ) : (
+        <ul className="space-y-1">
+          {summary.destinations.map((row) => (
+            <li key={row.allocation_id} className="rounded border p-2" data-testid="receipt-outbound-row">
+              <div className="flex flex-wrap items-center gap-2">
+                <Link
+                  className="text-primary underline-offset-2 hover:underline"
+                  href={outboundHref(projectId, row.outbound_movement_id)}
+                >
+                  出库流水 {row.outbound_document_code}
+                </Link>
+                <span className="text-muted-foreground">
+                  · 分配数量 {row.allocated_quantity}
+                </span>
+                <StatusBadge
+                  label={row.traceable ? "来源可核实" : "来源失效"}
+                  tone={row.traceable ? "success" : "danger"}
+                />
+              </div>
+              {!row.traceable && row.untraceable_reason ? (
+                <div className="text-amber-700">不可核实：{row.untraceable_reason}</div>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function outboundHref(projectId: string, movementId: string): string {
+  return `/materials?projectId=${encodeURIComponent(projectId)}&movementId=${encodeURIComponent(movementId)}`;
+}
+
+/**
+ * 出库流水「入库来源分配」管理入口。
+ *
+ * 只允许通过真实入库流水 ID 登记来源；候选列表来自后端，剩余可分配量由后端计算。
+ */
+export function OutboundSourceAllocationPanel({
+  projectId,
+  movementId,
+}: {
+  projectId: string;
+  movementId: string;
+}) {
+  const label = "入库来源分配";
+  const [reloadToken, setReloadToken] = useState(0);
+  const state = useTraceQuery<OutboundSources>(projectId, `${movementId}#${reloadToken}`, () =>
+    getOutboundSources(projectId, movementId),
+  );
+  if (state.phase === "loading") return <Loading label={label} />;
+  if (state.phase === "error") return <Failure label={label} message={state.message} />;
+  return (
+    <Shell label={label}>
+      <OutboundSourceAllocationBody
+        projectId={projectId}
+        movementId={movementId}
+        sources={state.data}
+        onAllocated={() => setReloadToken((token) => token + 1)}
+      />
+    </Shell>
+  );
+}
+
+function OutboundSourceAllocationBody({
+  projectId,
+  movementId,
+  sources,
+  onAllocated,
+}: {
+  projectId: string;
+  movementId: string;
+  sources: OutboundSources;
+  onAllocated: () => void;
+}) {
+  const [selected, setSelected] = useState("");
+  const [quantity, setQuantity] = useState("");
+  const [note, setNote] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [message, setMessage] = useState<{ tone: "success" | "error"; text: string } | null>(null);
+  const totals = sources.totals;
+  const allocatable = sources.candidates.filter((candidate) => candidate.status === "allocatable");
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting) return;
+    const trimmed = quantity.trim();
+    if (!selected) {
+      setMessage({ tone: "error", text: "请选择真实入库流水作为来源。" });
+      return;
+    }
+    if (!/^\d+(\.\d+)?$/.test(trimmed) || Number(trimmed) <= 0) {
+      setMessage({ tone: "error", text: "分配数量必须为大于零的数字。" });
+      return;
+    }
+    setSubmitting(true);
+    setMessage(null);
+    try {
+      const result = await createAllocation(projectId, {
+        outbound_movement_id: movementId,
+        inbound_movement_id: selected,
+        allocated_quantity: trimmed,
+        note: note.trim(),
+      });
+      setMessage({
+        tone: "success",
+        text: `已登记来源分配 ${result.data.allocated_quantity}，入库单 ${result.data.receipt?.code ?? result.data.receipt_id}。`,
+      });
+      setSelected("");
+      setQuantity("");
+      setNote("");
+      onAllocated();
+    } catch (cause: unknown) {
+      const apiError = toApiClientError(cause);
+      setMessage({ tone: "error", text: `${describeApiError(cause).description}（${apiError.status}）` });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="space-y-2" data-testid="outbound-sources">
+      <div className="flex flex-wrap items-center gap-2">
+        <span>
+          出库流水 {sources.outbound_movement.document_code} · {sources.outbound_movement.date}
+        </span>
+        <span className="text-muted-foreground">
+          出库数量 {totals.total_quantity}
+        </span>
+        <StatusBadge label={TOTALS_STATUS_LABELS[totals.status]} tone={totalsTone(totals.status)} />
+      </div>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-4">
+        <div>
+          <dt className="text-muted-foreground">出库数量</dt>
+          <dd>{totals.total_quantity}</dd>
+        </div>
+        <div>
+          <dt className="text-muted-foreground">累计分配</dt>
+          <dd>{totals.allocated_quantity}</dd>
+        </div>
+        <div>
+          <dt className="text-muted-foreground">剩余未分配</dt>
+          <dd>{totals.remaining_quantity}</dd>
+        </div>
+        <div>
+          <dt className="text-muted-foreground">分配笔数</dt>
+          <dd>{totals.allocation_count}</dd>
+        </div>
+      </dl>
+
+      <div className="font-medium">已分配入库来源</div>
+      {sources.allocations.length === 0 ? (
+        <p className="text-muted-foreground">
+          该出库流水尚未登记入库来源分配，不能追溯到材料入库单。
+        </p>
+      ) : (
+        <ul className="space-y-1" data-testid="allocated-list">
+          {sources.allocations.map((allocation) => (
+            <AllocatedRow key={allocation.id} projectId={projectId} allocation={allocation} />
+          ))}
+        </ul>
+      )}
+
+      <div className="font-medium">登记来源分配</div>
+      {allocatable.length === 0 ? (
+        <p className="text-muted-foreground">当前没有可分配的同物料入库流水。</p>
+      ) : (
+        <form className="space-y-1" onSubmit={submit} aria-label="登记入库来源分配">
+          <label className="block">
+            <span className="text-muted-foreground">入库流水</span>
+            <select
+              aria-label="入库流水"
+              className="block w-full rounded border px-2 py-1"
+              value={selected}
+              onChange={(event) => setSelected(event.target.value)}
+            >
+              <option value="">请选择入库流水</option>
+              {allocatable.map((candidate) => (
+                <option key={candidate.movement_id} value={candidate.movement_id}>
+                  {candidateOptionLabel(candidate)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className="text-muted-foreground">分配数量</span>
+            <input
+              aria-label="分配数量"
+              className="block w-full rounded border px-2 py-1"
+              value={quantity}
+              onChange={(event) => setQuantity(event.target.value)}
+              inputMode="decimal"
+            />
+          </label>
+          <label className="block">
+            <span className="text-muted-foreground">备注</span>
+            <input
+              aria-label="备注"
+              className="block w-full rounded border px-2 py-1"
+              value={note}
+              onChange={(event) => setNote(event.target.value)}
+            />
+          </label>
+          <button
+            type="submit"
+            className="rounded border px-2 py-1"
+            disabled={submitting}
+          >
+            {submitting ? "提交中…" : "登记来源分配"}
+          </button>
+          {message ? (
+            <p
+              role={message.tone === "error" ? "alert" : "status"}
+              className={message.tone === "error" ? "text-destructive" : "text-emerald-700"}
+            >
+              {message.text}
+            </p>
+          ) : null}
+        </form>
+      )}
+
+      {sources.candidates.some((candidate) => candidate.status === "invalid") ? (
+        <div className="text-muted-foreground">
+          另有{" "}
+          {sources.candidates.filter((candidate) => candidate.status === "invalid").length}{" "}
+          条同物料入库流水不可分配（如入库单已冲销）。
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function candidateOptionLabel(candidate: InboundCandidate): string {
+  return `${candidate.receipt_code || candidate.movement_id} · ${candidate.warehouse_name} · 原始 ${candidate.quantity} · 剩余可分配 ${candidate.remaining_quantity}`;
+}
+
+function AllocatedRow({
+  projectId,
+  allocation,
+}: {
+  projectId: string;
+  allocation: AllocationView;
+}) {
+  return (
+    <li className="rounded border p-2" data-testid="allocated-row">
+      <div className="flex flex-wrap items-center gap-2">
+        <span>入库流水 {allocation.inbound_movement?.document_code ?? allocation.inbound_movement_id}</span>
+        <span>分配数量 {allocation.allocated_quantity}</span>
+        <StatusBadge
+          label={allocation.status === "active" ? "来源有效" : "来源失效"}
+          tone={allocation.status === "active" ? "success" : "danger"}
+        />
+      </div>
+      {allocation.receipt ? (
+        <div>
+          <Link
+            className="text-primary underline-offset-2 hover:underline"
+            href={receiptHref(projectId, allocation.receipt.receipt_id)}
+          >
+            材料入库单 {allocation.receipt.code}
+          </Link>
+          <span className="text-muted-foreground">
+            {" "}
+            · {allocation.material_name} · {allocation.receipt.warehouse_name} · 原始数量{" "}
+            {allocation.receipt.quantity}
+          </span>
+          {allocation.receipt.reversed ? <StatusBadge label="入库单已冲销" tone="danger" /> : null}
+        </div>
+      ) : null}
+      {allocation.procurement.available ? (
+        <div>
+          <Link
+            className="text-primary underline-offset-2 hover:underline"
+            href={orderHref(projectId, allocation.procurement.order_id)}
+          >
+            采购订单 {allocation.procurement.order_code}
+          </Link>
+          <span className="text-muted-foreground">
+            {" "}
+            · 第 {allocation.procurement.batch_no} 批 · 验收 {allocation.procurement.acceptances.length} 条
+          </span>
+        </div>
+      ) : allocation.procurement.message ? (
+        <div className="text-muted-foreground">采购段：{allocation.procurement.message}</div>
+      ) : null}
+      {allocation.note ? <div className="text-muted-foreground">备注：{allocation.note}</div> : null}
+      {!allocation.traceable && allocation.untraceable_reason ? (
+        <div className="text-amber-700">不可核实：{allocation.untraceable_reason}</div>
+      ) : null}
+    </li>
   );
 }

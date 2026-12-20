@@ -49,7 +49,7 @@ import {
   type StockMovementFilters,
 } from "@/lib/api-client";
 
-import { ReceiptUsageDestinationsPanel } from "../site-logs/material-trace-panel";
+import { OutboundSourceAllocationPanel, ReceiptUsageDestinationsPanel } from "../site-logs/material-trace-panel";
 import { ProcurementSourcePanel } from "../procurement/material-link-panel";
 
 import {
@@ -1925,7 +1925,8 @@ export function MovementsSection({
   loading,
   onRetry,
   error,
-}: DocumentSectionProps<StockMovement>) {
+  initialDetailId = "",
+}: DocumentSectionProps<StockMovement> & { initialDetailId?: string }) {
   const [rows, setRows] = useState<StockMovement[]>(initialRows);
   const [materialId, setMaterialId] = useState("");
   const [warehouseId, setWarehouseId] = useState("");
@@ -1938,7 +1939,7 @@ export function MovementsSection({
   const [queryLoading, setQueryLoading] = useState(false);
   const [queryError, setQueryError] = useState<unknown>(null);
   const [page, setPage] = useState(1);
-  const [detailId, setDetailId] = useState("");
+  const [detailId, setDetailId] = useState(initialDetailId);
   const requestRef = useRef(0);
 
   useEffect(() => {
@@ -2095,6 +2096,9 @@ export function MovementsSection({
           </DetailRow>
           <DetailRow label="对方仓库">{detail.counterparty_warehouse_name ?? "—"}</DetailRow>
           <DetailRow label="创建时间">{detail.created_at}</DetailRow>
+          {detail.direction === "out" ? (
+            <OutboundSourceAllocationPanel projectId={projectId} movementId={detail.id} />
+          ) : null}
         </DetailPanel>
       ) : null}
     </section>
