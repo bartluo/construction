@@ -192,3 +192,52 @@ python -m pytest tests -q --ignore=tests/test_b1_database.py --ignore=tests/test
 3. **退料（return）有效量**：现有模型未生成可与入库流水一一核对的反向流水，退料后的可分配量无法可靠计算，统一按明确原因拒绝分配。
 4. **WBS 汇总口径**：仅统计已关联到 WBS 任务的使用记录，未关联 WBS 的使用记录只进入项目级统计。
 5. **权限模型**：与 016 一致，接口沿用当前无鉴权边界，未引入新的权限控制。
+
+## 11. FIX-01：修复失效来源分配导致的错误完整追溯
+
+### 11.1 问题
+
+`site_material_trace.py` 的 `_issue_link_trace()` 用**全部分配记录**累计 `allocated`，并以 `allocated >= movement.quantity` 判定 `allocation_status="full"`；`valid` 只要求存在一条有效来源即 `traceable=True`。因此失效来源（入库单已冲销、入库流水不可用）的分配量被计入完整追溯数量：出库 10、有效 5、失效 5 时会被错误判定为「全部分配、完整可追溯」。
+
+### 11.2 修复口径
+
+数量口径（查询时计算，不改历史记录）：
+
+| 字段 | 口径 |
+| --- | --- |
+| `total_allocated_quantity` | 已登记分配总量 = 有效量 + 失效量 |
+| `valid_allocated_quantity` | 来源有效且可核实（分配 `active`、入库流水存在且入库单未冲销）的分配量之和 |
+| `invalid_allocated_quantity` | 来源失效（`source_invalid`）的分配量之和，**不计入有效覆盖量** |
+| `uncovered_quantity` | 出库流水数量 − 有效分配量；登记总量超过出库量时如实为负值，不掩盖异常 |
+| `allocated_quantity` | 兼容保留，语义为有效分配量（= `valid_allocated_quantity`） |
+| `unallocated_quantity` | 兼容保留，语义为未覆盖量（= `uncovered_quantity`） |
+
+状态判定：
+
+- 无任何有效来源 → `allocation_status="invalid"`，原因「入库来源已失效」。
+- 有效量 > 0、有效量覆盖全部出库量、**且不存在失效来源** → `full` 且 `traceable=True`。
+- 其余情况（部分覆盖 / 存在失效来源）→ `partial` 且 `traceable=False`；原因区分「部分失效，失效数量不计入可核实来源」与「有效来源未覆盖全部出库数量」。
+- 有效与失效来源并存时，失效来源不因有效来源存在而被忽略。
+
+分配模块同步口径：`AllocationTotals`、`ReceiptAllocationSummary`、`ProjectAllocationSummary`、`WbsMaterialSourceRow`、`WbsAllocationSummary` 增加 `valid_allocated_quantity` / `invalid_allocated_quantity`（WBS 另加 `total_invalid_allocated`、`invalid_allocation_count`，项目级另加 `uncovered_outbound_quantity`）；`remaining_quantity` 改为出库量 − 有效量。WBS 与项目级汇总只把有效来源计入有效汇总，失效来源单独统计。
+
+前端展示：施工日志追溯链、出库来源分配面板、入库单反向去向分别展示「已登记分配总量 / 有效来源分配 / 失效来源分配 / 未覆盖出库量」，不再把登记总量当作有效来源数量；新增响应字段均为可选，兼容既有调用。
+
+不改变历史数据：未删除历史分配、未自动重新分配、未修改库存流水 / 入库单 / 出库单 / 施工日志、未自动修复历史错误关联；失效判定仍在查询时动态计算。
+
+### 11.3 新增测试
+
+- 后端 `tests/test_inventory_source_allocation.py` 新增 13 项（FX01–FX13）：全有效全覆盖=full；全有效部分覆盖=partial；有效5+失效5/出库10=不可完整追溯；有效10+失效5/出库15=不忽略额外失效来源；全失效；冲销后原分配保留但查询失效；混合三量准确；项目隔离；查询不改分配与流水；WBS 汇总不计失效；项目级汇总不计失效；入库单反向去向标失效；重点回归「出库10，先分配有效5，再冲销另一笔已分配5的入库单 → 有效5、失效5、未覆盖5、不可完整追溯」。
+- 前端新增 2 项：出库来源分配面板四量展示（登记 10 / 有效 5 / 失效 5 / 未覆盖 5）；施工日志追溯链「有效5+失效5+未覆盖5」不认定完整追溯并展示原因。
+
+### 11.4 验证结果
+
+- 后端专项 `tests/test_inventory_source_allocation.py` + `tests/test_site_material_trace.py`：**79 项全部通过**。
+- 后端全量：**952 项全部通过**（排除项：`tests/test_b1_database.py`、`tests/test_infra_connections.py`、`tests/test_health.py::test_readiness_checks_real_dependencies`）。
+- `ruff check app tests`：All checks passed；`mypy app`：Success（63 文件）。
+- 前端专项：`inventory-allocation-panel.test.tsx` 21 项、`material-trace-panel.test.tsx` 17 项，**38 项通过**。
+- 前端全量：**32 个文件 / 449 项全部通过**；`tsc --noEmit`、`eslint src tests`、`next build` 均通过。
+
+### 11.5 边界
+
+与第 9 节一致：继续 InMemory Repository，未新增 ORM / migration / 业务表字段，未执行业务库 DDL/DML；GD-06、GD-07、G0、B1/B2/B3 治理状态不变。
