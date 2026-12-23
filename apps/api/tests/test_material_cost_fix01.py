@@ -430,12 +430,14 @@ def _allocate_cost(
     movement_id: str,
     allocation_id: str,
     quantity: str | None = None,
+    request_id: str | None = None,
 ) -> Any:
     payload: dict[str, Any] = {
         "site_log_id": site_log_id,
         "usage_record_id": usage_record_id,
         "movement_id": movement_id,
         "allocation_id": allocation_id,
+        "request_id": request_id or uuid4().hex,
     }
     if quantity is not None:
         payload["quantity"] = quantity
@@ -871,6 +873,7 @@ def test_same_source_allocation_duplicate_is_idempotent(client: TestClient) -> N
         ctx["movement"],
     )
     allocation_id = ctx["sources"][0]["allocation_id"]
+    request_id = uuid4().hex
     first = _data(
         _allocate_cost(
             client,
@@ -879,6 +882,7 @@ def test_same_source_allocation_duplicate_is_idempotent(client: TestClient) -> N
             usage_record_id=usage_id,
             movement_id=movement,
             allocation_id=allocation_id,
+            request_id=request_id,
         ),
         201,
     )
@@ -890,6 +894,7 @@ def test_same_source_allocation_duplicate_is_idempotent(client: TestClient) -> N
             usage_record_id=usage_id,
             movement_id=movement,
             allocation_id=allocation_id,
+            request_id=request_id,
         ),
         201,
     )
@@ -945,6 +950,7 @@ def test_changing_quantity_cannot_bypass_source_idempotency(client: TestClient) 
         ctx["movement"],
     )
     allocation_id = ctx["sources"][0]["allocation_id"]
+    request_id = uuid4().hex
     first = _data(
         _allocate_cost(
             client,
@@ -954,24 +960,23 @@ def test_changing_quantity_cannot_bypass_source_idempotency(client: TestClient) 
             movement_id=movement,
             allocation_id=allocation_id,
             quantity="1",
+            request_id=request_id,
         ),
         201,
     )["record"]
-    replay = _data(
-        _allocate_cost(
-            client,
-            p,
-            site_log_id=log_id,
-            usage_record_id=usage_id,
-            movement_id=movement,
-            allocation_id=allocation_id,
-            quantity="6",
-        ),
-        201,
+    assert Decimal(first["requested_quantity"]) == Decimal("1.000")
+    replay = _allocate_cost(
+        client,
+        p,
+        site_log_id=log_id,
+        usage_record_id=usage_id,
+        movement_id=movement,
+        allocation_id=allocation_id,
+        quantity="6",
+        request_id=request_id,
     )
-    assert replay["idempotent_replay"] is True
-    assert replay["record"]["id"] == first["id"]
-    assert Decimal(replay["record"]["quantity"]) == Decimal("1.000")
+    assert replay.status_code in (400, 409, 422), replay.text
+    assert len(_data(client.get(_curl(p, "/allocations")))) == 1
     assert Decimal(_summary(client, p)["allocated_amount"]) == Decimal("100.00")
 
 
@@ -1018,6 +1023,7 @@ def test_concurrent_same_source_posts_once(client: TestClient) -> None:
         ctx["movement"],
     )
     allocation_id = ctx["sources"][0]["allocation_id"]
+    request_id = uuid4().hex
 
     def submit(_: int) -> int:
         return _allocate_cost(
@@ -1027,6 +1033,7 @@ def test_concurrent_same_source_posts_once(client: TestClient) -> None:
             usage_record_id=usage_id,
             movement_id=movement,
             allocation_id=allocation_id,
+            request_id=request_id,
         ).status_code
 
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -1053,6 +1060,7 @@ def test_concurrent_different_sources_both_post(client: TestClient) -> None:
             usage_record_id=usage_id,
             movement_id=movement,
             allocation_id=allocation_id,
+            request_id=f"req-{allocation_id}",
         ).status_code
 
     with ThreadPoolExecutor(max_workers=4) as pool:

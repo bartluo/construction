@@ -439,6 +439,7 @@ def _allocate_cost(
     movement_id: str,
     allocation_id: str | None = None,
     quantity: str | None = None,
+    request_id: str | None = None,
 ) -> Any:
     payload: dict[str, Any] = {
         "site_log_id": site_log_id,
@@ -452,6 +453,7 @@ def _allocate_cost(
             usage_record_id=usage_record_id,
             movement_id=movement_id,
         ),
+        "request_id": request_id or uuid4().hex,
     }
     if quantity is not None:
         payload["quantity"] = quantity
@@ -944,6 +946,7 @@ def test_price_sources_are_not_mixed(client: TestClient) -> None:
 def test_duplicate_allocation_is_idempotent(client: TestClient) -> None:
     project = _project(client, f"MC-{uuid4().hex[:6]}")
     setup = _chain(client, project, received="10", used="10", allocate="10")
+    request_id = uuid4().hex
     first = _data(
         _allocate_cost(
             client,
@@ -951,6 +954,7 @@ def test_duplicate_allocation_is_idempotent(client: TestClient) -> None:
             site_log_id=setup["log_id"],
             usage_record_id=setup["usage_id"],
             movement_id=setup["movement"]["id"],
+            request_id=request_id,
         ),
         201,
     )
@@ -961,6 +965,7 @@ def test_duplicate_allocation_is_idempotent(client: TestClient) -> None:
             site_log_id=setup["log_id"],
             usage_record_id=setup["usage_id"],
             movement_id=setup["movement"]["id"],
+            request_id=request_id,
         ),
         201,
     )
@@ -975,6 +980,7 @@ def test_duplicate_allocation_is_idempotent(client: TestClient) -> None:
 def test_concurrent_allocation_posts_once(client: TestClient) -> None:
     project = _project(client, f"MC-{uuid4().hex[:6]}")
     setup = _chain(client, project, received="10", used="10", allocate="10")
+    request_id = uuid4().hex
 
     def submit(_: int) -> int:
         return _allocate_cost(
@@ -983,6 +989,7 @@ def test_concurrent_allocation_posts_once(client: TestClient) -> None:
             site_log_id=setup["log_id"],
             usage_record_id=setup["usage_id"],
             movement_id=setup["movement"]["id"],
+            request_id=request_id,
         ).status_code
 
     with ThreadPoolExecutor(max_workers=6) as pool:

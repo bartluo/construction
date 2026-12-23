@@ -22,9 +22,9 @@ FIX-01 核心口径：
     每条有效来源分配独立核实数量、独立绑定采购订单明细单价与税率、独立计算含税金额，
     最后按金额求和。不同单价的来源不平均、不互相套用。
 
-    幂等键 = (usage_record_id, movement_id, allocation_id)。同一来源分配重复提交返回
-    既有记录并标记 ``idempotent_replay=True``；不同来源分配可分别归集；单条来源累计归集
-    数量不得超过其有效可核实数量。
+    幂等键 = (project_id, usage_record_id, movement_id, allocation_id, request_id)。
+    同一来源分配允许不同 request_id 分多次归集；同一 request_id 重试返回既有记录，
+    请求参数（含数量、出库流水、来源分配）不同则拒绝；锁内重算剩余数量保证累计不超限。
 
 数量口径（严格分开，不互相替代）：
 
@@ -128,7 +128,11 @@ def tax_inclusive_amount(quantity: Decimal, unit_price: Decimal, tax_rate: Decim
 
 
 class MaterialCostAllocationInput(BaseModel):
-    """单条来源分配归集入参。只接受显式 ID 与可选数量，不做任何推断。"""
+    """单次归集操作入参。只接受显式 ID 与可选数量，不做任何推断。
+
+    ``request_id`` 由前端在一次明确归集操作时生成；同一项目内唯一，并与
+    (usage_record_id, movement_id, allocation_id) 及请求数量绑定，用于操作级幂等。
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -136,12 +140,13 @@ class MaterialCostAllocationInput(BaseModel):
     usage_record_id: str = Field(min_length=1, max_length=64)
     movement_id: str = Field(min_length=1, max_length=64)
     allocation_id: str = Field(min_length=1, max_length=64)
+    request_id: str = Field(min_length=1, max_length=64)
     quantity: Decimal | None = None
     note: str = Field(default="", max_length=500)
 
 
 class MaterialCostAllocationRecord(BaseModel):
-    """一条来源分配的材料实际消耗成本归集记录（不可变快照）。"""
+    """一次归集操作生成的不可变明细快照（绑定唯一来源分配与采购订单明细）。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -151,6 +156,10 @@ class MaterialCostAllocationRecord(BaseModel):
     log_no: str
     log_date: str
     usage_record_id: str
+    movement_id: str
+    allocation_id: str
+    request_id: str
+    requested_quantity: Decimal
     material_id: str
     material_code: str
     material_name: str
@@ -161,11 +170,9 @@ class MaterialCostAllocationRecord(BaseModel):
     wbs_task_id: str | None = None
     wbs_task_code: str = ""
     wbs_task_name: str = ""
-    movement_id: str
     movement_document_id: str
     movement_document_code: str
     inbound_movement_id: str
-    allocation_id: str
     warehouse_id: str
     warehouse_name: str
     quantity: Decimal
@@ -217,6 +224,7 @@ class SourceLine(BaseModel):
     unit_price: Decimal | None = None
     tax_rate: Decimal | None = None
     preview_amount: Decimal | None = None
+    records: list[MaterialCostAllocationRecord] = Field(default_factory=list)
 
 
 class UsageCostPreview(BaseModel):
@@ -481,6 +489,9 @@ class InMemoryMaterialCostAllocationRepository:
         self._pricer = pricer
         self._trace = trace
         self._records: dict[str, list[MaterialCostAllocationRecord]] = {}
+        self._request_fingerprints_by_project: dict[
+            str, dict[str, tuple[str, str, str, str, Decimal | None, str]]
+        ] = {}
         self._lock = RLock()
 
     def _bucket(self, project_id: str) -> list[MaterialCostAllocationRecord]:
@@ -492,6 +503,12 @@ class InMemoryMaterialCostAllocationRepository:
         self, project_id: str, data: MaterialCostAllocationInput
     ) -> AllocationResult:
         self._projects.get(project_id)
+        # 幂等重放优先于上游校验：同一操作重试返回既有结果，参数不同则拒绝
+        with self._lock:
+            replay = self._replay_if_matching(project_id, data)
+            if replay is not None:
+                return replay
+
         log = self._site_logs.get_raw_log(project_id, data.site_log_id)
         if log.project_id != project_id:
             raise NotFoundError("施工日志不存在")
@@ -520,21 +537,10 @@ class InMemoryMaterialCostAllocationRepository:
             raise BusinessRuleError("来源分配无法计价")
 
         with self._lock:
-            bucket = self._bucket(project_id)
-            existing = next(
-                (
-                    item
-                    for item in bucket
-                    if item.usage_record_id == record.id
-                    and item.movement_id == link.movement_id
-                    and item.allocation_id == source.allocation_id
-                ),
-                None,
-            )
-            if existing is not None:
-                return AllocationResult(
-                    record=existing.model_copy(deep=True), idempotent_replay=True
-                )
+            # 上游读取期间可能有并发请求占用了同一 request_id 或剩余数量，锁内重新判定
+            replay = self._replay_if_matching(project_id, data)
+            if replay is not None:
+                return replay
             if not isinstance(outcome, SourcePrice):
                 raise BusinessRuleError(str(outcome) or PRICE_SOURCE_MISSING)
             if not source.traceable:
@@ -542,6 +548,7 @@ class InMemoryMaterialCostAllocationRepository:
             verified = _quantize_quantity(min(link.linked_quantity, source.allocated_quantity))
             if verified <= ZERO_QUANTITY:
                 raise BusinessRuleError(self._not_allocatable_reason(link))
+            bucket = self._bucket(project_id)
             already = _quantize_quantity(
                 sum(
                     (
@@ -574,6 +581,10 @@ class InMemoryMaterialCostAllocationRepository:
                 log_no=log.log_no,
                 log_date=log.log_date.isoformat(),
                 usage_record_id=record.id,
+                movement_id=link.movement_id,
+                allocation_id=source.allocation_id,
+                request_id=data.request_id,
+                requested_quantity=quantity,
                 material_id=material.id,
                 material_code=material.code,
                 material_name=material.name,
@@ -584,14 +595,12 @@ class InMemoryMaterialCostAllocationRepository:
                 wbs_task_id=record.wbs_task_id,
                 wbs_task_code=wbs_code,
                 wbs_task_name=wbs_name,
-                movement_id=link.movement_id,
                 movement_document_id=link.movement.document_id if link.movement else "",
                 movement_document_code=link.movement.document_code if link.movement else "",
                 inbound_movement_id=outcome.inbound_movement_id,
-                allocation_id=source.allocation_id,
                 warehouse_id=link.warehouse_id,
                 warehouse_name=link.warehouse_name,
-                quantity=_quantize_quantity(quantity),
+                quantity=quantity,
                 unit_price=outcome.unit_price,
                 tax_rate=outcome.tax_rate,
                 amount=tax_inclusive_amount(quantity, outcome.unit_price, outcome.tax_rate),
@@ -608,7 +617,46 @@ class InMemoryMaterialCostAllocationRepository:
                 created_at=datetime.now(UTC),
             )
             bucket.append(entry)
+            self._request_fingerprints(project_id)[data.request_id] = self._fingerprint(data)
             return AllocationResult(record=entry.model_copy(deep=True))
+
+    @staticmethod
+    def _fingerprint(
+        data: MaterialCostAllocationInput,
+    ) -> tuple[str, str, str, str, Decimal | None, str]:
+        return (
+            data.site_log_id,
+            data.usage_record_id,
+            data.movement_id,
+            data.allocation_id,
+            None if data.quantity is None else _quantize_quantity(data.quantity),
+            data.note,
+        )
+
+    def _request_fingerprints(
+        self, project_id: str
+    ) -> dict[str, tuple[str, str, str, str, Decimal | None, str]]:
+        return self._request_fingerprints_by_project.setdefault(project_id, {})
+
+    def _replay_if_matching(
+        self, project_id: str, data: MaterialCostAllocationInput
+    ) -> AllocationResult | None:
+        known = self._request_fingerprints(project_id).get(data.request_id)
+        if known is None:
+            return None
+        if known != self._fingerprint(data):
+            raise BusinessRuleError("request_id 已存在但请求参数不同，不能作为幂等重试")
+        existing = next(
+            (
+                item
+                for item in self._bucket(project_id)
+                if item.request_id == data.request_id
+            ),
+            None,
+        )
+        if existing is None:
+            raise BusinessRuleError("request_id 对应的归集记录不可用")
+        return AllocationResult(record=existing.model_copy(deep=True), idempotent_replay=True)
 
     def _requested_quantity(self, requested: Decimal | None, remaining: Decimal) -> Decimal:
         if requested is None:
@@ -861,6 +909,7 @@ class MaterialCostService:
                     )
                 )
                 remaining = _quantize_quantity(max(verified - already, ZERO_QUANTITY))
+                source_records = by_allocation.get(source.allocation_id, [])
                 sources.append(
                     SourceLine(
                         allocation_id=source.allocation_id,
@@ -890,6 +939,7 @@ class MaterialCostService:
                             if basis is not None and remaining > ZERO_QUANTITY
                             else None
                         ),
+                        records=source_records,
                     )
                 )
 

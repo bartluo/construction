@@ -1999,6 +1999,7 @@ export interface MaterialCostSourceLine {
   unit_price: string | null;
   tax_rate: string | null;
   preview_amount: string | null;
+  records: MaterialCostAllocationRecord[];
 }
 
 export interface UsageCostPreview {
@@ -2072,6 +2073,8 @@ export interface MaterialCostAllocationRecord {
   receipt_id: string;
   inbound_movement_id: string;
   allocation_id: string;
+  request_id: string;
+  requested_quantity: string;
   cost_status: "recorded";
   note: string;
   created_at: string;
@@ -2161,6 +2164,7 @@ export interface MaterialCostAllocationInput {
   usage_record_id: string;
   movement_id: string;
   allocation_id: string;
+  request_id: string;
   quantity?: string;
   note?: string;
 }

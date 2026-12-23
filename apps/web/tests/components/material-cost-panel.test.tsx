@@ -73,6 +73,7 @@ function source(
     unit_price: "100.00",
     tax_rate: "0",
     preview_amount: "1000.00",
+    records: [],
     ...overrides,
   };
 }
@@ -122,6 +123,8 @@ function record(overrides: Partial<api.MaterialCostAllocationRecord> = {}): api.
     log_no: "RZ-001",
     log_date: "2026-02-10",
     usage_record_id: "u1",
+    request_id: "req-1",
+    requested_quantity: "10.000",
     material_id: "m1",
     material_code: "M-001",
     material_name: "钢筋",
@@ -215,12 +218,17 @@ describe("MaterialCostPanel", () => {
     expect(within(group).getByText(/10.000 吨/)).toBeInTheDocument();
     fireEvent.click(within(group).getByRole("button", { name: "确认归集" }));
     await waitFor(() =>
-      expect(api.createMaterialCostAllocation).toHaveBeenCalledWith("p1", {
-        site_log_id: "log-1",
-        usage_record_id: "u1",
-        movement_id: "mov-1",
-        allocation_id: "a1",
-      }),
+      expect(api.createMaterialCostAllocation).toHaveBeenCalledWith(
+        "p1",
+        expect.objectContaining({
+          site_log_id: "log-1",
+          usage_record_id: "u1",
+          movement_id: "mov-1",
+          allocation_id: "a1",
+          quantity: "10.000",
+          request_id: expect.any(String),
+        }),
+      ),
     );
     expect(await screen.findByText(/已归集来源分配 a1 的材料实际成本 1000.00 元/)).toBeInTheDocument();
     await waitFor(() => expect(api.getMaterialCostSummary).toHaveBeenCalledTimes(2));
@@ -291,12 +299,17 @@ describe("MaterialCostPanel", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "归集该来源分配" })[1]);
     fireEvent.click(screen.getByRole("button", { name: "确认归集" }));
     await waitFor(() =>
-      expect(api.createMaterialCostAllocation).toHaveBeenCalledWith("p1", {
-        site_log_id: "log-1",
-        usage_record_id: "u1",
-        movement_id: "mov-1",
-        allocation_id: "a2",
-      }),
+      expect(api.createMaterialCostAllocation).toHaveBeenCalledWith(
+        "p1",
+        expect.objectContaining({
+          site_log_id: "log-1",
+          usage_record_id: "u1",
+          movement_id: "mov-1",
+          allocation_id: "a2",
+          quantity: "4.000",
+          request_id: expect.any(String),
+        }),
+      ),
     );
   });
 
@@ -385,8 +398,11 @@ describe("MaterialCostPanel", () => {
     await openPreview();
     fireEvent.click(screen.getByRole("button", { name: "归集该来源分配" }));
     fireEvent.click(screen.getByRole("button", { name: "确认归集" }));
-    expect(await screen.findByText(/归集失败：归集数量超过剩余可核实数量/)).toBeInTheDocument();
+    expect(
+      (await screen.findAllByText(/归集失败：归集数量超过剩余可核实数量/)).length,
+    ).toBeGreaterThan(0);
     expect(api.getMaterialCostSummary).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "重试（复用原请求）" })).toBeInTheDocument();
   });
 
   it("项目切换清空旧项目数据", async () => {
@@ -426,5 +442,109 @@ describe("MaterialCostPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await waitFor(() => expect(api.getSiteLogCostPreview).toHaveBeenCalledTimes(3));
     expect(await screen.findByText(/钢筋/)).toBeInTheDocument();
+  });
+
+  it("超时失败后重试复用原 request_id，明确新归集才生成新的 request_id", async () => {
+    vi.mocked(api.createMaterialCostAllocation)
+      .mockRejectedValueOnce(new api.ApiClientError(408, "TIMEOUT", "请求超时"))
+      .mockResolvedValueOnce({ data: { record: record(), idempotent_replay: false } })
+      .mockResolvedValueOnce({
+        data: { record: record({ id: "rec-2", quantity: "4.000", amount: "400.00" }), idempotent_replay: false },
+      });
+    render(<MaterialCostPanel projectId="p1" />);
+    await openPreview();
+    fireEvent.click(screen.getByRole("button", { name: "归集该来源分配" }));
+    const firstGroup = screen.getByRole("group", { name: "确认归集来源分配" });
+    const requestId = firstGroup.textContent?.match(/操作 ID ([^\s。]+)/)?.[1];
+    expect(requestId).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "确认归集" }));
+    expect(await screen.findByText(/提交未成功/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "重试（复用原请求）" }));
+    await waitFor(() => expect(api.createMaterialCostAllocation).toHaveBeenCalledTimes(2));
+    expect(api.createMaterialCostAllocation).toHaveBeenLastCalledWith(
+      "p1",
+      expect.objectContaining({ request_id: requestId, quantity: "10.000" }),
+    );
+    await waitFor(() =>
+      expect(api.createMaterialCostAllocation).toHaveBeenCalledWith(
+        "p1",
+        expect.objectContaining({ request_id: requestId, quantity: "10.000" }),
+      ),
+    );
+    expect((await screen.findAllByText(new RegExp(`操作 ${requestId}`))).length).toBeGreaterThan(0);
+
+    // 用户明确发起下一次新的部分归集：重新打开确认生成不同的 request_id
+    fireEvent.click(screen.getByRole("button", { name: "归集该来源分配" }));
+    const secondGroup = screen.getByRole("group", { name: "确认归集来源分配" });
+    const secondRequestId = secondGroup.textContent?.match(/操作 ID ([^\s。]+)/)?.[1];
+    expect(secondRequestId).toBeTruthy();
+    expect(secondRequestId).not.toBe(requestId);
+    fireEvent.click(screen.getByRole("button", { name: "确认归集" }));
+    await waitFor(() => expect(api.createMaterialCostAllocation).toHaveBeenCalledTimes(3));
+    expect(api.createMaterialCostAllocation).toHaveBeenLastCalledWith(
+      "p1",
+      expect.objectContaining({ request_id: secondRequestId }),
+    );
+  });
+
+  it("提交成功后刷新剩余数量、归集明细、项目汇总与 WBS 刷新事件", async () => {
+    const updated = preview({
+      already_allocated_quantity: "2.000",
+      remaining_allocatable_quantity: "4.000",
+      preview_amount: "400.00",
+      sources: [
+        source({
+          verified_quantity: "6.000",
+          already_allocated_quantity: "2.000",
+          remaining_quantity: "4.000",
+          preview_amount: "400.00",
+          records: [record({ request_id: "req-done", quantity: "2.000", requested_quantity: "2.000", amount: "200.00" })],
+        }),
+      ],
+    });
+    mockDefaults([preview({ sources: [source({ verified_quantity: "6.000", preview_amount: "600.00" })] })]);
+    vi.mocked(api.getMaterialCostSummary)
+      .mockResolvedValueOnce({ data: summary() })
+      .mockResolvedValueOnce({ data: summary({ allocated_amount: "200.00", allocated_quantity: "2.000", allocation_count: 1 }) });
+    vi.mocked(api.getSiteLogCostPreview)
+      .mockResolvedValueOnce({ data: [preview({ sources: [source({ verified_quantity: "6.000", preview_amount: "600.00" })] })] })
+      .mockResolvedValue({ data: [updated] });
+    vi.mocked(api.createMaterialCostAllocation).mockResolvedValue({
+      data: { record: record({ request_id: "req-done", quantity: "2.000", requested_quantity: "2.000", amount: "200.00" }), idempotent_replay: false },
+    });
+    const onUpdated = vi.fn();
+    window.addEventListener("material-cost-allocations-updated", onUpdated);
+    render(<MaterialCostPanel projectId="p1" />);
+    await openPreview();
+    fireEvent.click(screen.getByRole("button", { name: "归集该来源分配" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认归集" }));
+    await waitFor(() => expect(api.getSiteLogCostPreview).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(api.getMaterialCostSummary).toHaveBeenCalledTimes(2));
+    expect(onUpdated).toHaveBeenCalledTimes(1);
+    const historyItem = (await screen.findByText("req-done")).closest("li");
+    expect(historyItem?.textContent).toContain("数量 2.000 吨（请求 2.000 吨） · 金额 200.00 元 · 订单明细 ol1");
+    expect(screen.getAllByText("4.000 吨").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("400.00").length).toBeGreaterThan(0);
+    window.removeEventListener("material-cost-allocations-updated", onUpdated);
+  });
+
+  it("项目切换后不显示旧项目归集状态与 request_id", async () => {
+    mockDefaults([
+      preview({
+        sources: [
+          source({
+            records: [record({ request_id: "req-project-p1" })],
+          }),
+        ],
+      }),
+    ]);
+    const { rerender } = render(<MaterialCostPanel projectId="p1" />);
+    await openPreview();
+    expect(screen.getByText(/req-project-p1/)).toBeInTheDocument();
+    rerender(<MaterialCostPanel projectId="p2" />);
+    await waitFor(() => expect(screen.queryByText(/req-project-p1/)).not.toBeInTheDocument());
+    expect(screen.queryByRole("group", { name: "确认归集来源分配" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("施工日志ID")).toHaveValue("");
   });
 });

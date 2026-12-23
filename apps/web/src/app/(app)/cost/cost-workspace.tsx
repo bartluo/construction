@@ -380,6 +380,16 @@ export function CostWorkspace() {
 
   const reload = useCallback(() => setRefresh((value) => value + 1), []);
 
+  useEffect(() => {
+    function onMaterialCostAllocated(event: Event) {
+      const detail = (event as CustomEvent<{ projectId?: string }>).detail;
+      if (detail?.projectId === projectId) reload();
+    }
+    window.addEventListener("material-cost-allocations-updated", onMaterialCostAllocated);
+    return () =>
+      window.removeEventListener("material-cost-allocations-updated", onMaterialCostAllocated);
+  }, [projectId, reload]);
+
   async function run(action: () => Promise<unknown>) {
     setSaving(true);
     setActionError(null);

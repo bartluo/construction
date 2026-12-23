@@ -65,18 +65,28 @@ type LoadState<T> =
 interface Confirmation {
   usage: UsageCostPreview;
   source: MaterialCostSourceLine;
+  requestId: string;
+  quantity: string;
 }
 
 interface MaterialCostPanelProps {
   projectId: string;
 }
 
+function newRequestId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  return `mc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 /**
- * 材料实际消耗成本归集面板（P1-INTEGRATION-018，FIX-01）。
+ * 材料实际消耗成本归集面板（P1-INTEGRATION-018，FIX-02）。
  *
  * 按「来源分配」拆分预览与归集：每条归集明细绑定唯一 (使用记录, 出库流水, 来源分配)，
  * 使用对应采购订单明细单价与税率独立计价，不跨出库流水取价、不套用其他来源单价。
- * 后端按同一三元组幂等；项目切换时清空旧数据并丢弃迟到响应。
+ * 每次明确归集操作生成独立 request_id：同一来源分配可分批归集，同一 request_id 重试
+ * 复用原请求身份，失败后重试沿用同一 request_id；项目切换时清空旧数据并丢弃迟到响应。
  */
 export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
   const [siteLogId, setSiteLogId] = useState("");
@@ -133,9 +143,10 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
     };
   }, [projectId, siteLogId, reloadToken]);
 
-  async function submit({ usage, source }: Confirmation) {
+  async function submit(confirmation: Confirmation) {
     if (!projectId || pending !== null) return;
-    setPending(source.allocation_id);
+    const { usage, source, requestId, quantity } = confirmation;
+    setPending(requestId);
     setActionError(null);
     setNotice(null);
     try {
@@ -144,17 +155,22 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
         usage_record_id: usage.usage_record_id,
         movement_id: source.movement_id,
         allocation_id: source.allocation_id,
+        request_id: requestId,
+        quantity,
       });
       setNotice(
         response.data.idempotent_replay
-          ? `该来源分配已归集，返回既有记录（金额 ${response.data.record.amount} 元），未重复入账。`
-          : `已归集来源分配 ${source.allocation_id} 的材料实际成本 ${response.data.record.amount} 元（数量 ${response.data.record.quantity} ${usage.unit}）。`,
+          ? `请求 ${requestId} 已归集，返回既有记录（金额 ${response.data.record.amount} 元），未重复入账。`
+          : `已归集来源分配 ${source.allocation_id} 的材料实际成本 ${response.data.record.amount} 元（数量 ${response.data.record.quantity} ${usage.unit}，操作 ${requestId}）。`,
       );
       setConfirming(null);
       setReloadToken((value) => value + 1);
+      window.dispatchEvent(
+        new CustomEvent("material-cost-allocations-updated", { detail: { projectId } }),
+      );
     } catch (cause) {
+      // 失败/超时保留同一 requestId，用户重试不会生成新操作
       setActionError(describeApiError(cause).description);
-      setConfirming(null);
     } finally {
       setPending(null);
     }
@@ -391,10 +407,12 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
                         source.amount_status === "verifiable" &&
                         source.preview_amount !== null &&
                         pending === null;
-                      const isConfirming =
+                      const activeConfirmation =
                         confirming?.usage.usage_record_id === item.usage_record_id &&
                         confirming.source.allocation_id === source.allocation_id &&
-                        confirming.source.movement_id === source.movement_id;
+                        confirming.source.movement_id === source.movement_id
+                          ? confirming
+                          : null;
                       return (
                         <li key={key} className="space-y-2 rounded border bg-muted/30 p-2">
                           <div className="flex flex-wrap items-center gap-2">
@@ -474,6 +492,21 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
                               金额不可核实：{source.amount_unverifiable_reason}
                             </p>
                           ) : null}
+                          {source.records.length > 0 ? (
+                            <div className="space-y-1">
+                              <h5 className="text-xs font-semibold">历史归集明细（含操作 request_id）</h5>
+                              <ul className="space-y-1 text-xs">
+                                {source.records.map((entry) => (
+                                  <li key={entry.id} className="rounded bg-background p-1.5">
+                                    <span className="font-mono">{entry.request_id}</span> · 数量{" "}
+                                    {quantity(entry.quantity, item.unit)}（请求{" "}
+                                    {quantity(entry.requested_quantity, item.unit)}） · 金额{" "}
+                                    {money(entry.amount)} 元 · 订单明细 {entry.order_line_id}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          ) : null}
                           <div className="flex flex-wrap items-center gap-3 text-xs">
                             {source.receipt_id ? (
                               <Link
@@ -489,7 +522,7 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
                               </Link>
                             ) : null}
                           </div>
-                          {isConfirming ? (
+                          {activeConfirmation !== null ? (
                             <div
                               role="group"
                               aria-label="确认归集来源分配"
@@ -497,25 +530,38 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
                             >
                               <p>
                                 确认将来源分配 {source.allocation_id} 的{" "}
-                                {quantity(source.remaining_quantity, item.unit)} 归集为材料实际成本
+                                {quantity(activeConfirmation.quantity, item.unit)}{" "}
+                                归集为材料实际成本
                                 {source.preview_amount !== null
                                   ? `，金额 ${money(source.preview_amount)} 元`
                                   : ""}
-                                ？归集后不可修改或删除。
+                                ？操作 ID {activeConfirmation.requestId}。归集后不可修改或删除。
                               </p>
+                              {actionError !== null ? (
+                                <p role="alert" className="text-destructive">
+                                  提交未成功：{actionError}。请复用当前操作 ID 重试，或取消后重新发起新归集。
+                                </p>
+                              ) : null}
                               <div className="mt-2 flex gap-2">
                                 <Button
                                   type="button"
                                   disabled={pending !== null}
-                                  onClick={() => void submit({ usage: item, source })}
+                                  onClick={() => void submit(activeConfirmation)}
                                 >
-                                  {pending !== null ? "提交中…" : "确认归集"}
+                                  {pending !== null
+                                    ? "提交中…"
+                                    : actionError !== null
+                                      ? "重试（复用原请求）"
+                                      : "确认归集"}
                                 </Button>
                                 <Button
                                   type="button"
                                   variant="outline"
                                   disabled={pending !== null}
-                                  onClick={() => setConfirming(null)}
+                                  onClick={() => {
+                                    setConfirming(null);
+                                    setActionError(null);
+                                  }}
                                 >
                                   取消
                                 </Button>
@@ -525,7 +571,14 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
                             <Button
                               type="button"
                               disabled={!canAllocate}
-                              onClick={() => setConfirming({ usage: item, source })}
+                              onClick={() =>
+                                setConfirming({
+                                  usage: item,
+                                  source,
+                                  requestId: newRequestId(),
+                                  quantity: source.remaining_quantity,
+                                })
+                              }
                             >
                               归集该来源分配
                             </Button>
