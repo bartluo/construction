@@ -1979,17 +1979,26 @@ export async function createAllocation(
 // ---------------- 材料实际消耗成本归集（P1-INTEGRATION-018） ----------------
 export interface MaterialCostSourceLine {
   allocation_id: string;
+  movement_id: string;
   inbound_movement_id: string;
   receipt_id: string;
-  allocated_quantity: string;
-  status: string;
-  traceable: boolean;
-  untraceable_reason: string;
   order_id: string;
   order_code: string;
   order_line_id: string;
+  procurement_receipt_id: string;
+  allocated_quantity: string;
+  verified_quantity: string;
+  already_allocated_quantity: string;
+  remaining_quantity: string;
+  status: string;
+  traceable: boolean;
+  amount_status: "verifiable" | "amount_unverifiable";
+  untraceable_reason: string;
+  amount_unverifiable_reason: string;
+  price_source: string;
   unit_price: string | null;
   tax_rate: string | null;
+  preview_amount: string | null;
 }
 
 export interface UsageCostPreview {
@@ -2005,9 +2014,6 @@ export interface UsageCostPreview {
   category_id: string;
   category_name: string;
   wbs_task_id: string | null;
-  movement_id: string;
-  movement_document_id: string;
-  movement_document_code: string;
   registered_quantity: string | null;
   issued_quantity: string;
   traceable_quantity: string;
@@ -2018,22 +2024,14 @@ export interface UsageCostPreview {
   blocked_quantity: string;
   registered_unlinked_quantity: string;
   already_allocated_quantity: string;
-  allocatable_quantity: string;
+  remaining_allocatable_quantity: string;
   amount_status: "verifiable" | "amount_unverifiable";
-  price_source: string;
-  unit_price: string | null;
-  tax_rate: string | null;
   preview_amount: string | null;
+  amount_unverifiable_quantity: string;
   amount_unverifiable_reason: string;
   status: "allocated" | "partial" | "not_allocatable" | "blocked";
   reasons: string[];
   sources: MaterialCostSourceLine[];
-  order_id: string;
-  order_code: string;
-  order_line_id: string;
-  procurement_receipt_id: string;
-  receipt_id: string;
-  allocation_ids: string[];
   rule: string;
 }
 
@@ -2072,7 +2070,8 @@ export interface MaterialCostAllocationRecord {
   order_line_id: string;
   procurement_receipt_id: string;
   receipt_id: string;
-  allocation_ids: string[];
+  inbound_movement_id: string;
+  allocation_id: string;
   cost_status: "recorded";
   note: string;
   created_at: string;
@@ -2117,10 +2116,10 @@ export interface MaterialCostSummary {
   pending_quantity: string;
   unverifiable_quantity: string;
   pending_amount: string;
-  allocatable_amount: string;
+  amount_unverifiable_quantity: string;
   blocked_usage_count: number;
   pending_usage_count: number;
-  amount_unverifiable_usage_count: number;
+  amount_unverifiable_source_count: number;
   subject_id: string;
   subject_code: string;
   subject_name: string;
@@ -2161,6 +2160,7 @@ export interface MaterialCostAllocationInput {
   site_log_id: string;
   usage_record_id: string;
   movement_id: string;
+  allocation_id: string;
   quantity?: string;
   note?: string;
 }

@@ -413,6 +413,23 @@ def _allocate_issue(
     )
 
 
+def _allocation_id(
+    client: TestClient,
+    project_id: str,
+    *,
+    site_log_id: str,
+    usage_record_id: str,
+    movement_id: str,
+) -> str:
+    trace = _data(
+        client.get(
+            _turl(project_id, f"/site-logs/{site_log_id}/usages/{usage_record_id}")
+        )
+    )
+    link = next(item for item in trace["links"] if item["movement_id"] == movement_id)
+    return str(link["sources"][0]["allocation_id"])
+
+
 def _allocate_cost(
     client: TestClient,
     project_id: str,
@@ -420,12 +437,21 @@ def _allocate_cost(
     site_log_id: str,
     usage_record_id: str,
     movement_id: str,
+    allocation_id: str | None = None,
     quantity: str | None = None,
 ) -> Any:
     payload: dict[str, Any] = {
         "site_log_id": site_log_id,
         "usage_record_id": usage_record_id,
         "movement_id": movement_id,
+        "allocation_id": allocation_id
+        or _allocation_id(
+            client,
+            project_id,
+            site_log_id=site_log_id,
+            usage_record_id=usage_record_id,
+            movement_id=movement_id,
+        ),
     }
     if quantity is not None:
         payload["quantity"] = quantity
@@ -537,10 +563,11 @@ def test_full_source_preview_has_verified_quantity_and_amount(client: TestClient
     assert Decimal(preview["invalid_source_quantity"]) == Decimal("0")
     assert Decimal(preview["uncovered_quantity"]) == Decimal("0")
     assert Decimal(preview["preview_amount"]) == Decimal("1000.00")
-    assert preview["unit_price"] == "100.00"
-    assert preview["order_id"] == setup["order"]["id"]
-    assert preview["receipt_id"] == setup["receipt"]["id"]
-    assert "采购订单明细单价" in preview["price_source"]
+    source = preview["sources"][0]
+    assert Decimal(source["unit_price"]) == Decimal("100.00")
+    assert source["order_id"] == setup["order"]["id"]
+    assert source["receipt_id"] == setup["receipt"]["id"]
+    assert "采购订单明细单价" in source["price_source"]
 
 
 def test_full_source_can_be_allocated(client: TestClient) -> None:
@@ -593,6 +620,13 @@ def test_usage_without_issue_link_cannot_be_allocated(client: TestClient) -> Non
         site_log_id=log_id,
         usage_record_id=usage_id,
         movement_id=setup["movement"]["id"],
+        allocation_id=_allocation_id(
+            client,
+            project,
+            site_log_id=setup["log_id"],
+            usage_record_id=setup["usage_id"],
+            movement_id=setup["movement"]["id"],
+        ),
     )
     assert response.status_code in (400, 404, 409, 422), response.text
 
@@ -798,11 +832,12 @@ def test_procurement_source_price_is_displayed(client: TestClient) -> None:
     project = _project(client, f"MC-{uuid4().hex[:6]}")
     setup = _chain(client, project, received="10", used="10", allocate="10", unit_price="250.5")
     preview = _preview(client, project, setup)
-    assert preview["order_code"]
-    assert preview["order_line_id"] == setup["order_line_id"]
-    assert Decimal(preview["unit_price"]) == Decimal("250.50")
+    source = preview["sources"][0]
+    assert source["order_code"]
+    assert source["order_line_id"] == setup["order_line_id"]
+    assert Decimal(source["unit_price"]) == Decimal("250.50")
     assert Decimal(preview["preview_amount"]) == Decimal("2505.00")
-    assert "采购订单明细单价" in preview["price_source"]
+    assert "采购订单明细单价" in source["price_source"]
 
 
 def test_price_sources_are_not_mixed(client: TestClient) -> None:
@@ -969,6 +1004,13 @@ def test_cross_project_usage_cannot_be_allocated(client: TestClient) -> None:
         site_log_id=setup["log_id"],
         usage_record_id=setup["usage_id"],
         movement_id=setup["movement"]["id"],
+        allocation_id=_allocation_id(
+            client,
+            project_a,
+            site_log_id=setup["log_id"],
+            usage_record_id=setup["usage_id"],
+            movement_id=setup["movement"]["id"],
+        ),
     )
     assert response.status_code in (400, 404, 422), response.text
     assert _data(client.get(_curl(project_b, "/allocations"))) == []

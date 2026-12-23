@@ -28,22 +28,51 @@ function summary(overrides: Partial<api.MaterialCostSummary> = {}): api.Material
     pending_quantity: "0.000",
     unverifiable_quantity: "0.000",
     pending_amount: "0.00",
-    allocatable_amount: "0.00",
+    amount_unverifiable_quantity: "0.000",
     blocked_usage_count: 0,
     pending_usage_count: 0,
-    amount_unverifiable_usage_count: 0,
+    amount_unverifiable_source_count: 0,
     subject_id: "s2",
     subject_code: "02",
     subject_name: "材料费",
     budget_amount: "500000.00",
     contract_amount: "650000.00",
     confirmed_expense_amount: "0.00",
-    rule: "已核实归集成本 = 可核实来源数量 × 采购订单明细不含税单价 × (1 + 税率/100)",
+    rule: "规则",
     boundary: "不自动创建付款、发票、结算申请或支付记录。",
     by_wbs: [],
     by_category: [],
     by_material: [],
     pending_rows: [],
+    ...overrides,
+  };
+}
+
+function source(
+  overrides: Partial<api.MaterialCostSourceLine> = {},
+): api.MaterialCostSourceLine {
+  return {
+    allocation_id: "a1",
+    movement_id: "mov-1",
+    inbound_movement_id: "in-1",
+    receipt_id: "r1",
+    order_id: "o1",
+    order_code: "CG-001",
+    order_line_id: "ol1",
+    procurement_receipt_id: "pr1",
+    allocated_quantity: "10.000",
+    verified_quantity: "10.000",
+    already_allocated_quantity: "0.000",
+    remaining_quantity: "10.000",
+    status: "active",
+    traceable: true,
+    amount_status: "verifiable",
+    untraceable_reason: "",
+    amount_unverifiable_reason: "",
+    price_source: "采购订单明细单价（不含税，按订单税率换算含税金额）",
+    unit_price: "100.00",
+    tax_rate: "0",
+    preview_amount: "1000.00",
     ...overrides,
   };
 }
@@ -62,9 +91,6 @@ function preview(overrides: Partial<api.UsageCostPreview> = {}): api.UsageCostPr
     category_id: "cat-1",
     category_name: "主体",
     wbs_task_id: "w1",
-    movement_id: "mov-1",
-    movement_document_id: "issue-1",
-    movement_document_code: "CK-001",
     registered_quantity: "10.000",
     issued_quantity: "10.000",
     traceable_quantity: "10.000",
@@ -75,43 +101,20 @@ function preview(overrides: Partial<api.UsageCostPreview> = {}): api.UsageCostPr
     blocked_quantity: "0.000",
     registered_unlinked_quantity: "0.000",
     already_allocated_quantity: "0.000",
-    allocatable_quantity: "10.000",
+    remaining_allocatable_quantity: "10.000",
     amount_status: "verifiable",
-    price_source: "采购订单明细单价（不含税，按订单税率换算含税金额）",
-    unit_price: "100.00",
-    tax_rate: "0",
     preview_amount: "1000.00",
+    amount_unverifiable_quantity: "0.000",
     amount_unverifiable_reason: "",
     status: "partial",
     reasons: [],
-    sources: [
-      {
-        allocation_id: "a1",
-        inbound_movement_id: "in-1",
-        receipt_id: "r1",
-        allocated_quantity: "10.000",
-        status: "active",
-        traceable: true,
-        untraceable_reason: "",
-        order_id: "o1",
-        order_code: "CG-001",
-        order_line_id: "ol1",
-        unit_price: "100.00",
-        tax_rate: "0",
-      },
-    ],
-    order_id: "o1",
-    order_code: "CG-001",
-    order_line_id: "ol1",
-    procurement_receipt_id: "pr1",
-    receipt_id: "r1",
-    allocation_ids: ["a1"],
+    sources: [source()],
     rule: "规则",
     ...overrides,
   };
 }
 
-function record(): api.MaterialCostAllocationRecord {
+function record(overrides: Partial<api.MaterialCostAllocationRecord> = {}): api.MaterialCostAllocationRecord {
   return {
     id: "rec-1",
     project_id: "p1",
@@ -132,6 +135,8 @@ function record(): api.MaterialCostAllocationRecord {
     movement_id: "mov-1",
     movement_document_id: "issue-1",
     movement_document_code: "CK-001",
+    inbound_movement_id: "in-1",
+    allocation_id: "a1",
     warehouse_id: "wh1",
     warehouse_name: "一号库",
     quantity: "10.000",
@@ -147,10 +152,10 @@ function record(): api.MaterialCostAllocationRecord {
     order_line_id: "ol1",
     procurement_receipt_id: "pr1",
     receipt_id: "r1",
-    allocation_ids: ["a1"],
     cost_status: "recorded",
     note: "",
     created_at: "2026-02-11T00:00:00Z",
+    ...overrides,
   };
 }
 
@@ -173,21 +178,25 @@ beforeEach(() => {
 });
 
 describe("MaterialCostPanel", () => {
-  it("展示归集前可核实数量与金额预览及深链", async () => {
+  it("展示来源分配拆分的13项明细与深链", async () => {
     render(<MaterialCostPanel projectId="p1" />);
     expect(screen.getByText("请输入施工日志ID以查看归集预览。")).toBeInTheDocument();
     await openPreview();
     expect(api.getSiteLogCostPreview).toHaveBeenCalledWith("p1", "log-1");
     expect(screen.getByText("可归集", { selector: "span" })).toBeInTheDocument();
-    expect(screen.getByText("金额可核实")).toBeInTheDocument();
+    expect(screen.getByText("来源分配 a1")).toBeInTheDocument();
+    expect(screen.getByText("mov-1")).toBeInTheDocument();
+    expect(screen.getByText("in-1")).toBeInTheDocument();
+    expect(screen.getByText("r1")).toBeInTheDocument();
+    expect(screen.getByText("o1")).toBeInTheDocument();
+    expect(screen.getByText("ol1")).toBeInTheDocument();
     expect(screen.getAllByText("10.000 吨").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("1,000.00").length).toBeGreaterThan(0);
     expect(screen.getByText("100.00 / 0%")).toBeInTheDocument();
+    expect(screen.getAllByText("1,000.00").length).toBeGreaterThan(0);
     expect(screen.getByRole("link", { name: "施工日志" })).toHaveAttribute(
       "href",
       "/site-logs?projectId=p1&logId=log-1",
     );
-    expect(screen.getByRole("link", { name: /出库单 CK-001/ })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "材料入库单" })).toHaveAttribute(
       "href",
       "/materials?projectId=p1&receiptId=r1",
@@ -198,11 +207,11 @@ describe("MaterialCostPanel", () => {
     );
   });
 
-  it("确认后提交归集并刷新汇总", async () => {
+  it("按来源分配提交归集并刷新汇总", async () => {
     render(<MaterialCostPanel projectId="p1" />);
     await openPreview();
-    fireEvent.click(screen.getByRole("button", { name: "归集材料实际成本" }));
-    const group = screen.getByRole("group", { name: "确认归集" });
+    fireEvent.click(screen.getByRole("button", { name: "归集该来源分配" }));
+    const group = screen.getByRole("group", { name: "确认归集来源分配" });
     expect(within(group).getByText(/10.000 吨/)).toBeInTheDocument();
     fireEvent.click(within(group).getByRole("button", { name: "确认归集" }));
     await waitFor(() =>
@@ -210,11 +219,11 @@ describe("MaterialCostPanel", () => {
         site_log_id: "log-1",
         usage_record_id: "u1",
         movement_id: "mov-1",
+        allocation_id: "a1",
       }),
     );
-    expect(await screen.findByText(/已归集材料实际成本 1000.00 元/)).toBeInTheDocument();
+    expect(await screen.findByText(/已归集来源分配 a1 的材料实际成本 1000.00 元/)).toBeInTheDocument();
     await waitFor(() => expect(api.getMaterialCostSummary).toHaveBeenCalledTimes(2));
-    expect(screen.getAllByText("1,000.00").length).toBeGreaterThan(0);
   });
 
   it("提交期间防止重复提交", async () => {
@@ -227,7 +236,7 @@ describe("MaterialCostPanel", () => {
     );
     render(<MaterialCostPanel projectId="p1" />);
     await openPreview();
-    fireEvent.click(screen.getByRole("button", { name: "归集材料实际成本" }));
+    fireEvent.click(screen.getByRole("button", { name: "归集该来源分配" }));
     fireEvent.click(screen.getByRole("button", { name: "确认归集" }));
     const submitting = await screen.findByRole("button", { name: "提交中…" });
     expect(submitting).toBeDisabled();
@@ -237,12 +246,100 @@ describe("MaterialCostPanel", () => {
     expect(await screen.findByText(/未重复入账/)).toBeInTheDocument();
   });
 
+  it("多来源分配分别展示不同单价与金额，并独立归集", async () => {
+    mockDefaults([
+      preview({
+        verified_quantity: "10.000",
+        preview_amount: "1400.00",
+        sources: [
+          source({
+            allocation_id: "a1",
+            movement_id: "mov-1",
+            order_id: "o1",
+            order_line_id: "ol1",
+            verified_quantity: "6.000",
+            remaining_quantity: "6.000",
+            unit_price: "100.00",
+            preview_amount: "600.00",
+          }),
+          source({
+            allocation_id: "a2",
+            movement_id: "mov-1",
+            order_id: "o2",
+            order_code: "CG-002",
+            order_line_id: "ol2",
+            inbound_movement_id: "in-2",
+            receipt_id: "r2",
+            verified_quantity: "4.000",
+            remaining_quantity: "4.000",
+            unit_price: "200.00",
+            preview_amount: "800.00",
+          }),
+        ],
+      }),
+    ]);
+    render(<MaterialCostPanel projectId="p1" />);
+    await openPreview();
+    expect(screen.getByText("来源分配 a1")).toBeInTheDocument();
+    expect(screen.getByText("来源分配 a2")).toBeInTheDocument();
+    expect(screen.getByText("100.00 / 0%")).toBeInTheDocument();
+    expect(screen.getByText("200.00 / 0%")).toBeInTheDocument();
+    expect(screen.getByText("600.00")).toBeInTheDocument();
+    expect(screen.getByText("800.00")).toBeInTheDocument();
+    expect(screen.getByText("1,400.00")).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "归集该来源分配" })[1]);
+    fireEvent.click(screen.getByRole("button", { name: "确认归集" }));
+    await waitFor(() =>
+      expect(api.createMaterialCostAllocation).toHaveBeenCalledWith("p1", {
+        site_log_id: "log-1",
+        usage_record_id: "u1",
+        movement_id: "mov-1",
+        allocation_id: "a2",
+      }),
+    );
+  });
+
+  it("部分归集后展示剩余数量，已归集来源按钮禁用", async () => {
+    mockDefaults([
+      preview({
+        already_allocated_quantity: "2.000",
+        remaining_allocatable_quantity: "8.000",
+        preview_amount: "1200.00",
+        sources: [
+          source({
+            allocation_id: "a1",
+            verified_quantity: "6.000",
+            already_allocated_quantity: "2.000",
+            remaining_quantity: "4.000",
+            preview_amount: "400.00",
+          }),
+          source({
+            allocation_id: "a2",
+            order_id: "o2",
+            order_line_id: "ol2",
+            unit_price: "200.00",
+            verified_quantity: "4.000",
+            remaining_quantity: "4.000",
+            preview_amount: "800.00",
+          }),
+        ],
+      }),
+    ]);
+    render(<MaterialCostPanel projectId="p1" />);
+    await openPreview();
+    expect(screen.getAllByText("4.000 吨").length).toBeGreaterThan(0);
+    expect(screen.getByText("400.00")).toBeInTheDocument();
+    expect(screen.getByText("800.00")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "归集该来源分配" })).toHaveLength(2);
+  });
+
   it("提示失效来源与未覆盖数量", async () => {
     mockDefaults([
       preview({
         status: "partial",
         verified_quantity: "6.000",
-        allocatable_quantity: "6.000",
+        remaining_allocatable_quantity: "6.000",
         invalid_source_quantity: "4.000",
         uncovered_quantity: "2.000",
         preview_amount: "600.00",
@@ -253,24 +350,43 @@ describe("MaterialCostPanel", () => {
     expect(screen.getByText(/失效来源 4.000、未覆盖 2.000 不计入已归集成本。/)).toBeInTheDocument();
   });
 
-  it("单价缺失时提示金额不可核实且不能提交", async () => {
+  it("单一来源无采购价格时单独标记不可核实，不显示虚假金额", async () => {
     mockDefaults([
       preview({
         amount_status: "amount_unverifiable",
-        unit_price: null,
-        tax_rate: null,
+        amount_unverifiable_quantity: "10.000",
         preview_amount: null,
-        price_source: "该入库来源没有采购订单明细单价，系统无其他材料计价规则",
         amount_unverifiable_reason: "该入库来源没有采购订单明细单价，系统无其他材料计价规则",
         status: "not_allocatable",
+        sources: [
+          source({
+            unit_price: null,
+            tax_rate: null,
+            preview_amount: null,
+            amount_status: "amount_unverifiable",
+            amount_unverifiable_reason: "该入库来源没有采购订单明细单价，系统无其他材料计价规则",
+          }),
+        ],
       }),
     ]);
     render(<MaterialCostPanel projectId="p1" />);
     await openPreview();
-    expect(screen.getByText("金额不可核实", { selector: "[data-testid='status-badge']" })).toBeInTheDocument();
-    expect(screen.getByText("不可核实")).toBeInTheDocument();
-    expect(screen.getByText(/数量可追溯、金额不可核实/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "归集材料实际成本" })).toBeDisabled();
+    expect(screen.getAllByText("金额不可核实", { selector: "[data-testid='status-badge']" })).toHaveLength(2);
+    expect(screen.getAllByText("不可核实").length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/金额不可核实：该入库来源没有采购订单明细单价/).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "归集该来源分配" })).toBeDisabled();
+  });
+
+  it("归集失败显示异常提示且不刷新汇总", async () => {
+    vi.mocked(api.createMaterialCostAllocation).mockRejectedValue(
+      new api.ApiClientError(422, "BUSINESS_RULE", "归集数量超过剩余可核实数量"),
+    );
+    render(<MaterialCostPanel projectId="p1" />);
+    await openPreview();
+    fireEvent.click(screen.getByRole("button", { name: "归集该来源分配" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认归集" }));
+    expect(await screen.findByText(/归集失败：归集数量超过剩余可核实数量/)).toBeInTheDocument();
+    expect(api.getMaterialCostSummary).toHaveBeenCalledTimes(1);
   });
 
   it("项目切换清空旧项目数据", async () => {
@@ -296,7 +412,6 @@ describe("MaterialCostPanel", () => {
     expect(await screen.findByText("正在加载归集预览…")).toBeInTheDocument();
     deferred.resolve?.({ data: [] });
     expect(await screen.findByText("该施工日志没有登记材料使用记录。")).toBeInTheDocument();
-    // 迟到响应不得覆盖后续状态：先结束首个请求再切换日志
     await waitFor(() => expect(api.getSiteLogCostPreview).toHaveBeenCalledTimes(1));
 
     vi.mocked(api.getSiteLogCostPreview).mockRejectedValue(

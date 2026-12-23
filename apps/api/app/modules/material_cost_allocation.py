@@ -1,4 +1,4 @@
-﻿"""现场材料实际消耗成本归集（P1-INTEGRATION-018）。
+"""现场材料实际消耗成本归集（P1-INTEGRATION-018，FIX-01 来源分配级计价）。
 
 本模块把「施工日志物料使用 → 库存出库流水 → 入库来源分配 → 材料入库单 → 采购来源」
 这条已在 P1-INTEGRATION-016/017 建立的显式追溯链，转化为可核实的材料实际成本归集
@@ -11,41 +11,41 @@
 * 不按材料名称、规格、供应商、数量或时间推断任何业务关联；链路只由显式 ID 成立。
 * 不写库存流水、入库单、出库单、施工日志、来源分配记录；查询阶段全部只读。
 * 不自动生成付款、发票、结算申请或真实支付记录。
-* 不提供历史归集金额的直接修改入口：本模块的归集记录不可变（无 update/delete），
-  成本模块的冲销/调整只作用于 ``Expense``，不适用于新的归集记录，因此不开放改写。
+* 不提供历史归集金额的直接修改入口：归集记录不可变（无 update/delete），成本模块的
+  冲销/调整只作用于 ``Expense``，不适用于新的归集记录。
 
-数量口径（三个数量严格分开，不互相替代）：
+FIX-01 核心口径：
+
+    计价严格绑定 (usage_record_id, movement_id, allocation_id) 三元组：
+    ``MaterialCostPricer.price(project_id, usage, movement_id)`` 只使用指定 movement_id
+    对应的 ``UsageLinkTrace``，绝不遍历整条使用记录取第一条来源的价格。该出库流水下的
+    每条有效来源分配独立核实数量、独立绑定采购订单明细单价与税率、独立计算含税金额，
+    最后按金额求和。不同单价的来源不平均、不互相套用。
+
+    幂等键 = (usage_record_id, movement_id, allocation_id)。同一来源分配重复提交返回
+    既有记录并标记 ``idempotent_replay=True``；不同来源分配可分别归集；单条来源累计归集
+    数量不得超过其有效可核实数量。
+
+数量口径（严格分开，不互相替代）：
 
     registered_quantity  施工日志登记使用数量（``MaterialUseRecord.used_quantity``）
     issued_quantity      与库存出库流水显式关联的数量（``UsageLinkRecord.quantity``）
-    verified_quantity    可核实来源数量 = min(已关联出库数量, 有效来源分配数量)，
-                         其中「有效来源分配数量」只累计来源分配状态为 active 且入库单
-                         未冲销的分配记录
-    invalid_source_quantity  失效来源数量（分配记录非 active、入库单已冲销、入库流水缺失）
+    verified_quantity    有效来源分配的可核实数量合计
+    invalid_source_quantity  失效来源数量
     uncovered_quantity   出库流水的有效来源分配未覆盖的出库数量
-    uncovered_issue_quantity  已关联出库流水中没有任何来源分配的数量（未登记入库来源）
+    uncovered_issue_quantity  已关联出库流水中没有任何来源分配的数量
     blocked_quantity     出库流水尚未建立来源分配前，无法核实来源的已关联数量
     registered_unlinked_quantity  登记使用数量中未建立任何出库关联的数量
-    allocated_quantity   已归集成本的数量（历史归集记录累计，仅作为记录口径展示）
 
 金额口径：
 
     单价来源 = 采购订单明细不含税单价 ``OrderLine.unit_price`` + ``OrderLine.tax_rate``；
-    归集金额 = 不含税单价 × 数量 × (1 + 税率/100)，每条归集记录独立舍入到分（与采购
+    归集金额 = 不含税单价 × 数量 × (1 + 税率/100)，每条归集记录独立四舍五入到分（与采购
     模块 ``_tax_inclusive_amount`` 一致的含税口径）。
 
     系统内没有其他材料计价规则：材料入库单明细不带价格，库存流水不带价格，材料档案
     不带价格，因此除采购订单明细单价外不存在任何可用的单价来源。没有采购来源时如实
-    返回 ``amount_unverifiable``，不生成 0 元金额，也不使用目录参考价或猜测值。
-
-    单价随归集记录快照保存（数量、单价、税率、金额、价格来源、凭据 ID），后续采购订单
-    变化不会静默改写历史归集金额。
-
-防重复与并发：
-
-    幂等键 = (usage_record_id, movement_id)。同一施工日志使用记录 + 同一出库流水只能
-    归集一次；重复提交返回既有记录并标记 ``idempotent_replay=True``，不新增记录。
-    写入在本仓储锁内完成重复判断与追加，失败操作不会留下部分记录。
+    标记 ``amount_unverifiable``，不生成 0 元金额，也不使用目录参考价或猜测值。
 """
 
 from __future__ import annotations
@@ -60,16 +60,8 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.exceptions import BusinessRuleError, NotFoundError
-from app.modules.cost import (
-    CostRepository,
-    CostSubject,
-)
-from app.modules.materials import (
-    QUANTITY_UNIT,
-    ZERO_QUANTITY,
-    Material,
-    MaterialsRepository,
-)
+from app.modules.cost import CostRepository, CostSubject
+from app.modules.materials import QUANTITY_UNIT, ZERO_QUANTITY, Material, MaterialsRepository
 from app.modules.procurement import ProcurementRepository
 from app.modules.procurement_material_link import LinkRepository
 from app.modules.projects import ProjectRepository
@@ -91,10 +83,10 @@ AllocationStatus = Literal["allocated", "partial", "not_allocatable", "blocked"]
 MATERIAL_SUBJECT_CODE = "02"
 
 RULE = (
-    "已核实归集成本 = 可核实来源数量 × 采购订单明细不含税单价 × (1 + 税率/100)，"
-    "每条归集记录独立四舍五入到分；数量保留三位小数（四舍五入）。"
-    "可核实来源数量只取来源分配状态为 active 且入库单未冲销的部分，且不超过与出库流水"
-    "显式关联的数量。失效来源、未覆盖数量、无出库关联的使用记录一律不计入已归集成本。"
+    "已核实归集成本按来源分配逐条计算：可核实来源数量 × 该来源采购订单明细不含税单价 × "
+    "(1 + 对应税率/100)，每条归集记录独立四舍五入到分；数量保留三位小数（四舍五入）。"
+    "来源有效性、单价与税率只取显式关联的同一条来源分配；不同采购单价分别计算后按金额求和，"
+    "不平均、不互相套用。失效来源、未覆盖数量、无出库关联及无价格依据的数量不计入已归集成本。"
     "预算成本、合同成本、采购金额、材料入库金额与现场实际消耗成本分属不同口径，不可相加。"
 )
 BOUNDARY_RULE = (
@@ -113,7 +105,7 @@ REASON_NO_ALLOCATION = "出库流水未登记任何入库来源分配，无法�
 REASON_SOURCE_INVALID = "出库流水的入库来源分配全部失效，失效数量不计入可核实成本"
 REASON_UNCOVERED = "出库流水的有效来源分配未覆盖全部出库数量，未覆盖部分不计入成本"
 REASON_PARTIAL_INVALID = "存在失效来源分配，失效数量不计入可核实成本"
-REASON_ALREADY_ALLOCATED = "该使用记录与该出库流水的可核实数量已全部归集"
+REASON_ALREADY_ALLOCATED = "该来源分配的可核实数量已全部归集"
 
 
 def _quantize_quantity(value: Decimal) -> Decimal:
@@ -136,19 +128,20 @@ def tax_inclusive_amount(quantity: Decimal, unit_price: Decimal, tax_rate: Decim
 
 
 class MaterialCostAllocationInput(BaseModel):
-    """归集入参。只接受显式 ID 与可选数量，不做任何推断。"""
+    """单条来源分配归集入参。只接受显式 ID 与可选数量，不做任何推断。"""
 
     model_config = ConfigDict(extra="forbid")
 
     site_log_id: str = Field(min_length=1, max_length=64)
     usage_record_id: str = Field(min_length=1, max_length=64)
     movement_id: str = Field(min_length=1, max_length=64)
+    allocation_id: str = Field(min_length=1, max_length=64)
     quantity: Decimal | None = None
     note: str = Field(default="", max_length=500)
 
 
 class MaterialCostAllocationRecord(BaseModel):
-    """一条材料实际消耗成本归集记录（不可变快照）。"""
+    """一条来源分配的材料实际消耗成本归集记录（不可变快照）。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -171,6 +164,8 @@ class MaterialCostAllocationRecord(BaseModel):
     movement_id: str
     movement_document_id: str
     movement_document_code: str
+    inbound_movement_id: str
+    allocation_id: str
     warehouse_id: str
     warehouse_name: str
     quantity: Decimal
@@ -181,12 +176,11 @@ class MaterialCostAllocationRecord(BaseModel):
     subject_id: str
     subject_code: str
     subject_name: str
-    order_id: str = ""
-    order_code: str = ""
-    order_line_id: str = ""
-    procurement_receipt_id: str = ""
-    receipt_id: str = ""
-    allocation_ids: list[str] = Field(default_factory=list)
+    order_id: str
+    order_code: str
+    order_line_id: str
+    procurement_receipt_id: str
+    receipt_id: str
     cost_status: Literal["recorded"] = "recorded"
     note: str = ""
     created_at: datetime
@@ -200,24 +194,33 @@ class AllocationResult(BaseModel):
 
 
 class SourceLine(BaseModel):
-    """预览中的一条来源分配（有效或失效）。"""
+    """一条来源分配的预览与计价明细（追溯拆分的核心粒度）。"""
 
     allocation_id: str
+    movement_id: str
     inbound_movement_id: str
     receipt_id: str
-    allocated_quantity: Decimal
-    status: str
-    traceable: bool
-    untraceable_reason: str = ""
     order_id: str = ""
     order_code: str = ""
     order_line_id: str = ""
+    procurement_receipt_id: str = ""
+    allocated_quantity: Decimal = ZERO_QUANTITY
+    verified_quantity: Decimal = ZERO_QUANTITY
+    already_allocated_quantity: Decimal = ZERO_QUANTITY
+    remaining_quantity: Decimal = ZERO_QUANTITY
+    status: str = "active"
+    traceable: bool = False
+    amount_status: AmountStatus = "amount_unverifiable"
+    untraceable_reason: str = ""
+    amount_unverifiable_reason: str = ""
+    price_source: str = ""
     unit_price: Decimal | None = None
     tax_rate: Decimal | None = None
+    preview_amount: Decimal | None = None
 
 
 class UsageCostPreview(BaseModel):
-    """单条「使用记录 + 出库流水」的归集预览。"""
+    """单条施工日志材料使用记录的归集预览（含所有出库流水与来源分配拆分）。"""
 
     site_log_id: str
     log_no: str
@@ -231,9 +234,6 @@ class UsageCostPreview(BaseModel):
     category_id: str = ""
     category_name: str = ""
     wbs_task_id: str | None = None
-    movement_id: str
-    movement_document_id: str = ""
-    movement_document_code: str = ""
     registered_quantity: Decimal | None = None
     issued_quantity: Decimal = ZERO_QUANTITY
     traceable_quantity: Decimal = ZERO_QUANTITY
@@ -244,22 +244,14 @@ class UsageCostPreview(BaseModel):
     blocked_quantity: Decimal = ZERO_QUANTITY
     registered_unlinked_quantity: Decimal = ZERO_QUANTITY
     already_allocated_quantity: Decimal = ZERO_QUANTITY
-    allocatable_quantity: Decimal = ZERO_QUANTITY
+    remaining_allocatable_quantity: Decimal = ZERO_QUANTITY
     amount_status: AmountStatus = "amount_unverifiable"
-    price_source: str = ""
-    unit_price: Decimal | None = None
-    tax_rate: Decimal | None = None
     preview_amount: Decimal | None = None
+    amount_unverifiable_quantity: Decimal = ZERO_QUANTITY
     amount_unverifiable_reason: str = ""
     status: AllocationStatus = "not_allocatable"
     reasons: list[str] = Field(default_factory=list)
     sources: list[SourceLine] = Field(default_factory=list)
-    order_id: str = ""
-    order_code: str = ""
-    order_line_id: str = ""
-    procurement_receipt_id: str = ""
-    receipt_id: str = ""
-    allocation_ids: list[str] = Field(default_factory=list)
     rule: str = RULE
 
 
@@ -301,10 +293,10 @@ class MaterialCostTotals(BaseModel):
     pending_quantity: Decimal = ZERO_QUANTITY
     unverifiable_quantity: Decimal = ZERO_QUANTITY
     pending_amount: Decimal = ZERO_MONEY
-    allocatable_amount: Decimal = ZERO_MONEY
+    amount_unverifiable_quantity: Decimal = ZERO_QUANTITY
     blocked_usage_count: int = 0
     pending_usage_count: int = 0
-    amount_unverifiable_usage_count: int = 0
+    amount_unverifiable_source_count: int = 0
     subject_id: str = ""
     subject_code: str = MATERIAL_SUBJECT_CODE
     subject_name: str = "材料费"
@@ -347,36 +339,30 @@ class WbsMaterialCost(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# 归集记录仓储
+# 来源分配级计价器
 # ---------------------------------------------------------------------------
 
 
-class PriceBasis(BaseModel):
-    """一条有效来源分配的计价依据（采购订单明细单价快照）。"""
+class SourcePrice(BaseModel):
+    """单条来源分配的计价依据（有效且显式关联成立时存在）。"""
 
     allocation_id: str
+    movement_id: str
+    inbound_movement_id: str
     receipt_id: str
+    procurement_receipt_id: str
     order_id: str
     order_code: str
     order_line_id: str
-    procurement_receipt_id: str
     unit_price: Decimal
     tax_rate: Decimal
 
 
-class PricingResult(BaseModel):
-    """使用记录计价结果：价格来源、可核实数量与不可核实原因。"""
-
-    price_source: str
-    verified_quantity: Decimal
-    basis: PriceBasis | None = None
-    unverifiable_reason: str = ""
-
-
 class MaterialCostPricer:
-    """按显式采购关联取订单明细单价，并计算可核实来源数量。
+    """按指定出库流水下的每条来源分配独立取采购订单明细单价。
 
-    归集写入与预览共用同一套计价规则，避免两条路径算出不同单价或不同数量。
+    只处理 ``movement_id`` 对应的 ``UsageLinkTrace``，不跨出库流水取价；
+    每条 ``AllocationSourceTrace`` 独立解析价格，不平均、不套用其他来源单价。
     """
 
     def __init__(
@@ -388,58 +374,35 @@ class MaterialCostPricer:
         self._procurement = procurement
         self._link_records = link_records
 
-    def price(self, project_id: str, usage: UsageTrace) -> PricingResult:
-        traceable = _quantize_quantity(
-            sum((item.valid_allocated_quantity for item in usage.links), ZERO_QUANTITY)
-        )
-        return self._price(project_id, usage, traceable)
+    def price(
+        self, project_id: str, usage: UsageTrace, movement_id: str
+    ) -> dict[str, SourcePrice | str]:
+        """返回指定出库流水内每条有效来源分配的计价结果。
 
-    def _price(
-        self, project_id: str, usage: UsageTrace, traceable: Decimal
-    ) -> PricingResult:
-        """取有效来源分配的采购订单明细单价。
-
-        只采用有效来源分配对应的采购订单明细单价；没有任何有效采购来源时如实标记
-        「数量可追溯、金额不可核实」，不生成 0 元金额，也不使用目录参考价或猜测值。
+        值类型为 ``SourcePrice``（价格可核实）或 ``str``（不可核实原因）。
+        只遍历 ``movement_id`` 对应的 ``UsageLinkTrace.sources``。
         """
-        for link in usage.links:
-            for source in link.sources:
-                if not source.traceable or not source.procurement.available:
-                    continue
-                found = self._source_basis(project_id, source)
-                if found is None:
-                    return PricingResult(
-                        price_source=PRICE_SOURCE_LOOKUP_FAILED,
-                        verified_quantity=traceable,
-                        unverifiable_reason=PRICE_SOURCE_LOOKUP_FAILED,
-                    )
-                return PricingResult(
-                    price_source=PRICE_SOURCE_PROCUREMENT,
-                    verified_quantity=_quantize_quantity(
-                        min(traceable, link.valid_allocated_quantity)
-                    ),
-                    basis=found,
-                )
-        if not usage.links:
-            return PricingResult(
-                price_source=PRICE_SOURCE_NO_INBOUND,
-                verified_quantity=ZERO_QUANTITY,
-                unverifiable_reason=REASON_NO_LINK,
+        link = next((item for item in usage.links if item.movement_id == movement_id), None)
+        if link is None:
+            return {}
+        result: dict[str, SourcePrice | str] = {}
+        for source in link.sources:
+            if not source.traceable:
+                result[source.allocation_id] = source.untraceable_reason or REASON_SOURCE_INVALID
+                continue
+            if not source.procurement.available:
+                result[source.allocation_id] = PRICE_SOURCE_MISSING
+                continue
+            basis = self._source_basis(project_id, link, source)
+            result[source.allocation_id] = (
+                basis if basis is not None else PRICE_SOURCE_LOOKUP_FAILED
             )
-        reason = (
-            REASON_NO_ALLOCATION
-            if all(not item.sources for item in usage.links)
-            else PRICE_SOURCE_MISSING
-        )
-        return PricingResult(
-            price_source=PRICE_SOURCE_MISSING,
-            verified_quantity=traceable,
-            unverifiable_reason=reason,
-        )
+        return result
 
     def _source_basis(
-        self, project_id: str, source: AllocationSourceTrace
-    ) -> PriceBasis | None:
+        self, project_id: str, link: UsageLinkTrace, source: AllocationSourceTrace
+    ) -> SourcePrice | None:
+        """仅通过显式采购关联与验收 ID 定位同一来源的订单明细。"""
         records = self._link_records.list_by_material_receipt(project_id, source.receipt_id)
         acceptance_ids = {
             str(item["acceptance_id"]) for item in source.procurement.acceptances
@@ -463,16 +426,23 @@ class MaterialCostPricer:
         line = next((item for item in order.lines if item.id == record.order_line_id), None)
         if line is None:
             return None
-        return PriceBasis(
+        return SourcePrice(
             allocation_id=source.allocation_id,
+            movement_id=link.movement_id,
+            inbound_movement_id=source.inbound_movement_id,
             receipt_id=source.receipt_id,
+            procurement_receipt_id=source.procurement.procurement_receipt_id,
             order_id=order.id,
             order_code=order.code,
             order_line_id=line.id,
-            procurement_receipt_id=source.procurement.procurement_receipt_id,
             unit_price=_quantize_money(line.unit_price),
             tax_rate=ZERO_TAX if line.tax_rate is None else line.tax_rate,
         )
+
+
+# ---------------------------------------------------------------------------
+# 归集记录仓储
+# ---------------------------------------------------------------------------
 
 
 class MaterialCostAllocationRepository(Protocol):
@@ -480,17 +450,16 @@ class MaterialCostAllocationRepository(Protocol):
         self, project_id: str, data: MaterialCostAllocationInput
     ) -> AllocationResult: ...
     def list_all(self, project_id: str) -> list[MaterialCostAllocationRecord]: ...
-    def list_by_usage(self, project_id: str, usage_record_id: str) -> list[
-        MaterialCostAllocationRecord
-    ]: ...
+    def list_by_usage(
+        self, project_id: str, usage_record_id: str
+    ) -> list[MaterialCostAllocationRecord]: ...
 
 
 class InMemoryMaterialCostAllocationRepository:
     """进程内归集记录仓储。
 
-    跨仓储读取（施工日志、材料、WBS、成本科目、追溯链）一律在释放自身锁之后完成：
-    先取深拷贝快照与追溯结果，再回到本仓储锁内做幂等判断、金额计算与追加写入，避免
-    跨仓储锁嵌套。校验或计算失败时不会写入任何记录。
+    跨仓储读取（施工日志、材料、WBS、成本科目、追溯链）一律在释放自身锁之后完成；
+    幂等判断、数量上限校验与追加在锁内原子完成，失败不留部分记录。
     """
 
     def __init__(
@@ -522,7 +491,6 @@ class InMemoryMaterialCostAllocationRepository:
     def allocate(
         self, project_id: str, data: MaterialCostAllocationInput
     ) -> AllocationResult:
-        # 项目归属：项目不存在时 404；跨项目 ID 不会落入本项目桶
         self._projects.get(project_id)
         log = self._site_logs.get_raw_log(project_id, data.site_log_id)
         if log.project_id != project_id:
@@ -532,23 +500,34 @@ class InMemoryMaterialCostAllocationRepository:
         )
         if record is None:
             raise BusinessRuleError("物料使用记录不属于该施工日志")
-        # 追溯服务只读，返回的链路与来源均来自当前项目
+        if not record.material_id:
+            raise BusinessRuleError(REASON_NO_MATERIAL)
         trace = self._trace.usage_trace(project_id, log.id, record.id)
-        link = next(
-            (item for item in trace.links if item.movement_id == data.movement_id), None
-        )
+        link = next((item for item in trace.links if item.movement_id == data.movement_id), None)
         if link is None:
             raise BusinessRuleError("该使用记录未与所指出库流水建立显式关联，不能归集成本")
+        source = next(
+            (item for item in link.sources if item.allocation_id == data.allocation_id), None
+        )
+        if source is None:
+            raise BusinessRuleError("所指出库流水不存在该来源分配，不能归集成本")
+        if source.outbound_movement_id != link.movement_id:
+            raise BusinessRuleError("来源分配与出库流水不匹配")
+        # 计价只针对指定 movement_id 下的指定来源分配
+        priced = self._pricer.price(project_id, trace, link.movement_id)
+        outcome = priced.get(source.allocation_id)
+        if outcome is None:
+            raise BusinessRuleError("来源分配无法计价")
 
-        priced = self._pricer.price(project_id, trace)
-        verified = priced.verified_quantity
         with self._lock:
             bucket = self._bucket(project_id)
             existing = next(
                 (
                     item
                     for item in bucket
-                    if item.usage_record_id == record.id and item.movement_id == link.movement_id
+                    if item.usage_record_id == record.id
+                    and item.movement_id == link.movement_id
+                    and item.allocation_id == source.allocation_id
                 ),
                 None,
             )
@@ -556,20 +535,36 @@ class InMemoryMaterialCostAllocationRepository:
                 return AllocationResult(
                     record=existing.model_copy(deep=True), idempotent_replay=True
                 )
-            basis = priced.basis
-            if basis is None:
-                raise BusinessRuleError(priced.unverifiable_reason or PRICE_SOURCE_MISSING)
+            if not isinstance(outcome, SourcePrice):
+                raise BusinessRuleError(str(outcome) or PRICE_SOURCE_MISSING)
+            if not source.traceable:
+                raise BusinessRuleError(source.untraceable_reason or REASON_SOURCE_INVALID)
+            verified = _quantize_quantity(min(link.linked_quantity, source.allocated_quantity))
             if verified <= ZERO_QUANTITY:
                 raise BusinessRuleError(self._not_allocatable_reason(link))
-            requested = self._requested_quantity(data.quantity, verified)
-            if requested > verified:
+            already = _quantize_quantity(
+                sum(
+                    (
+                        item.quantity
+                        for item in bucket
+                        if item.usage_record_id == record.id
+                        and item.movement_id == link.movement_id
+                        and item.allocation_id == source.allocation_id
+                    ),
+                    ZERO_QUANTITY,
+                )
+            )
+            remaining = _quantize_quantity(verified - already)
+            if remaining <= ZERO_QUANTITY:
+                raise BusinessRuleError(REASON_ALREADY_ALLOCATED)
+            quantity = self._requested_quantity(data.quantity, remaining)
+            if quantity > remaining:
                 raise BusinessRuleError(
-                    f"归集数量 {requested} 超过可核实来源数量 {verified}，"
+                    f"归集数量 {quantity} 超过该来源分配剩余可核实数量 {remaining}，"
                     "失效来源与未覆盖数量不能计入成本归集"
                 )
+            material = self._materials.get_material(project_id, record.material_id)
             subject = self._material_subject(project_id)
-            amount = tax_inclusive_amount(requested, basis.unit_price, basis.tax_rate)
-            material = self._materials.get_material(project_id, record.material_id or "")
             category_name = self._category_name(project_id, material.category_id)
             wbs_code, wbs_name = self._task_brief(project_id, record.wbs_task_id)
             entry = MaterialCostAllocationRecord(
@@ -592,33 +587,32 @@ class InMemoryMaterialCostAllocationRepository:
                 movement_id=link.movement_id,
                 movement_document_id=link.movement.document_id if link.movement else "",
                 movement_document_code=link.movement.document_code if link.movement else "",
+                inbound_movement_id=outcome.inbound_movement_id,
+                allocation_id=source.allocation_id,
                 warehouse_id=link.warehouse_id,
                 warehouse_name=link.warehouse_name,
-                quantity=_quantize_quantity(requested),
-                unit_price=basis.unit_price,
-                tax_rate=basis.tax_rate,
-                amount=amount,
+                quantity=_quantize_quantity(quantity),
+                unit_price=outcome.unit_price,
+                tax_rate=outcome.tax_rate,
+                amount=tax_inclusive_amount(quantity, outcome.unit_price, outcome.tax_rate),
                 price_source=PRICE_SOURCE_PROCUREMENT,
                 subject_id=subject.id,
                 subject_code=subject.code,
                 subject_name=subject.name,
-                order_id=basis.order_id,
-                order_code=basis.order_code,
-                order_line_id=basis.order_line_id,
-                procurement_receipt_id=basis.procurement_receipt_id,
-                receipt_id=basis.receipt_id,
-                allocation_ids=[basis.allocation_id],
+                order_id=outcome.order_id,
+                order_code=outcome.order_code,
+                order_line_id=outcome.order_line_id,
+                procurement_receipt_id=outcome.procurement_receipt_id,
+                receipt_id=outcome.receipt_id,
                 note=data.note,
                 created_at=datetime.now(UTC),
             )
             bucket.append(entry)
             return AllocationResult(record=entry.model_copy(deep=True))
 
-    def _requested_quantity(
-        self, requested: Decimal | None, verified: Decimal
-    ) -> Decimal:
+    def _requested_quantity(self, requested: Decimal | None, remaining: Decimal) -> Decimal:
         if requested is None:
-            return verified
+            return remaining
         quantity = _quantize_quantity(requested)
         if quantity <= ZERO_QUANTITY:
             raise BusinessRuleError("归集数量必须大于 0")
@@ -637,8 +631,6 @@ class InMemoryMaterialCostAllocationRepository:
             item for item in self.list_all(project_id) if item.usage_record_id == usage_record_id
         ]
 
-    # -- 来源与计价 --------------------------------------------------------
-
     def _not_allocatable_reason(self, link: UsageLinkTrace) -> str:
         if not link.sources:
             return REASON_NO_ALLOCATION
@@ -647,17 +639,12 @@ class InMemoryMaterialCostAllocationRepository:
         return REASON_UNCOVERED
 
     def _material_subject(self, project_id: str) -> CostSubject:
-        """复用成本模块默认科目「材料费」（code=02）；缺失时按既有种子规则补齐。"""
         subjects = self._costs.list_subjects(project_id, include_inactive=True)
-        subject = next(
-            (item for item in subjects if item.code == MATERIAL_SUBJECT_CODE), None
-        )
+        subject = next((item for item in subjects if item.code == MATERIAL_SUBJECT_CODE), None)
         if subject is None:
             self._costs.seed_default_subjects(project_id)
             subjects = self._costs.list_subjects(project_id, include_inactive=True)
-            subject = next(
-                (item for item in subjects if item.code == MATERIAL_SUBJECT_CODE), None
-            )
+            subject = next((item for item in subjects if item.code == MATERIAL_SUBJECT_CODE), None)
         if subject is None:
             raise BusinessRuleError(
                 f"项目缺少成本科目 {MATERIAL_SUBJECT_CODE}（材料费），无法归集材料实际成本"
@@ -733,8 +720,9 @@ class MaterialCostService:
         if log.project_id != project_id:
             raise NotFoundError("施工日志不存在")
         usage = self._trace.usage_trace(project_id, log.id, usage_record_id)
-        records = self._records.list_by_usage(project_id, usage_record_id)
-        return self._usage_preview(project_id, log, usage, records)
+        return self._usage_preview(
+            project_id, log, usage, self._records.list_by_usage(project_id, usage_record_id)
+        )
 
     # -- 汇总 --------------------------------------------------------------
 
@@ -821,58 +809,155 @@ class MaterialCostService:
         records: list[MaterialCostAllocationRecord],
     ) -> UsageCostPreview:
         material = self._material(project_id, usage.material_id)
-        registered = usage.used_quantity
-        issued = usage.issued_quantity
-        traceable = _quantize_quantity(
-            sum((item.valid_allocated_quantity for item in usage.links), ZERO_QUANTITY)
+        links = usage.links
+        sources: list[SourceLine] = []
+        for link in links:
+            priced = self._pricer.price(project_id, usage, link.movement_id)
+            by_allocation: dict[str, list[MaterialCostAllocationRecord]] = {}
+            for item in records:
+                if item.movement_id == link.movement_id:
+                    by_allocation.setdefault(item.allocation_id, []).append(item)
+            if not link.sources:
+                sources.append(
+                    SourceLine(
+                        allocation_id="",
+                        movement_id=link.movement_id,
+                        inbound_movement_id="",
+                        receipt_id="",
+                        allocated_quantity=link.linked_quantity,
+                        verified_quantity=ZERO_QUANTITY,
+                        status="unallocated",
+                        traceable=False,
+                        amount_status="amount_unverifiable",
+                        untraceable_reason=REASON_NO_ALLOCATION,
+                        amount_unverifiable_reason=REASON_NO_ALLOCATION,
+                    )
+                )
+                continue
+            for source in link.sources:
+                priced_source = priced.get(source.allocation_id)
+                basis = priced_source if isinstance(priced_source, SourcePrice) else None
+                reason = (
+                    ""
+                    if basis is not None
+                    else (
+                        str(priced_source)
+                        if priced_source is not None
+                        else (source.untraceable_reason or PRICE_SOURCE_MISSING)
+                    )
+                )
+                verified = (
+                    _quantize_quantity(min(link.linked_quantity, source.allocated_quantity))
+                    if source.traceable
+                    else ZERO_QUANTITY
+                )
+                already = _quantize_quantity(
+                    sum(
+                        (
+                            item.quantity
+                            for item in by_allocation.get(source.allocation_id, [])
+                        ),
+                        ZERO_QUANTITY,
+                    )
+                )
+                remaining = _quantize_quantity(max(verified - already, ZERO_QUANTITY))
+                sources.append(
+                    SourceLine(
+                        allocation_id=source.allocation_id,
+                        movement_id=link.movement_id,
+                        inbound_movement_id=source.inbound_movement_id,
+                        receipt_id=source.receipt_id,
+                        order_id=basis.order_id if basis else "",
+                        order_code=basis.order_code if basis else "",
+                        order_line_id=basis.order_line_id if basis else "",
+                        procurement_receipt_id=(
+                            basis.procurement_receipt_id if basis else ""
+                        ),
+                        allocated_quantity=source.allocated_quantity,
+                        verified_quantity=verified,
+                        already_allocated_quantity=already,
+                        remaining_quantity=remaining,
+                        status=source.status,
+                        traceable=source.traceable,
+                        amount_status="verifiable" if basis is not None else "amount_unverifiable",
+                        untraceable_reason=source.untraceable_reason,
+                        amount_unverifiable_reason=reason,
+                        price_source=PRICE_SOURCE_PROCUREMENT if basis else "",
+                        unit_price=basis.unit_price if basis else None,
+                        tax_rate=basis.tax_rate if basis else None,
+                        preview_amount=(
+                            tax_inclusive_amount(remaining, basis.unit_price, basis.tax_rate)
+                            if basis is not None and remaining > ZERO_QUANTITY
+                            else None
+                        ),
+                    )
+                )
+
+        verified_total = _quantize_quantity(
+            sum((item.verified_quantity for item in sources), ZERO_QUANTITY)
         )
-        invalid = _quantize_quantity(
-            sum((item.invalid_allocated_quantity for item in usage.links), ZERO_QUANTITY)
+        already_total = _quantize_quantity(
+            sum((item.already_allocated_quantity for item in sources), ZERO_QUANTITY)
         )
-        uncovered = _quantize_quantity(
+        remaining_total = _quantize_quantity(
+            sum((item.remaining_quantity for item in sources), ZERO_QUANTITY)
+        )
+        unverifiable_quantity = _quantize_quantity(
             sum(
-                (max(item.uncovered_quantity, ZERO_QUANTITY) for item in usage.links),
+                (
+                    item.remaining_quantity
+                    for item in sources
+                    if item.amount_status == "amount_unverifiable"
+                ),
                 ZERO_QUANTITY,
             )
         )
-        unallocated_issue = _quantize_quantity(
-            sum(
-                (item.linked_quantity for item in usage.links if not item.sources),
-                ZERO_QUANTITY,
-            )
+        preview_amount = sum(
+            (item.preview_amount for item in sources if item.preview_amount is not None),
+            ZERO_MONEY,
         )
-        allocated = _quantize_quantity(sum((item.quantity for item in records), ZERO_QUANTITY))
-        priced = self._pricer.price(project_id, usage)
-        verified = priced.verified_quantity
-        basis = priced.basis
-        amount_status: AmountStatus = "verifiable" if basis is not None else "amount_unverifiable"
-        preview_amount = (
-            tax_inclusive_amount(verified, basis.unit_price, basis.tax_rate)
-            if basis is not None and verified > ZERO_QUANTITY
-            else None
+        amount_status: AmountStatus = (
+            "verifiable"
+            if any(item.amount_status == "verifiable" for item in sources)
+            else "amount_unverifiable"
+        )
+        unverifiable_reasons = list(
+            dict.fromkeys(
+                item.amount_unverifiable_reason
+                for item in sources
+                if item.amount_status == "amount_unverifiable" and item.amount_unverifiable_reason
+            )
         )
         reasons: list[str] = []
         if not usage.material_id:
             reasons.append(REASON_NO_MATERIAL)
-        if not usage.links:
+        if not links:
             reasons.append(REASON_NO_LINK)
-        elif all(not item.sources for item in usage.links):
+        elif all(not link.sources for link in links):
             reasons.append(REASON_NO_ALLOCATION)
+        invalid = _quantize_quantity(
+            sum((item.invalid_allocated_quantity for item in links), ZERO_QUANTITY)
+        )
+        uncovered = _quantize_quantity(
+            sum(
+                (max(item.uncovered_quantity, ZERO_QUANTITY) for item in links),
+                ZERO_QUANTITY,
+            )
+        )
         if invalid > ZERO_QUANTITY:
             reasons.append(REASON_PARTIAL_INVALID)
         if uncovered > ZERO_QUANTITY:
             reasons.append(REASON_UNCOVERED)
-        if amount_status == "amount_unverifiable" and priced.unverifiable_reason:
-            reasons.append(priced.unverifiable_reason)
+        reasons.extend(unverifiable_reasons)
 
-        status = self._status(usage, verified, allocated, amount_status)
+        status = self._status(links, verified_total, already_total, amount_status)
         if status == "allocated":
             reasons.append(REASON_ALREADY_ALLOCATED)
-
-        movement = next((item.movement for item in usage.links if item.movement), None)
-        sources = [self._source_line(link, basis) for link in usage.links]
-        first_order = next((item for item in sources if item.traceable and item.order_id), None)
-        first_receipt = next((item for item in sources if item.traceable), None)
+        unallocated_issue = _quantize_quantity(
+            sum((item.linked_quantity for item in links if not item.sources), ZERO_QUANTITY)
+        )
+        registered = usage.used_quantity
+        issued = usage.issued_quantity
         return UsageCostPreview(
             site_log_id=log.id,
             log_no=log.log_no,
@@ -888,13 +973,12 @@ class MaterialCostService:
                 self._category_name(project_id, material.category_id) if material else ""
             ),
             wbs_task_id=usage.wbs_task_id,
-            movement_id=movement.movement_id if movement else "",
-            movement_document_id=movement.document_id if movement else "",
-            movement_document_code=movement.document_code if movement else "",
             registered_quantity=registered,
             issued_quantity=issued,
-            traceable_quantity=traceable,
-            verified_quantity=verified,
+            traceable_quantity=_quantize_quantity(
+                sum((item.valid_allocated_quantity for item in links), ZERO_QUANTITY)
+            ),
+            verified_quantity=verified_total,
             invalid_source_quantity=invalid,
             uncovered_quantity=uncovered,
             uncovered_issue_quantity=unallocated_issue,
@@ -904,35 +988,27 @@ class MaterialCostService:
                 if registered is not None
                 else ZERO_QUANTITY
             ),
-            already_allocated_quantity=allocated,
-            allocatable_quantity=verified,
+            already_allocated_quantity=already_total,
+            remaining_allocatable_quantity=remaining_total,
             amount_status=amount_status,
-            price_source=priced.price_source,
-            unit_price=basis.unit_price if basis else None,
-            tax_rate=basis.tax_rate if basis else None,
-            preview_amount=preview_amount,
-            amount_unverifiable_reason=priced.unverifiable_reason,
+            preview_amount=preview_amount if preview_amount > ZERO_MONEY else None,
+            amount_unverifiable_quantity=unverifiable_quantity,
+            amount_unverifiable_reason="；".join(unverifiable_reasons),
             status=status,
             reasons=reasons,
             sources=sources,
-            order_id=first_order.order_id if first_order else "",
-            order_code=first_order.order_code if first_order else "",
-            order_line_id=first_order.order_line_id if first_order else "",
-            procurement_receipt_id=first_receipt.receipt_id if first_receipt else "",
-            receipt_id=first_receipt.receipt_id if first_receipt else "",
-            allocation_ids=[item.allocation_id for item in sources if item.traceable],
         )
 
     def _status(
         self,
-        usage: UsageTrace,
+        links: list[UsageLinkTrace],
         verified: Decimal,
         allocated: Decimal,
         amount_status: AmountStatus,
     ) -> AllocationStatus:
-        if not usage.links:
+        if not links:
             return "not_allocatable"
-        if not any(item.sources for item in usage.links):
+        if not any(link.sources for link in links):
             return "blocked"
         if verified <= ZERO_QUANTITY:
             return "not_allocatable"
@@ -941,40 +1017,6 @@ class MaterialCostService:
         if amount_status == "verifiable":
             return "partial"
         return "not_allocatable"
-
-    def _source_line(self, link: UsageLinkTrace, basis: PriceBasis | None) -> SourceLine:
-        """一条出库关联的来源行：优先展示有效来源，否则如实展示失效/未分配。"""
-        valid = [item for item in link.sources if item.traceable]
-        source = valid[0] if valid else (link.sources[0] if link.sources else None)
-        if source is None:
-            return SourceLine(
-                allocation_id="",
-                inbound_movement_id="",
-                receipt_id="",
-                allocated_quantity=link.linked_quantity,
-                status="unallocated",
-                traceable=False,
-                untraceable_reason=REASON_NO_ALLOCATION,
-            )
-        matched = (
-            basis
-            if basis is not None and basis.allocation_id == source.allocation_id
-            else None
-        )
-        return SourceLine(
-            allocation_id=source.allocation_id,
-            inbound_movement_id=source.inbound_movement_id,
-            receipt_id=source.receipt_id,
-            allocated_quantity=source.allocated_quantity,
-            status=source.status,
-            traceable=source.traceable,
-            untraceable_reason=source.untraceable_reason,
-            order_id=source.procurement.order_id,
-            order_code=source.procurement.order_code,
-            order_line_id=matched.order_line_id if matched else "",
-            unit_price=matched.unit_price if matched else None,
-            tax_rate=matched.tax_rate if matched else None,
-        )
 
     # -- 汇总实现 ----------------------------------------------------------
 
@@ -991,6 +1033,14 @@ class MaterialCostService:
         records: list[MaterialCostAllocationRecord],
     ) -> MaterialCostTotals:
         links = [item for trace in traces for item in trace.links]
+        sources = [item for link in links for item in link.sources]
+        priced_count = sum(
+            1
+            for trace in traces
+            for link in trace.links
+            for value in self._pricer.price(project_id, trace, link.movement_id).values()
+            if isinstance(value, SourcePrice)
+        )
         subject = next(
             (
                 item
@@ -1032,21 +1082,19 @@ class MaterialCostService:
             unverifiable_quantity=_quantize_quantity(
                 sum((item.linked_quantity for item in links if not item.sources), ZERO_QUANTITY)
             ),
+            amount_unverifiable_quantity=_quantize_quantity(
+                sum(
+                    (source.allocated_quantity for source in sources if not source.traceable),
+                    ZERO_QUANTITY,
+                )
+            ),
             blocked_usage_count=sum(
-                1
-                for item in traces
-                if item.links and all(not link.sources for link in item.links)
+                1 for item in traces if item.links and all(not link.sources for link in item.links)
             ),
             pending_usage_count=sum(
                 1 for item in traces if any(_pending(link) > ZERO_QUANTITY for link in item.links)
             ),
-            amount_unverifiable_usage_count=sum(
-                1
-                for item in traces
-                if item.links
-                and any(link.sources for link in item.links)
-                and self._pricer.price(project_id, item).basis is None
-            ),
+            amount_unverifiable_source_count=len(sources) - priced_count,
             subject_id=subject.id if subject else "",
             subject_code=subject.code if subject else MATERIAL_SUBJECT_CODE,
             subject_name=subject.name if subject else "材料费",
@@ -1217,6 +1265,3 @@ def _pending(link: UsageLinkTrace) -> Decimal:
         return ZERO_QUANTITY
     remaining = link.linked_quantity - link.valid_allocated_quantity
     return _quantize_quantity(max(remaining, ZERO_QUANTITY))
-
-
-# ---------------------------------------------------------------------------
