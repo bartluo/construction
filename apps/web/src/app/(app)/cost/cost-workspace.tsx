@@ -7,6 +7,7 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { DataTable } from "@/components/ui/data-table";
 import { PageHeader } from "@/components/ui/page-header";
 import { StatusBadge, type StatusTone } from "@/components/ui/status-badge";
+import { MaterialCostPanel } from "./material-cost-panel";
 import {
   ApiClientError,
   cancelCostExpense,
@@ -1577,6 +1578,8 @@ export function CostWorkspace() {
               </form>
             ) : null}
           </section>
+
+          <MaterialCostPanel projectId={projectId} />
 
           <section aria-label="成本分析" className="space-y-4">
             <h2 className="text-lg font-semibold">成本分析</h2>

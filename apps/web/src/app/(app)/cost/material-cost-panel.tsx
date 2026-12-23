@@ -1,0 +1,445 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { StatusBadge, type StatusTone } from "@/components/ui/status-badge";
+import {
+  createMaterialCostAllocation,
+  describeApiError,
+  getMaterialCostSummary,
+  getSiteLogCostPreview,
+  type MaterialCostSummary,
+  type UsageCostPreview,
+} from "@/lib/api-client";
+
+const fieldClass = "rounded border bg-background px-3 py-2 text-sm";
+
+export const MATERIAL_COST_STATUS_LABELS: Record<UsageCostPreview["status"], string> = {
+  allocated: "已归集",
+  partial: "可归集",
+  not_allocatable: "不可归集",
+  blocked: "缺少来源分配",
+};
+
+const STATUS_TONES: Record<UsageCostPreview["status"], StatusTone> = {
+  allocated: "success",
+  partial: "info",
+  not_allocatable: "warning",
+  blocked: "warning",
+};
+
+/** 后端返回精确 Decimal 字符串；展示保留两位小数并加千分位，不在前端做累计运算。 */
+function money(value: string | null | undefined): string {
+  if (value === null || value === undefined || value === "") return "—";
+  const amount = Number(value);
+  if (!Number.isFinite(amount)) return value;
+  return amount.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function quantity(value: string | null | undefined, unit: string): string {
+  if (value === null || value === undefined || value === "") return "未登记";
+  return unit ? `${value} ${unit}` : value;
+}
+
+function siteLogHref(projectId: string, logId: string): string {
+  return `/site-logs?projectId=${encodeURIComponent(projectId)}&logId=${encodeURIComponent(logId)}`;
+}
+
+function receiptHref(projectId: string, receiptId: string): string {
+  return `/materials?projectId=${encodeURIComponent(projectId)}&receiptId=${encodeURIComponent(receiptId)}`;
+}
+
+function orderHref(projectId: string, orderId: string): string {
+  return `/procurement?projectId=${encodeURIComponent(projectId)}&orderId=${encodeURIComponent(orderId)}`;
+}
+
+type LoadState<T> =
+  | { phase: "idle" }
+  | { phase: "loading" }
+  | { phase: "ready"; data: T }
+  | { phase: "error"; message: string };
+
+interface MaterialCostPanelProps {
+  projectId: string;
+}
+
+/**
+ * 材料实际消耗成本归集面板（P1-INTEGRATION-018）。
+ *
+ * 先展示归集前可核实数量与金额预览，用户确认后才提交；提交期间禁用按钮防止重复提交，
+ * 后端对同一「使用记录 + 出库流水」幂等返回既有记录。项目切换时清空旧数据并丢弃迟到响应。
+ */
+export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
+  const [siteLogId, setSiteLogId] = useState("");
+  const [summary, setSummary] = useState<LoadState<MaterialCostSummary>>({ phase: "idle" });
+  const [previews, setPreviews] = useState<LoadState<UsageCostPreview[]>>({ phase: "idle" });
+  const [reloadToken, setReloadToken] = useState(0);
+  const [pending, setPending] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<UsageCostPreview | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSiteLogId("");
+    setSummary({ phase: "idle" });
+    setPreviews({ phase: "idle" });
+    setPending(null);
+    setConfirming(null);
+    setActionError(null);
+    setNotice(null);
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!projectId) return;
+    let current = true;
+    setSummary({ phase: "loading" });
+    getMaterialCostSummary(projectId)
+      .then((result) => {
+        if (current) setSummary({ phase: "ready", data: result.data });
+      })
+      .catch((cause: unknown) => {
+        if (current) setSummary({ phase: "error", message: describeApiError(cause).description });
+      });
+    return () => {
+      current = false;
+    };
+  }, [projectId, reloadToken]);
+
+  useEffect(() => {
+    if (!projectId || !siteLogId) {
+      setPreviews({ phase: "idle" });
+      return;
+    }
+    let current = true;
+    setPreviews({ phase: "loading" });
+    getSiteLogCostPreview(projectId, siteLogId)
+      .then((result) => {
+        if (current) setPreviews({ phase: "ready", data: result.data });
+      })
+      .catch((cause: unknown) => {
+        if (current) setPreviews({ phase: "error", message: describeApiError(cause).description });
+      });
+    return () => {
+      current = false;
+    };
+  }, [projectId, siteLogId, reloadToken]);
+
+  async function submit(preview: UsageCostPreview) {
+    if (!projectId || pending !== null) return;
+    setPending(preview.usage_record_id);
+    setActionError(null);
+    setNotice(null);
+    try {
+      const response = await createMaterialCostAllocation(projectId, {
+        site_log_id: preview.site_log_id,
+        usage_record_id: preview.usage_record_id,
+        movement_id: preview.movement_id,
+      });
+      setNotice(
+        response.data.idempotent_replay
+          ? `该使用记录已归集，返回既有记录（金额 ${response.data.record.amount} 元），未重复入账。`
+          : `已归集材料实际成本 ${response.data.record.amount} 元（数量 ${response.data.record.quantity} ${response.data.record.unit}）。`,
+      );
+      setConfirming(null);
+      setReloadToken((value) => value + 1);
+    } catch (cause) {
+      setActionError(describeApiError(cause).description);
+      setConfirming(null);
+    } finally {
+      setPending(null);
+    }
+  }
+
+  const summaryData = summary.phase === "ready" ? summary.data : null;
+
+  return (
+    <section aria-label="材料实际消耗成本" className="space-y-4">
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h2 className="text-lg font-semibold">材料实际消耗成本归集</h2>
+          <p className="text-xs text-muted-foreground">
+            预算、合同、采购金额、材料入库金额与现场实际消耗成本分属不同口径，不可相加。
+          </p>
+        </div>
+        <Button type="button" variant="outline" onClick={() => setReloadToken((v) => v + 1)}>
+          刷新材料成本
+        </Button>
+      </div>
+
+      {summary.phase === "loading" ? <p role="status">正在加载材料成本汇总…</p> : null}
+      {summary.phase === "error" ? (
+        <p role="alert" className="text-destructive">
+          材料成本汇总加载失败：{summary.message}{" "}
+          <Button type="button" onClick={() => setReloadToken((v) => v + 1)}>
+            重试
+          </Button>
+        </p>
+      ) : null}
+      {summaryData !== null ? (
+        <>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-lg border p-3">
+              <div className="text-xs text-muted-foreground">
+                已归集实际消耗成本（{summaryData.currency}）
+              </div>
+              <div className="text-xl font-semibold">{money(summaryData.allocated_amount)}</div>
+              <div className="text-xs text-muted-foreground">
+                记录 {summaryData.allocation_count} 条 · 数量 {summaryData.allocated_quantity}
+              </div>
+            </div>
+            <div className="rounded-lg border p-3">
+              <div className="text-xs text-muted-foreground">已核实可追溯数量</div>
+              <div className="text-xl font-semibold">{money(summaryData.verified_quantity)}</div>
+              <div className="text-xs text-muted-foreground">
+                失效来源 {summaryData.invalid_source_quantity} · 未覆盖{" "}
+                {summaryData.uncovered_quantity}
+              </div>
+            </div>
+            <div className="rounded-lg border p-3">
+              <div className="text-xs text-muted-foreground">待核实 / 不可归集</div>
+              <div className="text-xl font-semibold">
+                {money(summaryData.pending_quantity)} / {money(summaryData.unverifiable_quantity)}
+              </div>
+              <div className="text-xs text-muted-foreground">
+                待核实 {summaryData.pending_usage_count} 条 · 缺来源分配{" "}
+                {summaryData.blocked_usage_count} 条
+              </div>
+            </div>
+            <div className="rounded-lg border p-3">
+              <div className="text-xs text-muted-foreground">金额不可核实</div>
+              <div className="text-xl font-semibold">
+                {summaryData.amount_unverifiable_usage_count} 条
+              </div>
+              <div className="text-xs text-muted-foreground">
+                数量可追溯但无采购单价，不计入已归集金额
+              </div>
+            </div>
+          </div>
+          <p className="text-xs text-muted-foreground">{summaryData.rule}</p>
+          {summaryData.pending_rows.length > 0 ? (
+            <div className="space-y-2">
+              <h3 className="text-sm font-semibold">待核实材料（不计入已归集成本）</h3>
+              <ul className="space-y-1 text-sm">
+                {summaryData.pending_rows.map((row) => (
+                  <li key={row.key} className="rounded border p-2">
+                    {row.name || row.key}
+                    {row.code ? `（${row.code}）` : ""} · 待核实 {row.pending_quantity}
+                    {row.unit ? ` ${row.unit}` : ""} · 缺来源分配 {row.unverifiable_quantity}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="text-sm">
+          施工日志ID
+          <input
+            aria-label="施工日志ID"
+            className={`${fieldClass} ml-2`}
+            value={siteLogId}
+            onChange={(event) => setSiteLogId(event.target.value.trim())}
+            placeholder="粘贴施工日志ID 以加载归集预览"
+          />
+        </label>
+        <span className="text-xs text-muted-foreground">
+          只按施工日志中登记的材料使用记录展示，不做名称或数量匹配。
+        </span>
+      </div>
+
+      {actionError !== null ? (
+        <p role="alert" className="text-destructive">
+          归集失败：{actionError}
+        </p>
+      ) : null}
+      {notice !== null ? (
+        <p role="status" className="text-sm text-emerald-700">
+          {notice}
+        </p>
+      ) : null}
+
+      {previews.phase === "idle" ? (
+        <p className="text-sm text-muted-foreground">请输入施工日志ID以查看归集预览。</p>
+      ) : null}
+      {previews.phase === "loading" ? <p role="status">正在加载归集预览…</p> : null}
+      {previews.phase === "error" ? (
+        <p role="alert" className="text-destructive">
+          归集预览加载失败：{previews.message}{" "}
+          <Button type="button" onClick={() => setReloadToken((v) => v + 1)}>
+            重试
+          </Button>
+        </p>
+      ) : null}
+      {previews.phase === "ready" && previews.data.length === 0 ? (
+        <p className="text-sm text-muted-foreground">该施工日志没有登记材料使用记录。</p>
+      ) : null}
+      {previews.phase === "ready" && previews.data.length > 0 ? (
+        <div className="space-y-3">
+          {previews.data.map((item) => (
+            <article key={item.usage_record_id} className="space-y-2 rounded border p-3">
+              <header className="flex flex-wrap items-center gap-2">
+                <strong>
+                  {item.material_name}
+                  {item.specification ? ` ${item.specification}` : ""}
+                </strong>
+                <StatusBadge
+                  tone={STATUS_TONES[item.status]}
+                  label={MATERIAL_COST_STATUS_LABELS[item.status]}
+                />
+                <StatusBadge
+                  tone={item.amount_status === "verifiable" ? "success" : "warning"}
+                  label={item.amount_status === "verifiable" ? "金额可核实" : "金额不可核实"}
+                />
+                <span className="text-xs text-muted-foreground">
+                  日志 {item.log_no}（{item.log_date}）
+                </span>
+              </header>
+              <dl className="grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <dt className="text-xs text-muted-foreground">登记使用数量</dt>
+                  <dd>{quantity(item.registered_quantity, item.unit)}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">关联出库数量</dt>
+                  <dd>{quantity(item.issued_quantity, item.unit)}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">可核实来源数量</dt>
+                  <dd>{quantity(item.verified_quantity, item.unit)}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">已归集数量</dt>
+                  <dd>{quantity(item.already_allocated_quantity, item.unit)}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">失效来源数量</dt>
+                  <dd>{quantity(item.invalid_source_quantity, item.unit)}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">未覆盖数量</dt>
+                  <dd>{quantity(item.uncovered_quantity, item.unit)}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">未登记来源分配的出库数量</dt>
+                  <dd>{quantity(item.uncovered_issue_quantity, item.unit)}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">未关联出库的登记数量</dt>
+                  <dd>{quantity(item.registered_unlinked_quantity, item.unit)}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">单价来源</dt>
+                  <dd>{item.price_source || "—"}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">单价 / 税率</dt>
+                  <dd>
+                    {item.unit_price === null
+                      ? "—"
+                      : `${money(item.unit_price)} / ${item.tax_rate ?? "0"}%`}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">归集前金额预览</dt>
+                  <dd>{item.preview_amount === null ? "不可核实" : money(item.preview_amount)}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">可归集数量</dt>
+                  <dd>{quantity(item.allocatable_quantity, item.unit)}</dd>
+                </div>
+              </dl>
+
+              {item.amount_unverifiable_reason ? (
+                <p role="note" className="text-sm text-amber-700">
+                  数量可追溯、金额不可核实：{item.amount_unverifiable_reason}
+                </p>
+              ) : null}
+              {item.invalid_source_quantity !== "0.000" || item.uncovered_quantity !== "0.000" ? (
+                <p role="note" className="text-sm text-amber-700">
+                  失效来源 {item.invalid_source_quantity}、未覆盖 {item.uncovered_quantity}{" "}
+                  不计入已归集成本。
+                </p>
+              ) : null}
+              {item.reasons.length > 0 ? (
+                <ul className="list-disc pl-5 text-xs text-muted-foreground">
+                  {item.reasons.map((reason) => (
+                    <li key={reason}>{reason}</li>
+                  ))}
+                </ul>
+              ) : null}
+
+              <div className="flex flex-wrap items-center gap-3 text-sm">
+                <Link className="underline" href={siteLogHref(projectId, item.site_log_id)}>
+                  施工日志
+                </Link>
+                {item.movement_id ? (
+                  <Link
+                    className="underline"
+                    href={receiptHref(projectId, item.movement_document_id)}
+                  >
+                    出库单 {item.movement_document_code}
+                  </Link>
+                ) : null}
+                {item.receipt_id ? (
+                  <Link className="underline" href={receiptHref(projectId, item.receipt_id)}>
+                    材料入库单
+                  </Link>
+                ) : null}
+                {item.order_id ? (
+                  <Link className="underline" href={orderHref(projectId, item.order_id)}>
+                    采购订单 {item.order_code}
+                  </Link>
+                ) : null}
+              </div>
+
+              {confirming?.usage_record_id === item.usage_record_id ? (
+                <div role="group" aria-label="确认归集" className="rounded bg-muted p-2 text-sm">
+                  <p>
+                    确认将 {item.allocatable_quantity} {item.unit} 归集为材料实际成本
+                    {item.preview_amount !== null ? `，金额 ${money(item.preview_amount)} 元` : ""}
+                    ？归集后不可修改或删除。
+                  </p>
+                  <div className="mt-2 flex gap-2">
+                    <Button
+                      type="button"
+                      disabled={pending !== null}
+                      onClick={() => void submit(item)}
+                    >
+                      {pending !== null ? "提交中…" : "确认归集"}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={pending !== null}
+                      onClick={() => setConfirming(null)}
+                    >
+                      取消
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  disabled={
+                    pending !== null ||
+                    item.amount_status !== "verifiable" ||
+                    item.status === "allocated" ||
+                    item.status === "blocked" ||
+                    item.status === "not_allocatable"
+                  }
+                  onClick={() => setConfirming(item)}
+                >
+                  归集材料实际成本
+                </Button>
+              )}
+            </article>
+          ))}
+        </div>
+      ) : null}
+    </section>
+  );
+}

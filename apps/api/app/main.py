@@ -21,6 +21,7 @@ from app.api.health import router as health_router
 from app.api.inventory_source_allocation import router as inventory_source_allocation_router
 from app.api.labor import router as labor_router
 from app.api.logistics import router as logistics_router
+from app.api.material_cost_allocation import router as material_cost_allocation_router
 from app.api.materials import router as materials_router
 from app.api.procurement import router as procurement_router
 from app.api.projects import router as projects_router
@@ -72,6 +73,11 @@ from app.modules.labor import (
     SiteLogLaborUsageLookup,
 )
 from app.modules.logistics import InMemoryLogisticsRepository
+from app.modules.material_cost_allocation import (
+    InMemoryMaterialCostAllocationRepository,
+    MaterialCostPricer,
+    MaterialCostService,
+)
 from app.modules.materials import InMemoryMaterialsRepository
 from app.modules.procurement import InMemoryProcurementRepository
 from app.modules.procurement_material_link import (
@@ -937,6 +943,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         procurement_links=app.state.procurement_material_link_service,
         allocations=app.state.inventory_source_allocation_repository,
     )
+    # 材料实际消耗成本归集（P1-INTEGRATION-018）：只保存用户显式发起的归集记录，
+    # 复用既有成本科目与采购订单单价；查询只读，不写库存、采购或施工日志
+    app.state.material_cost_pricer = MaterialCostPricer(
+        procurement=app.state.procurement_repository,
+        link_records=app.state.procurement_material_link_repository,
+    )
+    app.state.material_cost_allocation_repository = InMemoryMaterialCostAllocationRepository(
+        projects=app.state.project_repository,
+        site_logs=app.state.site_log_repository,
+        materials=app.state.materials_repository,
+        wbs=app.state.task_repository,
+        costs=app.state.cost_repository,
+        pricer=app.state.material_cost_pricer,
+        trace=app.state.site_material_trace_service,
+    )
+    app.state.material_cost_service = MaterialCostService(
+        records=app.state.material_cost_allocation_repository,
+        projects=app.state.project_repository,
+        site_logs=app.state.site_log_repository,
+        materials=app.state.materials_repository,
+        wbs=app.state.task_repository,
+        costs=app.state.cost_repository,
+        pricer=app.state.material_cost_pricer,
+        trace=app.state.site_material_trace_service,
+    )
 
     # 试验与检测：关联上游数据仅只读校验项目归属，不修改任何上游台账；
     # 不替代第三方检测机构，不伪造检测报告，不自动扣减库存或修改验收结果
@@ -1006,6 +1037,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(site_log_router, prefix="/api/v1")
     app.include_router(site_material_trace_router, prefix="/api/v1")
     app.include_router(inventory_source_allocation_router, prefix="/api/v1")
+    app.include_router(material_cost_allocation_router, prefix="/api/v1")
     app.include_router(testing_router, prefix="/api/v1")
     return app
 

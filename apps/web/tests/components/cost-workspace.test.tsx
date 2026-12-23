@@ -28,8 +28,42 @@ vi.mock("@/lib/api-client", async (importOriginal) => {
     getCostSummary: vi.fn(),
     getCostAnalysis: vi.fn(),
     getCostAlerts: vi.fn(),
+    getMaterialCostSummary: vi.fn(),
+    getSiteLogCostPreview: vi.fn(),
+    createMaterialCostAllocation: vi.fn(),
   };
 });
+
+const emptyMaterialCostSummary: api.MaterialCostSummary = {
+  project_id: "p1",
+  currency: "CNY",
+  allocated_amount: "0.00",
+  allocated_quantity: "0.000",
+  allocation_count: 0,
+  verified_quantity: "0.000",
+  invalid_source_quantity: "0.000",
+  uncovered_quantity: "0.000",
+  registered_quantity: "0.000",
+  pending_quantity: "0.000",
+  unverifiable_quantity: "0.000",
+  pending_amount: "0.00",
+  allocatable_amount: "0.00",
+  blocked_usage_count: 0,
+  pending_usage_count: 0,
+  amount_unverifiable_usage_count: 0,
+  subject_id: "s2",
+  subject_code: "02",
+  subject_name: "材料费",
+  budget_amount: "500000.00",
+  contract_amount: "650000.00",
+  confirmed_expense_amount: "0.00",
+  rule: "已核实归集成本 = 可核实来源数量 × 采购订单明细不含税单价 × (1 + 税率/100)",
+  boundary: "材料实际消耗成本归集不自动创建付款、发票、结算申请或支付记录。",
+  by_wbs: [],
+  by_category: [],
+  by_material: [],
+  pending_rows: [],
+};
 
 const project: api.Project = {
   id: "p1",
@@ -242,6 +276,7 @@ function defaultMocks() {
   });
   vi.mocked(api.cancelCostExpense).mockResolvedValue({ ...expense, status: "cancelled" });
   vi.mocked(api.correctCostExpense).mockResolvedValue(expense);
+  vi.mocked(api.getMaterialCostSummary).mockResolvedValue({ data: emptyMaterialCostSummary });
 }
 
 beforeEach(() => {

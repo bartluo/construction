@@ -1976,6 +1976,244 @@ export async function createAllocation(
   });
 }
 
+// ---------------- 材料实际消耗成本归集（P1-INTEGRATION-018） ----------------
+export interface MaterialCostSourceLine {
+  allocation_id: string;
+  inbound_movement_id: string;
+  receipt_id: string;
+  allocated_quantity: string;
+  status: string;
+  traceable: boolean;
+  untraceable_reason: string;
+  order_id: string;
+  order_code: string;
+  order_line_id: string;
+  unit_price: string | null;
+  tax_rate: string | null;
+}
+
+export interface UsageCostPreview {
+  site_log_id: string;
+  log_no: string;
+  log_date: string;
+  usage_record_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  specification: string;
+  unit: string;
+  category_id: string;
+  category_name: string;
+  wbs_task_id: string | null;
+  movement_id: string;
+  movement_document_id: string;
+  movement_document_code: string;
+  registered_quantity: string | null;
+  issued_quantity: string;
+  traceable_quantity: string;
+  verified_quantity: string;
+  invalid_source_quantity: string;
+  uncovered_quantity: string;
+  uncovered_issue_quantity: string;
+  blocked_quantity: string;
+  registered_unlinked_quantity: string;
+  already_allocated_quantity: string;
+  allocatable_quantity: string;
+  amount_status: "verifiable" | "amount_unverifiable";
+  price_source: string;
+  unit_price: string | null;
+  tax_rate: string | null;
+  preview_amount: string | null;
+  amount_unverifiable_reason: string;
+  status: "allocated" | "partial" | "not_allocatable" | "blocked";
+  reasons: string[];
+  sources: MaterialCostSourceLine[];
+  order_id: string;
+  order_code: string;
+  order_line_id: string;
+  procurement_receipt_id: string;
+  receipt_id: string;
+  allocation_ids: string[];
+  rule: string;
+}
+
+export interface MaterialCostAllocationRecord {
+  id: string;
+  project_id: string;
+  site_log_id: string;
+  log_no: string;
+  log_date: string;
+  usage_record_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  specification: string;
+  unit: string;
+  category_id: string;
+  category_name: string;
+  wbs_task_id: string | null;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  movement_id: string;
+  movement_document_id: string;
+  movement_document_code: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  quantity: string;
+  unit_price: string;
+  tax_rate: string;
+  amount: string;
+  price_source: string;
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  order_id: string;
+  order_code: string;
+  order_line_id: string;
+  procurement_receipt_id: string;
+  receipt_id: string;
+  allocation_ids: string[];
+  cost_status: "recorded";
+  note: string;
+  created_at: string;
+}
+
+export interface MaterialCostAllocationResult {
+  record: MaterialCostAllocationRecord;
+  idempotent_replay: boolean;
+}
+
+export interface MaterialCostRow {
+  key: string;
+  code: string;
+  name: string;
+  unit: string;
+  category_id: string;
+  category_name: string;
+  wbs_task_id: string | null;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  allocated_amount: string;
+  allocated_quantity: string;
+  verified_quantity: string;
+  invalid_source_quantity: string;
+  uncovered_quantity: string;
+  pending_quantity: string;
+  unverifiable_quantity: string;
+  pending_amount: string;
+  allocation_count: number;
+}
+
+export interface MaterialCostSummary {
+  project_id: string;
+  currency: string;
+  allocated_amount: string;
+  allocated_quantity: string;
+  allocation_count: number;
+  verified_quantity: string;
+  invalid_source_quantity: string;
+  uncovered_quantity: string;
+  registered_quantity: string;
+  pending_quantity: string;
+  unverifiable_quantity: string;
+  pending_amount: string;
+  allocatable_amount: string;
+  blocked_usage_count: number;
+  pending_usage_count: number;
+  amount_unverifiable_usage_count: number;
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  budget_amount: string | null;
+  contract_amount: string | null;
+  confirmed_expense_amount: string | null;
+  rule: string;
+  boundary: string;
+  by_wbs: MaterialCostRow[];
+  by_category: MaterialCostRow[];
+  by_material: MaterialCostRow[];
+  pending_rows: MaterialCostRow[];
+}
+
+export interface MaterialCostDetail {
+  summary: MaterialCostSummary;
+  records: MaterialCostAllocationRecord[];
+}
+
+export interface WbsMaterialCost {
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  rows: MaterialCostRow[];
+  allocated_amount: string;
+  allocated_quantity: string;
+  verified_quantity: string;
+  invalid_source_quantity: string;
+  uncovered_quantity: string;
+  pending_quantity: string;
+  unverifiable_quantity: string;
+  pending_amount: string;
+  allocation_count: number;
+  rule: string;
+}
+
+export interface MaterialCostAllocationInput {
+  site_log_id: string;
+  usage_record_id: string;
+  movement_id: string;
+  quantity?: string;
+  note?: string;
+}
+
+function materialCostPath(projectId: string) {
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/material-costs`;
+}
+
+export function getMaterialCostSummary(projectId: string) {
+  return apiGetEnvelope<MaterialCostSummary>(materialCostPath(projectId));
+}
+
+export function getMaterialCostDetail(projectId: string) {
+  return apiGetEnvelope<MaterialCostDetail>(`${materialCostPath(projectId)}/detail`);
+}
+
+export function getWbsMaterialCost(projectId: string, wbsTaskId: string) {
+  return apiGetEnvelope<WbsMaterialCost>(
+    `${materialCostPath(projectId)}/wbs/${encodeURIComponent(wbsTaskId)}`,
+  );
+}
+
+export function getSiteLogCostPreview(projectId: string, siteLogId: string) {
+  return apiGetEnvelope<UsageCostPreview[]>(
+    `${materialCostPath(projectId)}/previews/${encodeURIComponent(siteLogId)}`,
+  );
+}
+
+export function getUsageCostPreview(
+  projectId: string,
+  siteLogId: string,
+  usageRecordId: string,
+) {
+  return apiGetEnvelope<UsageCostPreview>(
+    `${materialCostPath(projectId)}/previews/${encodeURIComponent(siteLogId)}/usages/${encodeURIComponent(usageRecordId)}`,
+  );
+}
+
+export async function createMaterialCostAllocation(
+  projectId: string,
+  body: MaterialCostAllocationInput,
+  options: ApiClientOptions = {},
+) {
+  return apiRequest<ApiEnvelope<MaterialCostAllocationResult>>(
+    `${materialCostPath(projectId)}/allocations`,
+    {
+      ...options,
+      method: "POST",
+      body,
+    },
+  );
+}
+
 export function updateProcurementOrder(
   projectId: string,
   orderId: string,
