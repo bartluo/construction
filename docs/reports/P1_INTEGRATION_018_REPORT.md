@@ -8,7 +8,7 @@
 | 分支 | `main` |
 | 实施前远程 HEAD | `050f32567109212d6ec914ab0c86c441588d5012` |
 | 功能提交 | `99837dfa74a4478f926ee58f576c7969413a1ab5` feat(integration): allocate verified material consumption to project costs |
-| 报告提交 | `51b781798f865ac80a830723fdaf714bb88d2bff` docs(reports): add material consumption cost allocation report |
+| 报告提交 | `ceaad702d82cb3f39a0bae807d1f609665320114` docs(reports): add material consumption cost allocation report |
 
 本阶段未重审、未回退 P1-INTEGRATION-001 至 017 的已验收范围；直接复用 016 的显式追溯链与 017 的入库来源分配记录作为数量依据。
 
@@ -52,7 +52,7 @@
 | `uncovered_quantity` | 有效来源分配未覆盖的出库数量 | 016 追溯结果 |
 | `uncovered_issue_quantity` | 已关联出库但**未登记任何来源分配**的数量 | 计算 |
 | `registered_unlinked_quantity` | 登记使用数量中未建立任何出库关联的数量 | 计算 |
-| `already_allocated_quantity` / `allocatable_quantity` | 已归集数量 / 本次可归集数量 | 归集记录累计 |
+| `already_allocated_quantity` / `remaining_allocatable_quantity` | 已归集数量 / 剩余可归集数量（按来源分配分别扣减） | 归集记录按来源分配累计 |
 
 - 只有 `verified_quantity` 允许进入归集；归集数量不得超过它（超出即 400/422 拒绝）。
 - 失效来源、未覆盖数量、无出库关联的使用记录**不计入已归集成本**，在预览与汇总中单独展示。
@@ -71,8 +71,8 @@
 
 | 规则 | 实现 |
 | --- | --- |
-| 用户显式发起 | 仅 `POST /projects/{id}/material-costs/allocations` 写入，必须提交施工日志 ID + 使用记录 ID + 出库流水 ID |
-| 幂等 | 键 = (`usage_record_id`, `movement_id`)；重复提交返回既有记录并标记 `idempotent_replay=true`，不新增记录 |
+| 用户显式发起 | 仅 `POST /projects/{id}/material-costs/allocations` 写入，必须提交施工日志 ID + 使用记录 ID + 出库流水 ID + 来源分配 ID |
+| 幂等 | 键 = (`usage_record_id`, `movement_id`, `allocation_id`)；重复提交返回既有记录并标记 `idempotent_replay=true`，不新增记录；改变请求数量不能绕过幂等 |
 | 并发 | 重复判断与追加在仓储 `RLock` 内原子完成；跨仓储读取（施工日志、材料、WBS、成本、追溯）全部在锁外取快照 |
 | 不静默覆盖历史 | 记录无 update / delete 入口 |
 | 更正机制 | 成本模块的 `correct_expense` 只作用于 `Expense`，不适用于新归集记录；无可靠冲销机制，因此**不提供历史金额改写入口** |
@@ -100,7 +100,7 @@
 `apps/web/src/app/(app)/cost/material-cost-panel.tsx` 集成在成本工作台「实际支出」之后：
 
 - 项目级汇总卡片：已归集实际消耗成本、已核实可追溯数量、失效来源 / 未覆盖数量、待核实与不可归集数量、金额不可核实条数、待核实材料列表。
-- 输入施工日志 ID 加载归集预览：登记使用数量、关联出库数量、可核实来源数量、已归集数量、失效来源数量、未覆盖数量、未登记来源分配的出库数量、未关联出库的登记数量、单价来源、单价 / 税率、归集前金额预览、可归集数量。
+- 输入施工日志 ID 加载归集预览：使用记录级登记使用数量、关联出库数量、可核实来源数量、已归集数量、剩余可归集数量、失效来源数量、未覆盖数量、金额不可核实数量、未登记来源分配的出库数量、未关联出库的登记数量、剩余预估金额合计；来源分配级逐条展示来源分配 ID、出库流水 ID、入库流水 ID、入库单 ID、采购订单 ID、采购订单明细 ID、可核实数量、已归集数量、剩余可归集数量、单价 / 税率、预估金额、金额是否可核实及原因（FIX-01 后）。
 - 状态徽标：已归集 / 可归集 / 不可归集 / 缺少来源分配；金额可核实 / 金额不可核实。
 - 失效来源、未覆盖数量、单价缺失分别给出明确提示；金额不可核实或不可归集时**禁用归集按钮**。
 - 二次确认后才提交；提交期间按钮禁用并显示「提交中…」，防止重复提交。
@@ -187,7 +187,7 @@
 
 ### 11.1 结论
 
-功能提交在两个流水线均通过，无失败 job。
+初版功能提交 `99837df` 在两个流水线均通过，无失败 job。报告提交 `ceaad70` 仅修改文档，未触发 CI 工作流，因此其上一次功能提交 `99837df` 的 Run ID 即为初版代码证据（此前报告未区分两者，本次已修正）。
 
 ## 12. 数据库与治理边界
 
@@ -202,6 +202,65 @@
 
 1. **价格来源单一**：系统内除采购订单明细单价外没有材料计价规则（入库单明细、库存流水、材料档案均无价格）。无采购来源的使用记录只能保持「数量可追溯、金额不可核实」。
 2. **归集不可更正**：现有成本冲销/更正只作用于 `Expense`，不适用于新归集记录；本阶段不提供改写入口，错误归集目前无法在系统内作废。
-3. **一个来源分配对应一条记录**：归集记录取第一条有效来源分配的采购明细；同一出库流水对应多条不同单价来源时，其余来源的可核实数量需再次发起归集才能归集，暂不支持自动拆分。
+3. **一个来源分配对应一条记录**：FIX-01 已修复，见第 14 节；同一出库流水下每条有效来源分配现在独立计价并形成一条不可变归集明细。
 4. **WBS 汇总口径**：仅统计使用记录登记了 WBS 任务的部分，未登记 WBS 的使用记录只进入项目级汇总。
 5. **权限模型**：与 016/017 一致，沿用当前无鉴权边界。
+
+## 14. FIX-01：多出库流水、多采购价格来源的成本归集准确性修复
+
+负责人决定 P1-INTEGRATION-018 暂不验收，本轮仅修复计价与幂等粒度问题，不重审或重做 P1-INTEGRATION-001 至 017。
+
+### 14.1 缺陷与修复
+
+| 项 | 修复前 | FIX-01 |
+| --- | --- | --- |
+| 计价绑定 | `MaterialCostPricer.price(project_id, usage)` 遍历整条 `UsageTrace`，取第一条有效来源价格套用全部数量 | `price(project_id, usage, movement_id)` 仅取指定 `movement_id` 的 `UsageLinkTrace` 及其来源分配 |
+| 多来源计价 | 同一出库流水多来源统一乘第一条来源单价 | 逐条 `AllocationSourceTrace` 独立核验入库凭据、采购关联、订单明细，独立计算数量、单价、税率与含税金额，最后按金额汇总；不平均、不套用 |
+| 归集粒度 | 一次归集生成一条记录，幂等键 (`usage_record_id`, `movement_id`) | 入参新增必填 `allocation_id`；一条来源分配对应一条不可变归集明细，含 `inbound_movement_id`、`allocation_id`、`order_line_id` 等唯一回溯字段；幂等键 = (`usage_record_id`, `movement_id`, `allocation_id`) |
+| 预览与汇总 | 使用记录级单一价格字段，按整条 usage 计价 | 预览与写入共享同一来源拆分与计价规则；`SourceLine` 展示 13 项明细字段（来源分配/出库流水/入库流水/入库单/采购订单/订单明细 ID、可核实数量、已归集数量、剩余可归集数量、单价、税率、预估金额、金额可核实性及原因）；有效数量与金额可核实数量分开呈现；项目/WBS 汇总只累计真实归集记录 |
+| 不可核实金额 | 无可靠价格时可能以 0 元混入 | 无可靠价格来源单独标记 `amount_unverifiable` 并给出原因，拒绝归集金额，不生成虚假金额 |
+| 幂等与并发 | 同一出库流水只能归集一次 | 同一来源分配重复提交（含修改请求数量）返回既有记录；不同来源分配可分别归集；仓储 `RLock` 内原子判重与追加，并发不重复入账；累计数量不超过来源有效数量；失败校验全部在追加前，不留部分记录 |
+
+### 14.2 提交与 CI 证据（均为实际产生）
+
+| 项 | 值 |
+| --- | --- |
+| 修复前基线 | `ceaad702d82cb3f39a0bae807d1f609665320114`（报告提交） |
+| FIX-01 功能提交 | `7ecc9bec037d8f7fb2566d36de050be36b86957b` `fix(integration): price material cost by explicit source allocation` |
+| FIX-01 报告提交 | `docs(reports): record material cost source pricing fix`（本报告所在提交；自引用 SHA 不预填） |
+| backend-ci Run ID | `51361878255`（success：api-test / worker-test / compose-validate 全部 success） |
+| frontend-ci Run ID | `51361877809`（success：web-check success） |
+
+CI 证据对应 FIX-01 功能提交 `7ecc9be`；本报告为纯文档提交，不触发路径过滤后的 CI 工作流。
+
+### 14.3 测试实际执行结果
+
+| 范围 | 命令 | 结果 |
+| --- | --- | --- |
+| 材料成本归集专项 | `pytest tests/test_material_cost_fix01.py tests/test_material_cost_allocation.py` | **38 passed**（原 18 项 + FIX-01 新增 20 项，覆盖要求 1–20 全部场景） |
+| 后端全量 | `pytest` | **1017 passed，0 failed**（本轮未排除任何环境依赖测试；`conftest.py` 仅注入默认环境变量，全量通过 InMemory 仓储与 TestClient 执行，未连接业务数据库写操作；其中 1 项 `test_document.py` 为既有条件跳过） |
+| 前端全量 | `vitest run --no-file-parallelism` | **33 files / 459 tests passed**（含面板 10 项组件测试；并行执行时既有 `changes-workspace` / `settlements-workspace` 测试存在偶发加载态抖动，串行执行全绿） |
+| Ruff | `ruff check .` | All checks passed |
+| Mypy | `mypy app` | Success: no issues found in 65 source files |
+| ESLint | `eslint .` | 通过（0 error） |
+| TypeScript | `tsc --noEmit` | 通过 |
+| Next.js production build | `next build` | 通过 |
+
+### 14.4 新增与修改文件（FIX-01）
+
+| 文件 | 类型 |
+| --- | --- |
+| `apps/api/app/modules/material_cost_allocation.py` | 修改：指定出库流水计价、逐来源拆分计价、来源级幂等、预览与汇总统一口径 |
+| `apps/api/app/api/material_cost_allocation.py` | 修改：路由说明同步来源分配粒度 |
+| `apps/api/tests/test_material_cost_allocation.py` | 修改：原 18 项适配 `allocation_id` 与来源拆分预览 |
+| `apps/api/tests/test_material_cost_fix01.py` | 新增：20 项 FIX-01 专项测试 |
+| `apps/web/src/lib/api-client.ts` | 修改：来源拆分字段、归集入参 `allocation_id`、汇总字段 |
+| `apps/web/src/app/(app)/cost/material-cost-panel.tsx` | 修改：来源拆分预览、逐来源归集与二次确认、成功刷新、异常提示 |
+| `apps/web/tests/components/material-cost-panel.test.tsx` | 修改：10 项组件测试 |
+| `apps/web/tests/components/cost-workspace.test.tsx` | 修改：汇总 mock 字段同步 |
+
+### 14.5 治理边界与结论
+
+继续使用 InMemory Repository；未新增 ORM、Alembic migration、业务表或字段；未连接本地/共享/生产业务库执行写操作；未修改 GD-06、GD-07、G0、B1/B2/B3 治理状态；未创建付款、发票、结算申请或支付记录；未修改 P1-INTEGRATION-001 至 017 已验收功能；未删除历史归集记录或静默改写已有金额。
+
+FIX-01 功能提交与报告提交均区分记录，CI 与测试证据真实可追溯；未启动数据库实施。
