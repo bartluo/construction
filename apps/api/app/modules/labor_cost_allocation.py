@@ -75,6 +75,14 @@ REASON_TASK_NOT_FOUND = "WBS 任务不存在或不属于该项目"
 REASON_TASK_COMPLETED = "WBS 任务已完成，不再承接新的人工费成本分摊"
 REASON_AMOUNT_INVALID = "分摊金额必须大于 0.00"
 REASON_OVER_LIMIT = "累计分摊金额超过该成本支出已确认金额"
+REASON_TREE_CYCLE = "WBS 任务层级存在循环引用，无法计算人工费成本树形汇总"
+
+TOTAL_RULE = (
+    "直接成本 = 直接分摊到该任务的有效人工费分摊记录金额；后代成本 = 全部后代任务的有效成本合计"
+    "（不含本任务直接成本）；含下级合计 = 直接成本 + 后代成本。三者不可相加，项目人工费成本"
+    "以有效分摊记录合计为唯一依据，不能对各节点含下级合计求和，否则会重复计入子任务。"
+    "来源已变更（source_changed）的记录不计入有效成本，仅保留在明细中。"
+)
 
 
 def _money(value: Decimal | str | int | float) -> Decimal:
@@ -210,6 +218,29 @@ class WbsLaborCostSummary(BaseModel):
     actual_labor_cost: Decimal = ZERO
     line_count: int = 0
     lines: list[WbsLaborCostLine] = Field(default_factory=list)
+    # 树形汇总口径（P1-INTEGRATION-022）：直接成本、后代成本、总成本严格区分
+    parent_id: str | None = None
+    level: int = 1
+    direct_labor_cost: Decimal = ZERO
+    descendant_labor_cost: Decimal = ZERO
+    total_labor_cost: Decimal = ZERO
+    direct_allocation_count: int = 0
+    descendant_allocation_count: int = 0
+    total_allocation_count: int = 0
+    amount_rule: str = AMOUNT_RULE
+    boundary: str = BOUNDARY
+
+
+class WbsLaborCostTree(BaseModel):
+    """项目 WBS 任务人工费成本树：节点按编号顺序排列，父任务在后代任务之前。"""
+
+    project_id: str
+    nodes: list[WbsLaborCostSummary] = Field(default_factory=list)
+    project_labor_cost: Decimal = ZERO
+    valid_allocation_count: int = 0
+    source_changed_amount: Decimal = ZERO
+    source_changed_count: int = 0
+    total_rule: str = TOTAL_RULE
     amount_rule: str = AMOUNT_RULE
     boundary: str = BOUNDARY
 
@@ -504,10 +535,14 @@ class LaborCostAllocationService:
     def task_detail(self, project_id: str, task_id: str) -> WbsLaborCostSummary:
         self._projects.get(project_id)
         try:
-            task = self._wbs.get(project_id, task_id)
+            self._wbs.get(project_id, task_id)
         except NotFoundError as exc:
             raise NotFoundError(REASON_TASK_NOT_FOUND) from exc
-        return self._task_summary(project_id, task, self._records.list_records(project_id))
+        records = self._records.list_records(project_id)
+        for node in self._tree_nodes(project_id, records):
+            if node.wbs_task_id == task_id:
+                return node
+        raise NotFoundError(REASON_TASK_NOT_FOUND)
 
     def summary(self, project_id: str) -> ProjectLaborAllocationSummary:
         rows = self.expenses(project_id)
@@ -526,20 +561,79 @@ class LaborCostAllocationService:
             tasks=tasks,
         )
 
+    def tree(self, project_id: str) -> WbsLaborCostTree:
+        """项目 WBS 任务人工费成本树形汇总（含无成本任务，金额为零）。"""
+        self._projects.get(project_id)
+        records = self._records.list_records(project_id)
+        nodes = self._tree_nodes(project_id, records)
+        valid = [item for item in records if not item.source_changed]
+        changed = [item for item in records if item.source_changed]
+        return WbsLaborCostTree(
+            project_id=project_id,
+            nodes=nodes,
+            project_labor_cost=sum((item.amount for item in valid), ZERO),
+            valid_allocation_count=len(valid),
+            source_changed_amount=sum((item.amount for item in changed), ZERO),
+            source_changed_count=len(changed),
+        )
+
+    def _tree_nodes(
+        self, project_id: str, records: list[LaborCostAllocationRecord]
+    ) -> list[WbsLaborCostSummary]:
+        """按 parent_id 一次遍历构建后代关系并自底向上汇总，避免重复累计与循环死循环。"""
+        tasks = sorted(
+            self._wbs.list_tasks(project_id),
+            key=lambda task: (task.level, task.order_index, task.code),
+        )
+        by_parent: dict[str | None, list[WbsTask]] = {}
+        known = {task.id for task in tasks}
+        for task in tasks:
+            # 跨项目或悬空的父任务 ID 不会出现在本项目任务集合中，按顶层任务处理
+            parent = task.parent_id if task.parent_id in known else None
+            by_parent.setdefault(parent, []).append(task)
+        direct: dict[str, list[LaborCostAllocationRecord]] = {}
+        for record in records:
+            if record.wbs_task_id in known:
+                direct.setdefault(record.wbs_task_id, []).append(record)
+
+        nodes: list[WbsLaborCostSummary] = []
+        visited: set[str] = set()
+
+        def walk(task: WbsTask, ancestors: frozenset[str]) -> WbsLaborCostSummary:
+            if task.id in ancestors:
+                raise BusinessRuleError(REASON_TREE_CYCLE)
+            visited.add(task.id)
+            descendants = by_parent.get(task.id, [])
+            children = [walk(child, ancestors | {task.id}) for child in descendants]
+            node = self._task_summary(project_id, task, direct.get(task.id, []))
+            node.descendant_labor_cost = sum(
+                (child.total_labor_cost for child in children), ZERO
+            )
+            node.descendant_allocation_count = sum(
+                child.total_allocation_count for child in children
+            )
+            node.total_labor_cost = node.direct_labor_cost + node.descendant_labor_cost
+            node.total_allocation_count = (
+                node.direct_allocation_count + node.descendant_allocation_count
+            )
+            nodes.append(node)
+            return node
+
+        for root in by_parent.get(None, []):
+            walk(root, frozenset())
+        # 防御：任何未被顶层遍历覆盖的任务（理论上不存在）单独按无后代处理
+        for task in tasks:
+            if task.id not in visited:
+                visited.add(task.id)
+                nodes.append(self._task_summary(project_id, task, direct.get(task.id, [])))
+        return sorted(nodes, key=lambda node: node.wbs_task_code)
+
     def _task_summaries(
         self, project_id: str, records: list[LaborCostAllocationRecord]
     ) -> list[WbsLaborCostSummary]:
-        by_task: dict[str, list[LaborCostAllocationRecord]] = {}
-        for item in records:
-            by_task.setdefault(item.wbs_task_id, []).append(item)
-        summaries: list[WbsLaborCostSummary] = []
-        for task_id, items in by_task.items():
-            try:
-                task = self._wbs.get(project_id, task_id)
-            except NotFoundError:
-                continue
-            summaries.append(self._task_summary(project_id, task, items))
-        return sorted(summaries, key=lambda item: item.wbs_task_code)
+        return [
+            node for node in self._tree_nodes(project_id, records) if node.line_count > 0
+        ]
 
     def _task_summary(
         self, project_id: str, task: WbsTask, records: list[LaborCostAllocationRecord]
@@ -565,14 +659,23 @@ class LaborCostAllocationService:
             if item.wbs_task_id == task.id
         ]
         valid = [item for item in lines if not item.source_changed]
+        cost = sum((item.amount for item in valid), ZERO)
         return WbsLaborCostSummary(
             project_id=project_id,
             wbs_task_id=task.id,
             wbs_task_code=task.code,
             wbs_task_name=task.name,
-            actual_labor_cost=sum((item.amount for item in valid), ZERO),
+            actual_labor_cost=cost,
             line_count=len(lines),
             lines=sorted(lines, key=lambda item: item.created_at, reverse=True),
+            parent_id=task.parent_id,
+            level=task.level,
+            direct_labor_cost=cost,
+            descendant_labor_cost=ZERO,
+            total_labor_cost=cost,
+            direct_allocation_count=len(valid),
+            descendant_allocation_count=0,
+            total_allocation_count=len(valid),
         )
 
     def _expense(self, project_id: str, expense_id: str) -> Expense:

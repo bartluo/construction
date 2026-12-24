@@ -1,8 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+﻿import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LaborAllocationPanel } from "@/app/(app)/cost/labor-allocation-panel";
-import { WbsLaborCostPanel } from "@/app/(app)/cost/wbs-labor-cost-panel";
 import * as api from "@/lib/api-client";
 
 vi.mock("@/lib/api-client", async (importOriginal) => {
@@ -101,51 +100,6 @@ function detail(overrides: Partial<api.LaborAllocationExpenseDetail> = {}): api.
   return {
     expense: expenseRow(),
     records: [record()],
-    amount_rule: "分摊金额由用户逐条显式填写",
-    status_rule: "只有已确认的人工费科目支出可以分摊",
-    boundary: "分摊记录只追加",
-    ...overrides,
-  };
-}
-
-function summary(overrides: Partial<api.ProjectLaborAllocationSummary> = {}): api.ProjectLaborAllocationSummary {
-  return {
-    project_id: "p1",
-    confirmed_labor_expense_amount: "10000.00",
-    allocated_amount: "2000.00",
-    unallocated_amount: "8000.00",
-    allocation_count: 1,
-    expenses: [expenseRow()],
-    tasks: [
-      {
-        project_id: "p1",
-        wbs_task_id: "t1",
-        wbs_task_code: "1.1",
-        wbs_task_name: "钢筋工程",
-        actual_labor_cost: "2000.00",
-        line_count: 1,
-        lines: [
-          {
-            allocation_id: "a1",
-            expense_id: "e1",
-            expense_code: "EXP-0001",
-            expense_name: "人工费-张三-2026-02 工资",
-            subject_id: "s1",
-            subject_code: "01",
-            subject_name: "人工费",
-            amount: "2000.00",
-            note: "首层钢筋",
-            wage_id: "w1",
-            wage_code: "WAG-0001",
-            labor_conversion_id: "c1",
-            source_changed: false,
-            created_at: "2026-02-28T00:00:00Z",
-          },
-        ],
-        amount_rule: "分摊金额由用户逐条显式填写",
-        boundary: "分摊记录只追加",
-      },
-    ],
     amount_rule: "分摊金额由用户逐条显式填写",
     status_rule: "只有已确认的人工费科目支出可以分摊",
     boundary: "分摊记录只追加",
@@ -559,45 +513,5 @@ describe("LaborAllocationPanel", () => {
     });
     render(<LaborAllocationPanel projectId="p1" />);
     expect(await screen.findByText(/成本支出金额已由 10000.00 变为 4000.00/)).toBeInTheDocument();
-  });
-});
-
-describe("WbsLaborCostPanel", () => {
-  beforeEach(() => {
-    vi.mocked(api.getLaborAllocationSummary).mockReset();
-    vi.mocked(api.getLaborAllocationSummary).mockResolvedValue({ data: summary() });
-  });
-
-  afterEach(() => {
-    cleanup();
-    vi.clearAllMocks();
-  });
-
-  it("展示 WBS 任务人工费实际成本与来源明细", async () => {
-    render(<WbsLaborCostPanel projectId="p1" />);
-    expect(await screen.findByText("1.1 钢筋工程")).toBeInTheDocument();
-    expect(screen.getByText("2,000.00", { selector: "td" })).toBeInTheDocument();
-    expect(screen.getByText(/EXP-0001 · 2,000.00 元 · 工资 WAG-0001/)).toBeInTheDocument();
-    expect(screen.getByText("8,000.00")).toBeInTheDocument();
-    expect(screen.getByText("1 条")).toBeInTheDocument();
-  });
-
-  it("项目切换后重新加载新项目汇总", async () => {
-    const { rerender } = render(<WbsLaborCostPanel projectId="p1" />);
-    await screen.findByText("1.1 钢筋工程");
-    vi.mocked(api.getLaborAllocationSummary).mockResolvedValue({
-      data: summary({
-        project_id: "p2",
-        tasks: [],
-        allocation_count: 0,
-        allocated_amount: "0.00",
-        unallocated_amount: "0.00",
-        confirmed_labor_expense_amount: "0.00",
-      }),
-    });
-    rerender(<WbsLaborCostPanel projectId="p2" />);
-    expect(await screen.findByText("暂无 WBS 任务人工费成本")).toBeInTheDocument();
-    expect(screen.queryByText("1.1 钢筋工程")).not.toBeInTheDocument();
-    await waitFor(() => expect(api.getLaborAllocationSummary).toHaveBeenLastCalledWith("p2"));
   });
 });

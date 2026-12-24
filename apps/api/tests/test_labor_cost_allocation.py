@@ -58,10 +58,13 @@ def _task(
     name: str = "钢筋工程",
     *,
     status: str = "not_started",
+    parent_id: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"code": code, "name": name, "status": status}
     if status == "completed":
         payload["actual_percent"] = 100
+    if parent_id is not None:
+        payload["parent_id"] = parent_id
     return dict(_data(client.post(f"{BASE}/{project_id}/wbs", json=payload), 201))
 
 

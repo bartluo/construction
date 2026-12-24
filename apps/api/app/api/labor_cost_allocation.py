@@ -56,6 +56,12 @@ def get_task_labor_cost(project_id: str, task_id: str, svc: ServiceDep) -> dict[
     return result(svc.task_detail(project_id, task_id))
 
 
+@router.get("/tree", description=NOTICE)
+def get_project_labor_cost_tree(project_id: str, svc: ServiceDep) -> dict[str, Any]:
+    """项目 WBS 任务人工费成本树形汇总：直接成本、后代成本、含下级合计。"""
+    return result(svc.tree(project_id))
+
+
 @router.get("/summary", description=NOTICE)
 def get_project_summary(project_id: str, svc: ServiceDep) -> dict[str, Any]:
     return result(svc.summary(project_id))

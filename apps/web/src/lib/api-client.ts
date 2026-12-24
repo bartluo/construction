@@ -983,6 +983,26 @@ export interface WbsLaborCostSummary {
   actual_labor_cost: string;
   line_count: number;
   lines: WbsLaborCostLine[];
+  parent_id: string | null;
+  level: number;
+  direct_labor_cost: string;
+  descendant_labor_cost: string;
+  total_labor_cost: string;
+  direct_allocation_count: number;
+  descendant_allocation_count: number;
+  total_allocation_count: number;
+  amount_rule: string;
+  boundary: string;
+}
+
+export interface WbsLaborCostTree {
+  project_id: string;
+  nodes: WbsLaborCostSummary[];
+  project_labor_cost: string;
+  valid_allocation_count: number;
+  source_changed_amount: string;
+  source_changed_count: number;
+  total_rule: string;
   amount_rule: string;
   boundary: string;
 }
@@ -1031,6 +1051,10 @@ export function getWbsLaborCost(projectId: string, taskId: string) {
   return apiGetEnvelope<WbsLaborCostSummary>(
     `${laborAllocationPath(projectId)}/tasks/${encodeURIComponent(taskId)}`,
   );
+}
+
+export function getLaborCostTree(projectId: string) {
+  return apiGetEnvelope<WbsLaborCostTree>(`${laborAllocationPath(projectId)}/tree`);
 }
 
 export function getLaborAllocationSummary(projectId: string) {
