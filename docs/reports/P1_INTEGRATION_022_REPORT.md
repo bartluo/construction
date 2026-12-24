@@ -8,7 +8,7 @@
 | 实施前 HEAD（基线） | `6bff61e44cf7daf2f54463263d685943d6120bdf`（工作区干净） |
 | 功能提交 SHA | `afb05b2becf0190f0a1dd7e7999f2369e62fef5a` |
 | CI 修复提交 SHA | `be1d18224502ded39fbe0ef98443a0672f22eadd`（仅测试时序，见第七节） |
-| 报告提交 SHA | 见本报告所在提交（报告独立提交，位于功能提交之后） |
+| 报告提交 SHA | `bfe454088f0c33c04cad2b2063e7264cd4412c09`（报告独立提交，位于功能提交之后） |
 | 推送结果 | `6bff61e..afb05b2  main -> main`、`afb05b2..be1d182  main -> main` |
 
 ## 二、修改文件
