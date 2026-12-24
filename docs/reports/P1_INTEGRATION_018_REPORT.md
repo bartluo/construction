@@ -71,9 +71,9 @@
 
 | 规则 | 实现 |
 | --- | --- |
-| 用户显式发起 | 仅 `POST /projects/{id}/material-costs/allocations` 写入，必须提交施工日志 ID + 使用记录 ID + 出库流水 ID + 来源分配 ID |
-| 幂等 | 键 = (`usage_record_id`, `movement_id`, `allocation_id`)；重复提交返回既有记录并标记 `idempotent_replay=true`，不新增记录；改变请求数量不能绕过幂等 |
-| 并发 | 重复判断与追加在仓储 `RLock` 内原子完成；跨仓储读取（施工日志、材料、WBS、成本、追溯）全部在锁外取快照 |
+| 用户显式发起 | 仅 `POST /projects/{id}/material-costs/allocations` 写入，必须提交施工日志 ID + 使用记录 ID + 出库流水 ID + 来源分配 ID + `request_id`（FIX-02 后） |
+| 幂等 | FIX-02 后幂等身份 = (`project_id`, `usage_record_id`, `movement_id`, `allocation_id`, `request_id`)；同一来源分配允许不同 `request_id` 分批归集；同一 `request_id` 重试返回既有记录并标记 `idempotent_replay=true`；参数（含请求数量/出库流水/来源分配）不同则拒绝 |
+| 并发 | `request_id` 重放判定、剩余数量重算与追加在仓储 `RLock` 内原子完成；跨仓储读取（施工日志、材料、WBS、成本、追溯）全部在锁外取快照 |
 | 不静默覆盖历史 | 记录无 update / delete 入口 |
 | 更正机制 | 成本模块的 `correct_expense` 只作用于 `Expense`，不适用于新归集记录；无可靠冲销机制，因此**不提供历史金额改写入口** |
 | 不自动生成 | 不创建付款、发票、结算申请或支付记录 |
@@ -104,7 +104,7 @@
 - 状态徽标：已归集 / 可归集 / 不可归集 / 缺少来源分配；金额可核实 / 金额不可核实。
 - 失效来源、未覆盖数量、单价缺失分别给出明确提示；金额不可核实或不可归集时**禁用归集按钮**。
 - 二次确认后才提交；提交期间按钮禁用并显示「提交中…」，防止重复提交。
-- 成功后展示归集结果（含幂等返回提示）并刷新汇总与预览。
+- 成功后展示归集结果（含操作 `request_id` 与幂等返回提示）并刷新汇总、剩余数量、归集明细与成本工作台数据（FIX-02 后）。
 - 深链：施工日志、出库单、材料入库单、采购订单。
 - 加载、空态、错误与重试；项目切换时清空旧项目数据，并丢弃迟到响应。
 - 全部读写均通过 `api-client.ts` 的真实 HTTP 客户端完成。
@@ -264,3 +264,78 @@ CI 证据对应 FIX-01 功能提交 `7ecc9be`；本报告为纯文档提交，�
 继续使用 InMemory Repository；未新增 ORM、Alembic migration、业务表或字段；未连接本地/共享/生产业务库执行写操作；未修改 GD-06、GD-07、G0、B1/B2/B3 治理状态；未创建付款、发票、结算申请或支付记录；未修改 P1-INTEGRATION-001 至 017 已验收功能；未删除历史归集记录或静默改写已有金额。
 
 FIX-01 功能提交与报告提交均区分记录，CI 与测试证据真实可追溯；未启动数据库实施。
+
+## 15. FIX-02：部分归集、操作幂等与剩余数量闭环
+
+FIX-01 的多出库流水、多采购价格来源计价已通过 CI；本轮仅修复部分归集的操作幂等与剩余数量闭环，不重做 FIX-01，不重审 P1-INTEGRATION-001 至 017。
+
+### 15.1 缺陷与幂等模型
+
+同一来源分配首次只归集部分数量后，预览正确显示剩余数量；再次提交时因 FIX-01 幂等键 (`usage_record_id`, `movement_id`, `allocation_id`) 命中既有记录，直接返回历史记录而无法继续归集剩余数量。
+
+FIX-02 调整为「来源分配下允许多个归集操作，每个操作独立幂等」：
+
+| 规则 | 实现 |
+| --- | --- |
+| 幂等身份 | (`project_id`, `usage_record_id`, `movement_id`, `allocation_id`, `request_id`)；入参新增必填 `request_id`，记录保留 `request_id` 与 `requested_quantity` 供审计 |
+| 请求重放 | 仓储按 `project_id` + `request_id` 保存完整请求指纹（施工日志、使用记录、出库流水、来源分配、请求数量、备注）；同 `request_id` 同参数重试返回既有记录并标记 `idempotent_replay=true`；任一参数不同则拒绝，不伪装成幂等重试 |
+| 分批归集 | 同一来源分配允许不同 `request_id` 分多次归集，每次生成独立不可变明细，保存来源分配 ID、采购订单明细 ID、单价、税率、数量与金额，每条明细独立按 Decimal ROUND_HALF_UP 计算 |
+| 剩余数量 | 来源有效数量 − 该来源已归集数量；锁内重算剩余数量，请求数量须 > 0 且 ≤ 剩余数量；累计绝不超过来源有效数量 |
+| 并发原子性 | `RLock` 内完成 `request_id` 判重、剩余数量重算、校验与追加；同 `request_id` 并发仅生成一条记录，不同 `request_id` 并发不能使累计数量超限 |
+| 历史与汇总 | 归集记录不可修改或删除；项目汇总、WBS 汇总、材料分类与材料汇总累计全部有效明细，预览来源行展示该来源历史归集明细及操作 `request_id`，明细金额之和等于汇总金额 |
+| 只读与价格约束 | 预览与查询只读；无可靠采购价格的来源仍标记 `amount_unverifiable` 且拒绝归集金额；跨项目来源与 `request_id` 不串用 |
+
+### 15.2 前端 request_id 生命周期
+
+- 每次用户明确发起新归集（打开二次确认）时生成新的 `request_id`，并提交当前剩余数量 `quantity`。
+- 请求超时或网络失败后保留同一确认与 `request_id`，点击「重试（复用原请求）」复用原请求身份；取消后重新发起才生成新的 `request_id`。
+- 提交期间禁用重复点击；成功后刷新来源剩余数量、历史归集明细、项目汇总，并派发 `material-cost-allocations-updated` 事件刷新成本工作台与 WBS 汇总。
+- 项目切换清空旧项目预览、确认状态与 `request_id`，并丢弃迟到响应；失败提示明确说明「提交未成功」且不会误报归集成功。
+- 保留 FIX-01 的来源拆分、13 项明细字段、采购订单/入库单深链与金额不可核实提示。
+
+### 15.3 提交与 CI 证据（均为实际产生）
+
+| 项 | 值 |
+| --- | --- |
+| 修复前基线 | `bc5199a63d2f962ab82fce69e2a61a66f915c4f5`（FIX-01 报告提交） |
+| FIX-01 功能提交 | `7ecc9bec037d8f7fb2566d36de050be36b86957b` |
+| FIX-02 功能提交 | `94786ee4cdf583f2956e831111fa4a73a35e22cf` `fix(integration): support idempotent partial material cost allocations` |
+| FIX-02 报告提交 | `docs(reports): record material cost partial allocation fix`（本报告所在提交；自引用 SHA 不预填） |
+| backend-ci Run ID | `51373745893`（success：api-test / worker-test / compose-validate 全部 success） |
+| frontend-ci Run ID | `51373745296`（success：web-check success） |
+
+CI 证据对应 FIX-02 功能提交 `94786ee`；本报告为纯文档提交，不触发路径过滤后的 CI 工作流。
+
+### 15.4 测试实际执行结果
+
+| 范围 | 命令 | 结果 |
+| --- | --- | --- |
+| FIX-02 专项 | `pytest tests/test_material_cost_fix02.py` | **19 passed**（覆盖要求 1–19） |
+| P1-INTEGRATION-018 全部专项 | `pytest tests/test_material_cost_fix02.py tests/test_material_cost_fix01.py tests/test_material_cost_allocation.py` | **57 passed**（FIX-02 19 + FIX-01 20 + 初版 18，FIX-01 多价格来源测试全部继续通过） |
+| 后端全量 | `pytest` | **1036 passed，0 failed**（未排除任何环境依赖测试；全量以 InMemory 仓储与 TestClient 执行，未连接业务数据库写操作；含既有条件跳过） |
+| 前端全量 | `vitest run --no-file-parallelism` | **33 files / 462 tests passed**（含面板 13 项组件测试，覆盖要求 20–22；并行执行时既有工作台测试存在偶发加载态抖动，串行执行全绿） |
+| Ruff | `ruff check .` | All checks passed |
+| Mypy | `mypy app` | Success: no issues found in 65 source files |
+| ESLint | `eslint .` | 通过（0 error） |
+| TypeScript | `tsc --noEmit` | 通过 |
+| Next.js production build | `next build` | 通过 |
+
+### 15.5 FIX-02 新增与修改文件
+
+| 文件 | 类型 |
+| --- | --- |
+| `apps/api/app/modules/material_cost_allocation.py` | 修改：`request_id` 操作级幂等与请求指纹、分批归集、锁内重算剩余数量、来源行历史明细 |
+| `apps/api/app/api/material_cost_allocation.py` | 修改：路由说明同步操作级幂等 |
+| `apps/api/tests/test_material_cost_fix02.py` | 新增：19 项 FIX-02 专项测试 |
+| `apps/api/tests/test_material_cost_fix01.py` | 修改：补充 `request_id` 与 `requested_quantity` 断言 |
+| `apps/api/tests/test_material_cost_allocation.py` | 修改：原 18 项适配 `request_id` |
+| `apps/web/src/lib/api-client.ts` | 修改：`request_id` / `requested_quantity` / 来源历史明细类型 |
+| `apps/web/src/app/(app)/cost/material-cost-panel.tsx` | 修改：`request_id` 生命周期、失败重试复用、历史明细展示、成功后刷新与事件 |
+| `apps/web/src/app/(app)/cost/cost-workspace.tsx` | 修改：监听归集成功事件刷新成本工作台与 WBS 汇总 |
+| `apps/web/tests/components/material-cost-panel.test.tsx` | 修改：13 项组件测试（含超时重试复用、新操作生成新 ID、成功刷新、项目切换隔离） |
+
+### 15.6 治理边界与结论
+
+继续使用 InMemory Repository；未新增 ORM、Alembic migration、业务表或字段；未连接本地/共享/生产业务库执行写操作；未修改 GD-06、GD-07、G0、B1/B2/B3 治理状态；未修改 P1-INTEGRATION-001 至 017 已验收功能；未自动创建付款、发票、结算申请或支付记录；未删除或改写既有历史归集记录。
+
+FIX-02 功能提交与报告提交分开记录，CI 与测试证据真实可追溯；未启动数据库实施。
