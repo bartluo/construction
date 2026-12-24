@@ -207,7 +207,7 @@ describe("工程结算工作台", () => {
       "aria-selected",
       "true",
     );
-    const panel = screen.getByRole("tabpanel");
+    const panel = await screen.findByRole("tabpanel");
     expect(within(panel).getByText("100000.00")).toBeTruthy();
     expect(within(panel).getByText("1500.00")).toBeTruthy();
   });
