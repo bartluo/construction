@@ -228,7 +228,7 @@
 | --- | --- |
 | FIX-01 基线 SHA | `a2d08a6d0f9c055e56dc58cfc7063ac3d3bd0cb3` |
 | FIX-01 功能提交 SHA | `e4198e35ab8e3122b0c72852a151e54f57586937` |
-| FIX-01 报告提交 SHA | 本报告独立提交，见 `docs(P1-INTEGRATION-023): FIX-01` 提交 |
+| FIX-01 报告提交 SHA | `668edd0309fb69024187957a5ccd4ae42b58de10` |
 | backend-ci Run ID | `51613820103`（headSha `e4198e3`）：api-test success、worker-test success、compose-validate success |
 | frontend-ci Run ID | `51613820188`（headSha `e4198e3`）：web-check success |
 
