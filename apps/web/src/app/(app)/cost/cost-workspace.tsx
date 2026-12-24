@@ -11,6 +11,7 @@ import { MaterialCostPanel } from "./material-cost-panel";
 import { LaborCostPanel } from "./labor-cost-panel";
 import { LaborAllocationPanel } from "./labor-allocation-panel";
 import { WbsLaborCostPanel } from "./wbs-labor-cost-panel";
+import { ActualCostTreePanel } from "./actual-cost-tree-panel";
 import {
   ApiClientError,
   cancelCostExpense,
@@ -1618,6 +1619,8 @@ export function CostWorkspace() {
           <LaborAllocationPanel projectId={projectId} />
 
           <WbsLaborCostPanel projectId={projectId} />
+
+          <ActualCostTreePanel projectId={projectId} />
 
           <section aria-label="成本分析" className="space-y-4">
             <h2 className="text-lg font-semibold">成本分析</h2>

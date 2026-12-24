@@ -45,6 +45,8 @@ from app.modules.labor_cost import LaborCostConversionRecord
 from app.modules.projects import ProjectRepository
 from app.modules.wbs import STATUS_LABELS as TASK_STATUS_LABELS
 from app.modules.wbs import TaskRepository, WbsTask
+from app.modules.wbs_tree import REASON_TREE_CYCLE as REASON_TREE_CYCLE_SHARED
+from app.modules.wbs_tree import wbs_hierarchy
 
 ZERO = Decimal("0.00")
 CENT = Decimal("0.01")
@@ -75,7 +77,7 @@ REASON_TASK_NOT_FOUND = "WBS 任务不存在或不属于该项目"
 REASON_TASK_COMPLETED = "WBS 任务已完成，不再承接新的人工费成本分摊"
 REASON_AMOUNT_INVALID = "分摊金额必须大于 0.00"
 REASON_OVER_LIMIT = "累计分摊金额超过该成本支出已确认金额"
-REASON_TREE_CYCLE = "WBS 任务层级存在循环引用，无法计算人工费成本树形汇总"
+REASON_TREE_CYCLE = REASON_TREE_CYCLE_SHARED
 
 TOTAL_RULE = (
     "直接成本 = 直接分摊到该任务的有效人工费分摊记录金额；后代成本 = 全部后代任务的有效成本合计"
@@ -100,33 +102,6 @@ def _money(value: Decimal | str | int | float) -> Decimal:
     if not amount.is_finite():
         raise ValueError("金额格式非法")
     return amount.quantize(CENT, rounding=ROUND_HALF_UP)
-
-
-def _reject_cycles(parents: dict[str, str | None]) -> None:
-    """对本项目全部任务的父指针关系做三色 DFS 循环检测，覆盖每个连通分量。
-
-    父指针已归一化（跨项目或悬空父 ID 视为 None，即顶层任务），因此只需沿 parent 方向
-    逐链上溯：链路上遇到当前遍历栈内的节点即为循环（含自引用），整体 O(n)。
-    没有顶层入口的独立循环链同样会被检测到，不会被当作无后代任务返回。
-    """
-    # 0=未访问 1=当前链路上 2=已确认可达顶层
-    state: dict[str, int] = {}
-
-    def resolve(task_id: str) -> None:
-        chain: list[str] = []
-        current: str | None = task_id
-        while current is not None and state.get(current, 0) == 0:
-            state[current] = 1
-            chain.append(current)
-            current = parents.get(current)
-        if current is not None and state.get(current) == 1:
-            raise BusinessRuleError(REASON_TREE_CYCLE)
-        for node in chain:
-            state[node] = 2
-
-    for task_id in parents:
-        if state.get(task_id, 0) == 0:
-            resolve(task_id)
 
 
 # ---------------------------------------------------------------------------
@@ -607,21 +582,12 @@ class LaborCostAllocationService:
     def _tree_nodes(
         self, project_id: str, records: list[LaborCostAllocationRecord]
     ) -> list[WbsLaborCostSummary]:
-        """按 parent_id 一次遍历构建后代关系并自底向上汇总，避免重复累计与循环死循环。"""
-        tasks = sorted(
-            self._wbs.list_tasks(project_id),
-            key=lambda task: (task.level, task.order_index, task.code),
-        )
-        by_parent: dict[str | None, list[WbsTask]] = {}
+        """按 parent_id 一次遍历构建后代关系并自底向上汇总，避免重复累计与循环死循环。
+
+        层级归一化与全量循环检测复用 ``wbs_tree.wbs_hierarchy``（P1-INTEGRATION-022 FIX-01）。
+        """
+        tasks, _normalized, by_parent = wbs_hierarchy(self._wbs.list_tasks(project_id))
         known = {task.id for task in tasks}
-        normalized: dict[str, str | None] = {}
-        for task in tasks:
-            # 跨项目或悬空的父任务 ID 不会出现在本项目任务集合中，按顶层任务处理
-            parent = task.parent_id if task.parent_id in known else None
-            normalized[task.id] = parent
-            by_parent.setdefault(parent, []).append(task)
-        # 全量循环检测必须在遍历前完成：没有顶层入口的独立循环链也须被拒绝
-        _reject_cycles(normalized)
         direct: dict[str, list[LaborCostAllocationRecord]] = {}
         for record in records:
             if record.wbs_task_id in known:

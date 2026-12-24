@@ -1063,6 +1063,113 @@ export function getLaborAllocationSummary(projectId: string) {
   );
 }
 
+/** WBS 项目实际成本综合树（P1-INTEGRATION-023）：材料净额 + 有效人工费，只读查询。 */
+export interface ActualCostMaterialLine {
+  allocation_id: string;
+  site_log_id: string;
+  log_no: string;
+  log_date: string;
+  usage_record_id: string;
+  movement_id: string;
+  allocation_source_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  specification: string;
+  unit: string;
+  category_name: string;
+  quantity: string;
+  unit_price: string;
+  tax_rate: string;
+  amount: string;
+  reversed_quantity: string;
+  reversed_amount: string;
+  net_amount: string;
+  price_source: string;
+  order_code: string;
+  order_line_id: string;
+  receipt_id: string;
+  procurement_receipt_id: string;
+  reversal_count: number;
+  created_at: string;
+}
+
+export interface ActualCostLaborLine {
+  allocation_id: string;
+  expense_id: string;
+  expense_code: string;
+  expense_name: string;
+  subject_code: string;
+  subject_name: string;
+  amount: string;
+  note: string;
+  wage_id: string | null;
+  wage_code: string | null;
+  labor_conversion_id: string | null;
+  status: "valid" | "source_changed";
+  counted: boolean;
+  source_changed_reason: string;
+  created_at: string;
+}
+
+export interface ActualCostNode {
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  parent_id: string | null;
+  level: number;
+  direct_material_cost: string;
+  descendant_material_cost: string;
+  total_material_cost: string;
+  direct_material_count: number;
+  descendant_material_count: number;
+  total_material_count: number;
+  direct_labor_cost: string;
+  descendant_labor_cost: string;
+  total_labor_cost: string;
+  direct_labor_count: number;
+  descendant_labor_count: number;
+  total_labor_count: number;
+  direct_actual_cost: string;
+  descendant_actual_cost: string;
+  total_actual_cost: string;
+  source_changed_labor_count: number;
+  source_changed_labor_amount: string;
+  material_lines: ActualCostMaterialLine[];
+  labor_lines: ActualCostLaborLine[];
+}
+
+export interface ActualCostTree {
+  project_id: string;
+  project_material_cost: string;
+  project_labor_cost: string;
+  project_actual_cost: string;
+  wbs_allocated_material_cost: string;
+  wbs_unallocated_material_cost: string;
+  wbs_unallocated_material_count: number;
+  wbs_allocated_labor_cost: string;
+  wbs_unallocated_labor_cost: string;
+  wbs_unallocated_labor_count: number;
+  material_allocation_count: number;
+  material_reversal_count: number;
+  material_reversed_amount: string;
+  valid_labor_allocation_count: number;
+  source_changed_labor_count: number;
+  source_changed_labor_amount: string;
+  nodes: ActualCostNode[];
+  total_rule: string;
+  material_rule: string;
+  labor_rule: string;
+  unallocated_rule: string;
+  boundary: string;
+}
+
+export function getActualCostTree(projectId: string) {
+  return apiGetEnvelope<ActualCostTree>(
+    `${projectPath(projectId)}/actual-costs/wbs-tree`,
+  );
+}
+
 export async function createLaborAllocation(
   projectId: string,
   body: LaborAllocationInput,

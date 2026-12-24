@@ -1,0 +1,455 @@
+"""WBS 项目实际成本综合树（P1-INTEGRATION-023）。
+
+把已经建立的两类**实际**成本按同一项目的 WBS 任务层级统一呈现：
+
+* 材料实际消耗成本：P1-INTEGRATION-018 归集记录（含 P1-INTEGRATION-019 冲正）后的净额，
+  即 ``Σ 归集记录金额 − Σ 冲正记录金额``；
+* 人工费实际成本：P1-INTEGRATION-021 有效分摊记录（``source_changed=false``）金额合计。
+
+业务口径（与代码一致）：
+
+* 所有金额使用 Decimal，两位小数 ROUND_HALF_UP；不使用浮点数累计。
+* 材料金额只取已有归集记录的金额，不重新计价、不重新核实来源；来源不可核实的材料
+  数量没有归集记录，因此不产生金额，也不按 0 元虚构入账。
+* 冲正记录按其原归集记录归属的 WBS 任务扣减（冲正记录本身携带原任务 ID 快照）。
+* ``source_changed=true`` 的人工费分摊记录不计入有效成本，只保留在明细中。
+* 材料归集记录没有 WBS 任务 ID 时，不猜测、不分配到根任务、不丢弃，单列为
+  「WBS 未分配材料成本」，不计入任何任务节点。
+* 项目总额直接由两类记录的净额得出，**不**对各节点合计求和，避免父子重复累计。
+* 不把材料预算、合同金额、采购金额或成本支出金额计入实际成本。
+
+边界：只读查询，不写任何上游仓储；数据仅保存在进程内存，不连接数据库，不含 ORM
+或迁移；不生成付款、发票、结算申请或支付记录。
+"""
+
+from __future__ import annotations
+
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel, Field
+
+from app.modules.labor_cost_allocation import LaborCostAllocationRecord
+from app.modules.material_cost_allocation import (
+    MaterialCostAllocationRecord,
+    MaterialCostReversalRecord,
+)
+from app.modules.projects import ProjectRepository
+from app.modules.wbs import TaskRepository, WbsTask
+from app.modules.wbs_tree import wbs_hierarchy
+
+ZERO = Decimal("0.00")
+CENT = Decimal("0.01")
+
+RecordStatus = Literal["valid", "source_changed"]
+
+TOTAL_RULE = (
+    "项目实际成本总额 = 材料实际成本净额 + 有效人工费实际成本，二者互不重叠，"
+    "均直接来自业务记录，不对树中各节点合计求和。节点口径：直接成本 = 直接归属该任务的"
+    "记录净额；后代成本 = 全部后代任务净额合计（不含本任务直接成本）；含下级合计 = 直接成本"
+    " + 后代成本。三者不可相加；叶子任务后代成本为 0，无成本任务返回 0.00。"
+)
+MATERIAL_RULE = (
+    "材料实际成本按材料成本归集记录金额减去冲正记录金额计算净额，与项目材料成本汇总"
+    "（GET /projects/{project_id}/material-costs）口径一致；冲正金额按其原归集记录的 WBS 任务"
+    "扣减。来源不可核实的材料数量没有归集记录，不产生金额，也不按 0 元计入。材料预算、合同"
+    "金额与采购金额不属于实际成本，不计入。"
+)
+LABOR_RULE = (
+    "人工费实际成本按人工费 WBS 分摊记录金额合计，仅统计 source_changed=false 的有效记录；"
+    "来源已变更的记录保留在节点明细中但不计入成本。工资台账金额与人工费成本支出金额分属不同"
+    "口径，不能与本口径相加。"
+)
+UNALLOCATED_RULE = (
+    "材料归集记录没有 WBS 任务 ID 时，按项目级实际成本保留在项目材料总额中，单列为"
+    "「WBS 未分配材料成本」，不猜测所属任务、不自动分配到根任务，也不计入任何 WBS 节点。"
+)
+BOUNDARY = (
+    "本查询只读，不创建、修改或删除任何材料归集记录、冲正记录、人工费分摊记录、"
+    "成本支出或 WBS 计划数据，不生成付款、发票或结算记录。数据仅保存在服务进程内存，"
+    "重启后丢失；不连接数据库，不含 ORM 或迁移。"
+)
+
+
+def _money(value: Decimal) -> Decimal:
+    return value.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+# ---------------------------------------------------------------------------
+# 只读数据来源协议：直接复用现有材料成本仓储与人工费分摊仓储
+# ---------------------------------------------------------------------------
+
+
+class MaterialCostSource(Protocol):
+    def list_all(self, project_id: str) -> list[MaterialCostAllocationRecord]: ...
+    def list_reversals(self, project_id: str) -> list[MaterialCostReversalRecord]: ...
+
+
+class LaborCostSource(Protocol):
+    def list_records(
+        self, project_id: str, *, expense_id: str | None = None, wbs_task_id: str | None = None
+    ) -> list[LaborCostAllocationRecord]: ...
+
+
+# ---------------------------------------------------------------------------
+# 明细与响应模型
+# ---------------------------------------------------------------------------
+
+
+class WbsMaterialCostLine(BaseModel):
+    """节点直接材料成本明细：保留归集与冲正的完整来源凭据。"""
+
+    allocation_id: str
+    site_log_id: str
+    log_no: str
+    log_date: str
+    usage_record_id: str
+    movement_id: str
+    allocation_source_id: str
+    material_id: str
+    material_code: str
+    material_name: str
+    specification: str
+    unit: str
+    category_name: str
+    quantity: Decimal
+    unit_price: Decimal
+    tax_rate: Decimal
+    amount: Decimal
+    reversed_quantity: Decimal = ZERO
+    reversed_amount: Decimal = ZERO
+    net_amount: Decimal = ZERO
+    price_source: str
+    order_code: str
+    order_line_id: str
+    receipt_id: str
+    procurement_receipt_id: str
+    reversal_count: int = 0
+    created_at: str
+
+
+class WbsLaborCostLineOut(BaseModel):
+    """节点直接人工费明细：保留成本支出与工资来源凭据及来源异常状态。"""
+
+    allocation_id: str
+    expense_id: str
+    expense_code: str
+    expense_name: str
+    subject_code: str
+    subject_name: str
+    amount: Decimal
+    note: str = ""
+    wage_id: str | None = None
+    wage_code: str | None = None
+    labor_conversion_id: str | None = None
+    status: RecordStatus = "valid"
+    counted: bool = True
+    source_changed_reason: str = ""
+    created_at: str
+
+
+class ActualCostNode(BaseModel):
+    """一个 WBS 任务的综合实际成本节点（材料 + 人工费）。"""
+
+    wbs_task_id: str
+    wbs_task_code: str
+    wbs_task_name: str
+    parent_id: str | None = None
+    level: int = 1
+    # 材料费
+    direct_material_cost: Decimal = ZERO
+    descendant_material_cost: Decimal = ZERO
+    total_material_cost: Decimal = ZERO
+    direct_material_count: int = 0
+    descendant_material_count: int = 0
+    total_material_count: int = 0
+    # 人工费
+    direct_labor_cost: Decimal = ZERO
+    descendant_labor_cost: Decimal = ZERO
+    total_labor_cost: Decimal = ZERO
+    direct_labor_count: int = 0
+    descendant_labor_count: int = 0
+    total_labor_count: int = 0
+    # 综合
+    direct_actual_cost: Decimal = ZERO
+    descendant_actual_cost: Decimal = ZERO
+    total_actual_cost: Decimal = ZERO
+    # 来源已变更（不计入有效成本）
+    source_changed_labor_count: int = 0
+    source_changed_labor_amount: Decimal = ZERO
+    # 直接明细（仅本任务，不含后代）
+    material_lines: list[WbsMaterialCostLine] = Field(default_factory=list)
+    labor_lines: list[WbsLaborCostLineOut] = Field(default_factory=list)
+
+
+class ActualCostTree(BaseModel):
+    """项目级 WBS 实际成本综合树。"""
+
+    project_id: str
+    project_material_cost: Decimal = ZERO
+    project_labor_cost: Decimal = ZERO
+    project_actual_cost: Decimal = ZERO
+    wbs_allocated_material_cost: Decimal = ZERO
+    wbs_unallocated_material_cost: Decimal = ZERO
+    wbs_unallocated_material_count: int = 0
+    wbs_allocated_labor_cost: Decimal = ZERO
+    wbs_unallocated_labor_cost: Decimal = ZERO
+    wbs_unallocated_labor_count: int = 0
+    material_allocation_count: int = 0
+    material_reversal_count: int = 0
+    material_reversed_amount: Decimal = ZERO
+    valid_labor_allocation_count: int = 0
+    source_changed_labor_count: int = 0
+    source_changed_labor_amount: Decimal = ZERO
+    nodes: list[ActualCostNode] = Field(default_factory=list)
+    total_rule: str = TOTAL_RULE
+    material_rule: str = MATERIAL_RULE
+    labor_rule: str = LABOR_RULE
+    unallocated_rule: str = UNALLOCATED_RULE
+    boundary: str = BOUNDARY
+
+
+# ---------------------------------------------------------------------------
+# 只读综合查询服务
+# ---------------------------------------------------------------------------
+
+
+class ActualCostService:
+    """项目实际成本综合查询：只读组合现有材料归集与人工费分摊记录，不重算成本。"""
+
+    def __init__(
+        self,
+        *,
+        projects: ProjectRepository,
+        wbs: TaskRepository,
+        materials: MaterialCostSource,
+        labor: LaborCostSource,
+    ) -> None:
+        self._projects = projects
+        self._wbs = wbs
+        self._materials = materials
+        self._labor = labor
+
+    def wbs_tree(self, project_id: str) -> ActualCostTree:
+        self._projects.get(project_id)
+        tasks, _normalized, by_parent = wbs_hierarchy(self._wbs.list_tasks(project_id))
+        known = {task.id for task in tasks}
+
+        material_by_task, material_summary = self._material_net(project_id, known)
+        labor_by_task, labor_summary = self._labor_valid(project_id, known)
+
+        nodes: list[ActualCostNode] = []
+
+        def walk(task: WbsTask) -> ActualCostNode:
+            children = [walk(child) for child in by_parent.get(task.id, [])]
+            node = self._node(
+                task, material_by_task.get(task.id, []), labor_by_task.get(task.id, [])
+            )
+            node.descendant_material_cost = _money(
+                sum((child.total_material_cost for child in children), ZERO)
+            )
+            node.descendant_material_count = sum(child.total_material_count for child in children)
+            node.descendant_labor_cost = _money(
+                sum((child.total_labor_cost for child in children), ZERO)
+            )
+            node.descendant_labor_count = sum(child.total_labor_count for child in children)
+            node.total_material_cost = _money(
+                node.direct_material_cost + node.descendant_material_cost
+            )
+            node.total_material_count = node.direct_material_count + node.descendant_material_count
+            node.total_labor_cost = _money(node.direct_labor_cost + node.descendant_labor_cost)
+            node.total_labor_count = node.direct_labor_count + node.descendant_labor_count
+            node.descendant_actual_cost = _money(
+                sum((child.total_actual_cost for child in children), ZERO)
+            )
+            node.total_actual_cost = _money(
+                node.direct_actual_cost + node.descendant_actual_cost
+            )
+            nodes.append(node)
+            return node
+
+        for root in by_parent.get(None, []):
+            walk(root)
+
+        project_material = _money(material_summary["allocated"])
+        project_labor = _money(labor_summary["allocated"])
+        return ActualCostTree(
+            project_id=project_id,
+            project_material_cost=project_material,
+            project_labor_cost=project_labor,
+            project_actual_cost=_money(project_material + project_labor),
+            wbs_allocated_material_cost=_money(material_summary["wbs_allocated"]),
+            wbs_unallocated_material_cost=_money(material_summary["unallocated"]),
+            wbs_unallocated_material_count=material_summary["unallocated_count"],
+            wbs_allocated_labor_cost=_money(labor_summary["wbs_allocated"]),
+            wbs_unallocated_labor_cost=_money(labor_summary["unallocated"]),
+            wbs_unallocated_labor_count=labor_summary["unallocated_count"],
+            material_allocation_count=material_summary["record_count"],
+            material_reversal_count=material_summary["reversal_count"],
+            material_reversed_amount=_money(material_summary["reversed_amount"]),
+            valid_labor_allocation_count=labor_summary["valid_count"],
+            source_changed_labor_count=labor_summary["changed_count"],
+            source_changed_labor_amount=_money(labor_summary["changed_amount"]),
+            nodes=sorted(nodes, key=lambda node: node.wbs_task_code),
+        )
+
+    # -- 材料净额 ----------------------------------------------------------
+
+    def _material_net(
+        self, project_id: str, known: set[str]
+    ) -> tuple[dict[str, list[WbsMaterialCostLine]], dict[str, Any]]:
+        records = self._materials.list_all(project_id)
+        reversals = self._materials.list_reversals(project_id)
+        by_original: dict[str, list[MaterialCostReversalRecord]] = {}
+        for reversal in reversals:
+            by_original.setdefault(reversal.original_allocation_id, []).append(reversal)
+        by_task: dict[str, list[WbsMaterialCostLine]] = {}
+        wbs_allocated = ZERO
+        unallocated = ZERO
+        unallocated_count = 0
+        for record in records:
+            related = by_original.get(record.id, [])
+            reversed_amount = _money(sum((item.amount for item in related), ZERO))
+            reversed_quantity = sum(
+                (item.quantity for item in related), Decimal("0.000")
+            )
+            net = _money(record.amount - reversed_amount)
+            # 没有 WBS 任务 ID（或不属于本项目任务集合）时保留为项目级未分配成本
+            if record.wbs_task_id and record.wbs_task_id in known:
+                by_task.setdefault(record.wbs_task_id, []).append(
+                    self._material_line(record, reversed_quantity, reversed_amount, net)
+                )
+                wbs_allocated = _money(wbs_allocated + net)
+            else:
+                unallocated = _money(unallocated + net)
+                unallocated_count += 1
+        return by_task, {
+            "allocated": _money(wbs_allocated + unallocated),
+            "wbs_allocated": wbs_allocated,
+            "unallocated": unallocated,
+            "unallocated_count": unallocated_count,
+            "record_count": len(records),
+            "reversal_count": len(reversals),
+            "reversed_amount": _money(sum((item.amount for item in reversals), ZERO)),
+        }
+
+    def _material_line(
+        self,
+        record: MaterialCostAllocationRecord,
+        reversed_quantity: Decimal,
+        reversed_amount: Decimal,
+        net: Decimal,
+    ) -> WbsMaterialCostLine:
+        return WbsMaterialCostLine(
+            allocation_id=record.id,
+            site_log_id=record.site_log_id,
+            log_no=record.log_no,
+            log_date=record.log_date,
+            usage_record_id=record.usage_record_id,
+            movement_id=record.movement_id,
+            allocation_source_id=record.allocation_id,
+            material_id=record.material_id,
+            material_code=record.material_code,
+            material_name=record.material_name,
+            specification=record.specification,
+            unit=record.unit,
+            category_name=record.category_name,
+            quantity=record.quantity,
+            unit_price=record.unit_price,
+            tax_rate=record.tax_rate,
+            amount=record.amount,
+            reversed_quantity=reversed_quantity,
+            reversed_amount=reversed_amount,
+            net_amount=net,
+            price_source=record.price_source,
+            order_code=record.order_code,
+            order_line_id=record.order_line_id,
+            receipt_id=record.receipt_id,
+            procurement_receipt_id=record.procurement_receipt_id,
+            reversal_count=1 if reversed_amount > ZERO else 0,
+            created_at=record.created_at.isoformat(),
+        )
+
+    # -- 人工费有效口径 ----------------------------------------------------
+
+    def _labor_valid(
+        self, project_id: str, known: set[str]
+    ) -> tuple[dict[str, list[WbsLaborCostLineOut]], dict[str, Any]]:
+        records = self._labor.list_records(project_id)
+        by_task: dict[str, list[WbsLaborCostLineOut]] = {}
+        wbs_allocated = ZERO
+        unallocated = ZERO
+        unallocated_count = 0
+        valid_count = 0
+        changed = [item for item in records if item.source_changed]
+        for record in records:
+            if record.source_changed:
+                continue
+            valid_count += 1
+            if record.wbs_task_id in known:
+                by_task.setdefault(record.wbs_task_id, []).append(self._labor_line(record))
+                wbs_allocated = _money(wbs_allocated + record.amount)
+            else:
+                unallocated = _money(unallocated + record.amount)
+                unallocated_count += 1
+        return by_task, {
+            "allocated": wbs_allocated,
+            "wbs_allocated": wbs_allocated,
+            "unallocated": unallocated,
+            "unallocated_count": unallocated_count,
+            "valid_count": valid_count,
+            "changed_count": len(changed),
+            "changed_amount": _money(sum((item.amount for item in changed), ZERO)),
+        }
+
+    def _labor_line(self, record: LaborCostAllocationRecord) -> WbsLaborCostLineOut:
+        return WbsLaborCostLineOut(
+            allocation_id=record.id,
+            expense_id=record.expense_id,
+            expense_code=record.expense_code,
+            expense_name=record.expense_name,
+            subject_code=record.subject_code,
+            subject_name=record.subject_name,
+            amount=record.amount,
+            note=record.note,
+            wage_id=record.wage_id,
+            wage_code=record.wage_code,
+            labor_conversion_id=record.labor_conversion_id,
+            status="valid",
+            counted=True,
+            created_at=record.created_at.isoformat(),
+        )
+
+    # -- 节点 --------------------------------------------------------------
+
+    def _node(
+        self,
+        task: WbsTask,
+        material_lines: list[WbsMaterialCostLine],
+        labor_lines: list[WbsLaborCostLineOut],
+    ) -> ActualCostNode:
+        material_lines = sorted(material_lines, key=lambda line: line.created_at, reverse=True)
+        labor_lines = sorted(labor_lines, key=lambda line: line.created_at, reverse=True)
+        direct_material = _money(sum((line.net_amount for line in material_lines), ZERO))
+        direct_labor = _money(
+            sum((line.amount for line in labor_lines if line.counted), ZERO)
+        )
+        return ActualCostNode(
+            wbs_task_id=task.id,
+            wbs_task_code=task.code,
+            wbs_task_name=task.name,
+            parent_id=task.parent_id,
+            level=task.level,
+            direct_material_cost=direct_material,
+            total_material_cost=direct_material,
+            direct_material_count=len(material_lines),
+            total_material_count=len(material_lines),
+            direct_labor_cost=direct_labor,
+            total_labor_cost=direct_labor,
+            direct_labor_count=len([line for line in labor_lines if line.counted]),
+            total_labor_count=len([line for line in labor_lines if line.counted]),
+            direct_actual_cost=_money(direct_material + direct_labor),
+            total_actual_cost=_money(direct_material + direct_labor),
+            material_lines=material_lines,
+            labor_lines=labor_lines,
+        )

@@ -13,6 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
+from app.api.actual_cost import router as actual_cost_router
 from app.api.change import router as change_router
 from app.api.cost import router as cost_router
 from app.api.document import router as document_router
@@ -45,6 +46,7 @@ from app.core.state import AppState, state_holder
 from app.infrastructure.db import create_engine, create_session_factory
 from app.infrastructure.redis_client import create_redis_client
 from app.infrastructure.storage import build_storage
+from app.modules.actual_cost import ActualCostService
 from app.modules.change import (
     DocumentChangeBrief,
     DocumentRecordLookup,
@@ -1009,6 +1011,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         conversions=app.state.labor_cost_conversion_repository,
     )
 
+    # WBS 项目实际成本综合树（P1-INTEGRATION-023）：只读组合材料成本净额与有效人工费成本，
+    # 复用既有归集/冲正/分摊记录，不重算成本、不写任何仓储
+    app.state.actual_cost_service = ActualCostService(
+        projects=app.state.project_repository,
+        wbs=app.state.task_repository,
+        materials=app.state.material_cost_allocation_repository,
+        labor=app.state.labor_cost_allocation_repository,
+    )
+
     # 试验与检测：关联上游数据仅只读校验项目归属，不修改任何上游台账；
     # 不替代第三方检测机构，不伪造检测报告，不自动扣减库存或修改验收结果
     app.state.testing_repository = InMemoryTestingRepository(
@@ -1080,6 +1091,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(material_cost_allocation_router, prefix="/api/v1")
     app.include_router(labor_cost_router, prefix="/api/v1")
     app.include_router(labor_cost_allocation_router, prefix="/api/v1")
+    app.include_router(actual_cost_router, prefix="/api/v1")
     app.include_router(testing_router, prefix="/api/v1")
     return app
 

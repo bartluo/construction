@@ -1,0 +1,29 @@
+"""WBS 项目实际成本综合树 API（P1-INTEGRATION-023）。
+
+单条只读查询：把材料实际消耗成本净额（P1-INTEGRATION-018/019）与有效人工费实际成本
+（P1-INTEGRATION-021）按同一项目的 WBS 任务层级统一返回，并单列 WBS 未分配材料成本。
+本路由不提供任何写入入口，不创建或修改成本记录。
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Request
+
+from app.api.projects import NOTICE, result
+from app.modules.actual_cost import ActualCostService
+
+router = APIRouter(prefix="/projects/{project_id}/actual-costs", tags=["actual cost"])
+
+
+def service(request: Request) -> ActualCostService:
+    return request.app.state.actual_cost_service
+
+
+ServiceDep = Annotated[ActualCostService, Depends(service)]
+
+
+@router.get("/wbs-tree", description=NOTICE)
+def get_wbs_tree(project_id: str, svc: ServiceDep) -> dict[str, Any]:
+    return result(svc.wbs_tree(project_id))
