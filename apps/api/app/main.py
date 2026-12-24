@@ -20,6 +20,7 @@ from app.api.equipment import router as equipment_router
 from app.api.health import router as health_router
 from app.api.inventory_source_allocation import router as inventory_source_allocation_router
 from app.api.labor import router as labor_router
+from app.api.labor_cost import router as labor_cost_router
 from app.api.logistics import router as logistics_router
 from app.api.material_cost_allocation import router as material_cost_allocation_router
 from app.api.materials import router as materials_router
@@ -71,6 +72,10 @@ from app.modules.labor import (
     InMemoryLaborRepository,
     SiteLogLaborUsage,
     SiteLogLaborUsageLookup,
+)
+from app.modules.labor_cost import (
+    InMemoryLaborCostConversionRepository,
+    LaborCostService,
 )
 from app.modules.logistics import InMemoryLogisticsRepository
 from app.modules.material_cost_allocation import (
@@ -969,6 +974,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         trace=app.state.site_material_trace_service,
     )
 
+    # 劳务工资转人工费成本（P1-INTEGRATION-020）：只把用户显式发起的已确认工资记录转换为
+    # 人工费成本草稿，复用既有 labor 科目；不修改工资台账、不自动确认支出或生成付款
+    app.state.labor_cost_conversion_repository = InMemoryLaborCostConversionRepository(
+        projects=app.state.project_repository,
+        labor=app.state.labor_repository,
+        costs=app.state.cost_repository,
+    )
+    app.state.labor_cost_service = LaborCostService(
+        projects=app.state.project_repository,
+        labor=app.state.labor_repository,
+        costs=app.state.cost_repository,
+        conversions=app.state.labor_cost_conversion_repository,
+    )
+
     # 试验与检测：关联上游数据仅只读校验项目归属，不修改任何上游台账；
     # 不替代第三方检测机构，不伪造检测报告，不自动扣减库存或修改验收结果
     app.state.testing_repository = InMemoryTestingRepository(
@@ -1038,6 +1057,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(site_material_trace_router, prefix="/api/v1")
     app.include_router(inventory_source_allocation_router, prefix="/api/v1")
     app.include_router(material_cost_allocation_router, prefix="/api/v1")
+    app.include_router(labor_cost_router, prefix="/api/v1")
     app.include_router(testing_router, prefix="/api/v1")
     return app
 

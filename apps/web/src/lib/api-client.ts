@@ -895,6 +895,143 @@ export function getCostAlerts(projectId: string) {
   return apiGetEnvelope<CostAlertReport>(`${costPath(projectId)}/alerts`);
 }
 
+// ---------------- 劳务工资转人工费成本（P1-INTEGRATION-020，运行时内存，重启即丢失） ----------------
+export type LaborCostConversionStatus =
+  | "convertible"
+  | "already_converted"
+  | "source_changed"
+  | "not_convertible";
+
+export interface LaborCostPreviewRow {
+  wage_id: string;
+  wage_code: string;
+  person_id: string;
+  person_code: string;
+  person_name: string;
+  company_id: string | null;
+  company_name: string;
+  team_id: string | null;
+  team_name: string;
+  wage_month: string;
+  wage_status: string;
+  wage_status_label: string;
+  gross_amount: string;
+  net_amount: string;
+  deduction: string;
+  status: LaborCostConversionStatus;
+  status_label: string;
+  convertible: boolean;
+  converted: boolean;
+  source_changed: boolean;
+  reason: string;
+  expected_expense_amount: string;
+  conversion_id: string | null;
+  expense_id: string | null;
+  expense_code: string | null;
+  expense_status: string | null;
+  subject_id: string | null;
+  subject_code: string | null;
+  subject_name: string | null;
+  spent_on: string;
+  converted_at: string | null;
+}
+
+export interface LaborCostConversionSummary {
+  rows: LaborCostPreviewRow[];
+  convertible_count: number;
+  converted_count: number;
+  source_changed_count: number;
+  not_convertible_count: number;
+  convertible_amount: string;
+  labor_subject_id: string | null;
+  labor_subject_code: string | null;
+  labor_subject_name: string | null;
+  labor_subject_missing_reason: string;
+  amount_rule: string;
+  date_rule: string;
+  boundary: string;
+}
+
+export interface LaborCostConversionRecord {
+  id: string;
+  project_id: string;
+  request_id: string;
+  wage_id: string;
+  wage_code: string;
+  wage_month: string;
+  wage_status: string;
+  person_id: string;
+  person_code: string;
+  person_name: string;
+  company_id: string | null;
+  company_name: string;
+  team_id: string | null;
+  team_name: string;
+  gross_amount: string;
+  net_amount_snapshot: string;
+  deduction_snapshot: string;
+  spent_on: string;
+  expense_id: string;
+  expense_code: string;
+  expense_status: string;
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  source_fingerprint: string;
+  source_changed: boolean;
+  note: string;
+  created_at: string;
+}
+
+export interface LaborCostConversionInput {
+  wage_id: string;
+  request_id: string;
+  note?: string;
+}
+
+export interface LaborCostConversionResult {
+  record: LaborCostConversionRecord;
+  idempotent_replay: boolean;
+}
+
+export interface LaborCostPreviewFilters {
+  month?: string;
+  team_id?: string;
+  wage_status?: string;
+}
+
+function laborCostPath(projectId: string): string {
+  return `${projectPath(projectId)}/labor-costs`;
+}
+
+export function getLaborCostPreview(projectId: string, filters: LaborCostPreviewFilters = {}) {
+  return apiGetEnvelope<LaborCostConversionSummary>(
+    `${laborCostPath(projectId)}${queryString({
+      month: filters.month,
+      team_id: filters.team_id,
+      wage_status: filters.wage_status,
+    })}`,
+  );
+}
+
+export function getLaborCostWagePreview(projectId: string, wageId: string) {
+  return apiGetEnvelope<LaborCostPreviewRow>(
+    `${laborCostPath(projectId)}/wages/${encodeURIComponent(wageId)}`,
+  );
+}
+
+export async function createLaborCostConversion(
+  projectId: string,
+  body: LaborCostConversionInput,
+  options: ApiClientOptions = {},
+) {
+  return apiRequest<ApiEnvelope<LaborCostConversionResult>>(
+    `${laborCostPath(projectId)}/conversions`,
+    { ...options, method: "POST", body },
+  );
+}
+
+
 // ---------------- 采购管理（运行时内存，重启即丢失） ----------------
 export type SupplierStatus = "active" | "disabled";
 export type RequestStatus = "draft" | "submitted" | "approved" | "rejected" | "cancelled";
