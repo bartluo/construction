@@ -8,7 +8,7 @@
 | 分支 | `main` |
 | 实施前远程 HEAD | `8a9243e1310179916584b292b6bdb122636658dc` docs(reports): record material cost partial allocation fix |
 | 功能提交 | `a41c10a6ae9ee4da02d845b20dd4a45d6c4f258e` feat(integration): add immutable material cost allocation reversals |
-| 报告提交 | 见第 12 节 |
+| 报告提交 | `459690a5e675f90a09251da14af42da432d3cd66` docs(reports): record material cost allocation reversal closure |
 
 本阶段未重审、未回退 P1-INTEGRATION-001 至 018 的已验收范围；直接复用 016 使用记录 ↔ 出库流水显式关联、017 出库 ↔ 入库来源分配记录、018 逐来源计价与 `request_id` 操作级幂等归集。
 
@@ -149,7 +149,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 报告提交 SHA | 待填入（本报告提交后回填） |
+| 报告提交 SHA | `459690a5e675f90a09251da14af42da432d3cd66` |
 
 ## 13. 数据库与治理边界
 
