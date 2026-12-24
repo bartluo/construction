@@ -12,7 +12,8 @@
 * 不写库存流水、入库单、出库单、施工日志、来源分配记录；查询阶段全部只读。
 * 不自动生成付款、发票、结算申请或真实支付记录。
 * 不提供历史归集金额的直接修改入口：归集记录不可变（无 update/delete），成本模块的
-  冲销/调整只作用于 ``Expense``，不适用于新的归集记录。
+  冲销/调整只作用于 ``Expense``，不适用于新的归集记录。P1-INTEGRATION-019 通过追加
+  不可变冲正记录（``MaterialCostReversalRecord``）实现冲正闭环，不修改原记录。
 
 FIX-01 核心口径：
 
@@ -25,6 +26,14 @@ FIX-01 核心口径：
     幂等键 = (project_id, usage_record_id, movement_id, allocation_id, request_id)。
     同一来源分配允许不同 request_id 分多次归集；同一 request_id 重试返回既有记录，
     请求参数（含数量、出库流水、来源分配）不同则拒绝；锁内重算剩余数量保证累计不超限。
+
+P1-INTEGRATION-019 冲正口径：
+
+    冲正只追加不可变冲正记录，引用真实原归集记录，不修改或删除历史记录。
+    冲正数量 > 0 且 ≤ 原记录尚未冲正数量；冲正金额按原记录单价、税率与本次冲正数量
+    独立计算（Decimal / ROUND_HALF_UP），以正数保存并明确标识为成本冲减；汇总按
+    (原归集金额合计 − 冲正金额合计) 与 (原归集数量合计 − 冲正数量合计) 净额呈现。
+    冲正幂等身份 = (project_id, original_allocation_id, request_id)。
 
 数量口径（严格分开，不互相替代）：
 
@@ -91,7 +100,7 @@ RULE = (
 )
 BOUNDARY_RULE = (
     "材料实际消耗成本归集不自动创建付款、发票、结算申请或支付记录；"
-    "归集记录不可修改或删除，本阶段不提供历史金额直接改写入口。"
+    "归集记录不可修改或删除，冲正通过追加不可变冲正记录实现，不提供历史金额直接改写入口。"
 )
 
 PRICE_SOURCE_PROCUREMENT = "采购订单明细单价（不含税，按订单税率换算含税金额）"
@@ -200,6 +209,74 @@ class AllocationResult(BaseModel):
     idempotent_replay: bool = False
 
 
+class MaterialCostReversalInput(BaseModel):
+    """单次冲正操作入参。只接受显式原归集记录 ID、数量、必填原因与操作幂等 ID。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    original_allocation_id: str = Field(min_length=1, max_length=64)
+    request_id: str = Field(min_length=1, max_length=64)
+    quantity: Decimal
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class MaterialCostReversalRecord(BaseModel):
+    """不可变材料成本冲正记录：只追加、不修改原归集记录。
+
+    ``amount`` 以正数保存并明确标识为成本冲减金额；汇总时从原归集金额中扣除。
+    保留原归集记录的价格来源、采购订单明细 ID、来源分配 ID 等完整追溯信息。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    project_id: str
+    original_allocation_id: str
+    usage_record_id: str
+    movement_id: str
+    allocation_id: str
+    request_id: str
+    quantity: Decimal
+    amount: Decimal
+    reason: str
+    unit_price: Decimal
+    tax_rate: Decimal
+    price_source: str
+    order_id: str
+    order_code: str
+    order_line_id: str
+    procurement_receipt_id: str
+    receipt_id: str
+    inbound_movement_id: str
+    material_id: str
+    material_code: str
+    material_name: str
+    category_id: str
+    category_name: str
+    wbs_task_id: str | None = None
+    wbs_task_code: str = ""
+    wbs_task_name: str = ""
+    created_at: datetime
+
+
+class ReversalResult(BaseModel):
+    """冲正结果：新建或幂等返回既有冲正记录。"""
+
+    record: MaterialCostReversalRecord
+    idempotent_replay: bool = False
+
+
+class AllocationHistoryLine(BaseModel):
+    """来源分配下一条原归集记录及其全部冲正与净额明细。"""
+
+    record: MaterialCostAllocationRecord
+    reversed_quantity: Decimal = ZERO_QUANTITY
+    reversed_amount: Decimal = ZERO_MONEY
+    remaining_quantity: Decimal = ZERO_QUANTITY
+    remaining_amount: Decimal = ZERO_MONEY
+    reversals: list[MaterialCostReversalRecord] = Field(default_factory=list)
+
+
 class SourceLine(BaseModel):
     """一条来源分配的预览与计价明细（追溯拆分的核心粒度）。"""
 
@@ -215,6 +292,9 @@ class SourceLine(BaseModel):
     verified_quantity: Decimal = ZERO_QUANTITY
     already_allocated_quantity: Decimal = ZERO_QUANTITY
     remaining_quantity: Decimal = ZERO_QUANTITY
+    reversed_quantity: Decimal = ZERO_QUANTITY
+    reversed_amount: Decimal = ZERO_MONEY
+    remaining_amount: Decimal | None = None
     status: str = "active"
     traceable: bool = False
     amount_status: AmountStatus = "amount_unverifiable"
@@ -225,6 +305,7 @@ class SourceLine(BaseModel):
     tax_rate: Decimal | None = None
     preview_amount: Decimal | None = None
     records: list[MaterialCostAllocationRecord] = Field(default_factory=list)
+    history: list[AllocationHistoryLine] = Field(default_factory=list)
 
 
 class UsageCostPreview(BaseModel):
@@ -253,6 +334,8 @@ class UsageCostPreview(BaseModel):
     registered_unlinked_quantity: Decimal = ZERO_QUANTITY
     already_allocated_quantity: Decimal = ZERO_QUANTITY
     remaining_allocatable_quantity: Decimal = ZERO_QUANTITY
+    reversed_quantity: Decimal = ZERO_QUANTITY
+    reversed_amount: Decimal = ZERO_MONEY
     amount_status: AmountStatus = "amount_unverifiable"
     preview_amount: Decimal | None = None
     amount_unverifiable_quantity: Decimal = ZERO_QUANTITY
@@ -277,6 +360,9 @@ class CostRow(BaseModel):
     wbs_task_name: str = ""
     allocated_amount: Decimal = ZERO_MONEY
     allocated_quantity: Decimal = ZERO_QUANTITY
+    reversed_amount: Decimal = ZERO_MONEY
+    reversed_quantity: Decimal = ZERO_QUANTITY
+    reversal_count: int = 0
     verified_quantity: Decimal = ZERO_QUANTITY
     invalid_source_quantity: Decimal = ZERO_QUANTITY
     uncovered_quantity: Decimal = ZERO_QUANTITY
@@ -293,6 +379,9 @@ class MaterialCostTotals(BaseModel):
     currency: str = "CNY"
     allocated_amount: Decimal = ZERO_MONEY
     allocated_quantity: Decimal = ZERO_QUANTITY
+    reversed_amount: Decimal = ZERO_MONEY
+    reversed_quantity: Decimal = ZERO_QUANTITY
+    reversal_count: int = 0
     allocation_count: int = 0
     verified_quantity: Decimal = ZERO_QUANTITY
     invalid_source_quantity: Decimal = ZERO_QUANTITY
@@ -327,6 +416,7 @@ class MaterialCostDetail(BaseModel):
 
     summary: MaterialCostSummary
     records: list[MaterialCostAllocationRecord] = Field(default_factory=list)
+    reversals: list[MaterialCostReversalRecord] = Field(default_factory=list)
 
 
 class WbsMaterialCost(BaseModel):
@@ -336,6 +426,9 @@ class WbsMaterialCost(BaseModel):
     rows: list[CostRow] = Field(default_factory=list)
     allocated_amount: Decimal = ZERO_MONEY
     allocated_quantity: Decimal = ZERO_QUANTITY
+    reversed_amount: Decimal = ZERO_MONEY
+    reversed_quantity: Decimal = ZERO_QUANTITY
+    reversal_count: int = 0
     verified_quantity: Decimal = ZERO_QUANTITY
     invalid_source_quantity: Decimal = ZERO_QUANTITY
     uncovered_quantity: Decimal = ZERO_QUANTITY
@@ -457,7 +550,11 @@ class MaterialCostAllocationRepository(Protocol):
     def allocate(
         self, project_id: str, data: MaterialCostAllocationInput
     ) -> AllocationResult: ...
+    def reverse(
+        self, project_id: str, data: MaterialCostReversalInput
+    ) -> ReversalResult: ...
     def list_all(self, project_id: str) -> list[MaterialCostAllocationRecord]: ...
+    def list_reversals(self, project_id: str) -> list[MaterialCostReversalRecord]: ...
     def list_by_usage(
         self, project_id: str, usage_record_id: str
     ) -> list[MaterialCostAllocationRecord]: ...
@@ -489,8 +586,12 @@ class InMemoryMaterialCostAllocationRepository:
         self._pricer = pricer
         self._trace = trace
         self._records: dict[str, list[MaterialCostAllocationRecord]] = {}
+        self._reversals: dict[str, list[MaterialCostReversalRecord]] = {}
         self._request_fingerprints_by_project: dict[
             str, dict[str, tuple[str, str, str, str, Decimal | None, str]]
+        ] = {}
+        self._reversal_fingerprints_by_project: dict[
+            str, dict[str, tuple[str, Decimal, str]]
         ] = {}
         self._lock = RLock()
 
@@ -549,19 +650,26 @@ class InMemoryMaterialCostAllocationRepository:
             if verified <= ZERO_QUANTITY:
                 raise BusinessRuleError(self._not_allocatable_reason(link))
             bucket = self._bucket(project_id)
-            already = _quantize_quantity(
+            scope = [
+                item
+                for item in bucket
+                if item.usage_record_id == record.id
+                and item.movement_id == link.movement_id
+                and item.allocation_id == source.allocation_id
+            ]
+            already = _quantize_quantity(sum((item.quantity for item in scope), ZERO_QUANTITY))
+            reversed_total = _quantize_quantity(
                 sum(
                     (
-                        item.quantity
-                        for item in bucket
-                        if item.usage_record_id == record.id
-                        and item.movement_id == link.movement_id
-                        and item.allocation_id == source.allocation_id
+                        reversal.quantity
+                        for reversal in self._reversals.get(project_id, [])
+                        if reversal.original_allocation_id in {item.id for item in scope}
                     ),
                     ZERO_QUANTITY,
                 )
             )
-            remaining = _quantize_quantity(verified - already)
+            # 净归集数量 = 原归集数量 - 已冲正数量；冲正释放的数量可重新归集
+            remaining = _quantize_quantity(verified - already + reversed_total)
             if remaining <= ZERO_QUANTITY:
                 raise BusinessRuleError(REASON_ALREADY_ALLOCATED)
             quantity = self._requested_quantity(data.quantity, remaining)
@@ -668,9 +776,121 @@ class InMemoryMaterialCostAllocationRepository:
 
     # -- 只读 --------------------------------------------------------------
 
+    def reverse(
+        self, project_id: str, data: MaterialCostReversalInput
+    ) -> ReversalResult:
+        """追加不可变冲正记录：幂等判定、剩余可冲正数量重算与追加在同一锁内完成。"""
+        self._projects.get(project_id)
+        with self._lock:
+            replay = self._replay_reversal_if_matching(project_id, data)
+            if replay is not None:
+                return replay
+            original = next(
+                (
+                    item
+                    for item in self._bucket(project_id)
+                    if item.id == data.original_allocation_id
+                ),
+                None,
+            )
+            if original is None:
+                raise NotFoundError("原归集记录不存在")
+            quantity = _quantize_quantity(data.quantity)
+            if quantity <= ZERO_QUANTITY:
+                raise BusinessRuleError("冲正数量必须大于 0")
+            already_reversed = _quantize_quantity(
+                sum(
+                    (
+                        item.quantity
+                        for item in self._reversals.setdefault(project_id, [])
+                        if item.original_allocation_id == original.id
+                    ),
+                    ZERO_QUANTITY,
+                )
+            )
+            remaining = _quantize_quantity(original.quantity - already_reversed)
+            if remaining <= ZERO_QUANTITY:
+                raise BusinessRuleError("原归集记录已全部冲正，不能继续冲正")
+            if quantity > remaining:
+                raise BusinessRuleError(
+                    f"冲正数量 {quantity} 超过原归集记录剩余可冲正数量 {remaining}"
+                )
+            entry = MaterialCostReversalRecord(
+                id=uuid4().hex,
+                project_id=project_id,
+                original_allocation_id=original.id,
+                usage_record_id=original.usage_record_id,
+                movement_id=original.movement_id,
+                allocation_id=original.allocation_id,
+                request_id=data.request_id,
+                quantity=quantity,
+                amount=tax_inclusive_amount(quantity, original.unit_price, original.tax_rate),
+                reason=data.reason,
+                unit_price=original.unit_price,
+                tax_rate=original.tax_rate,
+                price_source=original.price_source,
+                order_id=original.order_id,
+                order_code=original.order_code,
+                order_line_id=original.order_line_id,
+                procurement_receipt_id=original.procurement_receipt_id,
+                receipt_id=original.receipt_id,
+                inbound_movement_id=original.inbound_movement_id,
+                material_id=original.material_id,
+                material_code=original.material_code,
+                material_name=original.material_name,
+                category_id=original.category_id,
+                category_name=original.category_name,
+                wbs_task_id=original.wbs_task_id,
+                wbs_task_code=original.wbs_task_code,
+                wbs_task_name=original.wbs_task_name,
+                created_at=datetime.now(UTC),
+            )
+            self._reversals.setdefault(project_id, []).append(entry)
+            self._reversal_fingerprints(project_id)[data.request_id] = (
+                data.original_allocation_id,
+                quantity,
+                data.reason,
+            )
+            return ReversalResult(record=entry.model_copy(deep=True))
+
+    @staticmethod
+    def _reversal_fingerprint(data: MaterialCostReversalInput) -> tuple[str, Decimal, str]:
+        return (data.original_allocation_id, _quantize_quantity(data.quantity), data.reason)
+
+    def _reversal_fingerprints(
+        self, project_id: str
+    ) -> dict[str, tuple[str, Decimal, str]]:
+        return self._reversal_fingerprints_by_project.setdefault(project_id, {})
+
+    def _replay_reversal_if_matching(
+        self, project_id: str, data: MaterialCostReversalInput
+    ) -> ReversalResult | None:
+        known = self._reversal_fingerprints(project_id).get(data.request_id)
+        if known is None:
+            return None
+        expected = self._reversal_fingerprint(data)
+        if known != expected:
+            raise BusinessRuleError("request_id 已存在但冲正参数不同，不能作为幂等重试")
+        existing = next(
+            (
+                item
+                for item in self._reversals.setdefault(project_id, [])
+                if item.request_id == data.request_id
+            ),
+            None,
+        )
+        if existing is None:
+            raise BusinessRuleError("request_id 对应的冲正记录不可用")
+        return ReversalResult(record=existing.model_copy(deep=True), idempotent_replay=True)
+
     def list_all(self, project_id: str) -> list[MaterialCostAllocationRecord]:
         with self._lock:
             return [item.model_copy(deep=True) for item in self._bucket(project_id)]
+
+    def list_reversals(self, project_id: str) -> list[MaterialCostReversalRecord]:
+        with self._lock:
+            bucket = self._reversals.setdefault(project_id, [])
+            return [item.model_copy(deep=True) for item in bucket]
 
     def list_by_usage(
         self, project_id: str, usage_record_id: str
@@ -752,11 +972,15 @@ class MaterialCostService:
         if log.project_id != project_id:
             raise NotFoundError("施工日志不存在")
         trace = self._trace.site_log_trace(project_id, log.id)
+        records = self._records.list_all(project_id)
+        reversals = self._records.list_reversals(project_id)
         by_usage: dict[str, list[MaterialCostAllocationRecord]] = {}
-        for item in self._records.list_all(project_id):
+        for item in records:
             by_usage.setdefault(item.usage_record_id, []).append(item)
         return [
-            self._usage_preview(project_id, log, usage, by_usage.get(usage.usage_record_id, []))
+            self._usage_preview(
+                project_id, log, usage, by_usage.get(usage.usage_record_id, []), reversals
+            )
             for usage in trace.usages
         ]
 
@@ -769,7 +993,11 @@ class MaterialCostService:
             raise NotFoundError("施工日志不存在")
         usage = self._trace.usage_trace(project_id, log.id, usage_record_id)
         return self._usage_preview(
-            project_id, log, usage, self._records.list_by_usage(project_id, usage_record_id)
+            project_id,
+            log,
+            usage,
+            self._records.list_by_usage(project_id, usage_record_id),
+            self._records.list_reversals(project_id),
         )
 
     # -- 汇总 --------------------------------------------------------------
@@ -778,9 +1006,10 @@ class MaterialCostService:
         self._projects.get(project_id)
         traces = self._all_usages(project_id)
         records = self._records.list_all(project_id)
-        totals = self._totals(project_id, traces, records)
+        reversals = self._records.list_reversals(project_id)
+        totals = self._totals(project_id, traces, records, reversals)
         by_material = [
-            self._material_row(project_id, key, group, records)
+            self._material_row(project_id, key, group, records, reversals)
             for key, group in sorted(
                 self._group(traces, lambda item: item.material_id or "").items()
             )
@@ -792,11 +1021,11 @@ class MaterialCostService:
             **totals.model_dump(),
             by_wbs=self._rows(
                 self._group(traces, lambda item: item.wbs_task_id or ""),
-                lambda key, group: self._wbs_row(project_id, key, group, records),
+                lambda key, group: self._wbs_row(project_id, key, group, records, reversals),
             ),
             by_category=self._rows(
                 by_category_groups,
-                lambda key, group: self._category_row(project_id, key, group, records),
+                lambda key, group: self._category_row(project_id, key, group, records, reversals),
             ),
             by_material=by_material,
             pending_rows=[
@@ -810,18 +1039,20 @@ class MaterialCostService:
         return MaterialCostDetail(
             summary=self.project_summary(project_id),
             records=self._records.list_all(project_id),
+            reversals=self._records.list_reversals(project_id),
         )
 
     def wbs_summary(self, project_id: str, wbs_task_id: str) -> WbsMaterialCost:
         self._projects.get(project_id)
         task = self._wbs.get_raw(project_id, wbs_task_id)
         records = self._records.list_all(project_id)
+        reversals = self._records.list_reversals(project_id)
         traces = [
             item for item in self._all_usages(project_id) if item.wbs_task_id == wbs_task_id
         ]
         rows = self._rows(
             self._group(traces, lambda item: item.material_id or ""),
-            lambda key, group: self._material_row(project_id, key, group, records),
+            lambda key, group: self._material_row(project_id, key, group, records, reversals),
         )
         return WbsMaterialCost(
             wbs_task_id=task.id,
@@ -830,6 +1061,9 @@ class MaterialCostService:
             rows=rows,
             allocated_amount=sum((row.allocated_amount for row in rows), ZERO_MONEY),
             allocated_quantity=sum((row.allocated_quantity for row in rows), ZERO_QUANTITY),
+            reversed_amount=sum((row.reversed_amount for row in rows), ZERO_MONEY),
+            reversed_quantity=sum((row.reversed_quantity for row in rows), ZERO_QUANTITY),
+            reversal_count=sum(row.reversal_count for row in rows),
             verified_quantity=sum((row.verified_quantity for row in rows), ZERO_QUANTITY),
             invalid_source_quantity=sum(
                 (row.invalid_source_quantity for row in rows), ZERO_QUANTITY
@@ -847,6 +1081,10 @@ class MaterialCostService:
         self._projects.get(project_id)
         return self._records.list_all(project_id)
 
+    def list_reversals(self, project_id: str) -> list[MaterialCostReversalRecord]:
+        self._projects.get(project_id)
+        return self._records.list_reversals(project_id)
+
     # -- 预览实现 ----------------------------------------------------------
 
     def _usage_preview(
@@ -855,9 +1093,13 @@ class MaterialCostService:
         log: SiteLog,
         usage: UsageTrace,
         records: list[MaterialCostAllocationRecord],
+        reversals: list[MaterialCostReversalRecord],
     ) -> UsageCostPreview:
         material = self._material(project_id, usage.material_id)
         links = usage.links
+        by_original_reversal: dict[str, list[MaterialCostReversalRecord]] = {}
+        for rev in reversals:
+            by_original_reversal.setdefault(rev.original_allocation_id, []).append(rev)
         sources: list[SourceLine] = []
         for link in links:
             priced = self._pricer.price(project_id, usage, link.movement_id)
@@ -908,8 +1150,15 @@ class MaterialCostService:
                         ZERO_QUANTITY,
                     )
                 )
-                remaining = _quantize_quantity(max(verified - already, ZERO_QUANTITY))
                 source_records = by_allocation.get(source.allocation_id, [])
+                history = _history_lines(source_records, by_original_reversal)
+                reversed_qty = _quantize_quantity(
+                    sum((item.reversed_quantity for item in history), ZERO_QUANTITY)
+                )
+                reversed_amount = sum((item.reversed_amount for item in history), ZERO_MONEY)
+                net_allocated = _quantize_quantity(already - reversed_qty)
+                remaining = _quantize_quantity(max(verified - net_allocated, ZERO_QUANTITY))
+                remaining_amount = sum((item.remaining_amount for item in history), ZERO_MONEY)
                 sources.append(
                     SourceLine(
                         allocation_id=source.allocation_id,
@@ -924,8 +1173,11 @@ class MaterialCostService:
                         ),
                         allocated_quantity=source.allocated_quantity,
                         verified_quantity=verified,
-                        already_allocated_quantity=already,
+                        already_allocated_quantity=net_allocated,
                         remaining_quantity=remaining,
+                        reversed_quantity=reversed_qty,
+                        reversed_amount=reversed_amount,
+                        remaining_amount=remaining_amount if history else None,
                         status=source.status,
                         traceable=source.traceable,
                         amount_status="verifiable" if basis is not None else "amount_unverifiable",
@@ -940,6 +1192,7 @@ class MaterialCostService:
                             else None
                         ),
                         records=source_records,
+                        history=history,
                     )
                 )
 
@@ -949,6 +1202,10 @@ class MaterialCostService:
         already_total = _quantize_quantity(
             sum((item.already_allocated_quantity for item in sources), ZERO_QUANTITY)
         )
+        reversed_total = _quantize_quantity(
+            sum((item.reversed_quantity for item in sources), ZERO_QUANTITY)
+        )
+        reversed_amount_total = sum((item.reversed_amount for item in sources), ZERO_MONEY)
         remaining_total = _quantize_quantity(
             sum((item.remaining_quantity for item in sources), ZERO_QUANTITY)
         )
@@ -1040,6 +1297,8 @@ class MaterialCostService:
             ),
             already_allocated_quantity=already_total,
             remaining_allocatable_quantity=remaining_total,
+            reversed_quantity=reversed_total,
+            reversed_amount=reversed_amount_total,
             amount_status=amount_status,
             preview_amount=preview_amount if preview_amount > ZERO_MONEY else None,
             amount_unverifiable_quantity=unverifiable_quantity,
@@ -1081,6 +1340,7 @@ class MaterialCostService:
         project_id: str,
         traces: list[UsageTrace],
         records: list[MaterialCostAllocationRecord],
+        reversals: list[MaterialCostReversalRecord],
     ) -> MaterialCostTotals:
         links = [item for trace in traces for item in trace.links]
         sources = [item for link in links for item in link.sources]
@@ -1103,10 +1363,17 @@ class MaterialCostService:
         return MaterialCostTotals(
             project_id=project_id,
             currency=cost_summary.currency,
-            allocated_amount=sum((item.amount for item in records), ZERO_MONEY),
+            allocated_amount=sum((item.amount for item in records), ZERO_MONEY)
+            - sum((item.amount for item in reversals), ZERO_MONEY),
             allocated_quantity=_quantize_quantity(
                 sum((item.quantity for item in records), ZERO_QUANTITY)
+                - sum((item.quantity for item in reversals), ZERO_QUANTITY)
             ),
+            reversed_amount=sum((item.amount for item in reversals), ZERO_MONEY),
+            reversed_quantity=_quantize_quantity(
+                sum((item.quantity for item in reversals), ZERO_QUANTITY)
+            ),
+            reversal_count=len(reversals),
             allocation_count=len(records),
             verified_quantity=_quantize_quantity(
                 sum((item.valid_allocated_quantity for item in links), ZERO_QUANTITY)
@@ -1159,16 +1426,20 @@ class MaterialCostService:
         key: str,
         group: list[UsageTrace],
         records: list[MaterialCostAllocationRecord],
+        reversals: list[MaterialCostReversalRecord],
     ) -> CostRow:
         material = self._material(project_id, key)
         first = group[0] if group else None
+        matched = [item for item in records if item.material_id == key]
+        matched_ids = {item.id for item in matched}
         return self._row(
             key,
             material.code if material else (first.material_code if first else ""),
             material.name if material else (first.material_name if first else ""),
             first.unit if first else "",
             group,
-            [item for item in records if item.material_id == key],
+            matched,
+            [item for item in reversals if item.original_allocation_id in matched_ids],
             category_id=material.category_id if material else "",
             category_name=(
                 self._category_name(project_id, material.category_id) if material else ""
@@ -1181,14 +1452,18 @@ class MaterialCostService:
         key: str,
         group: list[UsageTrace],
         records: list[MaterialCostAllocationRecord],
+        reversals: list[MaterialCostReversalRecord],
     ) -> CostRow:
+        matched = [item for item in records if item.category_id == key]
+        matched_ids = {item.id for item in matched}
         return self._row(
             key,
             "",
             self._category_name(project_id, key),
             "",
             group,
-            [item for item in records if item.category_id == key],
+            matched,
+            [item for item in reversals if item.original_allocation_id in matched_ids],
             category_id=key,
             category_name=self._category_name(project_id, key),
         )
@@ -1199,6 +1474,7 @@ class MaterialCostService:
         key: str,
         group: list[UsageTrace],
         records: list[MaterialCostAllocationRecord],
+        reversals: list[MaterialCostReversalRecord],
     ) -> CostRow:
         code, name = "", ""
         if key:
@@ -1208,13 +1484,16 @@ class MaterialCostService:
                 task = None
             if task is not None:
                 code, name = task.code, task.name
+        matched = [item for item in records if item.wbs_task_id == key]
+        matched_ids = {item.id for item in matched}
         return self._row(
             key,
             code,
             name,
             "",
             group,
-            [item for item in records if item.wbs_task_id == key],
+            matched,
+            [item for item in reversals if item.original_allocation_id in matched_ids],
             wbs_task_id=key or None,
             wbs_task_code=code,
             wbs_task_name=name,
@@ -1228,6 +1507,7 @@ class MaterialCostService:
         unit: str,
         group: list[UsageTrace],
         matched: list[MaterialCostAllocationRecord],
+        matched_reversals: list[MaterialCostReversalRecord],
         *,
         category_id: str = "",
         category_name: str = "",
@@ -1246,10 +1526,17 @@ class MaterialCostService:
             wbs_task_id=wbs_task_id,
             wbs_task_code=wbs_task_code,
             wbs_task_name=wbs_task_name,
-            allocated_amount=sum((item.amount for item in matched), ZERO_MONEY),
+            allocated_amount=sum((item.amount for item in matched), ZERO_MONEY)
+            - sum((item.amount for item in matched_reversals), ZERO_MONEY),
             allocated_quantity=_quantize_quantity(
                 sum((item.quantity for item in matched), ZERO_QUANTITY)
+                - sum((item.quantity for item in matched_reversals), ZERO_QUANTITY)
             ),
+            reversed_amount=sum((item.amount for item in matched_reversals), ZERO_MONEY),
+            reversed_quantity=_quantize_quantity(
+                sum((item.quantity for item in matched_reversals), ZERO_QUANTITY)
+            ),
+            reversal_count=len(matched_reversals),
             verified_quantity=_quantize_quantity(
                 sum((item.valid_allocated_quantity for item in links), ZERO_QUANTITY)
             ),
@@ -1307,6 +1594,31 @@ class MaterialCostService:
             return self._materials.get_category(project_id, category_id).name
         except NotFoundError:
             return ""
+
+
+def _history_lines(
+    records: list[MaterialCostAllocationRecord],
+    by_original_reversal: dict[str, list[MaterialCostReversalRecord]],
+) -> list[AllocationHistoryLine]:
+    """来源分配下的不可变原归集记录与其全部冲正明细及净额。"""
+    lines: list[AllocationHistoryLine] = []
+    for record in records:
+        reversals = by_original_reversal.get(record.id, [])
+        reversed_qty = _quantize_quantity(
+            sum((item.quantity for item in reversals), ZERO_QUANTITY)
+        )
+        reversed_amount = sum((item.amount for item in reversals), ZERO_MONEY)
+        lines.append(
+            AllocationHistoryLine(
+                record=record,
+                reversed_quantity=reversed_qty,
+                reversed_amount=reversed_amount,
+                remaining_quantity=_quantize_quantity(record.quantity - reversed_qty),
+                remaining_amount=record.amount - reversed_amount,
+                reversals=reversals,
+            )
+        )
+    return lines
 
 
 def _pending(link: UsageLinkTrace) -> Decimal:

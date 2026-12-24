@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MaterialCostPanel } from "@/app/(app)/cost/material-cost-panel";
 import * as api from "@/lib/api-client";
@@ -11,6 +11,7 @@ vi.mock("@/lib/api-client", async (importOriginal) => {
     getMaterialCostSummary: vi.fn(),
     getSiteLogCostPreview: vi.fn(),
     createMaterialCostAllocation: vi.fn(),
+    createMaterialCostReversal: vi.fn(),
   };
 });
 
@@ -20,6 +21,9 @@ function summary(overrides: Partial<api.MaterialCostSummary> = {}): api.Material
     currency: "CNY",
     allocated_amount: "1000.00",
     allocated_quantity: "10.000",
+    reversed_amount: "0.00",
+    reversed_quantity: "0.000",
+    reversal_count: 0,
     allocation_count: 1,
     verified_quantity: "10.000",
     invalid_source_quantity: "0.000",
@@ -73,7 +77,11 @@ function source(
     unit_price: "100.00",
     tax_rate: "0",
     preview_amount: "1000.00",
+    reversed_quantity: "0.000",
+    reversed_amount: "0.00",
+    remaining_amount: "1000.00",
     records: [],
+    history: [],
     ...overrides,
   };
 }
@@ -103,6 +111,8 @@ function preview(overrides: Partial<api.UsageCostPreview> = {}): api.UsageCostPr
     registered_unlinked_quantity: "0.000",
     already_allocated_quantity: "0.000",
     remaining_allocatable_quantity: "10.000",
+    reversed_quantity: "0.000",
+    reversed_amount: "0.00",
     amount_status: "verifiable",
     preview_amount: "1000.00",
     amount_unverifiable_quantity: "0.000",
@@ -162,11 +172,64 @@ function record(overrides: Partial<api.MaterialCostAllocationRecord> = {}): api.
   };
 }
 
+function reversal(
+  overrides: Partial<api.MaterialCostReversalRecord> = {},
+): api.MaterialCostReversalRecord {
+  return {
+    id: "rev-1",
+    project_id: "p1",
+    original_allocation_id: "rec-1",
+    usage_record_id: "u1",
+    movement_id: "mov-1",
+    allocation_id: "a1",
+    request_id: "rev-req-1",
+    quantity: "4.000",
+    amount: "400.00",
+    reason: "数量登记错误",
+    unit_price: "100.00",
+    tax_rate: "0",
+    price_source: "采购订单明细单价",
+    order_id: "o1",
+    order_code: "CG-001",
+    order_line_id: "ol1",
+    procurement_receipt_id: "pr1",
+    receipt_id: "r1",
+    inbound_movement_id: "in-1",
+    material_id: "m1",
+    material_code: "M-001",
+    material_name: "钢筋",
+    category_id: "cat-1",
+    category_name: "主体",
+    wbs_task_id: "w1",
+    wbs_task_code: "W-01",
+    wbs_task_name: "主体结构",
+    created_at: "2026-02-12T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function historyLine(
+  overrides: Partial<api.AllocationHistoryLine> = {},
+): api.AllocationHistoryLine {
+  return {
+    record: record(),
+    reversed_quantity: "0.000",
+    reversed_amount: "0.00",
+    remaining_quantity: "10.000",
+    remaining_amount: "1000.00",
+    reversals: [],
+    ...overrides,
+  };
+}
+
 function mockDefaults(items: api.UsageCostPreview[] = [preview()]) {
   vi.mocked(api.getMaterialCostSummary).mockResolvedValue({ data: summary() });
   vi.mocked(api.getSiteLogCostPreview).mockResolvedValue({ data: items });
   vi.mocked(api.createMaterialCostAllocation).mockResolvedValue({
     data: { record: record(), idempotent_replay: false },
+  });
+  vi.mocked(api.createMaterialCostReversal).mockResolvedValue({
+    data: { record: reversal(), idempotent_replay: false },
   });
 }
 
@@ -175,6 +238,7 @@ async function openPreview(logId = "log-1") {
   return screen.findByText(/钢筋/);
 }
 
+afterEach(cleanup);
 beforeEach(() => {
   vi.clearAllMocks();
   mockDefaults();
@@ -546,5 +610,212 @@ describe("MaterialCostPanel", () => {
     await waitFor(() => expect(screen.queryByText(/req-project-p1/)).not.toBeInTheDocument());
     expect(screen.queryByRole("group", { name: "确认归集来源分配" })).not.toBeInTheDocument();
     expect(screen.getByLabelText("施工日志ID")).toHaveValue("");
+  });
+
+  it("原归集明细提供冲正入口，需填写数量与必填原因并二次确认", async () => {
+    mockDefaults([
+      preview({
+        already_allocated_quantity: "10.000",
+        remaining_allocatable_quantity: "0.000",
+        sources: [
+          source({
+            already_allocated_quantity: "10.000",
+            remaining_quantity: "0.000",
+            history: [historyLine()],
+          }),
+        ],
+      }),
+    ]);
+    render(<MaterialCostPanel projectId="p1" />);
+    await openPreview();
+    expect(screen.getByText(/已冲正 0.000 吨/)).toBeInTheDocument();
+    expect(screen.getByText(/剩余有效 10.000 吨/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "冲正该归集记录" }));
+    const group = screen.getByRole("group", { name: "确认冲正原归集记录" });
+    expect(within(group).getByLabelText("冲正数量")).toHaveValue("10.000");
+    const confirm = within(group).getByRole("button", { name: "确认冲正" });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(within(group).getByLabelText("冲正原因"), {
+      target: { value: "数量登记错误" },
+    });
+    expect(within(group).getByText(/作为成本冲减/)).toBeInTheDocument();
+    expect(within(group).getByRole("button", { name: "确认冲正" })).toBeEnabled();
+  });
+
+  it("冲正失败后重试复用原 request_id，成功后刷新汇总与历史明细", async () => {
+    const reversed = preview({
+      already_allocated_quantity: "6.000",
+      remaining_allocatable_quantity: "4.000",
+      reversed_quantity: "4.000",
+      reversed_amount: "400.00",
+      sources: [
+        source({
+          already_allocated_quantity: "6.000",
+          remaining_quantity: "4.000",
+          reversed_quantity: "4.000",
+          reversed_amount: "400.00",
+          remaining_amount: "600.00",
+          history: [
+            historyLine({
+              reversed_quantity: "4.000",
+              reversed_amount: "400.00",
+              remaining_quantity: "6.000",
+              remaining_amount: "600.00",
+              reversals: [reversal()],
+            }),
+          ],
+        }),
+      ],
+    });
+    mockDefaults([
+      preview({
+        already_allocated_quantity: "10.000",
+        remaining_allocatable_quantity: "0.000",
+        sources: [
+          source({
+            already_allocated_quantity: "10.000",
+            remaining_quantity: "0.000",
+            history: [historyLine()],
+          }),
+        ],
+      }),
+    ]);
+    vi.mocked(api.createMaterialCostReversal)
+      .mockRejectedValueOnce(new api.ApiClientError(408, "TIMEOUT", "请求超时"))
+      .mockResolvedValueOnce({ data: { record: reversal(), idempotent_replay: false } });
+    render(<MaterialCostPanel projectId="p1" />);
+    await openPreview();
+    fireEvent.click(screen.getByRole("button", { name: "冲正该归集记录" }));
+    fireEvent.change(screen.getByLabelText("冲正数量"), { target: { value: "4.000" } });
+    fireEvent.change(screen.getByLabelText("冲正原因"), { target: { value: "数量登记错误" } });
+    const group = screen.getByRole("group", { name: "确认冲正原归集记录" });
+    const requestId = group.textContent?.match(/操作 ID ([^\s。]+)/)?.[1];
+    expect(requestId).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "确认冲正" }));
+    await waitFor(() => expect(api.createMaterialCostReversal).toHaveBeenCalledTimes(1));
+    expect(
+      (
+        await screen.findAllByText(
+          (_, element) => element?.textContent?.startsWith("提交未成功：") === true,
+        )
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(api.getMaterialCostSummary).toHaveBeenCalledTimes(1);
+    vi.mocked(api.getSiteLogCostPreview).mockResolvedValue({ data: [reversed] });
+    fireEvent.click(screen.getByRole("button", { name: "重试（复用原请求）" }));
+    await waitFor(() =>
+      expect(api.createMaterialCostReversal).toHaveBeenLastCalledWith(
+        "p1",
+        expect.objectContaining({
+          original_allocation_id: "rec-1",
+          request_id: requestId,
+          quantity: "4.000",
+          reason: "数量登记错误",
+        }),
+      ),
+    );
+    expect(await screen.findByText(/成本冲减 400.00 元（操作/)).toBeInTheDocument();
+    await waitFor(() => expect(api.getMaterialCostSummary).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/原因 数量登记错误/)).toBeInTheDocument();
+  });
+
+  it("提交冲正期间防止重复提交", async () => {
+    mockDefaults([
+      preview({
+        already_allocated_quantity: "10.000",
+        remaining_allocatable_quantity: "0.000",
+        sources: [
+          source({
+            already_allocated_quantity: "10.000",
+            remaining_quantity: "0.000",
+            history: [historyLine()],
+          }),
+        ],
+      }),
+    ]);
+    const deferred: { resolve?: (value: { data: api.ReversalResult }) => void } = {};
+    vi.mocked(api.createMaterialCostReversal).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        }),
+    );
+    render(<MaterialCostPanel projectId="p1" />);
+    await openPreview();
+    fireEvent.click(screen.getByRole("button", { name: "冲正该归集记录" }));
+    fireEvent.change(screen.getByLabelText("冲正原因"), { target: { value: "数量登记错误" } });
+    fireEvent.click(screen.getByRole("button", { name: "确认冲正" }));
+    const submitting = await screen.findByRole("button", { name: "提交中…" });
+    expect(submitting).toBeDisabled();
+    expect(api.createMaterialCostReversal).toHaveBeenCalledTimes(1);
+    deferred.resolve?.({ data: { record: reversal(), idempotent_replay: true } });
+    expect(
+      (
+        await screen.findAllByText(
+          (_, element) => element?.textContent?.includes("未重复冲减") === true,
+        )
+      ).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("项目切换清空旧项目的冲正确认状态", async () => {
+    mockDefaults([
+      preview({
+        already_allocated_quantity: "10.000",
+        remaining_allocatable_quantity: "0.000",
+        sources: [
+          source({
+            already_allocated_quantity: "10.000",
+            remaining_quantity: "0.000",
+            history: [historyLine()],
+          }),
+        ],
+      }),
+    ]);
+    const { rerender } = render(<MaterialCostPanel projectId="p1" />);
+    await openPreview();
+    fireEvent.click(screen.getByRole("button", { name: "冲正该归集记录" }));
+    expect(screen.getByRole("group", { name: "确认冲正原归集记录" })).toBeInTheDocument();
+    rerender(<MaterialCostPanel projectId="p2" />);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("group", { name: "确认冲正原归集记录" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(screen.getByLabelText("施工日志ID")).toHaveValue("");
+  });
+
+  it("已全部冲正的记录禁用冲正入口并展示剩余有效为零", async () => {
+    mockDefaults([
+      preview({
+        already_allocated_quantity: "0.000",
+        remaining_allocatable_quantity: "10.000",
+        reversed_quantity: "10.000",
+        reversed_amount: "1000.00",
+        sources: [
+          source({
+            already_allocated_quantity: "0.000",
+            remaining_quantity: "10.000",
+            reversed_quantity: "10.000",
+            reversed_amount: "1000.00",
+            remaining_amount: "0.00",
+            history: [
+              historyLine({
+                reversed_quantity: "10.000",
+                reversed_amount: "1000.00",
+                remaining_quantity: "0.000",
+                remaining_amount: "0.00",
+                reversals: [reversal({ quantity: "10.000", amount: "1000.00" })],
+              }),
+            ],
+          }),
+        ],
+      }),
+    ]);
+    render(<MaterialCostPanel projectId="p1" />);
+    await openPreview();
+    expect(screen.getByText(/剩余有效 0.000 吨/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已全额冲正" })).toBeDisabled();
+    expect(screen.getAllByText(/成本冲减 1,000.00 元/).length).toBeGreaterThan(0);
   });
 });

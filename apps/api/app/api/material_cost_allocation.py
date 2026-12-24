@@ -1,8 +1,9 @@
-"""材料实际消耗成本归集 API（P1-INTEGRATION-018）。
+"""材料实际消耗成本归集 API（P1-INTEGRATION-018 / 019）。
 
-一条写入：由用户显式发起单次来源分配归集操作。幂等身份 = 项目 + 使用记录 + 出库流水 +
-来源分配 + request_id，同一来源分配允许不同 request_id 分批归集。
-其余为只读查询：预览、项目汇总、明细、WBS 汇总与归集记录列表。
+两条写入：单次来源分配归集操作（幂等身份 = 项目 + 使用记录 + 出库流水 + 来源分配 +
+request_id，同一来源分配允许不同 request_id 分批归集）；追加不可变冲正记录（幂等身份 =
+项目 + 原归集记录 + request_id，只追加不修改原记录）。
+其余为只读查询：预览、项目汇总、明细、WBS 汇总、归集记录与冲正记录列表。
 不修改施工日志、库存流水、入库单、出库单或来源分配记录，不创建付款、发票或结算记录。
 """
 
@@ -16,6 +17,7 @@ from app.api.projects import NOTICE, result
 from app.modules.material_cost_allocation import (
     InMemoryMaterialCostAllocationRepository,
     MaterialCostAllocationInput,
+    MaterialCostReversalInput,
     MaterialCostService,
 )
 
@@ -76,4 +78,17 @@ def create_allocation(
     project_id: str, data: MaterialCostAllocationInput, repo: RepositoryDep
 ) -> dict[str, Any]:
     outcome = repo.allocate(project_id, data)
+    return result(outcome)
+
+
+@router.get("/reversals", description=NOTICE)
+def list_reversals(project_id: str, repo: RepositoryDep) -> dict[str, Any]:
+    return result(repo.list_reversals(project_id))
+
+
+@router.post("/reversals", status_code=201, description=NOTICE)
+def create_reversal(
+    project_id: str, data: MaterialCostReversalInput, repo: RepositoryDep
+) -> dict[str, Any]:
+    outcome = repo.reverse(project_id, data)
     return result(outcome)

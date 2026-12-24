@@ -1999,7 +1999,11 @@ export interface MaterialCostSourceLine {
   unit_price: string | null;
   tax_rate: string | null;
   preview_amount: string | null;
+  reversed_quantity: string;
+  reversed_amount: string;
+  remaining_amount: string | null;
   records: MaterialCostAllocationRecord[];
+  history: AllocationHistoryLine[];
 }
 
 export interface UsageCostPreview {
@@ -2026,6 +2030,8 @@ export interface UsageCostPreview {
   registered_unlinked_quantity: string;
   already_allocated_quantity: string;
   remaining_allocatable_quantity: string;
+  reversed_quantity: string;
+  reversed_amount: string;
   amount_status: "verifiable" | "amount_unverifiable";
   preview_amount: string | null;
   amount_unverifiable_quantity: string;
@@ -2085,6 +2091,58 @@ export interface MaterialCostAllocationResult {
   idempotent_replay: boolean;
 }
 
+export interface MaterialCostReversalInput {
+  original_allocation_id: string;
+  request_id: string;
+  quantity: string;
+  reason: string;
+}
+
+export interface MaterialCostReversalRecord {
+  id: string;
+  project_id: string;
+  original_allocation_id: string;
+  usage_record_id: string;
+  movement_id: string;
+  allocation_id: string;
+  request_id: string;
+  quantity: string;
+  amount: string;
+  reason: string;
+  unit_price: string;
+  tax_rate: string;
+  price_source: string;
+  order_id: string;
+  order_code: string;
+  order_line_id: string;
+  procurement_receipt_id: string;
+  receipt_id: string;
+  inbound_movement_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  category_id: string;
+  category_name: string;
+  wbs_task_id: string | null;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  created_at: string;
+}
+
+export interface ReversalResult {
+  record: MaterialCostReversalRecord;
+  idempotent_replay: boolean;
+}
+
+export interface AllocationHistoryLine {
+  record: MaterialCostAllocationRecord;
+  reversed_quantity: string;
+  reversed_amount: string;
+  remaining_quantity: string;
+  remaining_amount: string;
+  reversals: MaterialCostReversalRecord[];
+}
+
 export interface MaterialCostRow {
   key: string;
   code: string;
@@ -2097,6 +2155,9 @@ export interface MaterialCostRow {
   wbs_task_name: string;
   allocated_amount: string;
   allocated_quantity: string;
+  reversed_amount: string;
+  reversed_quantity: string;
+  reversal_count: number;
   verified_quantity: string;
   invalid_source_quantity: string;
   uncovered_quantity: string;
@@ -2111,6 +2172,9 @@ export interface MaterialCostSummary {
   currency: string;
   allocated_amount: string;
   allocated_quantity: string;
+  reversed_amount: string;
+  reversed_quantity: string;
+  reversal_count: number;
   allocation_count: number;
   verified_quantity: string;
   invalid_source_quantity: string;
@@ -2140,6 +2204,7 @@ export interface MaterialCostSummary {
 export interface MaterialCostDetail {
   summary: MaterialCostSummary;
   records: MaterialCostAllocationRecord[];
+  reversals: MaterialCostReversalRecord[];
 }
 
 export interface WbsMaterialCost {
@@ -2149,6 +2214,9 @@ export interface WbsMaterialCost {
   rows: MaterialCostRow[];
   allocated_amount: string;
   allocated_quantity: string;
+  reversed_amount: string;
+  reversed_quantity: string;
+  reversal_count: number;
   verified_quantity: string;
   invalid_source_quantity: string;
   uncovered_quantity: string;
@@ -2216,6 +2284,25 @@ export async function createMaterialCostAllocation(
       body,
     },
   );
+}
+
+export async function createMaterialCostReversal(
+  projectId: string,
+  body: MaterialCostReversalInput,
+  options: ApiClientOptions = {},
+) {
+  return apiRequest<ApiEnvelope<ReversalResult>>(
+    `${materialCostPath(projectId)}/reversals`,
+    {
+      ...options,
+      method: "POST",
+      body,
+    },
+  );
+}
+
+export function getMaterialCostReversals(projectId: string) {
+  return apiGetEnvelope<MaterialCostReversalRecord[]>(`${materialCostPath(projectId)}/reversals`);
 }
 
 export function updateProcurementOrder(

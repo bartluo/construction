@@ -7,9 +7,11 @@ import { Button } from "@/components/ui/button";
 import { StatusBadge, type StatusTone } from "@/components/ui/status-badge";
 import {
   createMaterialCostAllocation,
+  createMaterialCostReversal,
   describeApiError,
   getMaterialCostSummary,
   getSiteLogCostPreview,
+  type AllocationHistoryLine,
   type MaterialCostSourceLine,
   type MaterialCostSummary,
   type UsageCostPreview,
@@ -69,6 +71,13 @@ interface Confirmation {
   quantity: string;
 }
 
+interface ReversalConfirmation {
+  line: AllocationHistoryLine;
+  requestId: string;
+  quantity: string;
+  reason: string;
+}
+
 interface MaterialCostPanelProps {
   projectId: string;
 }
@@ -87,6 +96,10 @@ function newRequestId(): string {
  * 使用对应采购订单明细单价与税率独立计价，不跨出库流水取价、不套用其他来源单价。
  * 每次明确归集操作生成独立 request_id：同一来源分配可分批归集，同一 request_id 重试
  * 复用原请求身份，失败后重试沿用同一 request_id；项目切换时清空旧数据并丢弃迟到响应。
+ *
+ * P1-INTEGRATION-019：每条原归集记录可追加不可变冲正记录（全额/部分），冲正金额作为成本
+ * 冲减从已归集成本中扣除；冲正数量与原因必填，提交前二次确认，失败重试复用同一 request_id，
+ * 明确发起新冲正才生成新 request_id；已全部冲正的记录禁用冲正入口。
  */
 export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
   const [siteLogId, setSiteLogId] = useState("");
@@ -95,6 +108,8 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
   const [reloadToken, setReloadToken] = useState(0);
   const [pending, setPending] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<Confirmation | null>(null);
+  const [reversing, setReversing] = useState<ReversalConfirmation | null>(null);
+  const [reversalError, setReversalError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -104,6 +119,8 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
     setPreviews({ phase: "idle" });
     setPending(null);
     setConfirming(null);
+    setReversing(null);
+    setReversalError(null);
     setActionError(null);
     setNotice(null);
   }, [projectId]);
@@ -176,6 +193,39 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
     }
   }
 
+  async function submitReversal(confirmation: ReversalConfirmation) {
+    if (!projectId || pending !== null) return;
+    const { line, requestId, quantity: reversalQuantity, reason } = confirmation;
+    setPending(requestId);
+    setReversalError(null);
+    setActionError(null);
+    setNotice(null);
+    try {
+      const response = await createMaterialCostReversal(projectId, {
+        original_allocation_id: line.record.id,
+        request_id: requestId,
+        quantity: reversalQuantity,
+        reason,
+      });
+      const { record: reversal, idempotent_replay: replayed } = response.data;
+      setNotice(
+        replayed
+          ? `请求 ${requestId} 已冲正，返回既有冲正记录（成本冲减 ${reversal.amount} 元），未重复冲减。`
+          : `已冲正原归集记录 ${reversal.original_allocation_id}：冲减数量 ${reversal.quantity} ${line.record.unit}，成本冲减 ${reversal.amount} 元（操作 ${requestId}）。`,
+      );
+      setReversing(null);
+      setReloadToken((value) => value + 1);
+      window.dispatchEvent(
+        new CustomEvent("material-cost-allocations-updated", { detail: { projectId } }),
+      );
+    } catch (cause) {
+      // 失败/超时保留同一 requestId 与冲正参数，用户重试不会生成新冲正
+      setReversalError(describeApiError(cause).description);
+    } finally {
+      setPending(null);
+    }
+  }
+
   const summaryData = summary.phase === "ready" ? summary.data : null;
 
   return (
@@ -211,6 +261,10 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
               <div className="text-xl font-semibold">{money(summaryData.allocated_amount)}</div>
               <div className="text-xs text-muted-foreground">
                 记录 {summaryData.allocation_count} 条 · 数量 {summaryData.allocated_quantity}
+              </div>
+              <div className="text-xs text-muted-foreground">
+                成本冲减 {money(summaryData.reversed_amount)} 元 · 冲正数量{" "}
+                {summaryData.reversed_quantity} · 冲正 {summaryData.reversal_count} 条
               </div>
             </div>
             <div className="rounded-lg border p-3">
@@ -492,6 +546,148 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
                               金额不可核实：{source.amount_unverifiable_reason}
                             </p>
                           ) : null}
+                          {source.history.length > 0 ? (
+                            <div className="space-y-1">
+                              <h5 className="text-xs font-semibold">
+                                历史归集与冲正明细（冲正只追加，不修改原记录）
+                              </h5>
+                              <ul className="space-y-2 text-xs">
+                                {source.history.map((line) => {
+                                  const unit = line.record.unit;
+                                  const fullyReversed = line.remaining_quantity === "0.000";
+                                  const activeReversal =
+                                    reversing !== null &&
+                                    reversing.line.record.id === line.record.id
+                                      ? reversing
+                                      : null;
+                                  return (
+                                    <li
+                                      key={line.record.id}
+                                      className="space-y-1 rounded bg-background p-1.5"
+                                    >
+                                      <div>
+                                        原归集 <span className="font-mono">{line.record.id}</span> ·
+                                        操作 <span className="font-mono">{line.record.request_id}</span>{" "}
+                                        · 原数量 {quantity(line.record.quantity, unit)} · 原金额{" "}
+                                        {money(line.record.amount)} 元
+                                      </div>
+                                      <div>
+                                        已冲正 {quantity(line.reversed_quantity, unit)} · 成本冲减{" "}
+                                        {money(line.reversed_amount)} 元 · 剩余有效{" "}
+                                        {quantity(line.remaining_quantity, unit)} · 剩余金额{" "}
+                                        {money(line.remaining_amount)} 元
+                                      </div>
+                                      {line.reversals.length > 0 ? (
+                                        <ul className="space-y-0.5 pl-3">
+                                          {line.reversals.map((reversal) => (
+                                            <li key={reversal.id}>
+                                              冲正 <span className="font-mono">{reversal.id}</span> ·
+                                              数量 {quantity(reversal.quantity, unit)} · 成本冲减{" "}
+                                              {money(reversal.amount)} 元 · 原因 {reversal.reason} ·
+                                              订单明细 {reversal.order_line_id}
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      ) : null}
+                                      {activeReversal !== null ? (
+                                        <div
+                                          role="group"
+                                          aria-label="确认冲正原归集记录"
+                                          className="mt-1 rounded border p-2"
+                                        >
+                                          <label className="block">
+                                            本次冲正数量（最多 {line.remaining_quantity} {unit}）
+                                            <input
+                                              aria-label="冲正数量"
+                                              className={`${fieldClass} ml-2 w-28`}
+                                              value={activeReversal.quantity}
+                                              onChange={(event) =>
+                                                setReversing({
+                                                  ...activeReversal,
+                                                  quantity: event.target.value.trim(),
+                                                })
+                                              }
+                                            />
+                                          </label>
+                                          <label className="mt-1 block">
+                                            冲正原因（必填）
+                                            <input
+                                              aria-label="冲正原因"
+                                              className={`${fieldClass} ml-2 w-64`}
+                                              value={activeReversal.reason}
+                                              onChange={(event) =>
+                                                setReversing({
+                                                  ...activeReversal,
+                                                  reason: event.target.value,
+                                                })
+                                              }
+                                            />
+                                          </label>
+                                          <p className="mt-1">
+                                            确认冲正原归集记录 {line.record.id} 的数量{" "}
+                                            {quantity(activeReversal.quantity, unit)}
+                                            ？冲正金额按原单价与税率计算后作为成本冲减，从已归集成本中扣除；原记录不会被修改或删除。操作 ID{" "}
+                                            {activeReversal.requestId}。
+                                          </p>
+                                          {reversalError !== null ? (
+                                            <p role="alert" className="text-destructive">
+                                              提交未成功：{reversalError}。请复用当前操作 ID
+                                              重试，或取消后重新发起新冲正。
+                                            </p>
+                                          ) : null}
+                                          <div className="mt-2 flex gap-2">
+                                            <Button
+                                              type="button"
+                                              disabled={
+                                                pending !== null ||
+                                                activeReversal.quantity === "" ||
+                                                activeReversal.reason.trim() === ""
+                                              }
+                                              onClick={() => void submitReversal(activeReversal)}
+                                            >
+                                              {pending !== null
+                                                ? "提交中…"
+                                                : reversalError !== null
+                                                  ? "重试（复用原请求）"
+                                                  : "确认冲正"}
+                                            </Button>
+                                            <Button
+                                              type="button"
+                                              variant="outline"
+                                              disabled={pending !== null}
+                                              onClick={() => {
+                                                setReversing(null);
+                                                setReversalError(null);
+                                              }}
+                                            >
+                                              取消
+                                            </Button>
+                                          </div>
+                                        </div>
+                                      ) : (
+                                        <Button
+                                          type="button"
+                                          variant="outline"
+                                          disabled={fullyReversed || pending !== null}
+                                          onClick={() => {
+                                            setReversing({
+                                              line,
+                                              requestId: newRequestId(),
+                                              quantity: line.remaining_quantity,
+                                              reason: "",
+                                            });
+                                            setReversalError(null);
+                                          }}
+                                        >
+                                          {fullyReversed ? "已全额冲正" : "冲正该归集记录"}
+                                        </Button>
+                                      )}
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            </div>
+                          ) : null}
                           {source.records.length > 0 ? (
                             <div className="space-y-1">
                               <h5 className="text-xs font-semibold">历史归集明细（含操作 request_id）</h5>
@@ -506,8 +702,7 @@ export function MaterialCostPanel({ projectId }: MaterialCostPanelProps) {
                                 ))}
                               </ul>
                             </div>
-                          ) : null}
-                          <div className="flex flex-wrap items-center gap-3 text-xs">
+                          ) : null}                          <div className="flex flex-wrap items-center gap-3 text-xs">
                             {source.receipt_id ? (
                               <Link
                                 className="underline"
