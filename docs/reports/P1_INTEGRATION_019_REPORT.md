@@ -145,6 +145,8 @@
 | backend-ci | 51551909998 | compose-validate success / api-test success / worker-test success |
 | frontend-ci | 51551910042 | web-check success |
 
+两条工作流均在功能提交 `a41c10a` 上实际运行并成功。工作流按路径过滤（`apps/api/**`、`apps/worker/**`、`apps/web/**`），后续仅修改 `docs/reports/**` 的提交不会触发工作流，因此不存在对应的 Run。
+
 ## 12. 报告提交
 
 | 项 | 值 |
