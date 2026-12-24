@@ -151,3 +151,89 @@
 3. 人工费未分配单列仅用于防御性兼容历史数据；当前 021 分摊写入路径不会产生此类记录。
 4. 循环检测依赖测试替身构造异常层级（正常 WBS API 会阻止循环关系写入）。
 5. 前端金额展示使用后端返回字符串格式化，不在前端重新计算成本。
+
+## 十二、FIX-01：来源已变更明细丢失与未分配人工费少算
+
+### 12.1 缺陷
+
+验收在 `apps/api/app/modules/actual_cost.py` 确认两个缺陷：
+
+1. **来源已变更的人工费明细被丢弃。** `_labor_valid()` 对 `record.source_changed` 直接
+   `continue`，记录未进入 `by_task`，前端无法从真实 API 取得这些记录；节点级
+   `source_changed_labor_count` / `source_changed_labor_amount` 始终为 0；`_labor_line()` 还把
+   `status` 固定为 `valid`、`counted` 固定为 `True`。
+2. **未分配 WBS 的有效人工费导致项目总额少算。** 返回字典中
+   `"allocated": wbs_allocated`，遗漏了有效但无法关联本项目 WBS 任务的历史记录，使
+   `project_labor_cost` 与 `wbs_unallocated_labor_cost` 口径不一致。
+
+### 12.2 修复内容
+
+- `_labor_valid()`：
+  - 关联本项目有效 WBS 任务的记录（无论是否 `source_changed`）都进入该节点的 `labor_lines`；
+  - `source_changed=true` 的记录标记 `status="source_changed"`、`counted=false`，透传
+    `source_changed_reason`，不计入 `direct_labor_cost`、`descendant_labor_cost`、
+    `total_*` 与项目实际成本；
+  - 有效记录全部计入 `project_labor_cost`：有本项目任务的进入节点，无任务或任务不属于本项目
+    任务集合的进入 `wbs_unallocated_labor_cost` / `wbs_unallocated_labor_count`，不分配到根任务、
+    不丢弃、不进入任何节点；
+  - 返回 `"allocated": wbs_allocated + unallocated`，满足
+    `project_labor_cost = wbs_allocated_labor_cost + wbs_unallocated_labor_cost`。
+- `_labor_line()`：状态与计数按记录真实 `source_changed` / `source_changed_reason` 映射，
+  不臆造字段。
+- `_node()`：按节点直接人工费明细填写 `source_changed_labor_count` /
+  `source_changed_labor_amount`（仅统计本任务直接记录，不计入后代）。
+- 前端 `actual-cost-tree-panel.tsx`：新增「WBS 未分配人工费提示」，展示未分配有效人工费金额与
+  记录数、`项目人工费总额 = WBS 已分配 + WBS 未分配` 核对关系，以及来源已变更金额与数量不计入
+  有效成本。
+- 未改动材料归集 / 冲正口径、021 分摊规则、022 树形汇总规则与 `wbs_tree.py` 循环检测规则。
+
+### 12.3 新增测试
+
+后端 `apps/api/tests/test_actual_cost_tree.py`：
+
+- `test_source_changed_labor_excluded`（补充）：来源已变更记录仍出现在节点 `labor_lines`，
+  `status="source_changed"`、`counted=false`、原因非空；节点直接 / 合计人工费与综合成本为 0；
+  节点级与项目级来源变更数量金额准确；有效记录不受影响。
+- `test_labor_unassigned_task_not_in_any_node`（新增）：有效分摊记录关联不属于本项目的任务 ID 时，
+  不进入任何节点、不分配到根任务、不丢弃，进入 `wbs_unallocated_labor_cost` 与数量统计，
+  并计入 `project_labor_cost` / `project_actual_cost`。
+- `test_mixed_assigned_unassigned_changed_labor`（新增）：已分配 120.00 + 未分配 300.00 同时存在时
+  各项金额核对；支出更正后全部来源已变更，项目人工费、已分配、未分配均为 0，来源已变更数量金额
+  正确，节点来源变更统计与有效成本为 0 分别核对。
+
+前端 `apps/web/tests/components/actual-cost-tree.test.tsx`：
+
+- 「来源已变更的人工费明细明确标识」（补充）：真实返回的来源已变更记录显示在对应任务明细中，
+  标识正确，行金额全为 0，项目总额不受影响。
+- 「项目级未分配人工费提示正确且包含在项目人工费总额中」（新增）：未分配人工费金额与记录数、
+  项目人工费核对关系、来源已变更提示、人工费卡片金额。
+
+### 12.4 执行结果（真实）
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 023 专项 + 022 回归 | `pytest tests/test_actual_cost_tree.py tests/test_labor_cost_tree.py` | `43 passed`（023 26 项 + 022 17 项） |
+| 后端全量 | `pytest -q` | `1162 passed, 2 warnings in 235.70s` |
+| Ruff | `ruff check .` | `All checks passed!` |
+| Mypy | `mypy app` | `Success: no issues found in 72 source files` |
+| 前端专项 | `vitest run tests/components/actual-cost-tree.test.tsx` | `11 passed` |
+| 前端全量 | `vitest run --no-file-parallelism` | `37 files / 509 tests passed` |
+| ESLint | `eslint .` | 退出码 0 |
+| TypeScript | `tsc --noEmit` | 退出码 0 |
+| Next.js build | `next build`（先清理 `.next`） | 构建成功 |
+
+### 12.5 提交与 CI
+
+| 项目 | SHA / 编号 |
+| --- | --- |
+| FIX-01 基线 SHA | `a2d08a6d0f9c055e56dc58cfc7063ac3d3bd0cb3` |
+| FIX-01 功能提交 SHA | `e4198e35ab8e3122b0c72852a151e54f57586937` |
+| FIX-01 报告提交 SHA | 本报告独立提交，见 `docs(P1-INTEGRATION-023): FIX-01` 提交 |
+| backend-ci Run ID | `51613820103`（headSha `e4198e3`）：api-test success、worker-test success、compose-validate success |
+| frontend-ci Run ID | `51613820188`（headSha `e4198e3`）：web-check success |
+
+### 12.6 修复后已知限制
+
+- 未分配人工费单列仍为防御性兼容：当前 021 分摊写入路径只会关联本项目已校验任务，正常数据不会
+  产生未分配有效记录；测试通过测试替身覆盖该分支。
+- 来源已变更记录只在节点直接明细中展示，不参与后代 / 合计汇总，符合「不计入有效成本」口径。
