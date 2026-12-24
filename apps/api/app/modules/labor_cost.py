@@ -390,6 +390,16 @@ class InMemoryLaborCostConversionRepository:
             )
             return None if item is None else self._view(item)
 
+    def get_by_expense(
+        self, project_id: str, expense_id: str
+    ) -> LaborCostConversionRecord | None:
+        """按成本支出反查工资转换记录，供下游人工费分摊保留来源追溯。"""
+        with self._lock:
+            item = next(
+                (row for row in self._bucket(project_id) if row.expense_id == expense_id), None
+            )
+            return None if item is None else self._view(item)
+
     def _view(self, record: LaborCostConversionRecord) -> LaborCostConversionRecord:
         """当前快照 + 来源变更标记；不修改历史快照，也不修改成本支出。"""
         wage = self._labor.list_wages(record.project_id)

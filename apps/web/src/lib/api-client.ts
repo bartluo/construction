@@ -895,6 +895,162 @@ export function getCostAlerts(projectId: string) {
   return apiGetEnvelope<CostAlertReport>(`${costPath(projectId)}/alerts`);
 }
 
+// ---------------- 人工费成本支出 WBS 分摊（P1-INTEGRATION-021，运行时内存，重启即丢失） ----------------
+export type LaborAllocationStatus =
+  | "allocatable"
+  | "partial"
+  | "fully_allocated"
+  | "not_allocatable";
+
+export interface LaborAllocationExpenseRow {
+  expense_id: string;
+  expense_code: string;
+  expense_name: string;
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  expense_amount: string;
+  allocated_amount: string;
+  remaining_amount: string;
+  allocation_count: number;
+  status: LaborAllocationStatus;
+  status_label: string;
+  allocatable: boolean;
+  reason: string;
+  spent_on: string;
+  labor_conversion_id: string | null;
+  wage_id: string | null;
+  wage_code: string | null;
+  source_changed: boolean;
+  source_changed_reason: string;
+}
+
+export interface LaborAllocationRecord {
+  id: string;
+  project_id: string;
+  request_id: string;
+  expense_id: string;
+  expense_code: string;
+  expense_name: string;
+  expense_amount: string;
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  amount: string;
+  note: string;
+  labor_conversion_id: string | null;
+  wage_id: string | null;
+  wage_code: string | null;
+  source_fingerprint: string;
+  source_changed: boolean;
+  source_changed_reason: string;
+  created_at: string;
+}
+
+export interface LaborAllocationExpenseDetail {
+  expense: LaborAllocationExpenseRow;
+  records: LaborAllocationRecord[];
+  amount_rule: string;
+  status_rule: string;
+  boundary: string;
+}
+
+export interface WbsLaborCostLine {
+  allocation_id: string;
+  expense_id: string;
+  expense_code: string;
+  expense_name: string;
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  amount: string;
+  note: string;
+  wage_id: string | null;
+  wage_code: string | null;
+  labor_conversion_id: string | null;
+  source_changed: boolean;
+  created_at: string;
+}
+
+export interface WbsLaborCostSummary {
+  project_id: string;
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  actual_labor_cost: string;
+  line_count: number;
+  lines: WbsLaborCostLine[];
+  amount_rule: string;
+  boundary: string;
+}
+
+export interface ProjectLaborAllocationSummary {
+  project_id: string;
+  confirmed_labor_expense_amount: string;
+  allocated_amount: string;
+  unallocated_amount: string;
+  allocation_count: number;
+  expenses: LaborAllocationExpenseRow[];
+  tasks: WbsLaborCostSummary[];
+  amount_rule: string;
+  status_rule: string;
+  boundary: string;
+}
+
+export interface LaborAllocationInput {
+  expense_id: string;
+  wbs_task_id: string;
+  amount: string;
+  request_id: string;
+  note?: string;
+}
+
+export interface LaborAllocationResult {
+  record: LaborAllocationRecord;
+  idempotent_replay: boolean;
+}
+
+function laborAllocationPath(projectId: string): string {
+  return `${projectPath(projectId)}/labor-cost-allocations`;
+}
+
+export function listLaborAllocationExpenses(projectId: string) {
+  return apiGetEnvelope<LaborAllocationExpenseRow[]>(`${laborAllocationPath(projectId)}/expenses`);
+}
+
+export function getLaborAllocationExpense(projectId: string, expenseId: string) {
+  return apiGetEnvelope<LaborAllocationExpenseDetail>(
+    `${laborAllocationPath(projectId)}/expenses/${encodeURIComponent(expenseId)}`,
+  );
+}
+
+export function getWbsLaborCost(projectId: string, taskId: string) {
+  return apiGetEnvelope<WbsLaborCostSummary>(
+    `${laborAllocationPath(projectId)}/tasks/${encodeURIComponent(taskId)}`,
+  );
+}
+
+export function getLaborAllocationSummary(projectId: string) {
+  return apiGetEnvelope<ProjectLaborAllocationSummary>(
+    `${laborAllocationPath(projectId)}/summary`,
+  );
+}
+
+export async function createLaborAllocation(
+  projectId: string,
+  body: LaborAllocationInput,
+  options: ApiClientOptions = {},
+) {
+  return apiRequest<ApiEnvelope<LaborAllocationResult>>(
+    `${laborAllocationPath(projectId)}/records`,
+    { ...options, method: "POST", body },
+  );
+}
+
+
 // ---------------- 劳务工资转人工费成本（P1-INTEGRATION-020，运行时内存，重启即丢失） ----------------
 export type LaborCostConversionStatus =
   | "convertible"

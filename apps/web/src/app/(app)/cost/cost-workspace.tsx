@@ -9,6 +9,8 @@ import { PageHeader } from "@/components/ui/page-header";
 import { StatusBadge, type StatusTone } from "@/components/ui/status-badge";
 import { MaterialCostPanel } from "./material-cost-panel";
 import { LaborCostPanel } from "./labor-cost-panel";
+import { LaborAllocationPanel } from "./labor-allocation-panel";
+import { WbsLaborCostPanel } from "./wbs-labor-cost-panel";
 import {
   ApiClientError,
   cancelCostExpense,
@@ -399,6 +401,15 @@ export function CostWorkspace() {
     window.addEventListener("labor-cost-conversions-updated", onLaborCostConverted);
     return () =>
       window.removeEventListener("labor-cost-conversions-updated", onLaborCostConverted);
+  }, [projectId, reload]);
+
+  useEffect(() => {
+    function onLaborAllocated(event: Event) {
+      const detail = (event as CustomEvent<{ projectId?: string }>).detail;
+      if (detail?.projectId === projectId) reload();
+    }
+    window.addEventListener("labor-cost-allocations-updated", onLaborAllocated);
+    return () => window.removeEventListener("labor-cost-allocations-updated", onLaborAllocated);
   }, [projectId, reload]);
 
   async function run(action: () => Promise<unknown>) {
@@ -1603,6 +1614,10 @@ export function CostWorkspace() {
           <MaterialCostPanel projectId={projectId} />
 
           <LaborCostPanel projectId={projectId} />
+
+          <LaborAllocationPanel projectId={projectId} />
+
+          <WbsLaborCostPanel projectId={projectId} />
 
           <section aria-label="成本分析" className="space-y-4">
             <h2 className="text-lg font-semibold">成本分析</h2>
