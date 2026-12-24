@@ -324,7 +324,13 @@ describe("ActualCostTreePanel 综合成本树", () => {
             source_changed_labor_count: 1,
             source_changed_labor_amount: "250.00",
             labor_lines: [
-              laborLine({ allocation_id: "l-bad", amount: "250.00", status: "source_changed", counted: false }),
+              laborLine({
+                allocation_id: "l-bad",
+                amount: "250.00",
+                status: "source_changed",
+                counted: false,
+                source_changed_reason: "成本支出金额已更正，分摊记录来源发生变化",
+              }),
             ],
           }),
         ],
@@ -338,6 +344,41 @@ describe("ActualCostTreePanel 综合成本树", () => {
     fireEvent.click(await screen.findByRole("button", { name: "查看综合成本明细 1" }));
     const panel = await screen.findByLabelText("任务综合成本明细");
     expect(await within(panel).findByText("来源已变更，不计入有效成本")).toBeInTheDocument();
+    expect(within(panel).getByText(/EXP-0001/)).toBeInTheDocument();
+    expect(rowAmounts("1")).toEqual([
+      "0.00",
+      "0.00",
+      "0.00",
+      "0.00",
+      "0.00",
+      "0.00",
+      "0.00",
+    ]);
+    expect(screen.getByText("项目实际成本总额").parentElement).toHaveTextContent("2,300.00");
+  });
+
+  it("项目级未分配人工费提示正确且包含在项目人工费总额中", async () => {
+    vi.mocked(api.getActualCostTree).mockResolvedValue({
+      data: tree({
+        project_labor_cost: "1300.00",
+        wbs_allocated_labor_cost: "1000.00",
+        wbs_unallocated_labor_cost: "300.00",
+        wbs_unallocated_labor_count: 1,
+        source_changed_labor_count: 2,
+        source_changed_labor_amount: "450.00",
+      }),
+    });
+    render(<ActualCostTreePanel projectId="p1" />);
+    const hint = await screen.findByLabelText("WBS 未分配人工费提示");
+    const text = (hint.textContent ?? "").replace(/\s+/g, " ");
+    expect(text).toContain("WBS 未分配人工费 300.00（1 条有效分摊记录）");
+    expect(text).toContain(
+      "项目人工费总额 1,300.00 = WBS 已分配 1,000.00 + WBS 未分配 300.00",
+    );
+    expect(text).toContain("来源已变更 450.00（2 条）不计入有效成本");
+    expect(screen.getByText("人工费实际成本（有效分摊）").parentElement).toHaveTextContent(
+      "1,300.00",
+    );
   });
 
   it("加载中、错误、重试与空状态", async () => {

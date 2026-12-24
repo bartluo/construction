@@ -169,6 +169,14 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
             {money(data.wbs_unallocated_material_cost)}；材料冲正{" "}
             {money(data.material_reversed_amount)} 已从净额中扣除。
           </p>
+          <p aria-label="WBS 未分配人工费提示" className="mt-1 text-xs">
+            WBS 未分配人工费 {money(data.wbs_unallocated_labor_cost)}（
+            {data.wbs_unallocated_labor_count} 条有效分摊记录）；项目人工费总额{" "}
+            {money(data.project_labor_cost)} = WBS 已分配{" "}
+            {money(data.wbs_allocated_labor_cost)} + WBS 未分配{" "}
+            {money(data.wbs_unallocated_labor_cost)}；来源已变更{" "}
+            {money(data.source_changed_labor_amount)}（{data.source_changed_labor_count} 条）不计入有效成本。
+          </p>
         </div>
       ) : null}
       <DataTable

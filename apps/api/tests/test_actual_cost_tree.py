@@ -763,7 +763,9 @@ def test_unverifiable_material_not_fabricated(client: TestClient) -> None:
 def test_source_changed_labor_excluded(client: TestClient) -> None:
     ctx = _labor_context(client)
     task = _task(client, ctx["project"], "1", "D 区")
+    other = _task(client, ctx["project"], "2", "D 区-有效")
     _alloc(client, ctx, task["id"], "900.00")
+    _alloc(client, ctx, other["id"], "150.00")
     _data(
         client.post(
             f"{BASE}/{ctx['project']}/cost/expenses/{ctx['expense']['id']}/corrections",
@@ -772,10 +774,126 @@ def test_source_changed_labor_excluded(client: TestClient) -> None:
     )
     tree = _tree(client, ctx["project"])
     node = _node(tree, task["id"])
-    assert _amount(node["direct_labor_cost"]) == Decimal("0.00")
+    # FIX-01：来源已变更记录保留在节点直接明细中，标记 source_changed 且不计入成本
+    assert node["direct_labor_cost"] == "0.00"
+    assert node["total_labor_cost"] == "0.00"
+    assert node["total_actual_cost"] == "0.00"
+    assert len(node["labor_lines"]) == 1
+    line = node["labor_lines"][0]
+    assert line["status"] == "source_changed"
+    assert line["counted"] is False
+    assert line["source_changed_reason"]
+    assert _amount(line["amount"]) == Decimal("900.00")
+    assert node["source_changed_labor_count"] == 1
+    assert _amount(node["source_changed_labor_amount"]) == Decimal("900.00")
+    # 节点级来源变更不计入有效分摊记录数
+    assert node["direct_labor_count"] == 0
+    assert node["total_labor_count"] == 0
     assert _amount(tree["project_labor_cost"]) == Decimal("0.00")
-    assert tree["source_changed_labor_count"] == 1
-    assert _amount(tree["source_changed_labor_amount"]) == Decimal("900.00")
+    assert tree["source_changed_labor_count"] == 2
+    assert _amount(tree["source_changed_labor_amount"]) == Decimal("1050.00")
+    assert _amount(tree["project_actual_cost"]) == Decimal("0.00")
+
+
+def test_labor_unassigned_task_not_in_any_node(client: TestClient) -> None:
+    """有效人工费关联不属于本项目的任务 ID：不进入节点、不分配根任务、不丢弃。"""
+    ctx = _labor_context(client)
+    task = _task(client, ctx["project"], "1", "G 区")
+    assigned = _alloc(client, ctx, task["id"], "100.00")
+    foreign = _task(client, _project(client), "1", "外部任务")
+    service = client.app.state.actual_cost_service
+    original = service._labor
+    records = original.list_records(ctx["project"])
+    service._labor = _ForeignLaborSource(records, foreign["id"], {assigned["record"]["id"]})
+    try:
+        tree = _tree(client, ctx["project"])
+    finally:
+        service._labor = original
+    node = _node(tree, task["id"])
+    assert _amount(node["total_labor_cost"]) == Decimal("0.00")
+    assert node["labor_lines"] == []
+    assert {item["wbs_task_id"] for item in tree["nodes"]} == {task["id"]}
+    assert _amount(tree["wbs_allocated_labor_cost"]) == Decimal("0.00")
+    assert _amount(tree["wbs_unallocated_labor_cost"]) == Decimal("100.00")
+    assert tree["wbs_unallocated_labor_count"] == 1
+    assert _amount(tree["project_labor_cost"]) == Decimal("100.00")
+    assert _amount(tree["project_actual_cost"]) == Decimal("100.00")
+    assert _amount(tree["project_labor_cost"]) == (
+        _amount(tree["wbs_allocated_labor_cost"])
+        + _amount(tree["wbs_unallocated_labor_cost"])
+    )
+    assert assigned["record"]["wbs_task_id"] == task["id"]
+
+
+class _ForeignLaborSource:
+    """测试替身：把指定分摊记录的任务 ID 替换为不属于本项目的任务。"""
+
+    def __init__(self, records: list[Any], foreign_task_id: str, targets: set[str]) -> None:
+        self._records = records
+        self._foreign = foreign_task_id
+        self._targets = targets
+
+    def list_records(
+        self, project_id: str, *, expense_id: str | None = None, wbs_task_id: str | None = None
+    ) -> list[Any]:
+        items = [item for item in self._records if item.project_id == project_id]
+        if expense_id is not None:
+            items = [item for item in items if item.expense_id == expense_id]
+        if wbs_task_id is not None:
+            items = [item for item in items if item.wbs_task_id == wbs_task_id]
+        return [
+            item.model_copy(update={"wbs_task_id": self._foreign})
+            if item.id in self._targets
+            else item
+            for item in items
+        ]
+
+
+def test_mixed_assigned_unassigned_changed_labor(client: TestClient) -> None:
+    """已分配、未分配与来源已变更人工费并存时各项金额核对（FIX-01）。"""
+    ctx = _labor_context(client)
+    task = _task(client, ctx["project"], "1", "H 区")
+    _alloc(client, ctx, task["id"], "120.00")
+    unassigned = _alloc(client, ctx, task["id"], "300.00")
+    service = client.app.state.actual_cost_service
+    original = service._labor
+    records = original.list_records(ctx["project"])
+    service._labor = _ForeignLaborSource(
+        records, "not-a-project-task", {unassigned["record"]["id"]}
+    )
+    try:
+        tree = _tree(client, ctx["project"])
+    finally:
+        service._labor = original
+    node = _node(tree, task["id"])
+    assert _amount(node["direct_labor_cost"]) == Decimal("120.00")
+    assert _amount(node["total_labor_cost"]) == Decimal("120.00")
+    assert _amount(tree["wbs_allocated_labor_cost"]) == Decimal("120.00")
+    assert _amount(tree["wbs_unallocated_labor_cost"]) == Decimal("300.00")
+    assert tree["wbs_unallocated_labor_count"] == 1
+    assert _amount(tree["project_labor_cost"]) == Decimal("420.00")
+    assert _amount(tree["project_actual_cost"]) == Decimal("420.00")
+
+    _data(
+        client.post(
+            f"{BASE}/{ctx['project']}/cost/expenses/{ctx['expense']['id']}/corrections",
+            json={"corrected_amount": "88000.00", "reason": "更正工资金额"},
+        )
+    )
+    tree = _tree(client, ctx["project"])
+    assert _amount(tree["project_labor_cost"]) == Decimal("0.00")
+    assert _amount(tree["wbs_allocated_labor_cost"]) == Decimal("0.00")
+    assert _amount(tree["wbs_unallocated_labor_cost"]) == Decimal("0.00")
+    assert tree["wbs_unallocated_labor_count"] == 0
+    assert _amount(tree["project_actual_cost"]) == Decimal("0.00")
+    assert tree["source_changed_labor_count"] == 2
+    assert _amount(tree["source_changed_labor_amount"]) == Decimal("420.00")
+    changed_node = _node(tree, task["id"])
+    assert changed_node["source_changed_labor_count"] == 2
+    assert _amount(changed_node["source_changed_labor_amount"]) == Decimal("420.00")
+    assert all(line["counted"] is False for line in changed_node["labor_lines"])
+    assert _amount(changed_node["direct_labor_cost"]) == Decimal("0.00")
+    assert _amount(changed_node["total_actual_cost"]) == Decimal("0.00")
 
 
 # ==================== 15. 项目总额与净额一致 ====================

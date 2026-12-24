@@ -375,6 +375,13 @@ class ActualCostService:
     def _labor_valid(
         self, project_id: str, known: set[str]
     ) -> tuple[dict[str, list[WbsLaborCostLineOut]], dict[str, Any]]:
+        """按有效 / 来源已变更拆分人工费记录。
+
+        * ``source_changed=false``：计入有效成本；关联本项目任务则进入节点，否则单列为
+          WBS 未分配有效人工费（不自动分配到根任务、不丢弃）。
+        * ``source_changed=true``：明细保留在关联节点的 ``labor_lines`` 中并标记
+          ``counted=false``，不计入任何有效金额，仅按节点与项目分别统计数量和金额。
+        """
         records = self._labor.list_records(project_id)
         by_task: dict[str, list[WbsLaborCostLineOut]] = {}
         wbs_allocated = ZERO
@@ -383,17 +390,18 @@ class ActualCostService:
         valid_count = 0
         changed = [item for item in records if item.source_changed]
         for record in records:
+            if record.wbs_task_id in known:
+                by_task.setdefault(record.wbs_task_id, []).append(self._labor_line(record))
             if record.source_changed:
                 continue
             valid_count += 1
             if record.wbs_task_id in known:
-                by_task.setdefault(record.wbs_task_id, []).append(self._labor_line(record))
                 wbs_allocated = _money(wbs_allocated + record.amount)
             else:
                 unallocated = _money(unallocated + record.amount)
                 unallocated_count += 1
         return by_task, {
-            "allocated": wbs_allocated,
+            "allocated": _money(wbs_allocated + unallocated),
             "wbs_allocated": wbs_allocated,
             "unallocated": unallocated,
             "unallocated_count": unallocated_count,
@@ -403,6 +411,7 @@ class ActualCostService:
         }
 
     def _labor_line(self, record: LaborCostAllocationRecord) -> WbsLaborCostLineOut:
+        changed = record.source_changed
         return WbsLaborCostLineOut(
             allocation_id=record.id,
             expense_id=record.expense_id,
@@ -415,8 +424,9 @@ class ActualCostService:
             wage_id=record.wage_id,
             wage_code=record.wage_code,
             labor_conversion_id=record.labor_conversion_id,
-            status="valid",
-            counted=True,
+            status="source_changed" if changed else "valid",
+            counted=not changed,
+            source_changed_reason=record.source_changed_reason if changed else "",
             created_at=record.created_at.isoformat(),
         )
 
@@ -434,6 +444,9 @@ class ActualCostService:
         direct_labor = _money(
             sum((line.amount for line in labor_lines if line.counted), ZERO)
         )
+        changed_lines = [line for line in labor_lines if not line.counted]
+        changed_count = len(changed_lines)
+        changed_amount = _money(sum((line.amount for line in changed_lines), ZERO))
         return ActualCostNode(
             wbs_task_id=task.id,
             wbs_task_code=task.code,
@@ -450,6 +463,8 @@ class ActualCostService:
             total_labor_count=len([line for line in labor_lines if line.counted]),
             direct_actual_cost=_money(direct_material + direct_labor),
             total_actual_cost=_money(direct_material + direct_labor),
+            source_changed_labor_count=changed_count,
+            source_changed_labor_amount=changed_amount,
             material_lines=material_lines,
             labor_lines=labor_lines,
         )
