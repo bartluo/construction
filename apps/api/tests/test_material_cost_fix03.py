@@ -23,7 +23,11 @@ from fastapi.testclient import TestClient
 
 from app.core.config import get_settings
 from app.main import create_app
-from app.modules.material_cost_allocation import tax_inclusive_amount
+from app.modules.material_cost_allocation import (
+    _quantize_money,
+    _quantize_quantity,
+    tax_inclusive_amount,
+)
 from tests.test_material_cost_fix01 import (
     _allocate_cost,
     _curl,
@@ -432,3 +436,176 @@ def test_reversal_history_immutable(client: TestClient) -> None:
     stored = _reversals(client, ctx["project"])
     assert [item["id"] for item in stored] == [reversal["id"]]
     assert stored[0]["reason"] == reversal["reason"]
+
+
+# ---------------------------------------------------------------------------
+# FIX-01：分批冲正金额累计舍入不得超额（累计数量舍入差额法）
+# ---------------------------------------------------------------------------
+
+CENT_CTX_PRICE = "0.01"
+
+
+def _cents_ctx(client: TestClient) -> dict[str, Any]:
+    """原单价 0.01、来源数量 6 的可核实来源，原归集 1.000 时金额为 0.01。"""
+    return _issue_with_two_sources(client, price_a=CENT_CTX_PRICE, price_b="1")
+
+
+def _original_amount(record: dict[str, Any]) -> Decimal:
+    return tax_inclusive_amount(
+        Decimal(record["quantity"]), Decimal(record["unit_price"]), Decimal(record["tax_rate"])
+    )
+
+
+def _reversed_total(client: TestClient, ctx: dict[str, Any], record_id: str) -> Decimal:
+    return _quantize_money(
+        sum(
+            (
+                Decimal(item["amount"])
+                for item in _reversals(client, ctx["project"])
+                if item["original_allocation_id"] == record_id
+            ),
+            Decimal("0"),
+        )
+    )
+
+
+def test_split_reversal_cannot_exceed_original_amount(client: TestClient) -> None:
+    """FIX-01 场景 1-3：0.01 元原归集分两次各冲 0.500，累计冲减不超过 0.01 且剩余非负。"""
+    ctx = _cents_ctx(client)
+    original = _allocated(client, ctx, "1")
+    assert Decimal(original["amount"]) == Decimal("0.01")
+    first = _data(_rev(client, ctx, original["id"], quantity="0.5"), 201)["record"]
+    second = _data(_rev(client, ctx, original["id"], quantity="0.5"), 201)["record"]
+    assert Decimal(first["amount"]) == Decimal("0.01")
+    assert Decimal(second["amount"]) == Decimal("0.00")
+    total = _reversed_total(client, ctx, original["id"])
+    assert total == Decimal("0.01")
+    assert total <= _original_amount(original)
+
+    preview = _preview_of(client, ctx)
+    history = _history(ctx, preview, original["id"])
+    assert Decimal(history["reversed_amount"]) == Decimal("0.01")
+    assert Decimal(history["remaining_amount"]) == Decimal("0.00")
+    assert Decimal(history["remaining_quantity"]) == Decimal("0.000")
+    summary = _summary(client, ctx["project"])
+    assert Decimal(summary["allocated_amount"]) >= Decimal("0.00")
+    assert Decimal(summary["reversed_amount"]) == Decimal("0.01")
+
+
+@pytest.mark.parametrize(
+    "batches",
+    [
+        ("0.5", "0.5"),
+        ("0.333", "0.333", "0.334"),
+        ("0.1", "0.2", "0.3", "0.4"),
+        ("0.25", "0.25", "0.1", "0.15", "0.25"),
+    ],
+)
+def test_batches_match_single_cumulative_rounding(
+    client: TestClient, batches: tuple[str, ...]
+) -> None:
+    """FIX-01 场景 4：多批次冲正累计金额等于同一累计数量一次性舍入结果。"""
+    ctx = _cents_ctx(client)
+    original = _allocated(client, ctx, "1")
+    for quantity in batches:
+        _data(_rev(client, ctx, original["id"], quantity=quantity), 201)
+    cumulative = _quantize_quantity(sum((Decimal(item) for item in batches), Decimal("0")))
+    expected = tax_inclusive_amount(
+        cumulative, Decimal(original["unit_price"]), Decimal(original["tax_rate"])
+    )
+    assert _reversed_total(client, ctx, original["id"]) == expected
+    history = _history(ctx, _preview_of(client, ctx), original["id"])
+    assert Decimal(history["reversed_amount"]) == expected
+    assert Decimal(history["remaining_amount"]) >= Decimal("0.00")
+
+
+def test_taxed_split_reversal_matches_cumulative(client: TestClient) -> None:
+    """FIX-01 场景 5：含税单价分批冲正同样满足累计舍入一致性且不出现负净额。"""
+    ctx = _issue_with_two_sources(client, price_a="0.03", price_b="1")
+    original = _allocated(client, ctx, "1")
+    batches = ("0.333", "0.333", "0.334")
+    for quantity in batches:
+        _data(_rev(client, ctx, original["id"], quantity=quantity), 201)
+    expected = tax_inclusive_amount(
+        Decimal("1.000"), Decimal(original["unit_price"]), Decimal(original["tax_rate"])
+    )
+    assert _reversed_total(client, ctx, original["id"]) == expected
+    assert expected <= _original_amount(original)
+    summary = _summary(client, ctx["project"])
+    for group in ("by_category", "by_material", "by_wbs"):
+        for row in summary[group]:
+            assert Decimal(row["allocated_amount"]) >= Decimal("0.00"), group
+    assert Decimal(summary["allocated_amount"]) >= Decimal("0.00")
+
+
+def test_concurrent_reversals_amount_never_exceed(client: TestClient) -> None:
+    """FIX-01 场景 6：并发不同 request_id 冲正，累计金额不超过原金额。"""
+    ctx = _cents_ctx(client)
+    original = _allocated(client, ctx, "1")
+
+    def submit(_: int) -> int:
+        return int(_rev(client, ctx, original["id"], quantity="0.25").status_code)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        codes = list(pool.map(submit, range(5)))
+    assert codes.count(201) == 4
+    total = _reversed_total(client, ctx, original["id"])
+    assert total <= _original_amount(original)
+    assert Decimal(_summary(client, ctx["project"])["allocated_amount"]) >= Decimal("0.00")
+
+
+def test_concurrent_same_request_id_amount_not_double_counted(client: TestClient) -> None:
+    """FIX-01 场景 7：并发相同 request_id 只生成一条冲正记录，金额不重复累计。"""
+    ctx = _cents_ctx(client)
+    original = _allocated(client, ctx, "1")
+    request_id = uuid4().hex
+
+    def submit(_: int) -> int:
+        return int(_rev(client, ctx, original["id"], request_id=request_id).status_code)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        codes = list(pool.map(submit, range(4)))
+    assert set(codes) == {201}
+    records = _reversals(client, ctx["project"])
+    assert len(records) == 1
+    assert _reversed_total(client, ctx, original["id"]) == Decimal(records[0]["amount"])
+
+
+def test_cumulative_quantity_still_capped(client: TestClient) -> None:
+    """FIX-01 场景 8：金额累计修复不影响数量累计上限。"""
+    ctx = _cents_ctx(client)
+    original = _allocated(client, ctx, "1")
+    _data(_rev(client, ctx, original["id"], quantity="0.5"), 201)
+    response = _rev(client, ctx, original["id"], quantity="0.6")
+    assert response.status_code == 422, response.text
+    assert len(_reversals(client, ctx["project"])) == 1
+
+
+def test_summaries_never_negative_after_full_split(client: TestClient) -> None:
+    """FIX-01 场景 9：全额分批冲正后项目、WBS、分类、材料汇总均无负净成本。"""
+    ctx = _cents_ctx(client)
+    original = _allocated(client, ctx, "1")
+    for quantity in ("0.5", "0.5"):
+        _data(_rev(client, ctx, original["id"], quantity=quantity), 201)
+    summary = _summary(client, ctx["project"])
+    wbs = _wbs_cost(client, ctx["project"], ctx["task"]["id"])
+    assert Decimal(summary["allocated_amount"]) >= Decimal("0.00")
+    assert Decimal(wbs["allocated_amount"]) >= Decimal("0.00")
+    for group in ("by_category", "by_material", "by_wbs"):
+        for row in summary[group]:
+            assert Decimal(row["allocated_amount"]) >= Decimal("0.00"), group
+
+
+def test_released_quantity_and_reallocation_unaffected(client: TestClient) -> None:
+    """FIX-01 场景 10：冲正释放数量与重新归集行为不受金额修复影响。"""
+    ctx = _cents_ctx(client)
+    original = _allocated(client, ctx, "2")
+    _data(_rev(client, ctx, original["id"], quantity="1"), 201)
+    preview = _preview_of(client, ctx)
+    line = _line(ctx, preview)
+    assert Decimal(line["already_allocated_quantity"]) == Decimal("1.000")
+    assert Decimal(line["remaining_quantity"]) == Decimal("5.000")
+    reallocated = _allocated(client, ctx, "1")
+    assert reallocated["allocation_id"] == ctx["sources"][0]["allocation_id"]
+    assert Decimal(_summary(client, ctx["project"])["allocated_quantity"]) == Decimal("2.000")
+    assert Decimal(_summary(client, ctx["project"])["allocated_amount"]) >= Decimal("0.00")

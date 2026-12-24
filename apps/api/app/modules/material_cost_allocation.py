@@ -815,6 +815,33 @@ class InMemoryMaterialCostAllocationRepository:
                 raise BusinessRuleError(
                     f"冲正数量 {quantity} 超过原归集记录剩余可冲正数量 {remaining}"
                 )
+            # 累计数量舍入差额法：本次金额 = 累计目标金额 - 已冲正金额，
+            # 避免分批独立舍入导致累计冲减超过原归集金额；本次金额允许为 0.00
+            already_reversed_amount = _quantize_money(
+                sum(
+                    (
+                        item.amount
+                        for item in self._reversals.get(project_id, [])
+                        if item.original_allocation_id == original.id
+                    ),
+                    ZERO_MONEY,
+                )
+            )
+            cumulative_quantity = _quantize_quantity(already_reversed + quantity)
+            target_amount = tax_inclusive_amount(
+                cumulative_quantity, original.unit_price, original.tax_rate
+            )
+            amount = _quantize_money(target_amount - already_reversed_amount)
+            if amount < ZERO_MONEY:
+                raise BusinessRuleError("本次冲正金额不能为负数")
+            cumulative_amount = _quantize_money(already_reversed_amount + amount)
+            original_amount = tax_inclusive_amount(
+                original.quantity, original.unit_price, original.tax_rate
+            )
+            if cumulative_amount > original_amount:
+                raise BusinessRuleError("累计冲正金额不能超过原归集金额")
+            if _quantize_money(original_amount - cumulative_amount) < ZERO_MONEY:
+                raise BusinessRuleError("原归集记录剩余金额不能为负数")
             entry = MaterialCostReversalRecord(
                 id=uuid4().hex,
                 project_id=project_id,
@@ -824,7 +851,7 @@ class InMemoryMaterialCostAllocationRepository:
                 allocation_id=original.allocation_id,
                 request_id=data.request_id,
                 quantity=quantity,
-                amount=tax_inclusive_amount(quantity, original.unit_price, original.tax_rate),
+                amount=amount,
                 reason=data.reason,
                 unit_price=original.unit_price,
                 tax_rate=original.tax_rate,
