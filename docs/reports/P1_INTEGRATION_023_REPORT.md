@@ -15,7 +15,7 @@
 | --- | --- |
 | 实施前基线 SHA（main） | `a39fae6823f87d7a6c6adf1f0c2a7a39ab6f4d26` |
 | 功能提交 SHA | `9480faf13f2a17502d610ff49fa62b1b8c218653` |
-| 报告提交 SHA | 本报告独立提交，见提交历史中紧随 `9480faf` 的 `docs(P1-INTEGRATION-023)` 提交 |
+| 报告提交 SHA | `8c5d545e09d3cd2c03bc9f368d46c0e1066143bb` |
 | backend-ci Run ID | `51608162714`（headSha `9480faf`） |
 | frontend-ci Run ID | `51608162375`（headSha `9480faf`） |
 
