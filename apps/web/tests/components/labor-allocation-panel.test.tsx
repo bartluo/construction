@@ -176,6 +176,15 @@ function fillLine(index: number, taskId: string, amount: string) {
   });
 }
 
+/** 错误提示由“分摊失败：”前缀与批次文案组成，按 role="alert" 整体匹配。 */
+async function findAlert(pattern: RegExp): Promise<HTMLElement> {
+  return waitFor(() => {
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent ?? "").toMatch(pattern);
+    return alert;
+  });
+}
+
 describe("LaborAllocationPanel", () => {
   beforeEach(() => {
     vi.mocked(api.listLaborAllocationExpenses).mockReset();
@@ -300,16 +309,198 @@ describe("LaborAllocationPanel", () => {
     await openDraft();
     fillLine(0, "t1", "3000");
     fireEvent.click(screen.getByRole("button", { name: "提交人工费分摊" }));
-    const confirm = within(screen.getByTestId("confirm-dialog")).getByRole("button", {
-      name: "生成分摊记录",
-    });
-    fireEvent.click(confirm);
-    expect(await screen.findByText(/分摊失败/)).toBeInTheDocument();
-    fireEvent.click(confirm);
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "生成分摊记录" }),
+    );
+    await findAlert(/批次部分成功/);
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "重试失败行" }),
+    );
     await waitFor(() => expect(api.createLaborAllocation).toHaveBeenCalledTimes(2));
     const first = vi.mocked(api.createLaborAllocation).mock.calls[0][1].request_id;
     const second = vi.mocked(api.createLaborAllocation).mock.calls[1][1].request_id;
     expect(second).toBe(first);
+    expect(await screen.findByText(/分摊到 WBS 任务 1.1/)).toBeInTheDocument();
+  });
+
+  it("一次提交两个任务使用各自独立 request_id，金额与合计正确", async () => {
+    vi.mocked(api.createLaborAllocation).mockImplementation(async (_p, body) =>
+      allocationResult(body.wbs_task_id === "t1" ? "1.1" : "1.2"),
+    );
+    render(<LaborAllocationPanel projectId="p1" />);
+    await openDraft();
+    fillLine(0, "t1", "3000");
+    fireEvent.click(screen.getByRole("button", { name: "添加任务行" }));
+    fillLine(1, "t2", "1500.50");
+    fireEvent.click(screen.getByRole("button", { name: "提交人工费分摊" }));
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "生成分摊记录" }),
+    );
+    expect(await screen.findByText(/分摊到 WBS 任务 1.1、1.2/)).toBeInTheDocument();
+    expect(api.createLaborAllocation).toHaveBeenCalledTimes(2);
+    const [first, second] = vi.mocked(api.createLaborAllocation).mock.calls.map((call) => call[1]);
+    expect(first.wbs_task_id).toBe("t1");
+    expect(first.amount).toBe("3000");
+    expect(second.wbs_task_id).toBe("t2");
+    expect(second.amount).toBe("1500.50");
+    expect(first.request_id).not.toBe(second.request_id);
+    expect(first.request_id).not.toContain("t1");
+    expect(first.request_id.length).toBeGreaterThanOrEqual(16);
+  });
+
+  it("第二条失败时显示部分成功、明确已成功行与失败行", async () => {
+    vi.mocked(api.createLaborAllocation).mockImplementation(async (_p, body) => {
+      if (body.wbs_task_id === "t2") throw new Error("网络超时");
+      return allocationResult("1.1");
+    });
+    render(<LaborAllocationPanel projectId="p1" />);
+    await openDraft();
+    fillLine(0, "t1", "3000");
+    fireEvent.click(screen.getByRole("button", { name: "添加任务行" }));
+    fillLine(1, "t2", "1500.50");
+    fireEvent.click(screen.getByRole("button", { name: "提交人工费分摊" }));
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "生成分摊记录" }),
+    );
+    const alert = await findAlert(/批次部分成功/);
+    expect(alert).toHaveTextContent(/已成功 1\/2 行/);
+    expect(alert).toHaveTextContent(/成功任务 1\.1/);
+    expect(alert).toHaveTextContent(/1\.2 模板工程/);
+    // 未显示完整成功提示
+    expect(screen.queryByText(/已按 2 条记录/)).not.toBeInTheDocument();
+    // 重试文案只包含失败行
+    const dialog = screen.getByTestId("confirm-dialog");
+    expect(within(dialog).getByText(/生成 1 条分摊记录，合计 1,500\.50 元/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/已成功的 1 行不会重复创建/)).toBeInTheDocument();
+  });
+
+  it("重试只提交失败行并复用其原 request_id，成功后不重复创建记录", async () => {
+    let secondAttempts = 0;
+    vi.mocked(api.createLaborAllocation).mockImplementation(async (_p, body) => {
+      if (body.wbs_task_id === "t2") {
+        secondAttempts += 1;
+        if (secondAttempts === 1) throw new Error("网络超时");
+      }
+      return allocationResult(body.wbs_task_id === "t1" ? "1.1" : "1.2");
+    });
+    render(<LaborAllocationPanel projectId="p1" />);
+    await openDraft();
+    fillLine(0, "t1", "3000");
+    fireEvent.click(screen.getByRole("button", { name: "添加任务行" }));
+    fillLine(1, "t2", "1500.50");
+    fireEvent.click(screen.getByRole("button", { name: "提交人工费分摊" }));
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "生成分摊记录" }),
+    );
+    await findAlert(/批次部分成功/);
+    const firstPass = vi.mocked(api.createLaborAllocation).mock.calls.map((call) => call[1]);
+    expect(firstPass).toHaveLength(2);
+
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "重试失败行" }),
+    );
+    expect(await screen.findByText(/已按 2 条记录将人工费成本分摊到 WBS 任务 1\.1、1\.2/)).toBeInTheDocument();
+    const calls = vi.mocked(api.createLaborAllocation).mock.calls.map((call) => call[1]);
+    // 重试只提交第二行，且复用原 request_id，不产生第三条记录
+    expect(calls).toHaveLength(3);
+    expect(calls[2].wbs_task_id).toBe("t2");
+    expect(calls[2].request_id).toBe(firstPass[1].request_id);
+    expect(calls[2].request_id).not.toBe(firstPass[0].request_id);
+    expect(new Set(calls.map((item) => item.request_id)).size).toBe(2);
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+  });
+
+  it("重试时失败行用原 request_id 成功，已成功行由后端幂等返回原记录", async () => {
+    const seen = new Map<string, string>();
+    let secondAttempts = 0;
+    vi.mocked(api.createLaborAllocation).mockImplementation(async (_p, body) => {
+      const code = body.wbs_task_id === "t1" ? "1.1" : "1.2";
+      const replay = seen.has(body.request_id);
+      if (body.wbs_task_id === "t2" && !replay) {
+        secondAttempts += 1;
+        if (secondAttempts === 1) throw new Error("网络超时");
+      }
+      seen.set(body.request_id, code);
+      const result = allocationResult(code);
+      return { data: { ...result.data, idempotent_replay: replay } };
+    });
+    render(<LaborAllocationPanel projectId="p1" />);
+    await openDraft();
+    fillLine(0, "t1", "3000");
+    fireEvent.click(screen.getByRole("button", { name: "添加任务行" }));
+    fillLine(1, "t2", "1500.50");
+    fireEvent.click(screen.getByRole("button", { name: "提交人工费分摊" }));
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "生成分摊记录" }),
+    );
+    await findAlert(/批次部分成功/);
+    const firstPass = vi.mocked(api.createLaborAllocation).mock.calls.map((call) => call[1]);
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "重试失败行" }),
+    );
+    expect(await screen.findByText(/已按 2 条记录/)).toBeInTheDocument();
+    const retryCall = vi.mocked(api.createLaborAllocation).mock.calls[2][1];
+    expect(retryCall.request_id).toBe(firstPass[1].request_id);
+    // 每条 request_id 仅对应一个任务，后端幂等表内共 2 条记录
+    expect(seen.size).toBe(2);
+    expect(new Set(seen.values())).toEqual(new Set(["1.1", "1.2"]));
+  });
+
+  it("项目切换时旧批次及其 request_id 状态清理", async () => {
+    vi.mocked(api.createLaborAllocation).mockImplementation(async (_p, body) => {
+      if (body.wbs_task_id === "t2") throw new Error("网络超时");
+      return allocationResult("1.1");
+    });
+    const { rerender } = render(<LaborAllocationPanel projectId="p1" />);
+    await openDraft();
+    fillLine(0, "t1", "3000");
+    fireEvent.click(screen.getByRole("button", { name: "添加任务行" }));
+    fillLine(1, "t2", "1500.50");
+    fireEvent.click(screen.getByRole("button", { name: "提交人工费分摊" }));
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "生成分摊记录" }),
+    );
+    await findAlert(/批次部分成功/);
+    rerender(<LaborAllocationPanel projectId="p2" />);
+    await screen.findByText(/分摊明细：EXP-0001/);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+    // 新项目重新录入并使用新的 request_id，不复用旧批次
+    fillLine(0, "t1", "500");
+    fireEvent.click(screen.getByRole("button", { name: "提交人工费分摊" }));
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "生成分摊记录" }),
+    );
+    await waitFor(() => expect(api.createLaborAllocation).toHaveBeenCalledTimes(3));
+    const calls = vi.mocked(api.createLaborAllocation).mock.calls;
+    expect(calls[2][0]).toBe("p2");
+    expect(calls[2][1].request_id).not.toBe(calls[0][1].request_id);
+    expect(calls[2][1].request_id).not.toBe(calls[1][1].request_id);
+    expect(await screen.findByText(/已按 1 条记录/)).toBeInTheDocument();
+  });
+
+  it("已成功的行在重试后不会被再次提交（后端幂等不会被重复调用）", async () => {
+    vi.mocked(api.createLaborAllocation).mockImplementation(async (_p, body) => {
+      if (body.wbs_task_id === "t2") throw new Error("网络超时");
+      return allocationResult("1.1");
+    });
+    render(<LaborAllocationPanel projectId="p1" />);
+    await openDraft();
+    fillLine(0, "t1", "3000");
+    fireEvent.click(screen.getByRole("button", { name: "添加任务行" }));
+    fillLine(1, "t2", "1500.50");
+    fireEvent.click(screen.getByRole("button", { name: "提交人工费分摊" }));
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "生成分摊记录" }),
+    );
+    await findAlert(/批次部分成功/);
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "重试失败行" }),
+    );
+    await waitFor(() => expect(api.createLaborAllocation).toHaveBeenCalledTimes(3));
+    const taskIds = vi.mocked(api.createLaborAllocation).mock.calls.map((call) => call[1].wbs_task_id);
+    expect(taskIds).toEqual(["t1", "t2", "t2"]);
+    await findAlert(/重试后仍有 1 行失败/);    expect(screen.queryByText(/已按 2 条记录/)).not.toBeInTheDocument();
   });
 
   it("项目切换清空选择、录入明细与错误状态", async () => {
@@ -321,13 +512,13 @@ describe("LaborAllocationPanel", () => {
     fireEvent.click(
       within(screen.getByTestId("confirm-dialog")).getByRole("button", { name: "生成分摊记录" }),
     );
-    await screen.findByText(/分摊失败/);
+    await findAlert(/批次部分成功/);
 
     vi.mocked(api.listLaborAllocationExpenses).mockResolvedValue({
       data: [expenseRow({ expense_id: "e9", expense_code: "EXP-9009", allocated_amount: "0.00", allocation_count: 0, status: "allocatable", status_label: "可分摊" })],
     });
     rerender(<LaborAllocationPanel projectId="p2" />);
-    expect(screen.queryByText(/分摊失败/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
     expect(screen.queryByText(/分摊明细：EXP-0001/)).not.toBeInTheDocument();
     await screen.findByText("EXP-9009");

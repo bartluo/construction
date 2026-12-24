@@ -347,6 +347,65 @@ def test_request_id_conflict_rejected(client: TestClient) -> None:
     assert "request_id 已存在但请求参数不同" in message
 
 
+def test_batch_lines_with_distinct_request_ids(client: TestClient) -> None:
+    """FIX-01：同一批次每行独立 request_id，各任务独立成功，失败行用原 request_id 重试。"""
+    ctx = _ctx(client)
+    task_b = _task(client, ctx["project"], code="1.2", name="模板工程")
+    first_id, second_id = uuid4().hex, uuid4().hex
+    first = _data(
+        _alloc(
+            client, ctx["project"], ctx["expense"]["id"], ctx["task"]["id"], "3000.00",
+            request_id=first_id, note="首层钢筋",
+        ),
+        201,
+    )
+    assert first["record"]["wbs_task_id"] == ctx["task"]["id"]
+    # 第二行首次失败：任务属于其他项目，不留下记录
+    other_project = _project(client)
+    _error(
+        _alloc(
+            client, ctx["project"], ctx["expense"]["id"], other_project, "1500.50",
+            request_id=second_id, note="模板",
+        ),
+        404,
+    )
+    # 用原 request_id 与正确任务重试失败行成功
+    second = _data(
+        _alloc(
+            client, ctx["project"], ctx["expense"]["id"], task_b["id"], "1500.50",
+            request_id=second_id, note="模板",
+        ),
+        201,
+    )
+    assert second["idempotent_replay"] is False
+    # 同 request_id 改金额仍被指纹校验拒绝
+    message = _error(
+        _alloc(
+            client, ctx["project"], ctx["expense"]["id"], task_b["id"], "1600.00",
+            request_id=second_id, note="模板",
+        ),
+        422,
+    )
+    assert "request_id 已存在但请求参数不同" in message
+    # 已成功行以原 request_id 幂等返回原记录，不重复创建
+    replay = _data(
+        _alloc(
+            client, ctx["project"], ctx["expense"]["id"], ctx["task"]["id"], "3000.00",
+            request_id=first_id, note="首层钢筋",
+        ),
+        201,
+    )
+    assert replay["idempotent_replay"] is True
+    assert replay["record"]["id"] == first["record"]["id"]
+    records = _data(client.get(f"{BASE}/{ctx['project']}/labor-cost-allocations/records"))
+    assert len(records) == 2
+    assert {item["wbs_task_id"] for item in records} == {ctx["task"]["id"], task_b["id"]}
+    assert Decimal(second["record"]["amount"]) == Decimal("1500.50")
+    row = _expense_row(client, ctx["project"], ctx["expense"]["id"])
+    assert Decimal(row["allocated_amount"]) == Decimal("4500.50")
+    assert Decimal(row["remaining_amount"]) == Decimal("5499.50")
+
+
 def test_concurrent_same_request_id_single_record(client: TestClient) -> None:
     ctx = _ctx(client)
     request_id = uuid4().hex

@@ -67,10 +67,26 @@ interface DraftLine {
   note: string;
 }
 
+/** 批次中的一行：每行绑定独立 request_id，失败重试始终复用该行原 request_id。 */
+interface BatchLine extends DraftLine {
+  requestId: string;
+}
+
+/** 行级结果：成功行记录后端返回的任务编码，失败行保留可重试原因。 */
+interface BatchLineResult {
+  requestId: string;
+  taskId: string;
+  amount: string;
+  status: "success" | "failed";
+  taskCode: string;
+  message: string;
+}
+
 interface PendingSubmit {
   expenseId: string;
-  lines: DraftLine[];
-  requestId: string;
+  expenseCode: string;
+  lines: BatchLine[];
+  results: BatchLineResult[];
 }
 
 const TASK_STATUS_LABELS: Record<string, string> = {
@@ -229,41 +245,99 @@ export function LaborAllocationPanel({ projectId }: LaborAllocationPanelProps) {
     }
     setActionError(null);
     setNotice(null);
-    setConfirming({ expenseId: selectedRow.expense_id, lines, requestId: newRequestId() });
+    // 二次确认时一次性生成整批请求 ID：每行独立 UUID，重试时原样复用
+    setConfirming({
+      expenseId: selectedRow.expense_id,
+      expenseCode: selectedRow.expense_code,
+      lines: lines.map((line) => ({ ...line, requestId: newRequestId() })),
+      results: [],
+    });
   }
 
+  /**
+   * 逐行提交分摊：每行使用该行独立 request_id，后端按 (支出, 任务, 金额, 说明) 做幂等指纹校验。
+   *
+   * 重试（payload.results 非空）只提交仍失败的行，并复用其原 request_id；
+   * 已成功的行不会再次提交，因此不会重复创建记录。全部行成功才显示完整成功提示。
+   */
   async function submit(payload: PendingSubmit) {
     if (!projectId || pending !== null) return;
     setPending(payload);
     setActionError(null);
     setNotice(null);
-    const codes: string[] = [];
+    const retry = payload.results.length > 0;
+    const done = new Map(
+      payload.results.filter((item) => item.status === "success").map((item) => [item.requestId, item]),
+    );
+    const results: BatchLineResult[] = [];
+    const failed: string[] = [];
+    let succeededNow = 0;
     try {
       for (const line of payload.lines) {
-        const response = await createLaborAllocation(projectId, {
-          expense_id: payload.expenseId,
-          wbs_task_id: line.taskId,
-          amount: line.amount.trim(),
-          request_id: payload.requestId,
-          note: line.note,
-        });
-        codes.push(response.data.record.wbs_task_code);
+        if (done.has(line.requestId)) continue;
+        try {
+          const response = await createLaborAllocation(projectId, {
+            expense_id: payload.expenseId,
+            wbs_task_id: line.taskId,
+            amount: line.amount.trim(),
+            request_id: line.requestId,
+            note: line.note,
+          });
+          results.push({
+            requestId: line.requestId,
+            taskId: line.taskId,
+            amount: line.amount.trim(),
+            status: "success",
+            taskCode: response.data.record.wbs_task_code,
+            message: "",
+          });
+          succeededNow += 1;
+        } catch (cause) {
+          const message = describeApiError(cause).description;
+          results.push({
+            requestId: line.requestId,
+            taskId: line.taskId,
+            amount: line.amount.trim(),
+            status: "failed",
+            taskCode: "",
+            message,
+          });
+          failed.push(`${taskLabel(line.taskId)}：${message}`);
+        }
       }
-      setNotice(
-        `已按 ${payload.lines.length} 条记录将人工费成本分摊到 WBS 任务 ${codes.join("、")}，` +
-          "分摊记录不可修改；WBS 任务人工费实际成本与项目分摊汇总已刷新。",
-      );
-      setConfirming(null);
-      setDraft([{ taskId: "", amount: "", note: "" }]);
+      const all = [...done.values(), ...results];
+      const successCodes = all.filter((item) => item.status === "success").map((item) => item.taskCode);
+      const total = payload.lines.length;
       setReloadToken((value) => value + 1);
       window.dispatchEvent(
         new CustomEvent("labor-cost-allocations-updated", { detail: { projectId } }),
       );
-    } catch (cause) {
-      setActionError(describeApiError(cause).description);
+      if (failed.length === 0) {
+        setNotice(
+          `已按 ${total} 条记录将人工费成本分摊到 WBS 任务 ${successCodes.join("、")}，` +
+            "分摊记录不可修改；WBS 任务人工费实际成本与项目分摊汇总已刷新。" +
+            (retry && succeededNow === 0 ? "（本次为幂等重试，未重复创建记录）" : ""),
+        );
+        setConfirming(null);
+        setDraft([{ taskId: "", amount: "", note: "" }]);
+      } else {
+        // 部分成功：保留批次与已成功行，仅失败行可再次确认重试
+        setConfirming({ ...payload, results: all });
+        setActionError(
+          `${retry ? "重试后仍有" : "批次部分成功："} ${failed.length} 行失败，` +
+            `已成功 ${all.length - failed.length}/${total} 行` +
+            `（成功任务 ${successCodes.join("、") || "无"}）。失败行：${failed.join("；")}。` +
+            "已成功的行不会重复创建，可再次确认仅重试失败行。",
+        );
+      }
     } finally {
       setPending(null);
     }
+  }
+
+  function taskLabel(taskId: string): string {
+    const task = tasks.find((item) => item.id === taskId);
+    return task ? `${task.code} ${task.name}` : taskId;
   }
 
   return (
@@ -499,20 +573,11 @@ export function LaborAllocationPanel({ projectId }: LaborAllocationPanelProps) {
 
       <ConfirmDialog
         open={confirming !== null}
-        title="确认提交人工费 WBS 分摊"
-        description={
-          confirming
-            ? `将为支出 ${selectedRow?.expense_code ?? ""} 生成 ${confirming.lines.length} 条分摊记录，合计 ${money(
-                (confirming.lines
-                  .reduce((sum, line) => sum + (toCents(line.amount) ?? 0), 0) /
-                  100
-                ).toFixed(2),
-              )} 元。分摊记录生成后不可修改，也不代表付款；剩余 ${money(
-                selectedRow?.remaining_amount,
-              )} 元不会被自动分配。`
-            : undefined
+        title={
+          confirming && confirming.results.length > 0 ? "确认重试失败的分摊行" : "确认提交人工费 WBS 分摊"
         }
-        confirmText="生成分摊记录"
+        description={confirming ? confirmDescription(confirming, selectedRow) : undefined}
+        confirmText={confirming && confirming.results.length > 0 ? "重试失败行" : "生成分摊记录"}
         isConfirming={pending !== null}
         onCancel={() => {
           if (pending !== null) return;
@@ -523,5 +588,29 @@ export function LaborAllocationPanel({ projectId }: LaborAllocationPanelProps) {
         }}
       />
     </section>
+  );
+}
+
+/** 确认文案：首次提交列出整批；重试只列出仍失败的行，并说明已成功行不会重复创建。 */
+function confirmDescription(
+  batch: PendingSubmit,
+  row: LaborAllocationExpenseRow | null,
+): string {
+  const done = new Set(
+    batch.results.filter((item) => item.status === "success").map((item) => item.requestId),
+  );
+  const todo = batch.lines.filter((line) => !done.has(line.requestId));
+  const cents = todo.reduce((sum, line) => sum + (toCents(line.amount) ?? 0), 0);
+  const retry = batch.results.length > 0;
+  return (
+    `将为支出 ${row?.expense_code ?? batch.expenseCode} 生成 ${todo.length} 条分摊记录，合计 ${money(
+      (cents / 100).toFixed(2),
+    )} 元。每条记录使用独立请求编号，` +
+    (retry
+      ? `已成功的 ${done.size} 行不会重复创建，仅重试失败行。`
+      : "重试失败行时沿用原请求编号。") +
+    `分摊记录生成后不可修改，也不代表付款；剩余 ${money(
+      row?.remaining_amount,
+    )} 元不会被自动分配。`
   );
 }
