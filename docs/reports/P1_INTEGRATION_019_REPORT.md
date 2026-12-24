@@ -9,6 +9,7 @@
 | 实施前远程 HEAD | `8a9243e1310179916584b292b6bdb122636658dc` docs(reports): record material cost partial allocation fix |
 | 功能提交 | `a41c10a6ae9ee4da02d845b20dd4a45d6c4f258e` feat(integration): add immutable material cost allocation reversals |
 | 报告提交 | `459690a5e675f90a09251da14af42da432d3cd66` docs(reports): record material cost allocation reversal closure |
+| FIX-01 修复提交 | `3fac593d41d55f7eeb1597ffe5b3bd561e96b8c0` fix(integration): use cumulative rounding for split material cost reversals |
 
 本阶段未重审、未回退 P1-INTEGRATION-001 至 018 的已验收范围；直接复用 016 使用记录 ↔ 出库流水显式关联、017 出库 ↔ 入库来源分配记录、018 逐来源计价与 `request_id` 操作级幂等归集。
 
@@ -55,7 +56,10 @@
 
 1. 冲正数量必须大于 0（`Decimal` 3 位量化，`ROUND_HALF_UP`）。
 2. 冲正数量不得超过原归集记录尚未冲正的数量。
-3. 冲正金额 = `tax_inclusive_amount(冲正数量, 原单价, 原税率)`，2 位 `ROUND_HALF_UP`，与 018 计价函数完全一致。
+3. 冲正金额采用**累计数量舍入差额法**（FIX-01 修正）：在 `RLock` 临界区内计算
+   `target_amount = tax_inclusive_amount(累计冲正数量, 原单价, 原税率)`，
+   本次金额 = `target_amount − 已冲正金额`，2 位 `ROUND_HALF_UP`，与 018 计价函数完全一致。
+   校验本次金额 ≥ 0、累计冲减金额 ≤ 原归集金额、剩余金额 ≥ 0。本次金额允许为 `0.00`（合法的累计舍入结果）。
 4. 冲正金额在业务记录中以正数保存，汇总时扣除。
 5. 同一原记录允许分多次冲正，累计数量不得超过原记录归集数量。
 6. 已全部冲正的原记录再次冲正返回 422。
@@ -128,9 +132,9 @@
 
 | 项目 | 结果 |
 | --- | --- |
-| 019 后端专项 `test_material_cost_fix03.py` | 22 passed |
+| 019 后端专项 `test_material_cost_fix03.py`（含 FIX-01 新增 11 项） | 33 passed |
 | 018 全部专项回归（`test_material_cost_allocation.py` + fix01 + fix02） | 57 passed |
-| 后端全量测试 | 1058 passed |
+| 后端全量测试 | 1069 passed |
 | 前端全量测试（`vitest run --no-file-parallelism`） | 33 files / 467 passed |
 | Ruff（`apps/api`） | All checks passed |
 | Mypy（`apps/api` app） | Success: no issues found in 65 source files |
@@ -140,18 +144,20 @@
 
 ## 11. GitHub Actions
 
-| 工作流 | Run ID | Job 结果 |
-| --- | --- | --- |
-| backend-ci | 51551909998 | compose-validate success / api-test success / worker-test success |
-| frontend-ci | 51551910042 | web-check success |
+| 提交 | 工作流 | Run ID | Job 结果 |
+| --- | --- | --- | --- |
+| `a41c10a` | backend-ci | 51551909998 | compose-validate success / api-test success / worker-test success |
+| `a41c10a` | frontend-ci | 51551910042 | web-check success |
+| `3fac593`（FIX-01） | backend-ci | 51560080618 | compose-validate success / api-test success / worker-test success |
 
-两条工作流均在功能提交 `a41c10a` 上实际运行并成功。工作流按路径过滤（`apps/api/**`、`apps/worker/**`、`apps/web/**`），后续仅修改 `docs/reports/**` 的提交不会触发工作流，因此不存在对应的 Run。
+FIX-01 仅修改 `apps/api/**`，按路径过滤不触发 frontend-ci，因此该提交无 frontend Run；前端最近一次真实运行即 `a41c10a` 上的 51551910042（success），FIX-01 后本地已重新执行前端全量测试、ESLint、TypeScript 与 production build 并全部通过。工作流按路径过滤（`apps/api/**`、`apps/worker/**`、`apps/web/**`），后续仅修改 `docs/reports/**` 的提交不会触发工作流。
 
 ## 12. 报告提交
 
 | 项 | 值 |
 | --- | --- |
-| 报告提交 SHA | `459690a5e675f90a09251da14af42da432d3cd66` |
+| 报告提交 SHA（019 主体） | `459690a5e675f90a09251da14af42da432d3cd66` |
+| FIX-01 修复提交 SHA | `3fac593d41d55f7eeb1597ffe5b3bd561e96b8c0` fix(integration): use cumulative rounding for split material cost reversals |
 
 ## 13. 数据库与治理边界
 
@@ -167,3 +173,57 @@
 - 冲正记录尚未持久化到数据库（需单独的数据持久化授权阶段）；
 - 未实现冲正审批工作流，冲正由用户显式发起并记录操作 `request_id` 与原因；
 - 未提供修改或删除冲正记录的入口，历史冲正记录不可修改。
+
+## 15. FIX-01：分批冲正金额累计舍入超额修复
+
+### 15.1 缺陷
+
+同一原归集记录分多次冲正时，原实现每次按本次数量独立 `ROUND_HALF_UP` 舍入后直接累加。原归集数量 `1.000`、单价 `0.01`、税率 `0`、原金额 `0.01`，两次各冲正 `0.500` 时每次独立舍入均为 `0.01`，累计冲减 `0.02` 超过原归集金额，净成本变为负数。
+
+### 15.2 修复算法（累计数量舍入差额法）
+
+全部步骤在同一 `RLock` 临界区内完成：
+
+1. 查询该原归集记录已冲正数量与已冲正金额；
+2. 计算本次冲正后的累计冲正数量 `cumulative_quantity = 已冲正数量 + 本次数量`；
+3. 计算累计目标金额 `target_amount = tax_inclusive_amount(cumulative_quantity, 原单价, 原税率)`；
+4. 本次冲正金额 `amount = target_amount − 已冲正金额`；
+5. 校验：本次数量 > 0、累计数量 ≤ 原归集数量、本次金额 ≥ 0、累计冲正金额 ≤ 原归集金额、剩余金额 ≥ 0；
+6. 原子追加本次数量、金额、请求指纹与冲正记录。
+
+同一 `request_id` 重试仍优先返回原冲正记录，不重新计算、不追加。本次金额允许为 `0.00`（合法的累计舍入差额），不拒绝该数量冲正，也不人为补足一分钱；冲正记录仍保留真实数量、原因与操作 ID。
+
+### 15.3 修改文件
+
+| 文件 | 变更 |
+| --- | --- |
+| `apps/api/app/modules/material_cost_allocation.py` | `reverse()` 改为累计数量舍入差额法并新增金额与剩余金额校验 |
+| `apps/api/tests/test_material_cost_fix03.py` | 新增 11 项 FIX-01 金额边界专项（含 4 组参数化批次一致性） |
+
+### 15.4 新增专项测试（均经真实 API / InMemory Repository 业务链路）
+
+| 覆盖点 | 测试 |
+| --- | --- |
+| 0.01 元原归集分两次各冲 0.500，累计不超过 0.01；第二次金额为 0.00；剩余金额非负 | `test_split_reversal_cannot_exceed_original_amount` |
+| 2 批 / 3 批 / 多批不等数量，累计金额等于同一累计数量一次性舍入结果 | `test_batches_match_single_cumulative_rounding`（4 组参数） |
+| 含税单价分批冲正累计一致，项目/WBS/分类/材料汇总无负净额 | `test_taxed_split_reversal_matches_cumulative` |
+| 并发不同 `request_id` 累计金额不超原金额 | `test_concurrent_reversals_amount_never_exceed` |
+| 并发相同 `request_id` 只生成一条记录、金额不重复累计 | `test_concurrent_same_request_id_amount_not_double_counted` |
+| 数量累计上限不受影响 | `test_cumulative_quantity_still_capped` |
+| 全额分批冲正后项目/WBS/分类/材料汇总均无负净成本 | `test_summaries_never_negative_after_full_split` |
+| 冲正释放数量与重新归集行为不受影响 | `test_released_quantity_and_reallocation_unaffected` |
+
+### 15.5 回归与静态检查结果
+
+| 项目 | 结果 |
+| --- | --- |
+| 019 全部后端专项（含 FIX-01 新增 11 项） | 33 passed |
+| 018 全部 57 项专项回归 | 57 passed |
+| 后端全量测试 | 1069 passed |
+| 前端全量测试 | 33 files / 467 passed |
+| Ruff / Mypy | All checks passed / no issues found in 65 source files |
+| ESLint / TypeScript / Next.js production build | 通过 / 通过 / 成功 |
+
+### 15.6 边界
+
+未修改原归集记录，未删除或改写历史冲正记录；未新增 ORM、Alembic migration、数据库表或字段；未连接任何业务数据库；未修改已验收 001—018 模块业务逻辑；GD-06、GD-07、G0、B1/B2/B3 治理状态保持不变。
