@@ -102,6 +102,33 @@ def _money(value: Decimal | str | int | float) -> Decimal:
     return amount.quantize(CENT, rounding=ROUND_HALF_UP)
 
 
+def _reject_cycles(parents: dict[str, str | None]) -> None:
+    """对本项目全部任务的父指针关系做三色 DFS 循环检测，覆盖每个连通分量。
+
+    父指针已归一化（跨项目或悬空父 ID 视为 None，即顶层任务），因此只需沿 parent 方向
+    逐链上溯：链路上遇到当前遍历栈内的节点即为循环（含自引用），整体 O(n)。
+    没有顶层入口的独立循环链同样会被检测到，不会被当作无后代任务返回。
+    """
+    # 0=未访问 1=当前链路上 2=已确认可达顶层
+    state: dict[str, int] = {}
+
+    def resolve(task_id: str) -> None:
+        chain: list[str] = []
+        current: str | None = task_id
+        while current is not None and state.get(current, 0) == 0:
+            state[current] = 1
+            chain.append(current)
+            current = parents.get(current)
+        if current is not None and state.get(current) == 1:
+            raise BusinessRuleError(REASON_TREE_CYCLE)
+        for node in chain:
+            state[node] = 2
+
+    for task_id in parents:
+        if state.get(task_id, 0) == 0:
+            resolve(task_id)
+
+
 # ---------------------------------------------------------------------------
 # 入参与记录
 # ---------------------------------------------------------------------------
@@ -587,24 +614,24 @@ class LaborCostAllocationService:
         )
         by_parent: dict[str | None, list[WbsTask]] = {}
         known = {task.id for task in tasks}
+        normalized: dict[str, str | None] = {}
         for task in tasks:
             # 跨项目或悬空的父任务 ID 不会出现在本项目任务集合中，按顶层任务处理
             parent = task.parent_id if task.parent_id in known else None
+            normalized[task.id] = parent
             by_parent.setdefault(parent, []).append(task)
+        # 全量循环检测必须在遍历前完成：没有顶层入口的独立循环链也须被拒绝
+        _reject_cycles(normalized)
         direct: dict[str, list[LaborCostAllocationRecord]] = {}
         for record in records:
             if record.wbs_task_id in known:
                 direct.setdefault(record.wbs_task_id, []).append(record)
 
         nodes: list[WbsLaborCostSummary] = []
-        visited: set[str] = set()
 
-        def walk(task: WbsTask, ancestors: frozenset[str]) -> WbsLaborCostSummary:
-            if task.id in ancestors:
-                raise BusinessRuleError(REASON_TREE_CYCLE)
-            visited.add(task.id)
+        def walk(task: WbsTask) -> WbsLaborCostSummary:
             descendants = by_parent.get(task.id, [])
-            children = [walk(child, ancestors | {task.id}) for child in descendants]
+            children = [walk(child) for child in descendants]
             node = self._task_summary(project_id, task, direct.get(task.id, []))
             node.descendant_labor_cost = sum(
                 (child.total_labor_cost for child in children), ZERO
@@ -620,12 +647,7 @@ class LaborCostAllocationService:
             return node
 
         for root in by_parent.get(None, []):
-            walk(root, frozenset())
-        # 防御：任何未被顶层遍历覆盖的任务（理论上不存在）单独按无后代处理
-        for task in tasks:
-            if task.id not in visited:
-                visited.add(task.id)
-                nodes.append(self._task_summary(project_id, task, direct.get(task.id, [])))
+            walk(root)
         return sorted(nodes, key=lambda node: node.wbs_task_code)
 
     def _task_summaries(

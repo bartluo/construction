@@ -364,3 +364,152 @@ def test_unknown_project_tree_not_found(client: TestClient) -> None:
         client.get(f"{BASE}/{uuid4().hex}/labor-cost-allocations/tree"),
         404,
     )
+
+
+# ==================== FIX-01：独立循环层级检测 ====================
+
+
+class _CyclicTaskRepository:
+    """测试替身：包装真实 WBS 仓储，仅按指定映射篡改 parent_id，用于构造异常层级。
+
+    正常 WBS API 会阻止形成循环，因此通过受控仓储数据模拟，但树形汇总仍走真实服务与算法。
+    """
+
+    def __init__(self, real: Any, overrides: dict[str, str | None]) -> None:
+        self._real = real
+        self._overrides = overrides
+
+    def list_tasks(self, project_id: str, parent_id: str | None = None) -> list[Any]:
+        tasks = self._real.list_tasks(project_id, parent_id)
+        patched = []
+        for task in tasks:
+            if task.id in self._overrides:
+                patched.append(task.model_copy(update={"parent_id": self._overrides[task.id]}))
+            else:
+                patched.append(task)
+        return patched
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def _with_cycle(client: TestClient, overrides: dict[str, str | None]) -> Any:
+    """把分摊服务的 WBS 仓储替换为篡改替身（服务构造时已持有引用，需替换服务字段）。"""
+    service = client.app.state.labor_cost_allocation_service  # type: ignore[attr-defined]
+    original = service._wbs
+    service._wbs = _CyclicTaskRepository(original, overrides)
+    return original
+
+
+def _restore(client: TestClient, original: Any) -> None:
+    service = client.app.state.labor_cost_allocation_service  # type: ignore[attr-defined]
+    service._wbs = original
+
+
+def _tree_raw(client: TestClient, project_id: str) -> Any:
+    return client.get(f"{BASE}/{project_id}/labor-cost-allocations/tree")
+
+
+def _assert_cycle_rejected(response: Any) -> None:
+    assert response.status_code == 422, response.text
+    body = response.json()["error"]
+    assert body["code"] == "BUSINESS_RULE_VIOLATED", body
+    assert "循环引用" in body["message"], body
+
+
+def test_self_referencing_task_rejected(client: TestClient) -> None:
+    ctx = _context(client)
+    task = _task(client, ctx["project"], "1", "自引用")
+    real = _with_cycle(client, {task["id"]: task["id"]})
+    try:
+        _assert_cycle_rejected(_tree_raw(client, ctx["project"]))
+        _assert_cycle_rejected(
+            client.get(f"{BASE}/{ctx['project']}/labor-cost-allocations/tasks/{task['id']}")
+        )
+    finally:
+        _restore(client, real)
+
+
+def test_two_node_cycle_rejected(client: TestClient) -> None:
+    ctx = _context(client)
+    a = _task(client, ctx["project"], "1", "甲")
+    b = _task(client, ctx["project"], "2", "乙")
+    real = _with_cycle(client, {a["id"]: b["id"], b["id"]: a["id"]})
+    try:
+        _assert_cycle_rejected(_tree_raw(client, ctx["project"]))
+    finally:
+        _restore(client, real)
+
+
+def test_three_node_cycle_rejected(client: TestClient) -> None:
+    ctx = _context(client)
+    a = _task(client, ctx["project"], "1", "甲")
+    b = _task(client, ctx["project"], "2", "乙")
+    c = _task(client, ctx["project"], "3", "丙")
+    real = _with_cycle(client, {a["id"]: b["id"], b["id"]: c["id"], c["id"]: a["id"]})
+    try:
+        _assert_cycle_rejected(_tree_raw(client, ctx["project"]))
+    finally:
+        _restore(client, real)
+
+
+def test_root_with_detached_cycle_rejected(client: TestClient) -> None:
+    ctx = _context(client)
+    root = _task(client, ctx["project"], "1", "正常根任务")
+    child = _task(client, ctx["project"], "1.1", "正常子任务", root["id"])
+    a = _task(client, ctx["project"], "2", "循环甲")
+    b = _task(client, ctx["project"], "3", "循环乙")
+    real = _with_cycle(client, {a["id"]: b["id"], b["id"]: a["id"]})
+    try:
+        _assert_cycle_rejected(_tree_raw(client, ctx["project"]))
+    finally:
+        _restore(client, real)
+    # 恢复后正常层级仍可正确汇总，说明循环未破坏既有口径
+    _alloc(client, ctx, child["id"], "120.00")
+    tree = _tree(client, ctx["project"])
+    assert Decimal(_node(tree, root["id"])["total_labor_cost"]) == Decimal("120.00")
+
+
+def test_normal_multi_level_tree_not_reported(client: TestClient) -> None:
+    ctx = _context(client)
+    root = _task(client, ctx["project"], "1", "一级")
+    mid = _task(client, ctx["project"], "1.1", "二级", root["id"])
+    leaf = _task(client, ctx["project"], "1.1.1", "三级", mid["id"])
+    sibling = _task(client, ctx["project"], "2", "另一级")
+    _alloc(client, ctx, leaf["id"], "50.00")
+    _alloc(client, ctx, sibling["id"], "25.00")
+    tree = _tree(client, ctx["project"])
+    assert len(tree["nodes"]) == 4
+    assert Decimal(_node(tree, root["id"])["total_labor_cost"]) == Decimal("50.00")
+    assert Decimal(tree["project_labor_cost"]) == Decimal("75.00")
+
+
+def test_dangling_parent_treated_as_top_level(client: TestClient) -> None:
+    ctx = _context(client)
+    task = _task(client, ctx["project"], "1", "悬空父")
+    ghost = f"ghost-{uuid4().hex}"
+    real = _with_cycle(client, {task["id"]: ghost})
+    try:
+        tree = _tree(client, ctx["project"])
+        assert [item["wbs_task_id"] for item in tree["nodes"]] == [task["id"]]
+        # 悬空父 ID 不进入本项目任务集合，按顶层任务处理且不报循环
+        assert Decimal(_node(tree, task["id"])["total_labor_cost"]) == Decimal("0.00")
+    finally:
+        _restore(client, real)
+
+
+def test_cross_project_parent_not_mixed(client: TestClient) -> None:
+    ctx_a = _context(client)
+    ctx_b = _context(client)
+    task_a = _task(client, ctx_a["project"], "1", "A 任务")
+    task_b = _task(client, ctx_b["project"], "1", "B 任务")
+    _alloc(client, ctx_b, task_b["id"], "66.00")
+    # 让 A 任务指向 B 项目的任务：不属于本项目任务集合，按顶层处理，不混入 B 数据
+    real = _with_cycle(client, {task_a["id"]: task_b["id"]})
+    try:
+        tree = _tree(client, ctx_a["project"])
+        assert [item["wbs_task_id"] for item in tree["nodes"]] == [task_a["id"]]
+        assert Decimal(tree["project_labor_cost"]) == Decimal("0.00")
+    finally:
+        _restore(client, real)
+    assert Decimal(_tree(client, ctx_b["project"])["project_labor_cost"]) == Decimal("66.00")
