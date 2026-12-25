@@ -15,7 +15,7 @@
 | --- | --- |
 | 实施前基线 SHA | `fe4630056d266e6e33fdf4bfe7d6453ec2463d47` |
 | 功能提交 SHA | `96cbcce3376b88cbafc1009fd49a2676a0f36d60` |
-| 报告提交 SHA | 本报告独立提交，见 `docs(P1-INTEGRATION-024)` 提交 |
+| 报告提交 SHA | `5544d7120a8b20ce3a42a33050f24b7ec4e993b7` |
 | backend-ci Run ID | `51717712511`（headSha `96cbcce`） |
 | frontend-ci Run ID | `51717712518`（headSha `96cbcce`） |
 
