@@ -13,6 +13,7 @@ import { LaborAllocationPanel } from "./labor-allocation-panel";
 import { WbsLaborCostPanel } from "./wbs-labor-cost-panel";
 import { ActualCostTreePanel } from "./actual-cost-tree-panel";
 import { BudgetComparisonPanel } from "./budget-comparison-panel";
+import { ActualCostAlertPanel } from "./actual-cost-alert-panel";
 import {
   ApiClientError,
   cancelCostExpense,
@@ -1623,6 +1624,8 @@ export function CostWorkspace() {
           <LaborAllocationPanel projectId={projectId} />
 
           <WbsLaborCostPanel projectId={projectId} />
+
+          <ActualCostAlertPanel projectId={projectId} />
 
           <BudgetComparisonPanel projectId={projectId} />
 

@@ -1204,6 +1204,61 @@ export function getBudgetComparison(projectId: string) {
   );
 }
 
+// ---------------- 综合实际成本预警（P1-INTEGRATION-025，运行时内存，重启即丢失） ----------------
+export type ActualCostAlertKind =
+  | "actual_cost_near_budget"
+  | "actual_cost_over_budget"
+  | "unallocated_material_cost"
+  | "unallocated_labor_cost"
+  | "source_changed_labor"
+  | "budget_not_comparable";
+
+export interface ActualCostAlert {
+  kind: ActualCostAlertKind;
+  level: "info" | "warning" | "danger";
+  scope: "project" | "unallocated" | "source";
+  title: string;
+  message: string;
+  amount: string | null;
+  count: number | null;
+  execution_rate: string | null;
+  source: string;
+}
+
+export interface BudgetStatusBreakdown {
+  status: "draft" | "approved" | "closed";
+  status_label: string;
+  amount: string;
+  count: number;
+}
+
+export interface ActualCostAlertReport {
+  project_id: string;
+  currency: string;
+  budget_status: BudgetComparison["budget_status"];
+  budget_status_label: string;
+  budget_currency_mismatch: boolean;
+  execution_rate: string | null;
+  budget_total: string;
+  actual_cost_total: string;
+  material_actual_cost: string;
+  labor_actual_cost: string;
+  near_limit_percent: string;
+  over_limit_percent: string;
+  budget_status_breakdown: BudgetStatusBreakdown[];
+  alerts: ActualCostAlert[];
+  alert_count: number;
+  highest_level: "info" | "warning" | "danger" | null;
+  comparable: boolean;
+  not_comparable_reason: string;
+  rule: string;
+  boundary: string;
+}
+
+export function getActualCostAlerts(projectId: string) {
+  return apiGetEnvelope<ActualCostAlertReport>(`${projectPath(projectId)}/actual-costs/alerts`);
+}
+
 export async function createLaborAllocation(
   projectId: string,
   body: LaborAllocationInput,

@@ -32,3 +32,8 @@ def get_wbs_tree(project_id: str, svc: ServiceDep) -> dict[str, Any]:
 @router.get("/budget-comparison", description=NOTICE)
 def get_budget_comparison(project_id: str, svc: ServiceDep) -> dict[str, Any]:
     return result(svc.budget_comparison(project_id))
+
+
+@router.get("/alerts", description=NOTICE)
+def get_actual_cost_alerts(project_id: str, svc: ServiceDep) -> dict[str, Any]:
+    return result(svc.alerts(project_id))

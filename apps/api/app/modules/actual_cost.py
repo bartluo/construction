@@ -29,7 +29,14 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from app.modules.cost import Budget, CostSummary
+from app.modules.cost import (
+    BUDGET_STATUS_LABELS,
+    NEAR_LIMIT_PERCENT,
+    OVER_PERCENT,
+    AlertLevel,
+    Budget,
+    CostSummary,
+)
 from app.modules.labor_cost_allocation import LaborCostAllocationRecord
 from app.modules.material_cost_allocation import (
     MaterialCostAllocationRecord,
@@ -261,6 +268,79 @@ class BudgetSource(Protocol):
 
 
 # ---------------------------------------------------------------------------
+# 综合实际成本预警（P1-INTEGRATION-025）
+# ---------------------------------------------------------------------------
+
+ActualAlertKind = Literal[
+    "actual_cost_near_budget",
+    "actual_cost_over_budget",
+    "unallocated_material_cost",
+    "unallocated_labor_cost",
+    "source_changed_labor",
+    "budget_not_comparable",
+]
+
+ALERT_RULE = (
+    f"综合实际成本 = 材料实际成本净额 + 有效人工费实际成本"
+    "（与 P1-INTEGRATION-024 预算执行对比一致）。"
+    f"预算执行率达到 {NEAR_LIMIT_PERCENT}% 且不超过 {OVER_PERCENT}% 提示接近预算上限（warning），"
+    f"超过 {OVER_PERCENT}% 标记超预算（danger）；预算未编制、金额为零或币种不一致时不计算执行率，"
+    "只给出不可计算说明，不产生接近预算或超预算预警。WBS 未分配材料 / 人工费与来源已变更人工费"
+    "分别单独提示，不重复累计，也不改变实际成本金额。"
+)
+ALERT_BOUNDARY = (
+    "综合实际成本预警与传统成本预警（已确认成本支出与预算、科目预算、合同口径比较）是两套独立指标，"
+    "不可互相替代或相加；合同金额、采购金额、工资台账金额与成本支出金额不重复计入综合实际成本。"
+    "本查询只读，不创建、修改或删除任何预算、成本支出、材料归集、冲正或人工费分摊记录，"
+    "不自动分配未归属 WBS 的成本。数据仅保存在服务进程内存，重启后丢失。"
+)
+
+
+class BudgetStatusBreakdown(BaseModel):
+    """预算状态组成：用于避免把草稿预算误读为已批准预算。"""
+
+    status: str
+    status_label: str
+    amount: Decimal = ZERO
+    count: int = 0
+
+
+class ActualCostAlert(BaseModel):
+    kind: ActualAlertKind
+    level: AlertLevel
+    scope: Literal["project", "unallocated", "source"]
+    title: str
+    message: str
+    amount: Decimal | None = None
+    count: int | None = None
+    execution_rate: Decimal | None = None
+    source: str = ""
+
+
+class ActualCostAlertReport(BaseModel):
+    project_id: str
+    currency: str
+    budget_status: BudgetStatus
+    budget_status_label: str
+    budget_currency_mismatch: bool = False
+    execution_rate: Decimal | None = None
+    budget_total: Decimal = ZERO
+    actual_cost_total: Decimal = ZERO
+    material_actual_cost: Decimal = ZERO
+    labor_actual_cost: Decimal = ZERO
+    near_limit_percent: Decimal = NEAR_LIMIT_PERCENT
+    over_limit_percent: Decimal = OVER_PERCENT
+    budget_status_breakdown: list[BudgetStatusBreakdown] = Field(default_factory=list)
+    alerts: list[ActualCostAlert] = Field(default_factory=list)
+    alert_count: int = 0
+    highest_level: AlertLevel | None = None
+    comparable: bool = False
+    not_comparable_reason: str = ""
+    rule: str = ALERT_RULE
+    boundary: str = ALERT_BOUNDARY
+
+
+# ---------------------------------------------------------------------------
 # 只读综合查询服务
 # ---------------------------------------------------------------------------
 
@@ -339,6 +419,158 @@ class ActualCostService:
             wbs_unallocated_material_cost=_money(tree.wbs_unallocated_material_cost),
             wbs_unallocated_labor_cost=_money(tree.wbs_unallocated_labor_cost),
             source_changed_labor_amount=_money(tree.source_changed_labor_amount),
+        )
+
+    def alerts(self, project_id: str) -> ActualCostAlertReport:
+        """综合实际成本预警：只读复用 024 预算执行对比与 023 综合实际成本树。"""
+        tree = self.wbs_tree(project_id)
+        base = self.budget_comparison(project_id)
+        budgets = self._costs.list_budgets(project_id)
+        breakdown = [
+            BudgetStatusBreakdown(
+                status=status,
+                status_label=BUDGET_STATUS_LABELS[status],
+                amount=_money(
+                    sum((item.total_amount for item in budgets if item.status == status), ZERO)
+                ),
+                count=len([item for item in budgets if item.status == status]),
+            )
+            for status in ("draft", "approved", "closed")
+        ]
+        alerts: list[ActualCostAlert] = []
+        rate = base.execution_rate
+        comparable = rate is not None
+        reason = ""
+        if base.budget_currency_mismatch:
+            reason = f"项目预算存在多种币种（{' / '.join(base.budget_currencies)}），不做汇率换算"
+        elif base.budget_status == "no_budget":
+            reason = "项目尚未编制预算"
+        elif base.budget_status == "zero_budget":
+            reason = "项目预算金额为零"
+        if not comparable:
+            alerts.append(
+                ActualCostAlert(
+                    kind="budget_not_comparable",
+                    level="info",
+                    scope="project",
+                    title="预算执行率不可计算",
+                    message=(
+                        f"{reason}，无法计算综合实际成本预算执行率，"
+                        "不产生接近预算或超预算预警；综合实际成本仍正常展示。"
+                    ),
+                    amount=base.actual_cost_total,
+                    source="P1-INTEGRATION-024 预算执行对比",
+                )
+            )
+        elif rate is not None and rate > OVER_PERCENT:
+            alerts.append(
+                ActualCostAlert(
+                    kind="actual_cost_over_budget",
+                    level="danger",
+                    scope="project",
+                    title="综合实际成本超预算",
+                    message=(
+                        f"综合实际成本 {base.actual_cost_total} 超过预算总额 "
+                        f"{base.budget_total}，执行率 {rate}%，"
+                        f"超出 {base.over_budget_amount}。"
+                    ),
+                    amount=base.over_budget_amount,
+                    execution_rate=rate,
+                    source="P1-INTEGRATION-023 综合实际成本树 + 项目预算汇总",
+                )
+            )
+        elif rate is not None and rate >= NEAR_LIMIT_PERCENT:
+            alerts.append(
+                ActualCostAlert(
+                    kind="actual_cost_near_budget",
+                    level="warning",
+                    scope="project",
+                    title="综合实际成本接近预算上限",
+                    message=(
+                        f"综合实际成本预算执行率 {rate}%，已接近预算上限，"
+                        f"预算剩余 {base.remaining_budget}。"
+                    ),
+                    amount=base.remaining_budget,
+                    execution_rate=rate,
+                    source="P1-INTEGRATION-023 综合实际成本树 + 项目预算汇总",
+                )
+            )
+        unallocated_material = _money(tree.wbs_unallocated_material_cost)
+        if unallocated_material > ZERO:
+            alerts.append(
+                ActualCostAlert(
+                    kind="unallocated_material_cost",
+                    level="warning",
+                    scope="unallocated",
+                    title="存在未归属 WBS 的材料实际成本",
+                    message=(
+                        f"材料实际成本 {unallocated_material} 未归属具体 WBS 任务，"
+                        "该金额已计入项目实际成本总额；系统没有自动猜测或分配任务，"
+                        "请在施工日志中补充任务归属。"
+                    ),
+                    amount=unallocated_material,
+                    count=tree.wbs_unallocated_material_count,
+                    source="材料实际消耗成本归集记录",
+                )
+            )
+        unallocated_labor = _money(tree.wbs_unallocated_labor_cost)
+        if unallocated_labor > ZERO:
+            alerts.append(
+                ActualCostAlert(
+                    kind="unallocated_labor_cost",
+                    level="warning",
+                    scope="unallocated",
+                    title="存在未归属 WBS 的人工费实际成本",
+                    message=(
+                        f"有效人工费 {unallocated_labor} 未归属本项目 WBS 任务，"
+                        "该金额已计入项目实际成本总额；系统没有自动猜测或分配任务。"
+                    ),
+                    amount=unallocated_labor,
+                    count=tree.wbs_unallocated_labor_count,
+                    source="人工费 WBS 分摊记录",
+                )
+            )
+        changed_amount = _money(tree.source_changed_labor_amount)
+        if tree.source_changed_labor_count > 0 or changed_amount > ZERO:
+            alerts.append(
+                ActualCostAlert(
+                    kind="source_changed_labor",
+                    level="warning",
+                    scope="source",
+                    title="人工费分摊来源已变更",
+                    message=(
+                        f"{tree.source_changed_labor_count} 条人工费分摊记录来源已变更，"
+                        f"金额 {changed_amount}；这些记录不计入有效人工费实际成本，"
+                        "需业务人员核对来源及分摊记录。"
+                    ),
+                    amount=changed_amount,
+                    count=tree.source_changed_labor_count,
+                    source="人工费 WBS 分摊记录（source_changed）",
+                )
+            )
+        levels = [item.level for item in alerts]
+        highest: AlertLevel | None = None
+        for level in ("danger", "warning", "info"):
+            if level in levels:
+                highest = level
+                break
+        return ActualCostAlertReport(
+            project_id=project_id,
+            currency=base.currency,
+            budget_status=base.budget_status,
+            budget_status_label=base.budget_status_label,
+            budget_currency_mismatch=base.budget_currency_mismatch,
+            execution_rate=rate,
+            budget_total=base.budget_total,
+            actual_cost_total=base.actual_cost_total,
+            material_actual_cost=base.material_actual_cost,
+            labor_actual_cost=base.labor_actual_cost,
+            budget_status_breakdown=breakdown,
+            alerts=alerts,
+            alert_count=len(alerts),
+            highest_level=highest,
+            comparable=comparable,
+            not_comparable_reason=reason,
         )
 
     def wbs_tree(self, project_id: str) -> ActualCostTree:
