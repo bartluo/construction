@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { ActualCostMonthDetail } from "./actual-cost-month-detail";
 import {
   describeApiError,
   getActualCostMonthlyDetails,
@@ -192,6 +193,9 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
   const [state, setState] = useState<LoadState>({ phase: "idle" });
   const [request, setRequest] = useState<{ range: Range; projectId: string; token: number } | null>(null);
   const [rangeError, setRangeError] = useState<string | null>(null);
+  const [expandedMonths, setExpandedMonths] = useState<string[]>([]);
+  // 明细缓存由面板持有：项目切换、重新生成分析时清空，避免跨项目或跨区间复用旧明细。
+  const detailCache = useRef<Map<string, ActualCostMonthlyDetails>>(new Map());
 
   useEffect(() => {
     setState({ phase: "idle" });
@@ -199,6 +203,8 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
     setStartMonth("");
     setEndMonth("");
     setRangeError(null);
+    setExpandedMonths([]);
+    detailCache.current.clear();
   }, [projectId]);
 
   useEffect(() => {
@@ -234,6 +240,7 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
   const submitRange = useCallback(
     (range: Range) => {
       setRangeError(null);
+      detailCache.current.clear();
       setRequest((value) => ({ range, projectId, token: (value?.token ?? 0) + 1 }));
     },
     [projectId],
@@ -393,35 +400,76 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
                       <th scope="col" className="text-right">综合环比金额</th>
                       <th scope="col" className="text-right">综合环比变化率</th>
                       <th scope="col">标记</th>
+                      <th scope="col">明细</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {rows.map((row) => (
-                      <tr key={row.month} aria-label={`对比月份-${row.month}`} className="border-b align-top">
-                        <td>{row.month}</td>
-                        <td className="text-right">{money(row.item.material_cost)}</td>
-                        <td className="text-right">{money(row.item.labor_cost)}</td>
-                        <td className="text-right">{money(row.item.actual_cost)}</td>
-                        <td className="text-right">
-                          {row.previousMonth === null ? "无上月对比" : signedMoney(row.actualChange)}
-                        </td>
-                        <td className="text-right">
-                          {percentText(row.actualChangePercent, row.previousMonth)}
-                        </td>
-                        <td className="space-x-1">
-                          {row.item.month_increase ? <StatusBadge label="成本增加" tone="warning" /> : null}
-                          {toNumber(row.actualChange) !== null && (toNumber(row.actualChange) ?? 0) < 0 ? (
-                            <StatusBadge label="环比下降" tone="neutral" />
+                    {rows.map((row) => {
+                      const isExpanded = expandedMonths.includes(row.month);
+                      return (
+                        <Fragment key={row.month}>
+                          <tr aria-label={`对比月份-${row.month}`} className="border-b align-top">
+                            <td>{row.month}</td>
+                            <td className="text-right">{money(row.item.material_cost)}</td>
+                            <td className="text-right">{money(row.item.labor_cost)}</td>
+                            <td className="text-right">{money(row.item.actual_cost)}</td>
+                            <td className="text-right">
+                              {row.previousMonth === null ? "无上月对比" : signedMoney(row.actualChange)}
+                            </td>
+                            <td className="text-right">
+                              {percentText(row.actualChangePercent, row.previousMonth)}
+                            </td>
+                            <td className="space-x-1">
+                              {row.item.month_increase ? <StatusBadge label="成本增加" tone="warning" /> : null}
+                              {toNumber(row.actualChange) !== null && (toNumber(row.actualChange) ?? 0) < 0 ? (
+                                <StatusBadge label="环比下降" tone="neutral" />
+                              ) : null}
+                              {row.actual === 0 ? (
+                                <StatusBadge
+                                  label={MONTH_STATUS_BADGE[monthStatusOf(details?.get(row.month) ?? null)]}
+                                  tone="neutral"
+                                />
+                              ) : null}
+                            </td>
+                            <td>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                aria-label={`${isExpanded ? "收起" : "查看"} ${row.month} 明细`}
+                                aria-expanded={isExpanded}
+                                onClick={() =>
+                                  setExpandedMonths((current) =>
+                                    current.includes(row.month)
+                                      ? current.filter((month) => month !== row.month)
+                                      : [...current, row.month],
+                                  )
+                                }
+                              >
+                                {isExpanded ? "收起明细" : "查看明细"}
+                              </Button>
+                            </td>
+                          </tr>
+                          {isExpanded ? (
+                            <tr aria-label={`明细展开行-${row.month}`}>
+                              <td colSpan={8} className="py-2">
+                                <ActualCostMonthDetail
+                                  projectId={projectId}
+                                  month={row.month}
+                                  currency={data.currency}
+                                  expanded
+                                  cache={detailCache}
+                                  onClose={() =>
+                                    setExpandedMonths((current) =>
+                                      current.filter((month) => month !== row.month),
+                                    )
+                                  }
+                                />
+                              </td>
+                            </tr>
                           ) : null}
-                          {row.actual === 0 ? (
-                            <StatusBadge
-                              label={MONTH_STATUS_BADGE[monthStatusOf(details?.get(row.month) ?? null)]}
-                              tone="neutral"
-                            />
-                          ) : null}
-                        </td>
-                      </tr>
-                    ))}
+                        </Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

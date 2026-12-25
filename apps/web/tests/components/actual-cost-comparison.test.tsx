@@ -402,4 +402,262 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
     expect(screen.getByLabelText("有效人工费月度趋势")).toHaveTextContent(/成本下降.*不代表经营改善/);
     expect(screen.getByLabelText("变化贡献-2026-02")).toHaveTextContent("现有数据无法判断原因");
   });
+
+  describe("月度明细穿透（P1-INTEGRATION-030）", () => {
+    const MATERIAL_ROW: api.MonthlyMaterialDetail = {
+      allocation_id: "mat-1",
+      site_log_id: "log-1",
+      log_no: "LOG-0210",
+      log_date: "2026-02-10",
+      usage_record_id: "usage-1",
+      movement_id: "mv-1",
+      material_id: "m-1",
+      material_code: "M-01",
+      material_name: "钢筋",
+      specification: "HRB400",
+      unit: "吨",
+      quantity: "10.000",
+      unit_price: "100.00",
+      amount: "1000.00",
+      reversed_quantity: "2.000",
+      reversed_amount: "200.00",
+      net_amount: "800.00",
+      source: "材料实际消耗成本归集记录",
+      created_at: "2026-02-10T08:00:00",
+      wbs_task_id: "t-1",
+      wbs_task_code: "3.1",
+      wbs_task_name: "主体结构",
+      wbs_allocated: true,
+      reversal_ids: ["rev-1"],
+      reversal_reasons: ["现场退回"],
+    };
+
+    const LABOR_ROW: api.MonthlyLaborDetail = {
+      allocation_id: "lab-1",
+      expense_id: "exp-1",
+      expense_code: "EXP-001",
+      expense_name: "人工费-李四",
+      spent_on: "2026-02-28",
+      subject_code: "01",
+      subject_name: "人工费",
+      amount: "500.00",
+      wage_id: "w-1",
+      wage_code: "W-001",
+      labor_conversion_id: "conv-1",
+      wbs_task_id: "t-1",
+      wbs_task_code: "3.1",
+      wbs_task_name: "主体结构",
+      wbs_allocated: true,
+      source_changed: false,
+      source_changed_reason: "",
+      counted: true,
+      created_at: "2026-02-28T09:00:00",
+    };
+
+    function richDetails(month: string): api.ActualCostMonthlyDetails {
+      return details(month, {
+        material_total: "800.00",
+        labor_total: "500.00",
+        actual_cost_total: "1300.00",
+        material_record_count: 1,
+        labor_record_count: 1,
+        material_original_total: "1000.00",
+        material_reversal_total: "200.00",
+        material_reversal_count: 1,
+        unallocated_material_total: "150.00",
+        unallocated_labor_total: "0.00",
+        source_changed_labor_count: 1,
+        source_changed_labor_amount: "300.00",
+        material_details: [MATERIAL_ROW],
+        labor_details: [LABOR_ROW],
+        source_changed_labor_details: [
+          {
+            ...LABOR_ROW,
+            allocation_id: "lab-changed",
+            source_changed: true,
+            source_changed_reason: "支出金额已变更",
+            counted: false,
+          },
+        ],
+        date_issues: [
+          {
+            cost_type: "material",
+            reason: "材料归集记录缺少有效业务日期（log_date）",
+            record_id: "mat-9",
+            amount: "50.00",
+            source_id: "log-9",
+            wbs_task_id: null,
+          },
+        ],
+        date_issue_count: 1,
+        date_issue_amount: "50.00",
+      });
+    }
+
+    async function expand(month = "2026-01") {
+      fireEvent.click(screen.getByRole("button", { name: `查看 ${month} 明细` }));
+      await waitFor(() => expect(screen.getByLabelText(`月度明细-${month}`)).toBeInTheDocument());
+    }
+
+    it("点击查看明细才请求对应月份", async () => {
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      const before = vi.mocked(api.getActualCostMonthlyDetails).mock.calls.length;
+      fireEvent.click(screen.getByRole("button", { name: "查看 2026-02 明细" }));
+      await waitFor(() =>
+        expect(vi.mocked(api.getActualCostMonthlyDetails).mock.calls.length).toBe(before + 1),
+      );
+      expect(api.getActualCostMonthlyDetails).toHaveBeenLastCalledWith("p1", "2026-02");
+    });
+
+    it("展开与收起，多月份可独立展开", async () => {
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expand("2026-01");
+      expect(screen.getByLabelText("月度明细-2026-01")).toHaveTextContent("2026-01 综合实际成本明细（币种 CNY）");
+      await expand("2026-02");
+      expect(screen.getByLabelText("月度明细-2026-01")).toBeInTheDocument();
+      expect(screen.getByLabelText("月度明细-2026-02")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "收起 2026-01 明细" }));
+      await waitFor(() => expect(screen.queryByLabelText("月度明细-2026-01")).toBeNull());
+      expect(screen.getByLabelText("月度明细-2026-02")).toBeInTheDocument();
+    });
+
+    it("材料明细含来源、冲正、净额与 WBS", async () => {
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => ({
+        data: richDetails(month),
+      }));
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expand();
+      const block = screen.getByLabelText("材料成本明细-2026-01");
+      expect(block).toHaveTextContent("钢筋 HRB400");
+      expect(block).toHaveTextContent("2026-02-10");
+      expect(block).toHaveTextContent("LOG-0210");
+      expect(block).toHaveTextContent("1,000.00");
+      expect(block).toHaveTextContent("200.00（部分冲正）");
+      expect(block).toHaveTextContent("800.00");
+      expect(block).toHaveTextContent("3.1 主体结构");
+      expect(block).toHaveTextContent("rev-1");
+      expect(block).toHaveTextContent("现场退回");
+    });
+
+    it("人工费明细含支出编号、日期、金额、WBS 与工资来源", async () => {
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => ({
+        data: richDetails(month),
+      }));
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expand();
+      const block = screen.getByLabelText("人工费明细-2026-01");
+      expect(block).toHaveTextContent("EXP-001");
+      expect(block).toHaveTextContent("2026-02-28");
+      expect(block).toHaveTextContent("500.00");
+      expect(block).toHaveTextContent("W-001");
+      expect(block).toHaveTextContent("3.1 主体结构");
+    });
+
+    it("来源已变更人工费醒目标注不计入有效人工费", async () => {
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => ({
+        data: richDetails(month),
+      }));
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expand();
+      const row = screen.getByLabelText("来源已变更-lab-changed");
+      expect(row).toHaveTextContent("不计入有效人工费");
+      expect(row).toHaveTextContent("支出金额已变更");
+      expect(screen.getByLabelText("人工费明细-2026-01")).not.toHaveTextContent("lab-changed");
+    });
+
+    it("未分配 WBS 与日期异常记录单独披露", async () => {
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => ({
+        data: richDetails(month),
+      }));
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expand();
+      expect(screen.getByLabelText("未分配WBS-2026-01")).toHaveTextContent("仍计入项目实际成本");
+      expect(screen.getByLabelText("未分配WBS-2026-01")).toHaveTextContent("150.00");
+      const issue = screen.getByLabelText("日期异常记录-mat-9");
+      expect(issue).toHaveTextContent("缺少有效业务日期");
+      expect(issue).toHaveTextContent("未计入任何月份");
+    });
+
+    it("成功但无记录显示真实空状态", async () => {
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expand();
+      expect(screen.getByLabelText("月度明细空状态-2026-01")).toHaveTextContent("未返回任何材料、人工费或异常记录");
+    });
+
+    it("请求失败显示错误并只重试当前月份", async () => {
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => {
+        if (month === "2026-01") throw new Error("明细服务不可用");
+        return { data: details(month) };
+      });
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      fireEvent.click(screen.getByRole("button", { name: "查看 2026-01 明细" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("2026-01 明细加载失败");
+      const before = vi.mocked(api.getActualCostMonthlyDetails).mock.calls.length;
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => ({
+        data: details(month),
+      }));
+      fireEvent.click(screen.getByRole("button", { name: "重试 2026-01 明细" }));
+      await waitFor(() => expect(screen.getByLabelText("月度明细空状态-2026-01")).toBeInTheDocument());
+      expect(vi.mocked(api.getActualCostMonthlyDetails).mock.calls.length).toBe(before + 1);
+    });
+
+    it("已成功加载的月份重复展开不重复请求", async () => {
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expand("2026-01");
+      const before = vi.mocked(api.getActualCostMonthlyDetails).mock.calls.length;
+      fireEvent.click(screen.getByRole("button", { name: "收起 2026-01 明细" }));
+      await expand("2026-01");
+      expect(vi.mocked(api.getActualCostMonthlyDetails).mock.calls.length).toBe(before);
+    });
+
+    it("项目切换清空展开状态与旧明细", async () => {
+      const { rerender } = render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expand("2026-01");
+      rerender(<ActualCostComparisonPanel projectId="p2" />);
+      expect(screen.queryByLabelText("月度明细-2026-01")).toBeNull();
+      expect(screen.getByLabelText("对比分析空状态")).toBeInTheDocument();
+    });
+
+    it("快速切换项目时旧请求结果不污染新项目", async () => {
+      const { rerender } = render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => {
+        await gate;
+        return { data: details(month, { month }) };
+      });
+      fireEvent.click(screen.getByRole("button", { name: "查看 2026-01 明细" }));
+      rerender(<ActualCostComparisonPanel projectId="p2" />);
+      await act(async () => {
+        release();
+      });
+      expect(screen.queryByLabelText("月度明细-2026-01")).toBeNull();
+    });
+
+    it("汇总核对披露趋势口径且不自行调整金额", async () => {
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => ({
+        data: richDetails(month),
+      }));
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expand();
+      const check = screen.getByLabelText("明细汇总核对-2026-01");
+      expect(check).toHaveTextContent("材料净额 800.00 + 有效人工费 500.00 = 1,300.00");
+      expect(check).toHaveTextContent("一致");
+      expect(screen.getByLabelText("明细汇总-2026-01")).toHaveTextContent("不计入有效人工费");
+    });
+  });
 });
