@@ -6,7 +6,9 @@ import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/ui/status-badge";
 import {
   describeApiError,
+  getActualCostMonthlyDetails,
   getActualCostTrend,
+  type ActualCostMonthlyDetails,
   type ActualCostTrend,
   type TrendMonthItem,
 } from "@/lib/api-client";
@@ -44,6 +46,17 @@ type LoadState =
   | { phase: "ready"; data: ActualCostTrend }
   | { phase: "error"; message: string };
 
+type DetailState =
+  | { phase: "idle" }
+  | { phase: "loading"; month: string }
+  | { phase: "ready"; data: ActualCostMonthlyDetails }
+  | { phase: "error"; month: string; message: string };
+
+function wbsLabel(code: string, name: string, allocated: boolean): string {
+  if (!allocated) return "未分配 WBS";
+  return code ? `${code} ${name}`.trim() : name || "—";
+}
+
 /**
  * 综合实际成本趋势分析（P1-INTEGRATION-026）。
  *
@@ -56,12 +69,39 @@ export function ActualCostTrendPanel({ projectId }: { projectId: string }) {
   const [startMonth, setStartMonth] = useState("");
   const [endMonth, setEndMonth] = useState("");
   const [applied, setApplied] = useState({ startMonth: "", endMonth: "" });
+  const [detailMonth, setDetailMonth] = useState<string | null>(null);
+  const [detail, setDetail] = useState<DetailState>({ phase: "idle" });
+  const [detailToken, setDetailToken] = useState(0);
 
   useEffect(() => {
     setState({ phase: "idle" });
     setStartMonth("");
     setEndMonth("");
+    setDetailMonth(null);
+    setDetail({ phase: "idle" });
   }, [projectId]);
+
+  useEffect(() => {
+    if (!projectId || !detailMonth) return;
+    let current = true;
+    setDetail({ phase: "loading", month: detailMonth });
+    getActualCostMonthlyDetails(projectId, detailMonth)
+      .then((result) => {
+        if (current) setDetail({ phase: "ready", data: result.data });
+      })
+      .catch((cause: unknown) => {
+        if (current) {
+          setDetail({
+            phase: "error",
+            month: detailMonth,
+            message: describeApiError(cause).description,
+          });
+        }
+      });
+    return () => {
+      current = false;
+    };
+  }, [projectId, detailMonth, detailToken]);
 
   useEffect(() => {
     if (!projectId) return;
@@ -79,7 +119,10 @@ export function ActualCostTrendPanel({ projectId }: { projectId: string }) {
     };
   }, [projectId, applied, reloadToken]);
 
-  const refresh = useCallback(() => setReloadToken((value) => value + 1), []);
+  const refresh = useCallback(() => {
+    setReloadToken((value) => value + 1);
+    setDetailToken((value) => value + 1);
+  }, []);
 
   useEffect(() => {
     function onChanged(event: Event) {
@@ -213,6 +256,17 @@ export function ActualCostTrendPanel({ projectId }: { projectId: string }) {
                       {item.material_reversal_amount !== "0.00" ? (
                         <span>当月冲正 -{money(item.material_reversal_amount)}</span>
                       ) : null}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        aria-label={`查看 ${item.month} 明细`}
+                        aria-pressed={detailMonth === item.month}
+                        onClick={() =>
+                          setDetailMonth((current) => (current === item.month ? null : item.month))
+                        }
+                      >
+                        {detailMonth === item.month ? "收起明细" : "查看明细"}
+                      </Button>
                     </div>
                     <div className="flex h-2 overflow-hidden rounded bg-muted">
                       <div
@@ -246,6 +300,160 @@ export function ActualCostTrendPanel({ projectId }: { projectId: string }) {
               </div>
             </>
           )}
+          {detailMonth ? (
+            <section aria-label="月度成本明细" className="space-y-3 rounded-lg border p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-semibold">{detailMonth} 综合实际成本明细</h3>
+                {detail.phase === "ready" ? (
+                  <span className="text-xs text-muted-foreground">
+                    综合实际成本 {money(detail.data.actual_cost_total)}（
+                    {detail.data.currency}）· 材料 {money(detail.data.material_total)} · 人工费{" "}
+                    {money(detail.data.labor_total)} · 冲正{" "}
+                    {money(detail.data.material_reversal_total)} · 记录 材料{" "}
+                    {detail.data.material_record_count} / 人工费 {detail.data.labor_record_count}
+                  </span>
+                ) : null}
+                <Button type="button" variant="outline" onClick={() => setDetailMonth(null)}>
+                  关闭明细
+                </Button>
+              </div>
+              {detail.phase === "loading" ? (
+                <p className="text-sm text-muted-foreground">明细加载中…</p>
+              ) : null}
+              {detail.phase === "error" ? (
+                <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+                  <span>
+                    {detail.month} 成本明细加载失败：{detail.message}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setDetailToken((value) => value + 1)}
+                  >
+                    重试
+                  </Button>
+                </div>
+              ) : null}
+              {detail.phase === "ready" ? (
+                <>
+                  {detail.data.material_details.length === 0 &&
+                  detail.data.labor_details.length === 0 &&
+                  detail.data.source_changed_labor_details.length === 0 &&
+                  detail.data.date_issues.length === 0 ? (
+                    <p aria-label="月度明细空状态" className="text-sm text-muted-foreground">
+                      {detailMonth} 没有综合实际成本记录。
+                    </p>
+                  ) : null}
+                  {detail.data.material_details.length > 0 ? (
+                    <div aria-label="材料成本明细" className="space-y-1 text-sm">
+                      <div className="font-medium">材料成本明细</div>
+                      <ul className="divide-y">
+                        {detail.data.material_details.map((row) => (
+                          <li
+                            key={row.allocation_id}
+                            aria-label={`材料明细-${row.allocation_id}`}
+                            className="py-1 text-xs"
+                          >
+                            <div className="flex flex-wrap gap-x-3">
+                              <span className="font-medium">
+                                {row.material_name}
+                                {row.specification ? ` ${row.specification}` : ""}
+                              </span>
+                              <span>数量 {row.quantity}</span>
+                              <span>单价 {money(row.unit_price)}</span>
+                              <span>原金额 {money(row.amount)}</span>
+                              <span className={row.reversed_amount !== "0.00" ? "text-amber-600" : ""}>
+                                冲正 {money(row.reversed_amount)}
+                              </span>
+                              <span className="font-medium">净额 {money(row.net_amount)}</span>
+                              <span>日志 {row.log_no}（{row.log_date}）</span>
+                              <span>{wbsLabel(row.wbs_task_code, row.wbs_task_name, row.wbs_allocated)}</span>
+                            </div>
+                            {row.reversal_reasons.length > 0 ? (
+                              <div className="text-muted-foreground">
+                                冲正原因：{row.reversal_reasons.join("；")}
+                              </div>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                  {detail.data.labor_details.length > 0 ? (
+                    <div aria-label="人工费明细" className="space-y-1 text-sm">
+                      <div className="font-medium">人工费明细</div>
+                      <ul className="divide-y">
+                        {detail.data.labor_details.map((row) => (
+                          <li
+                            key={row.allocation_id}
+                            aria-label={`人工费明细-${row.allocation_id}`}
+                            className="py-1 text-xs"
+                          >
+                            <div className="flex flex-wrap gap-x-3">
+                              <span className="font-medium">{row.expense_code} {row.expense_name}</span>
+                              <span>支出日期 {row.spent_on || "—"}</span>
+                              <span>科目 {row.subject_code} {row.subject_name}</span>
+                              <span className="font-medium">分摊 {money(row.amount)}</span>
+                              <span>工资来源 {row.wage_code ?? "—"}</span>
+                              <span>{wbsLabel(row.wbs_task_code, row.wbs_task_name, row.wbs_allocated)}</span>
+                              <span>来源有效</span>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                  {detail.data.source_changed_labor_details.length > 0 ||
+                  detail.data.unallocated_material_total !== "0.00" ||
+                  detail.data.unallocated_labor_total !== "0.00" ||
+                  detail.data.date_issues.length > 0 ? (
+                    <div aria-label="未归属与异常" className="space-y-1 text-sm">
+                      <div className="font-medium">未归属与异常</div>
+                      {detail.data.unallocated_material_total !== "0.00" ? (
+                        <div className="text-xs">
+                          未分配 WBS 材料成本 {money(detail.data.unallocated_material_total)}（已计入实际成本）
+                        </div>
+                      ) : null}
+                      {detail.data.unallocated_labor_total !== "0.00" ? (
+                        <div className="text-xs">
+                          未分配 WBS 人工费 {money(detail.data.unallocated_labor_total)}（已计入实际成本）
+                        </div>
+                      ) : null}
+                      {detail.data.source_changed_labor_details.map((row) => (
+                        <div
+                          key={row.allocation_id}
+                          aria-label={`来源已变更人工费-${row.allocation_id}`}
+                          className="rounded border border-amber-500 p-2 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <StatusBadge label="不计入有效成本" tone="warning" />
+                            <span>{row.expense_code} {row.expense_name}</span>
+                            <span>金额 {money(row.amount)}</span>
+                            <span>支出日期 {row.spent_on || "—"}</span>
+                          </div>
+                          <div className="text-muted-foreground">{row.source_changed_reason}</div>
+                        </div>
+                      ))}
+                      {detail.data.date_issues.map((issue) => (
+                        <div
+                          key={`${issue.cost_type}-${issue.record_id}`}
+                          aria-label={`无法追溯-${issue.record_id}`}
+                          className="rounded border border-dashed p-2 text-xs"
+                        >
+                          {issue.cost_type === "material" ? "材料" : "人工费"} {issue.reason}
+                          （金额 {money(issue.amount)}，记录 {issue.record_id}）
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  <p aria-label="月度明细口径" className="text-xs text-muted-foreground">
+                    {detail.data.detail_rule}
+                    {detail.data.trend_consistent ? "（与 026 月度趋势金额一致）" : "（与 026 月度趋势金额不一致，请核查）"}
+                  </p>
+                </>
+              ) : null}
+            </section>
+          ) : null}
           {data.increase_months.length > 0 ? (
             <ul aria-label="成本增加提示" className="space-y-2">
               {items

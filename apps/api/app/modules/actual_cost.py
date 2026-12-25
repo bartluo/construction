@@ -471,9 +471,97 @@ def _shift_month(month: str, delta: int) -> str:
     return f"{year:04d}-{value:02d}"
 
 
+DETAIL_RULE = (
+    "月度明细与 P1-INTEGRATION-026 趋势使用完全一致的业务日期口径：材料归集记录按 log_date 归月，"
+    "冲正金额按其原归集记录的 log_date 归月（不重复扣减），"
+    "有效人工费按其来源成本支出的 spent_on 归月。"
+    "材料净额 = 原归集金额 − 该记录的冲正金额；source_changed=true 的人工费分摊只在异常明细中展示，"
+    "不计入有效人工费。WBS 未分配但有效的材料与人工费仍计入月度综合实际成本。"
+    "不对 WBS 父子节点金额求和，不把合同金额、采购金额、工资台账金额或传统成本支出金额重复计入。"
+)
+DETAIL_BOUNDARY = (
+    "本查询只读，不创建、修改或删除任何施工日志、材料归集、冲正、成本支出或人工费分摊记录，"
+    "不猜测缺失来源。日期缺失或来源记录不存在的成本金额不丢弃，单列在异常明细中披露。"
+    "数据仅保存在服务进程内存，重启后丢失。"
+)
+
+
+class MonthlyMaterialDetail(WbsMaterialCostLine):
+    """月度材料成本逐笔明细：附带 WBS 归属与冲正追溯。"""
+
+    wbs_task_id: str | None = None
+    wbs_task_code: str = ""
+    wbs_task_name: str = ""
+    wbs_allocated: bool = False
+    reversal_ids: list[str] = Field(default_factory=list)
+    reversal_reasons: list[str] = Field(default_factory=list)
+
+
+class MonthlyLaborDetail(BaseModel):
+    """月度人工费逐笔明细：附带来源支出业务日期与 WBS 归属。"""
+
+    allocation_id: str
+    expense_id: str
+    expense_code: str
+    expense_name: str
+    spent_on: str = ""
+    subject_code: str
+    subject_name: str
+    amount: Decimal
+    wage_id: str | None = None
+    wage_code: str | None = None
+    labor_conversion_id: str | None = None
+    wbs_task_id: str | None = None
+    wbs_task_code: str
+    wbs_task_name: str
+    wbs_allocated: bool
+    source_changed: bool = False
+    source_changed_reason: str = ""
+    counted: bool = True
+    created_at: str
+
+
+class MonthlyDetailIssue(BaseModel):
+    cost_type: Literal["material", "labor"]
+    reason: str
+    record_id: str
+    amount: Decimal = ZERO
+    source_id: str = ""
+    wbs_task_id: str | None = None
+
+
+class ActualCostMonthlyDetails(BaseModel):
+    project_id: str
+    month: str
+    currency: str
+    material_total: Decimal = ZERO
+    labor_total: Decimal = ZERO
+    actual_cost_total: Decimal = ZERO
+    material_record_count: int = 0
+    labor_record_count: int = 0
+    material_original_total: Decimal = ZERO
+    material_reversal_total: Decimal = ZERO
+    material_reversal_count: int = 0
+    unallocated_material_total: Decimal = ZERO
+    unallocated_labor_total: Decimal = ZERO
+    source_changed_labor_count: int = 0
+    source_changed_labor_amount: Decimal = ZERO
+    material_details: list[MonthlyMaterialDetail] = Field(default_factory=list)
+    labor_details: list[MonthlyLaborDetail] = Field(default_factory=list)
+    source_changed_labor_details: list[MonthlyLaborDetail] = Field(default_factory=list)
+    date_issues: list[MonthlyDetailIssue] = Field(default_factory=list)
+    date_issue_count: int = 0
+    date_issue_amount: Decimal = ZERO
+    trend_consistent: bool = True
+    trend_material_cost: Decimal | None = None
+    trend_labor_cost: Decimal | None = None
+    trend_actual_cost: Decimal | None = None
+    detail_rule: str = DETAIL_RULE
+    boundary: str = DETAIL_BOUNDARY
+
+
 class ActualCostService:
     """项目实际成本综合查询：只读组合现有材料归集与人工费分摊记录，不重算成本。"""
-
     def __init__(
         self,
         *,
@@ -695,6 +783,168 @@ class ActualCostService:
             highest_level=highest,
             comparable=comparable,
             not_comparable_reason=reason,
+        )
+
+    def monthly_details(self, project_id: str, month: str) -> ActualCostMonthlyDetails:
+        """月度明细穿透：与 026 同口径归月，逐笔返回来源凭据，只读。"""
+        self._projects.get(project_id)
+        if not MONTH_PATTERN.match(month):
+            raise BusinessRuleError(f"month 必须为 YYYY-MM 格式（01–12 月），收到：{month}")
+        tasks = self._wbs.list_tasks(project_id)
+        task_index = {task.id: task for task in tasks}
+
+        def task_fields(task_id: str | None) -> tuple[str | None, str, str, bool]:
+            task = task_index.get(task_id or "")
+            if task is None:
+                return (task_id, "", "", False)
+            return (task.id, task.code, task.name, True)
+
+        reversal_by_original: dict[str, list[MaterialCostReversalRecord]] = {}
+        for reversal in self._materials.list_reversals(project_id):
+            reversal_by_original.setdefault(reversal.original_allocation_id, []).append(reversal)
+
+        material_details: list[MonthlyMaterialDetail] = []
+        issues: list[MonthlyDetailIssue] = []
+        for record in self._materials.list_all(project_id):
+            related = reversal_by_original.get(record.id, [])
+            reversed_amount = _money(sum((item.amount for item in related), ZERO))
+            net = _money(record.amount - reversed_amount)
+            if _month_of(record.log_date) is None:
+                issues.append(
+                    MonthlyDetailIssue(
+                        cost_type="material",
+                        reason="材料归集记录缺少有效业务日期（log_date），未计入任何月份",
+                        record_id=record.id,
+                        amount=net,
+                        source_id=record.site_log_id,
+                        wbs_task_id=record.wbs_task_id,
+                    )
+                )
+                continue
+            if _month_of(record.log_date) != month:
+                continue
+            line = self._material_line(
+                record,
+                sum((item.quantity for item in related), Decimal("0.000")),
+                reversed_amount,
+                net,
+            )
+            task_id, code, name, allocated = task_fields(record.wbs_task_id)
+            material_details.append(
+                MonthlyMaterialDetail(
+                    **line.model_dump(),
+                    wbs_task_id=task_id,
+                    wbs_task_code=code,
+                    wbs_task_name=name,
+                    wbs_allocated=allocated,
+                    reversal_ids=[item.id for item in related],
+                    reversal_reasons=[item.reason for item in related],
+                )
+            )
+
+        labor_details: list[MonthlyLaborDetail] = []
+        changed_details: list[MonthlyLaborDetail] = []
+        expense_cache: dict[str, Any | None] = {}
+        for labor_record in self._labor.list_records(project_id):
+            if labor_record.expense_id not in expense_cache:
+                try:
+                    expense_cache[labor_record.expense_id] = self._costs.get_expense(
+                        project_id, labor_record.expense_id
+                    )
+                except NotFoundError:
+                    expense_cache[labor_record.expense_id] = None
+            expense = expense_cache[labor_record.expense_id]
+            spent_on = getattr(expense, "spent_on", None)
+            if _month_of(spent_on) is None:
+                issues.append(
+                    MonthlyDetailIssue(
+                        cost_type="labor",
+                        reason=(
+                            "人工费分摊记录来源成本支出不存在，无法确定业务日期"
+                            if expense is None
+                            else "来源成本支出缺少有效业务日期（spent_on），未计入任何月份"
+                        ),
+                        record_id=labor_record.id,
+                        amount=labor_record.amount,
+                        source_id=labor_record.expense_id,
+                        wbs_task_id=labor_record.wbs_task_id,
+                    )
+                )
+                continue
+            if _month_of(spent_on) != month:
+                continue
+            task_id, code, name, allocated = task_fields(labor_record.wbs_task_id)
+            detail = MonthlyLaborDetail(
+                allocation_id=labor_record.id,
+                expense_id=labor_record.expense_id,
+                expense_code=labor_record.expense_code,
+                expense_name=labor_record.expense_name,
+                spent_on=spent_on.isoformat() if spent_on is not None else "",
+                subject_code=labor_record.subject_code,
+                subject_name=labor_record.subject_name,
+                amount=labor_record.amount,
+                wage_id=labor_record.wage_id,
+                wage_code=labor_record.wage_code,
+                labor_conversion_id=labor_record.labor_conversion_id,
+                wbs_task_id=task_id,
+                wbs_task_code=code,
+                wbs_task_name=name,
+                wbs_allocated=allocated,
+                source_changed=labor_record.source_changed,
+                source_changed_reason=(
+                    labor_record.source_changed_reason if labor_record.source_changed else ""
+                ),
+                counted=not labor_record.source_changed,
+                created_at=labor_record.created_at.isoformat(),
+            )
+            if labor_record.source_changed:
+                changed_details.append(detail)
+            else:
+                labor_details.append(detail)
+
+        material_total = _money(sum((item.net_amount for item in material_details), ZERO))
+        labor_total = _money(sum((item.amount for item in labor_details), ZERO))
+        trend = self.trend(project_id, month, month)
+        trend_item = trend.monthly_items[0]
+        return ActualCostMonthlyDetails(
+            project_id=project_id,
+            month=month,
+            currency=trend.currency,
+            material_total=material_total,
+            labor_total=labor_total,
+            actual_cost_total=_money(material_total + labor_total),
+            material_record_count=len(material_details),
+            labor_record_count=len(labor_details),
+            material_original_total=_money(sum((item.amount for item in material_details), ZERO)),
+            material_reversal_total=_money(
+                sum((item.reversed_amount for item in material_details), ZERO)
+            ),
+            material_reversal_count=sum(
+                len(item.reversal_ids) for item in material_details
+            ),
+            unallocated_material_total=_money(
+                sum((item.net_amount for item in material_details if not item.wbs_allocated), ZERO)
+            ),
+            unallocated_labor_total=_money(
+                sum((item.amount for item in labor_details if not item.wbs_allocated), ZERO)
+            ),
+            source_changed_labor_count=len(changed_details),
+            source_changed_labor_amount=_money(
+                sum((item.amount for item in changed_details), ZERO)
+            ),
+            material_details=material_details,
+            labor_details=labor_details,
+            source_changed_labor_details=changed_details,
+            date_issues=issues,
+            date_issue_count=len(issues),
+            date_issue_amount=_money(sum((item.amount for item in issues), ZERO)),
+            trend_consistent=(
+                material_total == trend_item.material_cost
+                and labor_total == trend_item.labor_cost
+            ),
+            trend_material_cost=trend_item.material_cost,
+            trend_labor_cost=trend_item.labor_cost,
+            trend_actual_cost=trend_item.actual_cost,
         )
 
     def trend(

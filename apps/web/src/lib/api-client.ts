@@ -1330,6 +1330,103 @@ export function getActualCostTrend(
   );
 }
 
+// ---------------- 综合实际成本月度明细穿透（P1-INTEGRATION-027，运行时内存，重启即丢失） ----------------
+export interface MonthlyMaterialDetail {
+  allocation_id: string;
+  site_log_id: string;
+  log_no: string;
+  log_date: string;
+  usage_record_id: string;
+  movement_id: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  specification: string;
+  unit: string;
+  quantity: string;
+  unit_price: string;
+  amount: string;
+  reversed_quantity: string;
+  reversed_amount: string;
+  net_amount: string;
+  source: string;
+  created_at: string;
+  wbs_task_id: string | null;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  wbs_allocated: boolean;
+  reversal_ids: string[];
+  reversal_reasons: string[];
+}
+
+export interface MonthlyLaborDetail {
+  allocation_id: string;
+  expense_id: string;
+  expense_code: string;
+  expense_name: string;
+  spent_on: string;
+  subject_code: string;
+  subject_name: string;
+  amount: string;
+  wage_id: string | null;
+  wage_code: string | null;
+  labor_conversion_id: string | null;
+  wbs_task_id: string | null;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  wbs_allocated: boolean;
+  source_changed: boolean;
+  source_changed_reason: string;
+  counted: boolean;
+  created_at: string;
+}
+
+export interface MonthlyDetailIssue {
+  cost_type: "material" | "labor";
+  reason: string;
+  record_id: string;
+  amount: string;
+  source_id: string;
+  wbs_task_id: string | null;
+}
+
+export interface ActualCostMonthlyDetails {
+  project_id: string;
+  month: string;
+  currency: string;
+  material_total: string;
+  labor_total: string;
+  actual_cost_total: string;
+  material_record_count: number;
+  labor_record_count: number;
+  material_original_total: string;
+  material_reversal_total: string;
+  material_reversal_count: number;
+  unallocated_material_total: string;
+  unallocated_labor_total: string;
+  source_changed_labor_count: number;
+  source_changed_labor_amount: string;
+  material_details: MonthlyMaterialDetail[];
+  labor_details: MonthlyLaborDetail[];
+  source_changed_labor_details: MonthlyLaborDetail[];
+  date_issues: MonthlyDetailIssue[];
+  date_issue_count: number;
+  date_issue_amount: string;
+  trend_consistent: boolean;
+  trend_material_cost: string | null;
+  trend_labor_cost: string | null;
+  trend_actual_cost: string | null;
+  detail_rule: string;
+  boundary: string;
+}
+
+export function getActualCostMonthlyDetails(projectId: string, month: string) {
+  const params = new URLSearchParams({ month });
+  return apiGetEnvelope<ActualCostMonthlyDetails>(
+    `${projectPath(projectId)}/actual-costs/monthly-details?${params.toString()}`,
+  );
+}
+
 export async function createLaborAllocation(
   projectId: string,
   body: LaborAllocationInput,

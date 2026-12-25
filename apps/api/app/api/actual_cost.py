@@ -47,3 +47,12 @@ def get_actual_cost_trend(
     end_month: str | None = Query(default=None, description="结束月份 YYYY-MM"),
 ) -> dict[str, Any]:
     return result(svc.trend(project_id, start_month, end_month))
+
+
+@router.get("/monthly-details", description=NOTICE)
+def get_actual_cost_monthly_details(
+    project_id: str,
+    svc: ServiceDep,
+    month: str = Query(description="月份 YYYY-MM"),
+) -> dict[str, Any]:
+    return result(svc.monthly_details(project_id, month))
