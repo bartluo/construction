@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/ui/status-badge";
@@ -59,6 +59,7 @@ export function ActualCostMonthDetail({
   currency,
   expanded,
   cache,
+  onLoaded,
   onClose,
 }: {
   projectId: string;
@@ -66,7 +67,9 @@ export function ActualCostMonthDetail({
   currency: string;
   expanded: boolean;
   /** 由父组件持有的明细缓存：收起后再次展开、同项目其他月份都不重复请求。 */
-  cache: MutableRefObject<Map<string, ActualCostMonthlyDetails>>;
+  cache: Map<string, ActualCostMonthlyDetails>;
+  /** 明细成功加载后通知父组件刷新空月份状态，不触发任何请求。 */
+  onLoaded?: () => void;
   onClose: () => void;
 }) {
   const [state, setState] = useState<DetailState | null>(null);
@@ -75,7 +78,7 @@ export function ActualCostMonthDetail({
   const key = `${projectId}|${month}`;
 
   const load = useCallback(() => {
-    const cached = cache.current.get(key);
+    const cached = cache.get(key);
     if (cached) {
       setState({ phase: "ready", projectId, month, data: cached });
       return;
@@ -85,8 +88,9 @@ export function ActualCostMonthDetail({
     setState({ phase: "loading", projectId, month });
     getActualCostMonthlyDetails(projectId, month)
       .then((result) => {
-        cache.current.set(key, result.data);
+        cache.set(key, result.data);
         setState({ phase: "ready", projectId, month, data: result.data });
+        onLoaded?.();
       })
       .catch((cause: unknown) => {
         setState({ phase: "error", projectId, month, message: describeApiError(cause).description });
@@ -94,11 +98,11 @@ export function ActualCostMonthDetail({
       .finally(() => {
         inflightRef.current.delete(key);
       });
-  }, [cache, key, projectId, month]);
+  }, [cache, key, projectId, month, onLoaded]);
 
   useEffect(() => {
     if (!expanded) return;
-    const cached = cache.current.get(key);
+    const cached = cache.get(key);
     if (cached) {
       setState({ phase: "ready", projectId, month, data: cached });
       return;
@@ -110,7 +114,7 @@ export function ActualCostMonthDetail({
   const current = visible ? state : null;
 
   function retry() {
-    cache.current.delete(key);
+    cache.delete(key);
     setState(null);
     setTick((value) => value + 1);
   }

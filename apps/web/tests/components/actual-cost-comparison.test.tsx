@@ -141,19 +141,38 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
     setDefaultMocks();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
+    // 冲刷上一个用例残留的异步明细请求，避免计入下一个用例的调用次数。
+    await new Promise((resolve) => setTimeout(resolve, 0));
     vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
-  it("正常月份区间查询按区间调用趋势与逐月明细", async () => {
+  /** 展开某月明细并等待明细数据真正加载完成（明细按需加载，不再随分析生成预加载）。 */
+  async function expandMonth(month: string) {
+    fireEvent.click(screen.getByRole("button", { name: `查看 ${month} 明细` }));
+    await waitFor(
+      () => {
+        const block = screen.queryByLabelText(`月度明细-${month}`);
+        expect(block).not.toBeNull();
+        const settled =
+          block!.querySelector(`[aria-label="明细汇总-${month}"]`) !== null ||
+          block!.querySelector(`[aria-label="月度明细空状态-${month}"]`) !== null ||
+          block!.querySelector('[role="alert"]') !== null;
+        expect(settled).toBe(true);
+      },
+      { timeout: 2000 },
+    );
+  }
+
+  it("正常月份区间查询只调用趋势，生成时不请求任何月份明细", async () => {
     render(<ActualCostComparisonPanel projectId="p1" />);
     expect(screen.getByLabelText("对比分析空状态")).toBeInTheDocument();
     expect(api.getActualCostTrend).not.toHaveBeenCalled();
     await generate();
     expect(api.getActualCostTrend).toHaveBeenCalledWith("p1", { startMonth: "2026-01", endMonth: "2026-03" });
-    expect(api.getActualCostMonthlyDetails).toHaveBeenCalledTimes(3);
+    expect(api.getActualCostMonthlyDetails).toHaveBeenCalledTimes(0);
     expect(screen.getByLabelText("对比分析范围")).toHaveTextContent("分析区间 2026-01 ~ 2026-03");
   });
 
@@ -217,19 +236,31 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
     });
     render(<ActualCostComparisonPanel projectId="p1" />);
     await generate();
+    // 明细按需加载：未展开时只能“无法确认”，不会请求明细。
+    expect(api.getActualCostMonthlyDetails).toHaveBeenCalledTimes(0);
+    expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent("明细接口未返回数据，不能判定为无成本");
+    await expandMonth("2026-03");
     expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent("明细接口未返回数据，不能判定为无成本");
     cleanup();
     setDefaultMocks();
     render(<ActualCostComparisonPanel projectId="p1" />);
     await generate();
-    expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent("确实无有效成本记录");
+    await expandMonth("2026-03");
+    await waitFor(
+      () => expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent("确实无有效成本记录"),
+      { timeout: 2000 },
+    );
   });
 
   describe("空月份状态判定回归（FIX-01）", () => {
     it("金额为0且明细成功、记录数为0时显示无有效成本记录", async () => {
       render(<ActualCostComparisonPanel projectId="p1" />);
       await generate();
-      expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent("确实无有效成本记录");
+      await expandMonth("2026-03");
+      await waitFor(
+        () => expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent("确实无有效成本记录"),
+        { timeout: 2000 },
+      );
       expect(screen.getByLabelText("对比月份-2026-03")).toHaveTextContent("无有效成本记录");
     });
 
@@ -240,6 +271,7 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
       });
       render(<ActualCostComparisonPanel projectId="p1" />);
       await generate();
+      await expandMonth("2026-03");
       const row = screen.getByLabelText("对比月份-2026-03");
       expect(row).toHaveTextContent("无法确认");
       expect(row).not.toHaveTextContent("无有效成本记录");
@@ -262,11 +294,16 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
       }));
       render(<ActualCostComparisonPanel projectId="p1" />);
       await generate();
+      await expandMonth("2026-03");
       const row = screen.getByLabelText("对比月份-2026-03");
       expect(row).toHaveTextContent("无法确认");
       expect(row).not.toHaveTextContent("无有效成本记录");
-      expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent(
-        "明细接口返回该月仍有材料或人工费记录",
+      await waitFor(
+        () =>
+          expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent(
+            "明细接口返回该月仍有材料或人工费记录",
+          ),
+        { timeout: 2000 },
       );
       expect(screen.getByLabelText("空月份-2026-03")).not.toHaveTextContent("确实无有效成本记录");
     });
@@ -658,6 +695,103 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
       expect(check).toHaveTextContent("材料净额 800.00 + 有效人工费 500.00 = 1,300.00");
       expect(check).toHaveTextContent("一致");
       expect(screen.getByLabelText("明细汇总-2026-01")).toHaveTextContent("不计入有效人工费");
+    });
+  });
+
+  describe("明细按需加载（P1-INTEGRATION-030-FIX-01）", () => {
+    function detailCalls() {
+      return vi.mocked(api.getActualCostMonthlyDetails).mock.calls;
+    }
+
+    it("生成月度分析后不请求任何月份明细", async () => {
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      expect(api.getActualCostTrend).toHaveBeenCalledTimes(1);
+      expect(detailCalls()).toHaveLength(0);
+    });
+
+    it("展开一个月份只请求该月份一次", async () => {
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expandMonth("2026-02");
+      expect(detailCalls()).toEqual([["p1", "2026-02"]]);
+    });
+
+    it("展开第二个月份只新增第二个月份的一次请求", async () => {
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expandMonth("2026-01");
+      await expandMonth("2026-02");
+      expect(detailCalls()).toEqual([
+        ["p1", "2026-01"],
+        ["p1", "2026-02"],
+      ]);
+    });
+
+    it("收起再展开已成功加载的月份不增加请求", async () => {
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expandMonth("2026-01");
+      fireEvent.click(screen.getByRole("button", { name: "收起 2026-01 明细" }));
+      await waitFor(() => expect(screen.queryByLabelText("月度明细-2026-01")).toBeNull());
+      await expandMonth("2026-01");
+      expect(detailCalls()).toEqual([["p1", "2026-01"]]);
+    });
+
+    it("某月请求失败后重试只请求该月", async () => {
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => {
+        if (month === "2026-02") throw new Error("明细服务不可用");
+        return { data: details(month) };
+      });
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expandMonth("2026-01");
+      fireEvent.click(screen.getByRole("button", { name: "查看 2026-02 明细" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("2026-02 明细加载失败");
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => ({
+        data: details(month),
+      }));
+      fireEvent.click(screen.getByRole("button", { name: "重试 2026-02 明细" }));
+      await waitFor(() => expect(screen.getByLabelText("月度明细空状态-2026-02")).toBeInTheDocument());
+      expect(detailCalls()).toEqual([
+        ["p1", "2026-01"],
+        ["p1", "2026-02"],
+        ["p1", "2026-02"],
+      ]);
+    });
+
+    it("项目切换后不显示旧项目明细且未加载新项目明细", async () => {
+      const { rerender } = render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expandMonth("2026-01");
+      const calls = detailCalls().length;
+      rerender(<ActualCostComparisonPanel projectId="p2" />);
+      expect(screen.queryByLabelText("月度明细-2026-01")).toBeNull();
+      expect(detailCalls()).toHaveLength(calls);
+    });
+
+    it("重新生成分析后旧明细缓存不被复用", async () => {
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expandMonth("2026-01");
+      fireEvent.submit(screen.getByLabelText("对比月份区间"));
+      await waitFor(() => expect(api.getActualCostTrend).toHaveBeenCalledTimes(2));
+      await waitFor(
+        () => expect(screen.queryByRole("button", { name: "查看 2026-01 明细" })).not.toBeNull(),
+        { timeout: 2000 },
+      );
+      fireEvent.click(screen.getByRole("button", { name: "查看 2026-01 明细" }));
+      await waitFor(() =>
+        expect(detailCalls().filter(([p, m]) => p === "p1" && m === "2026-01")).toHaveLength(2),
+      );
+    });
+
+    it("未展开的空月份不会被判定为无有效成本记录", async () => {
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      expect(detailCalls()).toHaveLength(0);
+      expect(screen.getByLabelText("对比月份-2026-03")).toHaveTextContent("无法确认");
+      expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent("明细接口未返回数据，不能判定为无成本");
     });
   });
 });

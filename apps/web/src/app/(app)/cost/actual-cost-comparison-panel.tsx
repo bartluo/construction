@@ -1,13 +1,12 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { ActualCostMonthDetail } from "./actual-cost-month-detail";
 import {
   describeApiError,
-  getActualCostMonthlyDetails,
   getActualCostTrend,
   type ActualCostMonthlyDetails,
   type ActualCostTrend,
@@ -38,8 +37,9 @@ type LoadState =
   | {
       phase: "ready";
       range: Range;
+      /** 发起请求时的项目：项目切换后的首次渲染不会继续展示旧项目结果。 */
+      projectId: string;
       trend: ActualCostTrend;
-      details: Map<string, ActualCostMonthlyDetails>;
     }
   | { phase: "error"; range: Range; message: string };
 
@@ -180,11 +180,21 @@ const MONTH_STATUS_BADGE: Record<MonthStatus, string> = {
   zero_amount_with_records: "无法确认（仍有记录）",
 };
 
+/** 明细缓存：明细只按需加载，按“项目|月份”缓存，收起再展开不重复请求。 */
+function createDetailStore() {
+  const cache = new Map<string, ActualCostMonthlyDetails>();
+  return {
+    cache,
+    clear: () => cache.clear(),
+  };
+}
+
 /**
  * 月度成本对比分析（P1-INTEGRATION-029）。
  *
  * 月度金额全部来自 026 `/actual-costs/trend`；环比金额与变化率只对相邻两个月的后端金额做展示性相减，
- * 上月为零时显示“不可计算”。区间内每个月份再取 027 `/actual-costs/monthly-details`，用于区分
+ * 上月为零时显示“不可计算”。月份明细按需穿透：仅在该月首次展开时调用 027
+ * `/actual-costs/monthly-details`，用于区分
  * “确实无成本记录”与“明细加载失败”，并披露冲正、来源已变更人工费、未分配 WBS 与日期异常。
  */
 export function ActualCostComparisonPanel({ projectId }: { projectId: string }) {
@@ -195,7 +205,12 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
   const [rangeError, setRangeError] = useState<string | null>(null);
   const [expandedMonths, setExpandedMonths] = useState<string[]>([]);
   // 明细缓存由面板持有：项目切换、重新生成分析时清空，避免跨项目或跨区间复用旧明细。
-  const detailCache = useRef<Map<string, ActualCostMonthlyDetails>>(new Map());
+  const detailStoreRef = useRef<ReturnType<typeof createDetailStore> | null>(null);
+  if (detailStoreRef.current === null) detailStoreRef.current = createDetailStore();
+  const detailStore = detailStoreRef.current;
+  // 已加载明细的版本号：仅用于让空月份状态随明细加载刷新，不会触发任何明细请求。
+  const [detailVersion, setDetailVersion] = useState(0);
+  const onDetailLoaded = useCallback(() => setDetailVersion((value) => value + 1), []);
 
   useEffect(() => {
     setState({ phase: "idle" });
@@ -204,8 +219,9 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
     setEndMonth("");
     setRangeError(null);
     setExpandedMonths([]);
-    detailCache.current.clear();
-  }, [projectId]);
+    detailStore.clear();
+    setDetailVersion((value) => value + 1);
+  }, [projectId, detailStore]);
 
   useEffect(() => {
     if (!request || !projectId) return;
@@ -215,18 +231,10 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
     let current = true;
     setState({ phase: "loading", range });
     getActualCostTrend(projectId, { startMonth: range.start, endMonth: range.end })
-      .then(async (result) => {
-        const trend = result.data;
-        const months = trend.monthly_items.map((item) => item.month);
-        const settled = await Promise.allSettled(
-          months.map((month) => getActualCostMonthlyDetails(projectId, month)),
-        );
+      .then((result) => {
         if (!current) return;
-        const details = new Map<string, ActualCostMonthlyDetails>();
-        settled.forEach((outcome, index) => {
-          if (outcome.status === "fulfilled") details.set(months[index], outcome.value.data);
-        });
-        setState({ phase: "ready", range, trend, details });
+        // 只加载趋势；月份明细仅在对应月份首次展开时按需请求。
+        setState({ phase: "ready", range, projectId, trend: result.data });
       })
       .catch((cause: unknown) => {
         if (!current) return;
@@ -240,10 +248,13 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
   const submitRange = useCallback(
     (range: Range) => {
       setRangeError(null);
-      detailCache.current.clear();
+      // 重新生成分析：清空旧的明细缓存与展开状态，避免复用上一轮明细。
+      setExpandedMonths([]);
+      detailStore.clear();
+      setDetailVersion((value) => value + 1);
       setRequest((value) => ({ range, projectId, token: (value?.token ?? 0) + 1 }));
     },
-    [projectId],
+    [projectId, detailStore],
   );
 
   const generate = useCallback(() => {
@@ -280,10 +291,17 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
     };
   }, [projectId, state, submitRange]);
 
-  const data = state.phase === "ready" ? state.trend : null;
-  const details = state.phase === "ready" ? state.details : null;
+  const data =
+    state.phase === "ready" && state.projectId === projectId ? state.trend : null;
   const appliedRange = state.phase === "idle" ? null : state.range;
   const rows = data ? buildRows(data.monthly_items) : [];
+  // 明细只按需加载：未展开或未加载完成的月份没有缓存，状态只能是“无法确认”。
+  // detailVersion 变化时重新读取缓存，缓存本身始终为最新内容。
+  // 明细只按需加载：未展开或未加载完成的月份没有缓存，状态只能是“无法确认”。
+  // detailVersion 在明细加载成功后递增，父组件随之重渲染，这里读取的始终是最新缓存。
+  function monthStatus(month: string): MonthStatus {
+    return monthStatusOf(detailStore.cache.get(`${projectId}|${month}`) ?? null);
+  }
   const empty = data !== null && data.active_month_count === 0;
   const rangeChanged =
     appliedRange !== null &&
@@ -408,7 +426,11 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
                       const isExpanded = expandedMonths.includes(row.month);
                       return (
                         <Fragment key={row.month}>
-                          <tr aria-label={`对比月份-${row.month}`} className="border-b align-top">
+                          <tr
+                            key={`${row.month}-summary`}
+                            aria-label={`对比月份-${row.month}`}
+                            className="border-b align-top"
+                          >
                             <td>{row.month}</td>
                             <td className="text-right">{money(row.item.material_cost)}</td>
                             <td className="text-right">{money(row.item.labor_cost)}</td>
@@ -426,7 +448,7 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
                               ) : null}
                               {row.actual === 0 ? (
                                 <StatusBadge
-                                  label={MONTH_STATUS_BADGE[monthStatusOf(details?.get(row.month) ?? null)]}
+                                  label={MONTH_STATUS_BADGE[monthStatus(row.month)]}
                                   tone="neutral"
                                 />
                               ) : null}
@@ -449,24 +471,25 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
                               </Button>
                             </td>
                           </tr>
-                          {isExpanded ? (
-                            <tr aria-label={`明细展开行-${row.month}`}>
-                              <td colSpan={8} className="py-2">
+                          <tr key={`${row.month}-detail`} aria-label={`明细展开行-${row.month}`}>
+                            <td colSpan={8} className="py-2">
+                              {isExpanded ? (
                                 <ActualCostMonthDetail
                                   projectId={projectId}
                                   month={row.month}
                                   currency={data.currency}
                                   expanded
-                                  cache={detailCache}
+                                  cache={detailStore.cache}
+                                  onLoaded={onDetailLoaded}
                                   onClose={() =>
                                     setExpandedMonths((current) =>
                                       current.filter((month) => month !== row.month),
                                     )
                                   }
                                 />
-                              </td>
-                            </tr>
-                          ) : null}
+                              ) : null}
+                            </td>
+                          </tr>
                         </Fragment>
                       );
                     })}
@@ -598,7 +621,7 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
             {rows
               .filter((row) => row.actual === 0)
               .map((row) => {
-                const status = monthStatusOf(details?.get(row.month) ?? null);
+                const status = monthStatus(row.month);
                 return (
                   <div key={row.month} aria-label={`空月份-${row.month}`}>
                     {row.month}：{MONTH_STATUS_TEXT[status]}
