@@ -58,6 +58,7 @@ export function ActualCostMonthDetail({
   month,
   currency,
   expanded,
+  generation,
   cache,
   onLoaded,
   onClose,
@@ -66,7 +67,9 @@ export function ActualCostMonthDetail({
   month: string;
   currency: string;
   expanded: boolean;
-  /** 由父组件持有的明细缓存：收起后再次展开、同项目其他月份都不重复请求。 */
+  /** 当前分析周期的代际号：缓存实例按周期切换，旧周期迟到响应不得写入或改变本轮状态。 */
+  generation: number;
+  /** 由父组件持有的当前周期明细缓存：收起后再次展开、同项目其他月份都不重复请求。 */
   cache: Map<string, ActualCostMonthlyDetails>;
   /** 明细成功加载后通知父组件刷新空月份状态，不触发任何请求。 */
   onLoaded?: () => void;
@@ -77,6 +80,19 @@ export function ActualCostMonthDetail({
   const [tick, setTick] = useState(0);
   const key = `${projectId}|${month}`;
 
+  // 请求代际：组件卸载或切到新一轮分析后，旧响应直接丢弃，不写缓存也不更新状态。
+  const generationRef = useRef(generation);
+  generationRef.current = generation;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const isCurrent = (requestGeneration: number) =>
+    mountedRef.current && generationRef.current === requestGeneration;
+
   const load = useCallback(() => {
     const cached = cache.get(key);
     if (cached) {
@@ -85,20 +101,23 @@ export function ActualCostMonthDetail({
     }
     if (inflightRef.current.has(key)) return;
     inflightRef.current.add(key);
+    const requestGeneration = generation;
     setState({ phase: "loading", projectId, month });
     getActualCostMonthlyDetails(projectId, month)
       .then((result) => {
+        if (!isCurrent(requestGeneration)) return;
         cache.set(key, result.data);
         setState({ phase: "ready", projectId, month, data: result.data });
         onLoaded?.();
       })
       .catch((cause: unknown) => {
+        if (!isCurrent(requestGeneration)) return;
         setState({ phase: "error", projectId, month, message: describeApiError(cause).description });
       })
       .finally(() => {
         inflightRef.current.delete(key);
       });
-  }, [cache, key, projectId, month, onLoaded]);
+  }, [cache, generation, key, projectId, month, onLoaded]);
 
   useEffect(() => {
     if (!expanded) return;

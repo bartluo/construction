@@ -180,13 +180,19 @@ const MONTH_STATUS_BADGE: Record<MonthStatus, string> = {
   zero_amount_with_records: "无法确认（仍有记录）",
 };
 
-/** 明细缓存：明细只按需加载，按“项目|月份”缓存，收起再展开不重复请求。 */
-function createDetailStore() {
-  const cache = new Map<string, ActualCostMonthlyDetails>();
-  return {
-    cache,
-    clear: () => cache.clear(),
-  };
+/**
+ * 明细缓存：明细只按需加载，按“项目|月份”缓存，收起再展开不重复请求。
+ *
+ * 每一轮分析持有独立的缓存实例（generation 递增）：重新生成分析、刷新、成本事件刷新与项目切换时
+ * 切换到新的 Map，旧请求即使迟到也只能写入旧实例，不会污染当前分析周期。
+ */
+type DetailStore = {
+  generation: number;
+  cache: Map<string, ActualCostMonthlyDetails>;
+};
+
+function createDetailStore(generation: number): DetailStore {
+  return { generation, cache: new Map<string, ActualCostMonthlyDetails>() };
 }
 
 /**
@@ -204,13 +210,15 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
   const [request, setRequest] = useState<{ range: Range; projectId: string; token: number } | null>(null);
   const [rangeError, setRangeError] = useState<string | null>(null);
   const [expandedMonths, setExpandedMonths] = useState<string[]>([]);
-  // 明细缓存由面板持有：项目切换、重新生成分析时清空，避免跨项目或跨区间复用旧明细。
-  const detailStoreRef = useRef<ReturnType<typeof createDetailStore> | null>(null);
-  if (detailStoreRef.current === null) detailStoreRef.current = createDetailStore();
-  const detailStore = detailStoreRef.current;
+  // 明细缓存由面板持有：每一轮分析使用独立实例，旧周期在途请求无法写入新周期缓存。
+  const [detailStore, setDetailStore] = useState<DetailStore>(() => createDetailStore(0));
   // 已加载明细的版本号：仅用于让空月份状态随明细加载刷新，不会触发任何明细请求。
   const [detailVersion, setDetailVersion] = useState(0);
   const onDetailLoaded = useCallback(() => setDetailVersion((value) => value + 1), []);
+  /** 切换到新一轮分析的明细缓存实例，丢弃上一轮所有在途请求的写入目标。 */
+  const resetDetailStore = useCallback(() => {
+    setDetailStore((current) => createDetailStore(current.generation + 1));
+  }, []);
 
   useEffect(() => {
     setState({ phase: "idle" });
@@ -219,9 +227,8 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
     setEndMonth("");
     setRangeError(null);
     setExpandedMonths([]);
-    detailStore.clear();
-    setDetailVersion((value) => value + 1);
-  }, [projectId, detailStore]);
+    resetDetailStore();
+  }, [projectId, resetDetailStore]);
 
   useEffect(() => {
     if (!request || !projectId) return;
@@ -248,13 +255,12 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
   const submitRange = useCallback(
     (range: Range) => {
       setRangeError(null);
-      // 重新生成分析：清空旧的明细缓存与展开状态，避免复用上一轮明细。
+      // 重新生成分析：切换到新的明细缓存实例并清空展开状态，上一轮在途请求不会写入本轮。
       setExpandedMonths([]);
-      detailStore.clear();
-      setDetailVersion((value) => value + 1);
+      resetDetailStore();
       setRequest((value) => ({ range, projectId, token: (value?.token ?? 0) + 1 }));
     },
-    [projectId, detailStore],
+    [projectId, resetDetailStore],
   );
 
   const generate = useCallback(() => {
@@ -296,11 +302,13 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
   const appliedRange = state.phase === "idle" ? null : state.range;
   const rows = data ? buildRows(data.monthly_items) : [];
   // 明细只按需加载：未展开或未加载完成的月份没有缓存，状态只能是“无法确认”。
-  // detailVersion 变化时重新读取缓存，缓存本身始终为最新内容。
-  // 明细只按需加载：未展开或未加载完成的月份没有缓存，状态只能是“无法确认”。
-  // detailVersion 在明细加载成功后递增，父组件随之重渲染，这里读取的始终是最新缓存。
+  // detailVersion 在明细加载成功后递增，快照随之重建，空月份状态读取的始终是当前周期缓存。
+  const detailSnapshot = useMemo(
+    () => ({ version: detailVersion, cache: detailStore.cache }),
+    [detailVersion, detailStore],
+  );
   function monthStatus(month: string): MonthStatus {
-    return monthStatusOf(detailStore.cache.get(`${projectId}|${month}`) ?? null);
+    return monthStatusOf(detailSnapshot.cache.get(`${projectId}|${month}`) ?? null);
   }
   const empty = data !== null && data.active_month_count === 0;
   const rangeChanged =
@@ -475,10 +483,12 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
                             <td colSpan={8} className="py-2">
                               {isExpanded ? (
                                 <ActualCostMonthDetail
+                                  key={`${detailStore.generation}-${row.month}`}
                                   projectId={projectId}
                                   month={row.month}
                                   currency={data.currency}
                                   expanded
+                                  generation={detailStore.generation}
                                   cache={detailStore.cache}
                                   onLoaded={onDetailLoaded}
                                   onClose={() =>
