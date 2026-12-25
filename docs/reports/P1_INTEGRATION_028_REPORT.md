@@ -1,4 +1,4 @@
-# P1-INTEGRATION-028 交付报告：综合实际成本月报与打印导出
+﻿# P1-INTEGRATION-028 交付报告：综合实际成本月报与打印导出
 
 ## 一、阶段结论
 
@@ -15,7 +15,7 @@
 | --- | --- |
 | 实施前 HEAD（远程 main） | `835f7f31b518430c7427af9690ebbb01a0edc085` |
 | 功能提交 SHA | `ab2d04b6ffc797d9ad4b97102b0ec53cdf16bc29` |
-| 报告提交 SHA | `REPORT_SHA_PLACEHOLDER` |
+| 报告提交 SHA | `684f8fcdb439105323450dec7025be68fb5bfd4a` |
 | 远程 main HEAD（报告回填后） | `MAIN_HEAD_PLACEHOLDER` |
 
 ## 三、修改文件清单
