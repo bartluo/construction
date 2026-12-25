@@ -213,4 +213,69 @@ backend-ci 触发条件为路径过滤 `apps/api/**`、`apps/worker/**`、`.gith
 
 报告提交仅修改 `docs/**`，不在 `frontend-ci` 路径过滤范围内，因此未对其触发 CI。
 
+---
+
+## 附录 FIX-02：隔离重新生成分析前的在途明细请求
+
+本附录追加于 FIX-01 之后，保留上文 FIX-01 与原始交付证据，不覆盖历史结果。
+
+### 一、问题
+
+FIX-01 用 `detailStore.clear()` 清空缓存，但清空的是**同一个 Map 实例**：重新生成分析、刷新、成本事件刷新时，
+上一轮已在途的明细请求成功返回后仍会 `set` 到这个 Map，从而把旧周期数据写入新一轮缓存，
+并可能覆盖当前月份组件的加载状态、错误状态或成功数据。
+
+### 二、实现：不可变缓存实例 + 请求代际
+
+| 机制 | 实现 |
+| --- | --- |
+| 每轮分析独立缓存生命周期 | `DetailStore = { generation, cache }`，`createDetailStore(generation)` 每次新建 Map |
+| 重新生成 / 刷新 / 成本事件 / 项目切换 | 统一走 `resetDetailStore()`：`setDetailStore(current => createDetailStore(current.generation + 1))`，切换到全新 Map |
+| 旧请求不写入当前周期缓存 | 旧请求闭包持有旧 `cache` 引用，迟到写入只落在已废弃的 Map 上，当前周期缓存无感知 |
+| 旧请求不覆盖当前组件状态 | 子组件用 `mountedRef` + `generationRef` 判定 `isCurrent(requestGeneration)`，不满足时直接丢弃响应，不 `setState` 也不 `onLoaded` |
+| 强制新周期重建组件状态 | 展开行子组件 `key` 为 `${generation}-${month}`，新周期必然挂载新实例，旧实例的 loading/error 不会残留 |
+| 保留既有语义 | 缓存键仍为“项目 + 月份”；仍只在首次展开请求；收起再展开命中缓存；失败仅重试当前月 |
+
+`resetDetailStore` 使用函数式更新，因此连续两次重置也不会丢失代际递增；同时避免在 effect 中读取 ref 造成 lint 依赖问题。
+
+### 三、并发回归测试（可控 deferred，无固定 sleep）
+
+新增分组“在途明细请求隔离（P1-INTEGRATION-030-FIX-02）”5 项：
+
+| 用例 | 验证点 | 结果 |
+| --- | --- | --- |
+| 重新生成分析后，旧的在途明细响应不写入新周期缓存 | deferred 挂起 `2026-01` → 重新生成同项目同区间 → 趋势完成 → 释放旧请求 → 空月份仍“无法确认”、无明细区块；再次展开必须重新请求（调用次数 2） | 通过 |
+| 旧在途明细响应不改变新周期的明细展示与空月份状态 | 旧响应声明“无记录”，新周期已展示“仍有记录”；释放旧响应后 badge 与空月份文案不变 | 通过 |
+| 项目切换后旧项目在途明细响应不污染新项目 | 旧项目 `p1` 请求挂起 → 切到 `p2` 并生成 → 释放旧响应 → `p2` 空月份仍“无法确认”、无明细区块、未请求 `p2` 明细；展开后只请求 `p2` 一次 | 通过 |
+| 新周期成功加载后收起再展开仍命中缓存 | 收起再展开调用次数仍为 1 | 通过 |
+| 新周期某月失败后重试只请求该月 | 失败后重试，该月 2 次、其他月仍 1 次 | 通过 |
+
+既有 FIX-01 8 项、030 明细穿透 12 项、029 空月份状态回归全部继续通过。
+
+### 四、质量验证（本地执行）
+
+| 检查 | 结果 |
+| --- | --- |
+| 对比专项 `vitest run tests/components/actual-cost-comparison.test.tsx` | `47 passed` |
+| 月报专项 `vitest run tests/components/actual-cost-report.test.tsx` | `21 passed` |
+| 前端全量 `vitest run` | `43 files / 625 tests passed` |
+| ESLint `eslint .` | 退出码 0，无警告 |
+| TypeScript `tsc --noEmit` | 退出码 0 |
+| Next.js `next build` | `✓ Compiled successfully` |
+
+### 五、CI（GitHub Actions 实际运行）
+
+| 工作流 | Run ID | headSha | Job | 状态 |
+| --- | --- | --- | --- | --- |
+| frontend-ci | `51776482207` | `cb50233` | web-check | success（attempt 1） |
+
+功能提交：`fix(cost): isolate stale monthly detail requests (P1-INTEGRATION-030-FIX-02)` → `cb50233c086101f2fe9d9e9f8c777f67e96712bb`。
+
+报告提交：`docs: append FIX-02 appendix to P1-INTEGRATION-030 report`（本次提交），仅修改 `docs/**`，不在 `frontend-ci` 路径过滤范围内。
+
+### 六、边界
+
+未修改后端、API 接口、成本计算、ORM、migration、数据库与治理状态；仅改动两个前端组件与其测试文件。
+
+
 
