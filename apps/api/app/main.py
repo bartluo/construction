@@ -1018,6 +1018,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         wbs=app.state.task_repository,
         materials=app.state.material_cost_allocation_repository,
         labor=app.state.labor_cost_allocation_repository,
+        costs=app.state.cost_repository,
     )
 
     # 试验与检测：关联上游数据仅只读校验项目归属，不修改任何上游台账；

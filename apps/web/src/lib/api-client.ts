@@ -1170,6 +1170,40 @@ export function getActualCostTree(projectId: string) {
   );
 }
 
+/** 项目预算与综合实际成本执行对比（P1-INTEGRATION-024）：只读，实际成本来自 023。 */
+export interface BudgetComparison {
+  project_id: string;
+  currency: string;
+  budget_status:
+    | "no_budget"
+    | "zero_budget"
+    | "under_budget"
+    | "on_budget"
+    | "over_budget";
+  budget_status_label: string;
+  budget_total: string;
+  budget_count: number;
+  actual_cost_total: string;
+  material_actual_cost: string;
+  labor_actual_cost: string;
+  remaining_budget: string | null;
+  over_budget_amount: string | null;
+  execution_rate: string | null;
+  budget_currency_mismatch: boolean;
+  budget_currencies: string[];
+  wbs_unallocated_material_cost: string;
+  wbs_unallocated_labor_cost: string;
+  source_changed_labor_amount: string;
+  comparison_rule: string;
+  boundary: string;
+}
+
+export function getBudgetComparison(projectId: string) {
+  return apiGetEnvelope<BudgetComparison>(
+    `${projectPath(projectId)}/actual-costs/budget-comparison`,
+  );
+}
+
 export async function createLaborAllocation(
   projectId: string,
   body: LaborAllocationInput,

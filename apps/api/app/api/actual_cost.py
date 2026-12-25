@@ -27,3 +27,8 @@ ServiceDep = Annotated[ActualCostService, Depends(service)]
 @router.get("/wbs-tree", description=NOTICE)
 def get_wbs_tree(project_id: str, svc: ServiceDep) -> dict[str, Any]:
     return result(svc.wbs_tree(project_id))
+
+
+@router.get("/budget-comparison", description=NOTICE)
+def get_budget_comparison(project_id: str, svc: ServiceDep) -> dict[str, Any]:
+    return result(svc.budget_comparison(project_id))

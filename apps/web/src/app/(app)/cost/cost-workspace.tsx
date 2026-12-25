@@ -12,6 +12,7 @@ import { LaborCostPanel } from "./labor-cost-panel";
 import { LaborAllocationPanel } from "./labor-allocation-panel";
 import { WbsLaborCostPanel } from "./wbs-labor-cost-panel";
 import { ActualCostTreePanel } from "./actual-cost-tree-panel";
+import { BudgetComparisonPanel } from "./budget-comparison-panel";
 import {
   ApiClientError,
   cancelCostExpense,
@@ -441,6 +442,9 @@ export function CostWorkspace() {
       }
       setBudgetForm(null);
       setEditingBudget(null);
+      window.dispatchEvent(
+        new CustomEvent("budgets-updated", { detail: { projectId } }),
+      );
     });
   }
 
@@ -1619,6 +1623,8 @@ export function CostWorkspace() {
           <LaborAllocationPanel projectId={projectId} />
 
           <WbsLaborCostPanel projectId={projectId} />
+
+          <BudgetComparisonPanel projectId={projectId} />
 
           <ActualCostTreePanel projectId={projectId} />
 

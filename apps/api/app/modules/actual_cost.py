@@ -29,6 +29,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
+from app.modules.cost import Budget, CostSummary
 from app.modules.labor_cost_allocation import LaborCostAllocationRecord
 from app.modules.material_cost_allocation import (
     MaterialCostAllocationRecord,
@@ -210,6 +211,56 @@ class ActualCostTree(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# 项目预算与综合实际成本执行对比（P1-INTEGRATION-024）
+# ---------------------------------------------------------------------------
+
+BudgetStatus = Literal["no_budget", "zero_budget", "under_budget", "on_budget", "over_budget"]
+
+COMPARISON_RULE = (
+    "预算总额取现有成本模块项目汇总口径（CostRepository.summary().budget_total：同一项目全部已登记"
+    "预算按同一币种合计，与成本工作台预算总额一致，含草稿状态预算）；综合实际成本取 "
+    "P1-INTEGRATION-023 综合实际成本树的项目实际成本总额（材料净额 + 有效人工费），"
+    "不对 WBS 节点合计求和。"
+    "预算剩余 = 预算总额 - 综合实际成本；超预算金额 = max(综合实际成本 - 预算总额, 0)；"
+    "执行率 = 综合实际成本 / 预算总额 × 100%，Decimal 计算，两位小数 ROUND_HALF_UP。"
+    "预算为零或未编制时执行率返回 null，不伪造 0%。合同金额、采购金额、成本支出金额均不等于预算。"
+)
+BUDGET_BOUNDARY = (
+    "本查询只读，不创建、修改或删除预算、成本支出、材料归集或人工费分摊记录，"
+    "不把科目预算映射到 WBS 节点，不做币种换算。数据仅保存在服务进程内存，重启后丢失。"
+)
+
+
+class BudgetComparison(BaseModel):
+    """项目预算与综合实际成本执行对比（只读）。"""
+
+    project_id: str
+    currency: str
+    budget_status: BudgetStatus
+    budget_status_label: str
+    budget_total: Decimal = ZERO
+    budget_count: int = 0
+    actual_cost_total: Decimal = ZERO
+    material_actual_cost: Decimal = ZERO
+    labor_actual_cost: Decimal = ZERO
+    remaining_budget: Decimal | None = None
+    over_budget_amount: Decimal | None = None
+    execution_rate: Decimal | None = None
+    budget_currency_mismatch: bool = False
+    budget_currencies: list[str] = Field(default_factory=list)
+    wbs_unallocated_material_cost: Decimal = ZERO
+    wbs_unallocated_labor_cost: Decimal = ZERO
+    source_changed_labor_amount: Decimal = ZERO
+    comparison_rule: str = COMPARISON_RULE
+    boundary: str = BUDGET_BOUNDARY
+
+
+class BudgetSource(Protocol):
+    def list_budgets(self, project_id: str, status: str | None = None) -> list[Budget]: ...
+    def summary(self, project_id: str) -> CostSummary: ...
+
+
+# ---------------------------------------------------------------------------
 # 只读综合查询服务
 # ---------------------------------------------------------------------------
 
@@ -224,11 +275,71 @@ class ActualCostService:
         wbs: TaskRepository,
         materials: MaterialCostSource,
         labor: LaborCostSource,
+        costs: BudgetSource,
     ) -> None:
         self._projects = projects
         self._wbs = wbs
         self._materials = materials
         self._labor = labor
+        self._costs = costs
+
+    def budget_comparison(self, project_id: str) -> BudgetComparison:
+        """预算与综合实际成本对比：预算口径复用成本模块汇总，实际成本复用 023 综合树。"""
+        tree = self.wbs_tree(project_id)
+        base = self._costs.summary(project_id)
+        budgets = self._costs.list_budgets(project_id)
+        currencies = sorted({item.currency for item in budgets})
+        budget_total = _money(base.budget_total)
+        actual = _money(tree.project_actual_cost)
+        mismatch = len(currencies) > 1
+        if mismatch:
+            status: BudgetStatus = "zero_budget"
+            remaining: Decimal | None = None
+            over: Decimal | None = None
+            rate: Decimal | None = None
+        elif budget_total == ZERO:
+            status = "zero_budget" if budgets else "no_budget"
+            remaining = None
+            over = None
+            rate = None
+        else:
+            remaining = _money(budget_total - actual)
+            over = _money(actual - budget_total) if actual > budget_total else ZERO
+            rate = (actual / budget_total * 100).quantize(CENT, rounding=ROUND_HALF_UP)
+            if over > ZERO:
+                status = "over_budget"
+            elif actual == budget_total:
+                status = "on_budget"
+            else:
+                status = "under_budget"
+        labels = {
+            "no_budget": "未编制预算",
+            "zero_budget": "预算金额为零",
+            "under_budget": "预算内",
+            "on_budget": "执行完毕（等于预算）",
+            "over_budget": "超预算",
+        }
+        return BudgetComparison(
+            project_id=project_id,
+            currency=currencies[0] if len(currencies) == 1 else base.currency,
+            budget_status=status,
+            budget_status_label=(
+                "预算币种不一致，无法计算执行率" if mismatch else labels[status]
+            ),
+            budget_total=budget_total,
+            budget_count=len(budgets),
+            actual_cost_total=actual,
+            material_actual_cost=_money(tree.project_material_cost),
+            labor_actual_cost=_money(tree.project_labor_cost),
+            remaining_budget=remaining,
+            over_budget_amount=over,
+            execution_rate=rate,
+            budget_currency_mismatch=mismatch,
+            budget_currencies=currencies,
+            wbs_unallocated_material_cost=_money(tree.wbs_unallocated_material_cost),
+            wbs_unallocated_labor_cost=_money(tree.wbs_unallocated_labor_cost),
+            source_changed_labor_amount=_money(tree.source_changed_labor_amount),
+        )
 
     def wbs_tree(self, project_id: str) -> ActualCostTree:
         self._projects.get(project_id)
