@@ -130,3 +130,78 @@ backend-ci 的触发条件为路径过滤 `apps/api/**`、`apps/worker/**`、`.g
 - 未修改 GD-06、GD-07、G0、B1/B2/B3 治理状态；CI 全绿不构成数据库实施授权。
 - 未修改 023—028 已验收成本计算口径，未修改历史成本记录，未生成付款、发票或结算记录。
 - 对比分析为纯前端只读渲染，刷新与事件触发只重新读取数据。
+
+---
+
+## 附录 A：P1-INTEGRATION-029-FIX-01 空月份误报修复
+
+以上第一至第九节为 029 原始交付证据，保持不变；本节记录后续修复。
+
+### A.1 问题
+
+月度对比表与空月份核对区以 `row.actual === 0` 作为“无成本记录”的判定依据，存在两个缺陷：
+
+1. 027 月度明细通过 `Promise.allSettled` 并发获取，某月接口失败时该月不会进入 `details` Map，
+   但表格仍可能显示“无成本记录”，把接口失败描述成零成本。
+2. 金额为零不等于没有记录（例如材料原归集金额与冲正金额相抵），仅凭金额判定会误报。
+
+### A.2 修复
+
+仅修改 `apps/web/src/app/(app)/cost/actual-cost-comparison-panel.tsx` 的展示状态判定：
+
+- 新增共享判定 `monthStatusOf(detail)`，表格标记与空月份核对区共用同一结果：
+  - 明细缺失（接口失败或未返回）→ `unknown`，标记“无法确认”，说明“明细接口未返回数据，不能判定为无成本”；
+  - 明细成功且材料、有效人工费记录数均为 0 → `no_cost`，标记“无有效成本记录”；
+  - 明细成功但仍有记录、金额为 0 → `zero_amount_with_records`，标记“无法确认（仍有记录）”，
+    说明金额为 0 不代表没有记录。
+- 删除仅凭 `row.actual === 0` 显示“无成本记录”的标记。
+- 三个状态互不混用；成本金额、趋势、环比与其他披露内容未改动。
+
+未修改后端、026 / 027 接口、成本计算口径、预算、预警、材料冲正与人工费归集逻辑，
+未新增 ORM、migration 或数据库变更，未修改 GD-06、GD-07、G0、B1/B2/B3 治理状态。
+
+### A.3 测试补强
+
+`apps/web/tests/components/actual-cost-comparison.test.tsx` 新增“空月份状态判定回归（FIX-01）”4 项：
+
+1. 金额为 0 且明细成功、记录数为 0：表格与核对区均显示无有效成本记录；
+2. 金额为 0 但明细接口失败：显示“无法确认”，不出现“无有效成本记录”；
+3. 金额为 0 但明细成功且记录数不为 0：不显示无成本记录，说明“仍有材料或人工费记录”；
+4. 明细接口失败时，表格标记与空月份核对区状态一致，且全文不出现“无成本记录”。
+
+原有“空月份区分确实无成本与明细缺失”测试保留并继续通过（期望文案随状态统一调整为“确实无有效成本记录”）。
+
+### A.4 本地验证结果（非 CI）
+
+| 检查 | 结果 |
+| --- | --- |
+| 对比分析专项 `vitest run tests/components/actual-cost-comparison.test.tsx` | `22 passed` |
+| 前端全量 `vitest run --no-file-parallelism` | `43 files / 600 tests passed` |
+| ESLint `eslint .` | 退出码 0 |
+| TypeScript `tsc --noEmit` | 退出码 0 |
+| Next.js `next build` | `✓ Compiled successfully`，27/27 静态页 |
+
+### A.5 远程 CI
+
+| 工作流 | Run ID | headSha | Job | 状态 |
+| --- | --- | --- | --- | --- |
+| frontend-ci | `51753535172`（attempt 1） | `3f6c366` | web-check | failure |
+| frontend-ci | `51753535172`（attempt 2，重跑失败 job） | `3f6c366` | web-check | success |
+
+attempt 1 失败用例为 `tests/components/changes-workspace.test.tsx > 变更签证工作台 > 渲染 12 个分区并默认展示变更总览`
+（`Unable to find an accessible element with the role "tabpanel"`），该文件与本修复无关，本地单文件运行 17 项全部通过；
+CI 上 599 / 600 通过。重跑失败 job 后 web-check 通过。
+
+backend-ci 因路径过滤（仅 `apps/web/**` 变更）未对 `3f6c366` 运行。
+
+### A.6 提交
+
+| 项目 | SHA |
+| --- | --- |
+| 修复提交 | `3f6c366d0dd6e57a8dd40f501f2dd8e1e4409f33` |
+| 本附录报告提交 | `FIX01_REPORT_SHA_PLACEHOLDER` |
+
+### A.7 已知限制
+
+1. 空月份状态依赖逐月 027 明细结果；明细失败的月份只标注“无法确认”，不提供单月重试。
+2. “仍有记录但金额为 0”的具体构成需查看 027 明细，面板不展开记录明细。
