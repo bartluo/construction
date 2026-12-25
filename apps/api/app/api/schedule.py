@@ -531,6 +531,22 @@ def plan_variance(
     return result(repo.variance(project_id, plan_id, today))
 
 
+@router.get("/plans/{plan_id}/execution-deviation", description=NOTICE)
+def plan_execution_deviation(
+    project_id: str,
+    plan_id: str,
+    repo: RepositoryDep,
+    projects: ProjectRepositoryDep,
+    as_of: str | None = None,
+) -> dict[str, Any]:
+    """计划执行偏差分析（只读）：汇总与任务偏差均由后端真实任务数据计算。"""
+    _ensure_project(project_id, projects)
+    from datetime import date
+
+    today = date.fromisoformat(as_of) if as_of else None
+    return result(repo.execution_deviation(project_id, plan_id, today))
+
+
 @router.get("/plans/{plan_id}/warnings", description=NOTICE)
 def plan_warnings(
     project_id: str, plan_id: str, repo: RepositoryDep, projects: ProjectRepositoryDep

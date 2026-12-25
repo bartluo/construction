@@ -16,6 +16,7 @@ import {
   VarianceSection,
   VersionsSection,
 } from "./sections-control";
+import { ExecutionDeviationSection } from "./sections-execution";
 import {
   BaselinesSection,
   CriticalPathSection,
@@ -303,6 +304,8 @@ export default function ScheduleWorkspace() {
         return <CriticalPathSection {...common} onRefreshData={refreshData} />;
       case "进度偏差":
         return <VarianceSection {...common} />;
+      case "执行偏差分析":
+        return <ExecutionDeviationSection {...common} />;
       case "计划变更":
         return (
           <ChangesSection

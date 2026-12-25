@@ -27,6 +27,7 @@ const apiMocks = vi.hoisted(() => ({
   calculateScheduleCpm: vi.fn(),
   getScheduleCpm: vi.fn(),
   getScheduleVariance: vi.fn(),
+  getScheduleExecutionDeviation: vi.fn(),
   getSchedulePlanWarnings: vi.fn(),
   listScheduleChanges: vi.fn(),
   createScheduleChange: vi.fn(),
@@ -419,6 +420,120 @@ function listed<T>(data: T[], page = pageInfo()) {
   return { ...envelope(data), page };
 }
 
+const deviationTasks = [
+  {
+    plan_id: "plan-1",
+    task_id: "task-late",
+    wbs_task_id: "wbs-1",
+    wbs_task_code: "3.1",
+    wbs_task_name: "主体结构",
+    code: "T-LATE",
+    name: "关键线路滞后任务",
+    planned_start_date: "2026-01-01",
+    planned_end_date: "2026-01-05",
+    actual_start_date: "2026-01-02",
+    actual_end_date: null,
+    planned_percent: 100,
+    actual_percent: 40,
+    progress_variance: -60,
+    status: "in_progress",
+    is_critical: true,
+    is_lagged: true,
+    is_critical_delay: true,
+    deviation_types: ["overdue_unfinished", "progress_behind", "critical_delay"],
+    max_lag_days: 6,
+    lag_days_by_type: { overdue_unfinished: 6, progress_behind: 0, critical_delay: 6 },
+    is_data_insufficient: false,
+    data_insufficient_reasons: [],
+    basis: ["未完成，基准日期 2026-01-11 晚于计划完成日期 2026-01-05", "关键线路任务存在滞后事实"],
+  },
+  {
+    plan_id: "plan-1",
+    task_id: "task-lack",
+    wbs_task_id: "wbs-2",
+    wbs_task_code: "3.2",
+    wbs_task_name: "装饰装修",
+    code: "T-LACK",
+    name: "缺少实际完成日期任务",
+    planned_start_date: "2026-01-01",
+    planned_end_date: "2026-01-03",
+    actual_start_date: null,
+    actual_end_date: null,
+    planned_percent: 100,
+    actual_percent: 100,
+    progress_variance: 0,
+    status: "completed",
+    is_critical: false,
+    is_lagged: false,
+    is_critical_delay: false,
+    deviation_types: [],
+    max_lag_days: null,
+    lag_days_by_type: {},
+    is_data_insufficient: true,
+    data_insufficient_reasons: ["缺少实际完成日期，无法判定逾期完成"],
+    basis: [],
+  },
+];
+
+function executionDeviation(
+  projectId: string,
+  planId: string,
+  override: Record<string, unknown> | null,
+) {
+  const tasks = override ? (override.tasks as typeof deviationTasks) : deviationTasks;
+  return {
+    project_id: projectId,
+    plan_id: planId,
+    plan_code: "PLAN-1",
+    plan_name: "主体施工计划",
+    plan_status: "published",
+    as_of: "2026-01-11",
+    applicable: true,
+    not_applicable_reason: null,
+    summary: {
+      task_count: tasks.length,
+      not_started_task_count: 0,
+      normal_task_count: 0,
+      lagged_task_count: 1,
+      overdue_unfinished_task_count: 1,
+      late_completion_task_count: 0,
+      critical_delay_task_count: 1,
+      data_insufficient_task_count: 1,
+      start_delay_task_count: 0,
+      progress_behind_task_count: 1,
+      planned_percent: 100,
+      actual_percent: 70,
+      progress_variance: -30,
+      as_of: "2026-01-11",
+      detail_rule: "以后端判定为准",
+    },
+    deviation_counts: {
+      start_delay: 0,
+      overdue_unfinished: 1,
+      progress_behind: 1,
+      late_completion: 0,
+      critical_delay: 1,
+    },
+    tasks,
+    detail_rule: "以后端判定为准",
+    ...(override ?? {}),
+  };
+}
+
+const secondDeviation = {
+  plan_name: "第二项目施工计划",
+  plan_code: "PLAN-2",
+  tasks: [
+    {
+      ...deviationTasks[0],
+      plan_id: "plan-2",
+      task_id: "task-second",
+      code: "T-SECOND",
+      name: "第二项目偏差任务",
+    },
+  ],
+};
+
 async function renderWorkspace() {
   render(<ScheduleWorkspace />);
   await waitFor(() => expect(apiMocks.listSchedulePlans).toHaveBeenCalled());
@@ -458,6 +573,16 @@ beforeEach(() => {
   apiMocks.calculateScheduleCpm.mockResolvedValue(envelope(cpm));
   apiMocks.getScheduleCpm.mockResolvedValue(envelope(cpm));
   apiMocks.getScheduleVariance.mockResolvedValue(envelope(variance));
+  apiMocks.getScheduleExecutionDeviation.mockImplementation(
+    async (projectId: string, planId: string) =>
+      envelope(
+        executionDeviation(
+          projectId,
+          planId,
+          projectId === "p2" ? secondDeviation : null,
+        ),
+      ),
+  );
   apiMocks.getSchedulePlanWarnings.mockResolvedValue(envelope(warnings));
   apiMocks.listScheduleChanges.mockResolvedValue(envelope(changes));
   apiMocks.createScheduleChange.mockResolvedValue(changes[0]);
@@ -482,9 +607,9 @@ afterEach(() => {
 });
 
 describe("施工计划与关键线路工作台", () => {
-  it("渲染十二个分区与 InMemory 提示", async () => {
+  it("渲染十三个分区与 InMemory 提示", async () => {
     await renderWorkspace();
-    expect(screen.getAllByRole("tab")).toHaveLength(12);
+    expect(screen.getAllByRole("tab")).toHaveLength(13);
     expect(screen.getByText(/InMemory 演示存储/)).toBeInTheDocument();
   });
 
@@ -788,6 +913,152 @@ describe("施工计划与关键线路工作台", () => {
         expect.objectContaining({ code: "PLAN-COPY" }),
       ),
     );
+  });
+
+  describe("执行偏差分析（P1-INTEGRATION-031）", () => {
+    it("汇总指标、偏差统计与明细由后端结果展示", async () => {
+      await renderWorkspace();
+      const panel = openTab("执行偏差分析");
+      expect(await within(panel).findByText(/T-LATE/)).toBeInTheDocument();
+      expect(within(panel).getByText("任务总数")).toBeInTheDocument();
+      expect(within(panel).getByText("分析基准日期")).toBeInTheDocument();
+      expect(within(panel).getByText("2026-01-11")).toBeInTheDocument();
+      expect(within(panel).getByText("偏差类型统计")).toBeInTheDocument();
+      expect(within(panel).getByText("关键线路任务存在滞后事实")).toBeInTheDocument();
+      expect(within(panel).getByText("缺少实际完成日期，无法判定逾期完成")).toBeInTheDocument();
+      expect(apiMocks.getScheduleExecutionDeviation).toHaveBeenCalledWith("p1", "plan-1");
+    });
+
+    it("按偏差类型筛选任务", async () => {
+      await renderWorkspace();
+      const panel = openTab("执行偏差分析");
+      await within(panel).findByText(/T-LATE/);
+      fireEvent.change(within(panel).getByLabelText("偏差类型筛选"), {
+        target: { value: "critical_delay" },
+      });
+      expect(within(panel).getByText(/T-LATE/)).toBeInTheDocument();
+      expect(within(panel).queryByText(/T-LACK/)).not.toBeInTheDocument();
+    });
+
+    it("按关键线路筛选任务", async () => {
+      await renderWorkspace();
+      const panel = openTab("执行偏差分析");
+      await within(panel).findByText(/T-LATE/);
+      fireEvent.change(within(panel).getByLabelText("关键线路筛选"), {
+        target: { value: "仅关键线路滞后" },
+      });
+      expect(within(panel).getByText(/T-LATE/)).toBeInTheDocument();
+      expect(within(panel).queryByText(/T-LACK/)).not.toBeInTheDocument();
+    });
+
+    it("按任务名称或编码搜索", async () => {
+      await renderWorkspace();
+      const panel = openTab("执行偏差分析");
+      await within(panel).findByText(/T-LATE/);
+      fireEvent.change(within(panel).getByLabelText("搜索任务名称或编码"), {
+        target: { value: "T-LACK" },
+      });
+      expect(within(panel).getByText(/T-LACK/)).toBeInTheDocument();
+      expect(within(panel).queryByText(/T-LATE/)).not.toBeInTheDocument();
+      fireEvent.change(within(panel).getByLabelText("搜索任务名称或编码"), {
+        target: { value: "不存在的任务" },
+      });
+      expect(within(panel).getByText("当前筛选条件下没有任务偏差")).toBeInTheDocument();
+    });
+
+    it("加载失败时显示错误并可重试", async () => {
+      apiMocks.getScheduleExecutionDeviation.mockRejectedValueOnce(new Error("偏差服务不可用"));
+      await renderWorkspace();
+      const panel = openTab("执行偏差分析");
+      expect(await within(panel).findByText(/偏差服务不可用/)).toBeInTheDocument();
+      fireEvent.click(within(panel).getByRole("button", { name: "重试执行偏差分析" }));
+      expect(await within(panel).findByText(/T-LATE/)).toBeInTheDocument();
+    });
+
+    it("计划状态不适用时展示原因而不是偏差数据", async () => {
+      apiMocks.getScheduleExecutionDeviation.mockResolvedValue(
+        envelope(
+          executionDeviation("p1", "plan-1", {
+            applicable: false,
+            not_applicable_reason: "计划状态为 draft，未发布计划不做执行偏差判定",
+            tasks: [],
+          }),
+        ),
+      );
+      await renderWorkspace();
+      const panel = openTab("执行偏差分析");
+      expect(
+        await within(panel).findByText("计划状态为 draft，未发布计划不做执行偏差判定"),
+      ).toBeInTheDocument();
+      expect(within(panel).queryByText("偏差类型统计")).not.toBeInTheDocument();
+    });
+
+    it("项目切换后清空旧结果且迟到响应不覆盖新项目", async () => {
+      let releaseFirst: (() => void) | undefined;
+      apiMocks.getScheduleExecutionDeviation.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseFirst = () =>
+              resolve(
+                envelope(
+                  executionDeviation("p1", "plan-1", {
+                    tasks: [
+                      { ...deviationTasks[0], name: "旧项目迟到偏差任务" },
+                    ],
+                  }),
+                ),
+              );
+          }),
+      );
+      await renderWorkspace();
+      openTab("执行偏差分析");
+      fireEvent.change(screen.getByLabelText("选择计划项目"), { target: { value: "p2" } });
+      const panel = openTab("执行偏差分析");
+      expect(await within(panel).findByText(/第二项目偏差任务/)).toBeInTheDocument();
+      expect(apiMocks.getScheduleExecutionDeviation).toHaveBeenCalledWith("p2", "plan-2");
+      releaseFirst?.();
+      await waitFor(() =>
+        expect(within(panel).queryByText(/旧项目迟到偏差任务/)).not.toBeInTheDocument(),
+      );
+      expect(within(panel).getByText(/第二项目偏差任务/)).toBeInTheDocument();
+    });
+
+    it("计划切换后清空旧结果且迟到响应不覆盖新计划", async () => {
+      const extraPlan = { ...plan1, id: "plan-3", code: "PLAN-3", name: "第三计划" };
+      apiMocks.listSchedulePlans.mockResolvedValue(listed([plan1, extraPlan]));
+      let releaseFirst: (() => void) | undefined;
+      apiMocks.getScheduleExecutionDeviation.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseFirst = () =>
+              resolve(
+                envelope(
+                  executionDeviation("p1", "plan-1", {
+                    tasks: [{ ...deviationTasks[0], name: "旧计划迟到偏差任务" }],
+                  }),
+                ),
+              );
+          }),
+      );
+      apiMocks.getScheduleExecutionDeviation.mockImplementation(async (projectId: string, planId: string) =>
+        envelope(
+          executionDeviation(projectId, planId, {
+            tasks: [{ ...deviationTasks[0], name: `计划 ${planId} 偏差任务` }],
+          }),
+        ),
+      );
+      await renderWorkspace();
+      openTab("执行偏差分析");
+      fireEvent.change(screen.getByLabelText("选择施工计划"), { target: { value: "plan-3" } });
+      const panel = openTab("执行偏差分析");
+      expect(await within(panel).findByText(/计划 plan-3 偏差任务/)).toBeInTheDocument();
+      expect(apiMocks.getScheduleExecutionDeviation).toHaveBeenCalledWith("p1", "plan-3");
+      releaseFirst?.();
+      await waitFor(() =>
+        expect(within(panel).queryByText(/旧计划迟到偏差任务/)).not.toBeInTheDocument(),
+      );
+      expect(within(panel).getByText(/计划 plan-3 偏差任务/)).toBeInTheDocument();
+    });
   });
 });
 

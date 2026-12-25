@@ -1463,3 +1463,352 @@ def test_published_plan_blocks_task_and_relation_writes(
     )
     assert "不得直接修改" in error
 
+
+# ---------------- 执行偏差分析（P1-INTEGRATION-031） ----------------
+def _deviation(
+    client: TestClient,
+    project_id: str,
+    plan_id: str,
+    as_of: int,
+) -> dict[str, Any]:
+    return dict(
+        _data(
+            client.get(
+                _url(project_id, f"/plans/{plan_id}/execution-deviation"),
+                params={"as_of": _iso(as_of)},
+            )
+        )
+    )
+
+
+def _deviation_row(payload: dict[str, Any], task_id: str) -> dict[str, Any]:
+    return next(item for item in payload["tasks"] if item["task_id"] == task_id)
+
+
+def _publish_plan(client: TestClient, project_id: str, plan_id: str) -> None:
+    """发布计划：执行偏差判定只对已发布计划生效，任务需在发布前建好。"""
+    _data(client.post(_url(project_id, f"/plans/{plan_id}/submit"), json={}))
+    _data(
+        client.post(
+            _url(project_id, f"/plans/{plan_id}/review"),
+            json={"result": "approved"},
+        )
+    )
+    published = _data(client.post(_url(project_id, f"/plans/{plan_id}/publish"), json={}))
+    assert published["status"] == "published"
+
+
+def test_execution_deviation_normal_tasks(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    running = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-NORMAL-RUN",
+        _wbs(client, project_id, "WBS-ED-A")["id"],
+        start=0,
+        end=10,
+        actual_start=_iso(0),
+        actual_percent=50,
+        status="in_progress",
+    )
+    done = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-NORMAL-DONE",
+        _wbs(client, project_id, "WBS-ED-B")["id"],
+        start=0,
+        end=5,
+        actual_start=_iso(0),
+        actual_end=_iso(5),
+        actual_percent=100,
+        status="completed",
+    )
+    _publish_plan(client, project_id, plan_id)
+    payload = _deviation(client, project_id, plan_id, 5)
+    for task_id in (running["id"], done["id"]):
+        row = _deviation_row(payload, task_id)
+        assert row["is_lagged"] is False
+        assert row["deviation_types"] == []
+        assert row["max_lag_days"] is None
+    summary = payload["summary"]
+    assert summary["task_count"] == 2
+    assert summary["normal_task_count"] == 2
+    assert summary["lagged_task_count"] == 0
+    assert summary["overdue_unfinished_task_count"] == 0
+    assert summary["late_completion_task_count"] == 0
+    assert summary["as_of"] == _iso(5)
+    assert payload["applicable"] is True
+
+
+def test_execution_deviation_start_delay(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-START-DELAY",
+        _wbs(client, project_id, "WBS-ED-C")["id"],
+        start=0,
+        end=10,
+        status="not_started",
+    )
+    _publish_plan(client, project_id, plan_id)
+    payload = _deviation(client, project_id, plan_id, 4)
+    row = _deviation_row(payload, task["id"])
+    assert "start_delay" in row["deviation_types"]
+    assert "overdue_unfinished" not in row["deviation_types"]
+    assert row["lag_days_by_type"]["start_delay"] == 4
+    assert row["max_lag_days"] == 4
+    assert "晚于计划开始日期" in row["basis"][0]
+    assert payload["summary"]["start_delay_task_count"] == 1
+    assert payload["summary"]["lagged_task_count"] == 1
+    assert payload["deviation_counts"]["start_delay"] == 1
+
+
+def test_execution_deviation_boundary_day_not_overdue(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-BOUNDARY",
+        _wbs(client, project_id, "WBS-ED-D")["id"],
+        start=0,
+        end=10,
+        status="not_started",
+    )
+    _publish_plan(client, project_id, plan_id)
+    on_start = _deviation(client, project_id, plan_id, 0)
+    assert "start_delay" not in _deviation_row(on_start, task["id"])["deviation_types"]
+    on_end = _deviation(client, project_id, plan_id, 10)
+    assert "overdue_unfinished" not in _deviation_row(on_end, task["id"])["deviation_types"]
+    after_end = _deviation(client, project_id, plan_id, 11)
+    row = _deviation_row(after_end, task["id"])
+    assert "overdue_unfinished" in row["deviation_types"]
+    assert row["lag_days_by_type"]["overdue_unfinished"] == 1
+
+
+def test_execution_deviation_progress_behind_not_judged_by_100(
+    client: TestClient, project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    on_track = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-ON-TRACK",
+        _wbs(client, project_id, "WBS-ED-E")["id"],
+        start=0,
+        end=10,
+        actual_start=_iso(0),
+        actual_percent=50,
+        status="in_progress",
+    )
+    behind = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-BEHIND",
+        _wbs(client, project_id, "WBS-ED-F")["id"],
+        start=0,
+        end=10,
+        actual_start=_iso(0),
+        actual_percent=20,
+        status="in_progress",
+    )
+    _publish_plan(client, project_id, plan_id)
+    payload = _deviation(client, project_id, plan_id, 5)
+    track_row = _deviation_row(payload, on_track["id"])
+    assert track_row["deviation_types"] == []
+    assert track_row["planned_percent"] == 50
+    assert track_row["progress_variance"] == 0
+    behind_row = _deviation_row(payload, behind["id"])
+    assert "progress_behind" in behind_row["deviation_types"]
+    assert "start_delay" not in behind_row["deviation_types"]
+    assert behind_row["progress_variance"] == -30
+    assert "低于基准日期计划完成率" in behind_row["basis"][0]
+    assert payload["summary"]["progress_behind_task_count"] == 1
+
+
+def test_execution_deviation_late_completion(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-LATE-DONE",
+        _wbs(client, project_id, "WBS-ED-G")["id"],
+        start=0,
+        end=5,
+        actual_start=_iso(0),
+        actual_end=_iso(8),
+        actual_percent=100,
+        status="completed",
+    )
+    _publish_plan(client, project_id, plan_id)
+    payload = _deviation(client, project_id, plan_id, 10)
+    row = _deviation_row(payload, task["id"])
+    assert "late_completion" in row["deviation_types"]
+    assert row["lag_days_by_type"]["late_completion"] == 3
+    assert row["max_lag_days"] == 3
+    assert payload["summary"]["late_completion_task_count"] == 1
+    assert payload["summary"]["overdue_unfinished_task_count"] == 0
+
+
+def test_execution_deviation_critical_path_delay(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    first = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-CRIT-A",
+        _wbs(client, project_id, "WBS-ED-H")["id"],
+        start=0,
+        end=4,
+        status="not_started",
+    )
+    second = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-CRIT-B",
+        _wbs(client, project_id, "WBS-ED-I")["id"],
+        start=5,
+        end=9,
+        status="not_started",
+    )
+    _add_relation(client, project_id, plan_id, first["id"], second["id"], "FS")
+    _publish_plan(client, project_id, plan_id)
+    _data(client.post(_url(project_id, f"/plans/{plan_id}/cpm/calculate")))
+    payload = _deviation(client, project_id, plan_id, 6)
+    row = _deviation_row(payload, first["id"])
+    assert row["is_critical"] is True
+    assert row["is_critical_delay"] is True
+    assert "critical_delay" in row["deviation_types"]
+    assert "关键线路任务存在滞后事实" in row["basis"]
+    assert payload["summary"]["critical_delay_task_count"] >= 1
+    assert payload["deviation_counts"]["critical_delay"] >= 1
+
+
+def test_execution_deviation_multiple_facts_dedup_summary(
+    client: TestClient, project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-MULTI",
+        _wbs(client, project_id, "WBS-ED-J")["id"],
+        start=0,
+        end=4,
+        actual_start=_iso(0),
+        actual_percent=10,
+        status="in_progress",
+    )
+    _publish_plan(client, project_id, plan_id)
+    payload = _deviation(client, project_id, plan_id, 10)
+    row = _deviation_row(payload, task["id"])
+    assert {"overdue_unfinished", "progress_behind"} <= set(row["deviation_types"])
+    summary = payload["summary"]
+    assert summary["task_count"] == 1
+    assert summary["lagged_task_count"] == 1
+    assert summary["overdue_unfinished_task_count"] == 1
+    assert summary["progress_behind_task_count"] == 1
+    assert row["max_lag_days"] == 6
+
+
+def test_execution_deviation_missing_data_reported(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-NO-DATA",
+        _wbs(client, project_id, "WBS-ED-K")["id"],
+        start=0,
+        end=5,
+        actual_percent=100,
+        status="completed",
+    )
+    _publish_plan(client, project_id, plan_id)
+    payload = _deviation(client, project_id, plan_id, 10)
+    row = _deviation_row(payload, task["id"])
+    assert row["is_data_insufficient"] is True
+    assert any("缺少实际完成日期" in reason for reason in row["data_insufficient_reasons"])
+    assert payload["summary"]["data_insufficient_task_count"] == 1
+
+
+def test_execution_deviation_plan_status_not_applicable(
+    client: TestClient, project_id: str
+) -> None:
+    plan = _plan_in_status(client, project_id, "ED-DRAFT", "draft")
+    _task(
+        client,
+        project_id,
+        plan["id"],
+        "ED-DRAFT-TASK",
+        _wbs(client, project_id, "WBS-ED-L")["id"],
+        start=0,
+        end=5,
+        status="not_started",
+    )
+    payload = _deviation(client, project_id, plan["id"], 20)
+    assert payload["applicable"] is False
+    assert payload["plan_status"] == "draft"
+    assert payload["not_applicable_reason"]
+    assert payload["summary"]["lagged_task_count"] == 0
+    assert payload["deviation_counts"]["overdue_unfinished"] == 0
+
+
+def test_execution_deviation_project_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-ISO",
+        _wbs(client, project_id, "WBS-ED-M")["id"],
+        start=0,
+        end=5,
+        status="not_started",
+    )
+    response = client.get(
+        _url(other_project_id, f"/plans/{plan_id}/execution-deviation"),
+        params={"as_of": _iso(10)},
+    )
+    assert response.status_code == 404
+    other_plan_id = _plan(client, other_project_id, "PLAN-ISO")["id"]
+    other_payload = _deviation(client, other_project_id, other_plan_id, 10)
+    assert other_payload["project_id"] == other_project_id
+    assert other_payload["tasks"] == []
+
+
+def test_execution_deviation_read_only(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-READONLY",
+        _wbs(client, project_id, "WBS-ED-N")["id"],
+        start=0,
+        end=5,
+        actual_start=_iso(0),
+        actual_percent=20,
+        status="in_progress",
+    )
+    _publish_plan(client, project_id, plan_id)
+    before = _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks")))
+    events_before = _data(client.get(_url(project_id, "/events")))
+    payload = _deviation(client, project_id, plan_id, 10)
+    assert payload["tasks"]
+    after = _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks")))
+    events_after = _data(client.get(_url(project_id, "/events")))
+    assert before == after
+    assert len(events_before) == len(events_after)
+    assert _deviation_row(payload, task["id"])["actual_percent"] == 20

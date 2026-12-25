@@ -1,0 +1,292 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { getScheduleExecutionDeviation } from "@/lib/api-client";
+import type { ScheduleExecutionDeviation } from "@/lib/api-client";
+
+import { Empty, ErrorText, Metric, SectionCard, TextTable, dateValue, display } from "./schedule-ui";
+import { PLAN_STATUS_LABELS, type SectionProps } from "./types";
+
+const DEVIATION_TYPE_LABELS: Record<string, string> = {
+  start_delay: "开始滞后",
+  overdue_unfinished: "逾期未完成",
+  progress_behind: "进度落后",
+  late_completion: "逾期完成",
+  critical_delay: "关键线路滞后",
+};
+
+const DEVIATION_FILTERS = ["全部", ...Object.keys(DEVIATION_TYPE_LABELS)] as const;
+
+const CRITICAL_FILTERS = ["全部任务", "仅关键线路滞后"] as const;
+
+const STATUS_LABELS: Record<string, string> = {
+  not_started: "未开始",
+  in_progress: "进行中",
+  completed: "已完成",
+  blocked: "受阻",
+};
+
+type Phase = "idle" | "loading" | "ready" | "error";
+
+interface DeviationState {
+  phase: Phase;
+  projectId: string;
+  planId: string;
+  result: ScheduleExecutionDeviation | null;
+  error: unknown;
+}
+
+function percentValue(value: number | null): string {
+  return value === null ? "—" : `${value.toFixed(1)}%`;
+}
+
+function lagValue(task: { max_lag_days: number | null }): string {
+  return task.max_lag_days === null ? "—" : `${task.max_lag_days} 天`;
+}
+
+export function ExecutionDeviationSection({ projectId, planId, data }: SectionProps) {
+  const [state, setState] = useState<DeviationState>({
+    phase: "idle",
+    projectId,
+    planId,
+    result: null,
+    error: null,
+  });
+  const [reloadTick, setReloadTick] = useState(0);
+  const [typeFilter, setTypeFilter] = useState<string>("全部");
+  const [criticalOnly, setCriticalOnly] = useState(false);
+  const [search, setSearch] = useState("");
+
+  // 只接受当前项目与计划的响应：切换项目/计划后旧请求迟到也不覆盖新页面状态。
+  const currentRef = useRef({ projectId, planId });
+  currentRef.current = { projectId, planId };
+
+  const load = useCallback(() => {
+    if (!projectId || !planId) {
+      setState({ phase: "idle", projectId, planId, result: null, error: null });
+      return;
+    }
+    const target = { projectId, planId };
+    setState({ phase: "loading", ...target, result: null, error: null });
+    getScheduleExecutionDeviation(projectId, planId)
+      .then((response) => {
+        if (
+          currentRef.current.projectId !== target.projectId ||
+          currentRef.current.planId !== target.planId
+        ) {
+          return;
+        }
+        setState({ phase: "ready", ...target, result: response.data, error: null });
+      })
+      .catch((cause: unknown) => {
+        if (
+          currentRef.current.projectId !== target.projectId ||
+          currentRef.current.planId !== target.planId
+        ) {
+          return;
+        }
+        setState({ phase: "error", ...target, result: null, error: cause });
+      });
+  }, [projectId, planId]);
+
+  useEffect(() => {
+    setTypeFilter("全部");
+    setCriticalOnly(false);
+    setSearch("");
+    setState({ phase: "idle", projectId, planId, result: null, error: null });
+    load();
+  }, [load, projectId, planId, reloadTick]);
+
+  const planOptions = data.plans;
+  const plan = planOptions.find((item) => item.id === planId) ?? null;
+  const result = state.result;
+
+  const filteredTasks = (result?.tasks ?? []).filter((task) => {
+    if (typeFilter !== "全部" && !task.deviation_types.includes(typeFilter)) return false;
+    if (criticalOnly && !task.is_critical_delay) return false;
+    if (!search.trim()) return true;
+    const keyword = search.trim().toLowerCase();
+    return (
+      task.name.toLowerCase().includes(keyword) || task.code.toLowerCase().includes(keyword)
+    );
+  });
+
+  return (
+    <div className="space-y-4">
+      <SectionCard
+        title="执行偏差分析"
+        description={
+          plan
+            ? `${plan.code} ${plan.name} · ${PLAN_STATUS_LABELS[plan.status] ?? plan.status}`
+            : "按项目与计划查看计划执行偏差"
+        }
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm text-slate-600">
+              计划：{plan ? `${plan.code} ${plan.name}` : "未选择"}
+            </span>
+            <button
+              type="button"
+              className="rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-50"
+              onClick={() => setReloadTick((value) => value + 1)}
+            >
+              重新分析
+            </button>
+          </div>
+        }
+      >
+        {state.phase === "loading" ? (
+          <p className="text-sm text-slate-500">执行偏差分析加载中…</p>
+        ) : state.phase === "error" ? (
+          <div className="space-y-2">
+            <ErrorText error={state.error} />
+            <button
+              type="button"
+              className="rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-50"
+              onClick={() => setReloadTick((value) => value + 1)}
+            >
+              重试执行偏差分析
+            </button>
+          </div>
+        ) : !planId ? (
+          <Empty text="请先选择施工计划" />
+        ) : !result ? (
+          <Empty text="暂无执行偏差分析结果" />
+        ) : result.applicable === false ? (
+          <Empty
+            text={result.not_applicable_reason ?? "当前计划状态不适用执行偏差判定"}
+          />
+        ) : (
+          <div className="space-y-4">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <Metric label="任务总数" value={result.summary.task_count} />
+              <Metric label="未开始" value={result.summary.not_started_task_count} />
+              <Metric label="正常执行" value={result.summary.normal_task_count} />
+              <Metric
+                label="计划滞后"
+                value={result.summary.lagged_task_count}
+                help="同一任务多个偏差只计一次"
+              />
+              <Metric
+                label="逾期未完成"
+                value={result.summary.overdue_unfinished_task_count}
+              />
+              <Metric label="逾期完成" value={result.summary.late_completion_task_count} />
+              <Metric
+                label="关键线路滞后"
+                value={result.summary.critical_delay_task_count}
+                help="关键线路任务存在滞后事实"
+              />
+              <Metric
+                label="数据不足"
+                value={result.summary.data_insufficient_task_count}
+              />
+              <Metric label="计划完成率" value={percentValue(result.summary.planned_percent)} />
+              <Metric label="实际完成率" value={percentValue(result.summary.actual_percent)} />
+              <Metric
+                label="进度差值"
+                value={percentValue(result.summary.progress_variance)}
+              />
+              <Metric label="分析基准日期" value={dateValue(result.as_of)} />
+            </div>
+            <p className="text-xs text-slate-500">{result.detail_rule}</p>
+          </div>
+        )}
+      </SectionCard>
+
+      {result && result.applicable ? (
+        <>
+          <SectionCard title="偏差类型统计" description="按任务去重统计各类偏差数量">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              {Object.entries(DEVIATION_TYPE_LABELS).map(([key, label]) => (
+                <Metric key={key} label={label} value={result.deviation_counts[key] ?? 0} />
+              ))}
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            title="任务偏差明细"
+            description={`共 ${filteredTasks.length} 条，来自后端判定，滞后天数为自然日`}
+            actions={
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="偏差类型筛选"
+                  className="rounded-md border border-slate-300 px-2 py-1 text-sm"
+                  value={typeFilter}
+                  onChange={(event) => setTypeFilter(event.target.value)}
+                >
+                  {DEVIATION_FILTERS.map((item) => (
+                    <option key={item} value={item}>
+                      {item === "全部" ? "全部偏差类型" : (DEVIATION_TYPE_LABELS[item] ?? item)}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="关键线路筛选"
+                  className="rounded-md border border-slate-300 px-2 py-1 text-sm"
+                  value={criticalOnly ? CRITICAL_FILTERS[1] : CRITICAL_FILTERS[0]}
+                  onChange={(event) => setCriticalOnly(event.target.value === CRITICAL_FILTERS[1])}
+                >
+                  {CRITICAL_FILTERS.map((item) => (
+                    <option key={item} value={item}>
+                      {item}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  aria-label="搜索任务名称或编码"
+                  className="rounded-md border border-slate-300 px-2 py-1 text-sm"
+                  placeholder="搜索任务名称或编码"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+              </div>
+            }
+          >
+            {filteredTasks.length ? (
+              <TextTable
+                headers={[
+                  "任务",
+                  "状态",
+                  "计划起止",
+                  "实际起止",
+                  "计划%",
+                  "实际%",
+                  "进度差值",
+                  "偏差类型",
+                  "滞后天数",
+                  "关键线路",
+                  "判定依据",
+                  "数据不足",
+                ]}
+                rows={filteredTasks.map((task) => [
+                  `${task.code} ${task.name}`,
+                  STATUS_LABELS[task.status] ?? task.status,
+                  `${dateValue(task.planned_start_date)} ~ ${dateValue(task.planned_end_date)}`,
+                  `${dateValue(task.actual_start_date)} ~ ${dateValue(task.actual_end_date)}`,
+                  percentValue(task.planned_percent),
+                  percentValue(task.actual_percent),
+                  percentValue(task.progress_variance),
+                  task.deviation_types.length
+                    ? task.deviation_types
+                        .map((item) => DEVIATION_TYPE_LABELS[item] ?? item)
+                        .join("、")
+                    : "无偏差",
+                  lagValue(task),
+                  task.is_critical_delay ? "关键线路滞后" : display(task.is_critical),
+                  task.basis.length ? task.basis.join("；") : "—",
+                  task.is_data_insufficient
+                    ? task.data_insufficient_reasons.join("；")
+                    : "—",
+                ])}
+              />
+            ) : (
+              <Empty text="当前筛选条件下没有任务偏差" />
+            )}
+          </SectionCard>
+        </>
+      ) : null}
+    </div>
+  );
+}

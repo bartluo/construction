@@ -9996,6 +9996,66 @@ export interface ScheduleVariance {
   milestones: ScheduleVarianceMilestone[];
 }
 
+export interface ScheduleExecutionDeviationTask {
+  plan_id: string;
+  task_id: string;
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  code: string;
+  name: string;
+  planned_start_date: string;
+  planned_end_date: string;
+  actual_start_date: string | null;
+  actual_end_date: string | null;
+  planned_percent: number | null;
+  actual_percent: number | null;
+  progress_variance: number | null;
+  status: string;
+  is_critical: boolean;
+  is_lagged: boolean;
+  is_critical_delay: boolean;
+  deviation_types: string[];
+  max_lag_days: number | null;
+  lag_days_by_type: Record<string, number>;
+  is_data_insufficient: boolean;
+  data_insufficient_reasons: string[];
+  basis: string[];
+}
+
+export interface ScheduleExecutionDeviationSummary {
+  task_count: number;
+  not_started_task_count: number;
+  normal_task_count: number;
+  lagged_task_count: number;
+  overdue_unfinished_task_count: number;
+  late_completion_task_count: number;
+  critical_delay_task_count: number;
+  data_insufficient_task_count: number;
+  start_delay_task_count: number;
+  progress_behind_task_count: number;
+  planned_percent: number;
+  actual_percent: number;
+  progress_variance: number;
+  as_of: string;
+  detail_rule: string;
+}
+
+export interface ScheduleExecutionDeviation {
+  project_id: string;
+  plan_id: string;
+  plan_code: string;
+  plan_name: string;
+  plan_status: string;
+  as_of: string;
+  applicable: boolean;
+  not_applicable_reason: string | null;
+  summary: ScheduleExecutionDeviationSummary;
+  deviation_counts: Record<string, number>;
+  tasks: ScheduleExecutionDeviationTask[];
+  detail_rule: string;
+}
+
 export interface ScheduleWarning {
   code: string;
   level: string;
@@ -10365,6 +10425,16 @@ export function getScheduleCpm(projectId: string, planId: string) {
 export function getScheduleVariance(projectId: string, planId: string, asOf?: string) {
   return apiGetEnvelope<ScheduleVariance>(
     `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/variance${scheduleQuery({ as_of: asOf })}`,
+  );
+}
+
+export function getScheduleExecutionDeviation(
+  projectId: string,
+  planId: string,
+  asOf?: string,
+) {
+  return apiGetEnvelope<ScheduleExecutionDeviation>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/execution-deviation${scheduleQuery({ as_of: asOf })}`,
   );
 }
 

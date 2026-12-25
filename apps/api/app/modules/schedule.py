@@ -484,6 +484,79 @@ class ScheduleStatistics(BaseModel):
     generated_at: datetime
 
 
+VARIANCE_TYPES = (
+    "start_delay",
+    "overdue_unfinished",
+    "progress_behind",
+    "late_completion",
+    "critical_delay",
+)
+
+
+class ExecutionDeviationTask(BaseModel):
+    """单条任务的执行偏差事实（P1-INTEGRATION-031），全部由后端任务数据计算。"""
+
+    plan_id: str
+    task_id: str
+    wbs_task_id: str
+    wbs_task_code: str
+    wbs_task_name: str
+    code: str
+    name: str
+    planned_start_date: date
+    planned_end_date: date
+    actual_start_date: date | None = None
+    actual_end_date: date | None = None
+    planned_percent: float | None = None
+    actual_percent: float | None = None
+    progress_variance: float | None = None
+    status: str
+    is_critical: bool
+    is_lagged: bool
+    is_critical_delay: bool
+    deviation_types: list[str] = Field(default_factory=list)
+    max_lag_days: int | None = None
+    lag_days_by_type: dict[str, int] = Field(default_factory=dict)
+    is_data_insufficient: bool = False
+    data_insufficient_reasons: list[str] = Field(default_factory=list)
+    basis: list[str] = Field(default_factory=list)
+
+
+class ExecutionDeviationSummary(BaseModel):
+    """项目/计划汇总。任务数按任务去重，同一任务多个偏差只计一次。"""
+
+    task_count: int
+    not_started_task_count: int
+    normal_task_count: int
+    lagged_task_count: int
+    overdue_unfinished_task_count: int
+    late_completion_task_count: int
+    critical_delay_task_count: int
+    data_insufficient_task_count: int
+    start_delay_task_count: int
+    progress_behind_task_count: int
+    planned_percent: float
+    actual_percent: float
+    progress_variance: float
+    as_of: date
+    detail_rule: str
+
+
+class ExecutionDeviation(BaseModel):
+    project_id: str
+    plan_id: str
+    plan_code: str
+    plan_name: str
+    plan_status: str
+    as_of: date
+    applicable: bool
+    not_applicable_reason: str | None = None
+    summary: ExecutionDeviationSummary
+    deviation_counts: dict[str, int]
+    tasks: list[ExecutionDeviationTask]
+    detail_rule: str
+
+
 class VersionDiffItem(BaseModel):
     task_id: str
     code: str
@@ -776,6 +849,9 @@ class ScheduleRepository(Protocol):
     def calculate(self, project_id: str, plan_id: str) -> CpmResult: ...
     def cpm_result(self, project_id: str, plan_id: str) -> CpmResult: ...
     def variance(self, project_id: str, plan_id: str, today: date | None) -> ScheduleVariance: ...
+    def execution_deviation(
+        self, project_id: str, plan_id: str, today: date | None = None
+    ) -> ExecutionDeviation: ...
     def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]: ...
     def statistics(self, project_id: str) -> ScheduleStatistics: ...
     def list_changes(self, project_id: str, plan_id: str) -> list[ChangeRecord]: ...
@@ -2183,6 +2259,51 @@ class InMemoryScheduleRepository:
             self._require_plan(project_id, plan_id)
             return self._variance_unlocked(project_id, plan_id, today or datetime.now(UTC).date())
 
+    def execution_deviation(
+        self, project_id: str, plan_id: str, today: date | None = None
+    ) -> ExecutionDeviation:
+        """只读的执行偏差分析：复用计划任务与 CPM 结果，不修改任何原始数据。"""
+        with self._lock:
+            plan = self._require_plan(project_id, plan_id)
+            as_of = today or datetime.now(UTC).date()
+            tasks = list(self._tasks_for(project_id, plan_id).values())
+            cpm = self._cpm_for(project_id, plan_id).get(str(plan.version))
+            critical_ids = (
+                {item.task_id for item in cpm.tasks if item.is_critical} if cpm else set()
+            )
+            applicable = plan.status in APPLICABLE_PLAN_STATUS
+            rows = [
+                _execution_deviation_row(
+                    task,
+                    as_of,
+                    task.id in critical_ids,
+                    self._planned_percent(task, as_of),
+                    applicable,
+                )
+                for task in sorted(tasks, key=lambda item: (item.start_date, item.code))
+            ]
+            summary = _execution_deviation_summary(rows, as_of)
+            counts = {
+                deviation_type: sum(1 for row in rows if deviation_type in row.deviation_types)
+                for deviation_type in VARIANCE_TYPES
+            }
+            return ExecutionDeviation(
+                project_id=project_id,
+                plan_id=plan_id,
+                plan_code=plan.code,
+                plan_name=plan.name,
+                plan_status=plan.status,
+                as_of=as_of,
+                applicable=applicable,
+                not_applicable_reason=(
+                    None if applicable else f"计划状态为 {plan.status}，未发布计划不做执行偏差判定"
+                ),
+                summary=summary,
+                deviation_counts=counts,
+                tasks=rows,
+                detail_rule=EXECUTION_DEVIATION_RULE,
+            )
+
     def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]:
         with self._lock:
             self._require_plan(project_id, plan_id)
@@ -2497,6 +2618,128 @@ class InMemoryScheduleRepository:
                 or item.entity_id == entity_id
                 or item.entity_id.startswith(f"{entity_id}:")
             ]
+
+
+APPLICABLE_PLAN_STATUS = frozenset({"published", "in_progress", "active"})
+
+EXECUTION_DEVIATION_RULE = (
+    "以分析基准日期为判定时点，仅使用任务计划日期、实际日期与完成率；"
+    "开始滞后=未开始且基准日期晚于计划开始日期；"
+    "逾期未完成=未完成且基准日期晚于计划完成日期；"
+    "进度落后=实际完成率低于同一时点的计划完成率（计划线性完成率按计划工期折算，"
+    "不超过 100%，基准日期未到计划开始日期时不判定）；"
+    "逾期完成=已完成且实际完成日期晚于计划完成日期；"
+    "关键线路滞后=关键线路任务存在上述任一滞后事实；"
+    "滞后天数按“基准日期或实际日期 - 计划日期”的自然日计算，负数不显示为正数；"
+    "缺少计划日期或完成率时标记数据不足，不按 0 参与判定；"
+    "同一任务可同时存在多个偏差事实，汇总任务数按任务去重。"
+)
+
+STATUS_DONE = frozenset({"completed", "done", "finished"})
+STATUS_RUNNING = frozenset({"in_progress", "active", "started", "running"})
+
+
+def _execution_deviation_row(
+    task: ScheduleTask,
+    as_of: date,
+    is_critical: bool,
+    planned_percent: float,
+    applicable: bool,
+) -> ExecutionDeviationTask:
+    actual_percent = task.actual_percent
+    is_done = task.status in STATUS_DONE
+    is_started = is_done or task.status in STATUS_RUNNING
+    reasons: list[str] = []
+    basis: list[str] = []
+    lag_days: dict[str, int] = {}
+    deviation_types: list[str] = []
+
+    if applicable:
+        if not is_started and as_of > task.start_date:
+            deviation_types.append("start_delay")
+            lag_days["start_delay"] = (as_of - task.start_date).days
+            basis.append(f"未开始，基准日期 {as_of} 晚于计划开始日期 {task.start_date}")
+        if not is_done and as_of > task.end_date:
+            deviation_types.append("overdue_unfinished")
+            lag_days["overdue_unfinished"] = (as_of - task.end_date).days
+            basis.append(f"未完成，基准日期 {as_of} 晚于计划完成日期 {task.end_date}")
+        if planned_percent > 0 and actual_percent < planned_percent:
+            deviation_types.append("progress_behind")
+            lag_days["progress_behind"] = 0
+            basis.append(
+                f"实际完成率 {actual_percent}% 低于基准日期计划完成率 {planned_percent}%"
+            )
+        if is_done and task.actual_end is not None and task.actual_end > task.end_date:
+            deviation_types.append("late_completion")
+            lag_days["late_completion"] = (task.actual_end - task.end_date).days
+            basis.append(f"实际完成日期 {task.actual_end} 晚于计划完成日期 {task.end_date}")
+        if is_done and task.actual_end is None:
+            reasons.append("缺少实际完成日期，无法判定逾期完成")
+        if not is_done and task.actual_start is None and task.status != "not_started":
+            reasons.append("缺少实际开始日期，无法确认开始偏差")
+        if is_critical and deviation_types:
+            deviation_types.append("critical_delay")
+            lag_days["critical_delay"] = max(lag_days.values())
+            basis.append("关键线路任务存在滞后事实")
+
+    progress_variance = round(actual_percent - planned_percent, 2)
+    return ExecutionDeviationTask(
+        plan_id=task.plan_id,
+        task_id=task.id,
+        wbs_task_id=task.wbs_task_id,
+        wbs_task_code=task.wbs_task_code,
+        wbs_task_name=task.wbs_task_name,
+        code=task.code,
+        name=task.name,
+        planned_start_date=task.start_date,
+        planned_end_date=task.end_date,
+        actual_start_date=task.actual_start,
+        actual_end_date=task.actual_end,
+        planned_percent=planned_percent,
+        actual_percent=actual_percent,
+        progress_variance=progress_variance,
+        status=task.status,
+        is_critical=is_critical,
+        is_lagged=bool(deviation_types),
+        is_critical_delay="critical_delay" in deviation_types,
+        deviation_types=deviation_types,
+        max_lag_days=max(lag_days.values()) if lag_days else None,
+        lag_days_by_type=lag_days,
+        is_data_insufficient=bool(reasons),
+        data_insufficient_reasons=reasons,
+        basis=basis,
+    )
+
+
+def _execution_deviation_summary(
+    rows: list[ExecutionDeviationTask], as_of: date
+) -> ExecutionDeviationSummary:
+    def has(row: ExecutionDeviationTask, deviation_type: str) -> bool:
+        return deviation_type in row.deviation_types
+
+    planned = [row.planned_percent for row in rows if row.planned_percent is not None]
+    actual = [row.actual_percent for row in rows if row.actual_percent is not None]
+    planned_avg = round(sum(planned) / len(planned), 2) if planned else 0.0
+    actual_avg = round(sum(actual) / len(actual), 2) if actual else 0.0
+    return ExecutionDeviationSummary(
+        task_count=len(rows),
+        not_started_task_count=sum(1 for row in rows if row.status == "not_started"),
+        normal_task_count=sum(
+            1 for row in rows if not row.is_lagged and not row.is_data_insufficient
+        ),
+        lagged_task_count=sum(1 for row in rows if row.is_lagged),
+        overdue_unfinished_task_count=sum(1 for row in rows if has(row, "overdue_unfinished")),
+        late_completion_task_count=sum(1 for row in rows if has(row, "late_completion")),
+        critical_delay_task_count=sum(1 for row in rows if row.is_critical_delay),
+        data_insufficient_task_count=sum(1 for row in rows if row.is_data_insufficient),
+        start_delay_task_count=sum(1 for row in rows if has(row, "start_delay")),
+        progress_behind_task_count=sum(1 for row in rows if has(row, "progress_behind")),
+        planned_percent=planned_avg,
+        actual_percent=actual_avg,
+        progress_variance=round(actual_avg - planned_avg, 2),
+        as_of=as_of,
+        detail_rule=EXECUTION_DEVIATION_RULE,
+    )
 
 
 
