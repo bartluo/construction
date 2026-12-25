@@ -142,7 +142,12 @@ export function ActualCostReportPanel({ projectId }: { projectId: string }) {
       <style>{`
         @media print {
           .no-print { display: none !important; }
-          aside, nav, header, footer, [data-print-hide] { display: none !important; }
+          /* 只隐藏应用外层导航与页头/页脚：AppShell 的 aside、header、footer 与显式标记元素。
+             不使用全局 header 选择器，避免误隐藏 .report-print-area 内的报告标题与基本信息。 */
+          aside, [data-print-hide] { display: none !important; }
+          body > header, body > footer,
+          .min-h-screen > header, .min-h-screen > footer,
+          main > header, main > footer { display: none !important; }
           main { padding: 0 !important; }
           .container { padding: 0 !important; max-width: none !important; }
           body { background: #fff !important; }
@@ -151,6 +156,10 @@ export function ActualCostReportPanel({ projectId }: { projectId: string }) {
           main .container > section[aria-label="综合实际成本月报"] { display: block !important; }
           main .container section[aria-label="综合实际成本月报"] > :not(.report-print-area) { display: none !important; }
           .report-print-area { display: block !important; }
+          /* 显式恢复月报正文内的 header 与标题，抵消任何外层隐藏规则 */
+          .report-print-area header { display: block !important; }
+          .report-print-area header h3, .report-print-area header h4,
+          .report-print-area header div { display: block !important; visibility: visible !important; }
           .report-print-area table { width: 100%; border-collapse: collapse; font-size: 10pt; }
           .report-print-area th, .report-print-area td { border: 1px solid #999; padding: 2px 4px; }
           .report-print-area tr, .report-print-area li, .report-print-area section { break-inside: avoid; page-break-inside: avoid; }

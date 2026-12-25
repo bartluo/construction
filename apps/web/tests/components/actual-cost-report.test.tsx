@@ -448,8 +448,7 @@ describe("ActualCostReportPanel 综合实际成本月报", () => {
     expect(printSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("成本事件刷新已生成的月报，其他项目事件忽略", async () => {
-    await generateReport();
+  it("成本事件刷新已生成的月报，其他项目事件忽略", async () => {    await generateReport();
     const calls = vi.mocked(api.getActualCostMonthlyDetails).mock.calls.length;
     act(() => {
       window.dispatchEvent(
@@ -469,5 +468,89 @@ describe("ActualCostReportPanel 综合实际成本月报", () => {
     );
     const article = screen.getByLabelText("月报正文");
     expect(within(article).getByLabelText("月报材料成本明细")).toBeInTheDocument();
+  });
+
+  describe("打印样式回归（FIX-01）", () => {
+    function printStyleText(container: HTMLElement): string {
+      const style = container.querySelector("style");
+      if (!style) throw new Error("缺少打印样式");
+      const css = style.textContent ?? "";
+      const start = css.indexOf("@media print");
+      expect(start).toBeGreaterThanOrEqual(0);
+      return css.slice(start);
+    }
+
+    it("隐藏应用导航与操作控件，但不过度隐藏正文 header", async () => {
+      const { container } = render(<ActualCostReportPanel projectId="p1" />);
+      fireEvent.change(screen.getByLabelText("报告月份"), { target: { value: "2026-02" } });
+      fireEvent.click(screen.getByRole("button", { name: "生成月报" }));
+      await waitFor(() => expect(screen.getByLabelText("月报正文")).toBeInTheDocument());
+      const css = printStyleText(container);
+      // 应用外层导航、页头、页脚与操作控件被隐藏
+      expect(css).toMatch(/\.no-print\s*\{\s*display:\s*none\s*!important;/);
+      expect(css).toMatch(/aside,\s*\[data-print-hide\]\s*\{\s*display:\s*none\s*!important;/);
+      expect(css).toMatch(/\.min-h-screen\s*>\s*header/);
+      expect(css).toMatch(/\.min-h-screen\s*>\s*footer/);
+      // 不再存在全局 header 隐藏规则：含 header 的选择器都必须带限定，禁止裸 header 选择器
+      const rules = css.replace(/\/\*[\s\S]*?\*\//g, "");
+      const selectorBlocks = [...rules.matchAll(/([^{}]+)\{/g)].map((match) => match[1].trim());
+      const headerSelectors = selectorBlocks.flatMap((block) =>
+        block
+          .split(",")
+          .map((selector) => selector.trim())
+          .filter((selector) => /(^|[\s>+~])header([\s>+~.#:]|$)/.test(selector)),
+      );
+      expect(headerSelectors.length).toBeGreaterThan(0);
+      for (const selector of headerSelectors) {
+        expect(selector).not.toBe("header");
+        expect(selector).not.toMatch(/^header\s*$/);
+      }
+      expect(rules).not.toMatch(/(^|[{,;]\s*)header\s*[,{]/);
+      // 正文 header 被显式恢复
+      expect(css).toMatch(/\.report-print-area\s+header\s*\{\s*display:\s*block\s*!important;/);
+      expect(css).toMatch(
+        /\.report-print-area\s+header\s+h3[\s\S]*?visibility:\s*visible\s*!important;/,
+      );
+    });
+
+    it("打印布局保留月报标题、项目名称、项目编号与报告月份", async () => {
+      const { container } = render(<ActualCostReportPanel projectId="p1" />);
+      fireEvent.change(screen.getByLabelText("报告月份"), { target: { value: "2026-02" } });
+      fireEvent.click(screen.getByRole("button", { name: "生成月报" }));
+      await waitFor(() => expect(screen.getByLabelText("月报正文")).toBeInTheDocument());
+      const header = container.querySelector(".report-print-area > header");
+      expect(header).not.toBeNull();
+      expect(header).toHaveTextContent("滨江项目（PRJ-001）2026-02 综合实际成本月报");
+      expect(header).toHaveTextContent("项目名称 滨江项目");
+      expect(header).toHaveTextContent("项目编号 PRJ-001");
+      expect(header).toHaveTextContent("报告月份 2026-02");
+      expect(header).toHaveTextContent("生成时间");
+      expect(header).toHaveTextContent("成本币种 CNY");
+      expect(header).toHaveTextContent("统计口径");
+    });
+
+    it("打印时只显示月报正文，工作台其他面板不进入打印内容", async () => {
+      const { container } = render(<ActualCostReportPanel projectId="p1" />);
+      fireEvent.change(screen.getByLabelText("报告月份"), { target: { value: "2026-02" } });
+      fireEvent.click(screen.getByRole("button", { name: "生成月报" }));
+      await waitFor(() => expect(screen.getByLabelText("月报正文")).toBeInTheDocument());
+      const css = printStyleText(container);
+      expect(css).toMatch(/main\s+\.container\s*>\s*\*\s*\{\s*display:\s*none\s*!important;/);
+      expect(css).toMatch(
+        /main\s+\.container\s*>\s*section\[aria-label="综合实际成本月报"\]\s*\{\s*display:\s*block\s*!important;/,
+      );
+      expect(css).toMatch(
+        /section\[aria-label="综合实际成本月报"\]\s*>\s*:not\(\.report-print-area\)\s*\{\s*display:\s*none\s*!important;/,
+      );
+      // 表格跨页表头与行截断保护保留
+      expect(css).toMatch(/thead\s*\{\s*display:\s*table-header-group;/);
+      expect(css).toMatch(/tr,[\s\S]*?break-inside:\s*avoid/);
+    });
+
+    it("未加载完成时打印按钮禁用且不保留打印正文", () => {
+      render(<ActualCostReportPanel projectId="p1" />);
+      expect(screen.getByRole("button", { name: "打印月报" })).toBeDisabled();
+      expect(document.querySelector(".report-print-area")).toBeNull();
+    });
   });
 });
