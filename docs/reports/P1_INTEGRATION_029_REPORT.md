@@ -1,4 +1,4 @@
-# P1-INTEGRATION-029 交付报告：成本月度对比分析
+﻿# P1-INTEGRATION-029 交付报告：成本月度对比分析
 
 ## 一、阶段结论
 
@@ -15,7 +15,7 @@
 | --- | --- |
 | 实施前 HEAD（远程 main） | `cea0deb1dd6bee438e900b2e11946ec6a30b14e3` |
 | 功能提交 SHA | `a96d3c53d23167898ad990aa592050c5d83b0013` |
-| 报告提交 SHA | `REPORT_SHA_PLACEHOLDER` |
+| 报告提交 SHA | `3647d663c4d23d28552a3ed0ea29088a1a70d6d7` |
 
 ## 三、修改文件
 
