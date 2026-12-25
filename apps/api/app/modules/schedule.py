@@ -667,6 +667,9 @@ class WbsProgressEvidence(BaseModel):
     before_actual_end: date | None = None
     after_actual_end: date | None = None
     note: str = ""
+    site_log_ids: list[str] = Field(default_factory=list)
+    change_record_ids: list[str] = Field(default_factory=list)
+    visit_record_ids: list[str] = Field(default_factory=list)
     site_logs: list[ExecutionEvidenceBriefLog] = Field(default_factory=list)
     change_records: list[ExecutionEvidenceBriefChange] = Field(default_factory=list)
     visit_records: list[ExecutionEvidenceBriefVisit] = Field(default_factory=list)
@@ -2568,6 +2571,9 @@ class InMemoryScheduleRepository:
                 before_actual_end=item.before_actual_end,
                 after_actual_end=item.after_actual_end,
                 note=item.note,
+                site_log_ids=item.site_log_ids,
+                change_record_ids=item.change_record_ids,
+                visit_record_ids=item.visit_record_ids,
                 site_logs=[
                     ExecutionEvidenceBriefLog(
                         id=brief.id,

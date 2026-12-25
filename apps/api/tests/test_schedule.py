@@ -2336,3 +2336,111 @@ def test_execution_evidence_progress_lookup_failure_not_faked(project_id: str) -
     )
     with pytest.raises(RuntimeError):
         repo.execution_evidence(project_id, plan.id, task.id)
+
+
+def _linked_progress(
+    client: TestClient, project_id: str, wbs_id: str, code: str, **payload: Any
+) -> tuple[str, str, str]:
+    """创建三类证据并按原始 ID 关联到一次进度填报，返回 (log_id, change_id, visit_id)。"""
+    log = _site_log(client, project_id, f"{code} 证据日志", "2026-01-03")
+    change_id = _change_record(client, project_id, f"BG-{code}")
+    visit_id = _visit_record(client, project_id, f"QZ-{code}")
+    _progress(
+        client,
+        project_id,
+        wbs_id,
+        actual_percent=40,
+        site_log_ids=[log["id"]],
+        change_record_ids=[change_id],
+        visit_record_ids=[visit_id],
+        **payload,
+    )
+    return str(log["id"]), change_id, visit_id
+
+
+def test_execution_evidence_progress_source_ids(client: TestClient, project_id: str) -> None:
+    """三类原始关联 ID 与原始顺序完整传递至 API，并与 brief 一一对应。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-F1-A")
+    task = _task(client, project_id, plan_id, "F1-A", wbs["id"], start=0, end=10)
+    log_a = _site_log(client, project_id, "F1-A 日志一", "2026-01-02")
+    log_b = _site_log(client, project_id, "F1-A 日志二", "2026-01-03")
+    change_id = _change_record(client, project_id, "BG-F1-1")
+    visit_id = _visit_record(client, project_id, "QZ-F1-1")
+    _progress(
+        client,
+        project_id,
+        wbs["id"],
+        actual_percent=40,
+        site_log_ids=[log_b["id"], log_a["id"]],
+        change_record_ids=[change_id],
+        visit_record_ids=[visit_id],
+    )
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    record = payload["progress_records"][0]
+    assert record["site_log_ids"] == [log_b["id"], log_a["id"]]
+    assert record["change_record_ids"] == [change_id]
+    assert record["visit_record_ids"] == [visit_id]
+    assert {item["id"] for item in record["site_logs"]} == {log_a["id"], log_b["id"]}
+    assert [item["id"] for item in record["change_records"]] == [change_id]
+    assert [item["id"] for item in record["visit_records"]] == [visit_id]
+
+
+def test_execution_evidence_progress_source_ids_survive_deletion(
+    client: TestClient, project_id: str
+) -> None:
+    """关联业务记录已不可查询时，原始关联 ID 仍完整保留，brief 为空也不丢 ID。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-F1-B")
+    task = _task(client, project_id, plan_id, "F1-B", wbs["id"], start=0, end=10)
+    log_id, change_id, visit_id = _linked_progress(client, project_id, wbs["id"], "F1B")
+    # 删除关联工程变更后，WBS 历史中的原始 ID 仍须保留
+    assert _data(client.delete(f"{BASE}/{project_id}/changes/{change_id}")) == {"deleted": True}
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    record = payload["progress_records"][0]
+    assert record["site_log_ids"] == [log_id]
+    assert record["change_record_ids"] == [change_id]
+    assert record["visit_record_ids"] == [visit_id]
+    assert [item["id"] for item in record["site_logs"]] == [log_id]
+    assert [item["id"] for item in record["visit_records"]] == [visit_id]
+
+
+def test_execution_evidence_progress_ids_wbs_isolation(client: TestClient, project_id: str) -> None:
+    """其他 WBS 任务的历史关联 ID 不得串入当前任务。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs_a = _wbs(client, project_id, "WBS-F1-C1")
+    wbs_b = _wbs(client, project_id, "WBS-F1-C2")
+    task_a = _task(client, project_id, plan_id, "F1-C1", wbs_a["id"], start=0, end=10)
+    _linked_progress(client, project_id, wbs_b["id"], "F1C2")
+    payload = _data(_evidence(client, project_id, plan_id, task_a["id"]))
+    assert payload["progress_records"] == []
+    assert payload["progress_record_count"] == 0
+
+
+def test_execution_evidence_progress_ids_project_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    """其他项目的历史关联 ID 不得串入当前项目。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-F1-D")
+    task = _task(client, project_id, plan_id, "F1-D", wbs["id"], start=0, end=10)
+    other_wbs = _wbs(client, other_project_id, "WBS-F1-D")
+    _linked_progress(client, other_project_id, other_wbs["id"], "F1D")
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["progress_records"] == []
+
+
+def test_execution_evidence_progress_ids_read_only(client: TestClient, project_id: str) -> None:
+    """带原始关联 ID 的查询仍然只读：WBS 历史、计划任务与事件均不变。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-F1-E")
+    task = _task(client, project_id, plan_id, "F1-E", wbs["id"], start=0, end=10)
+    _linked_progress(client, project_id, wbs["id"], "F1E")
+    history_before = _data(client.get(f"{BASE}/{project_id}/progress/history"))
+    tasks_before = _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks")))
+    events_before = _data(client.get(_url(project_id, "/events")))
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["progress_records"][0]["site_log_ids"]
+    assert _data(client.get(f"{BASE}/{project_id}/progress/history")) == history_before
+    assert _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks"))) == tasks_before
+    assert len(_data(client.get(_url(project_id, "/events")))) == len(events_before)

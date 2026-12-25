@@ -1388,6 +1388,9 @@ describe("WBS 进度填报历史（P1-INTEGRATION-033）", () => {
 
   it("展示历史关联的施工日志、工程变更与现场签证证据", async () => {
     const record = progressRecord(1, {
+      site_log_ids: ["sl-9"],
+      change_record_ids: ["ch-1"],
+      visit_record_ids: ["vs-1"],
       site_logs: [
         {
           id: "sl-9",
@@ -1535,6 +1538,122 @@ describe("WBS 进度填报历史（P1-INTEGRATION-033）", () => {
     fireEvent.click(within(panel).getByText("显示更多"));
     await waitFor(() => expect(rows()).toBe(firstScreenRows + 5));
     expect(within(panel).queryByText("显示更多")).not.toBeInTheDocument();
+  });
+});
+
+describe("WBS 进度历史原始证据关联 ID（P1-INTEGRATION-033-FIX-01）", () => {
+  async function openEvidence(panel: HTMLElement, code = "T-LATE") {
+    fireEvent.click(await within(panel).findByLabelText(`查看 ${code} 现场执行证据`));
+  }
+
+  async function renderWithRecord(record: Record<string, unknown>) {
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(
+        executionEvidence("p1", "plan-1", "task-late", {
+          progress_records: [progressRecord(1, record)],
+        }),
+      ),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    return panel;
+  }
+
+  it("brief 存在时展示编号与原始 ID", async () => {
+    const panel = await renderWithRecord({
+      site_log_ids: ["sl-9"],
+      site_logs: [
+        {
+          id: "sl-9",
+          log_no: "LOG-0009",
+          log_date: "2026-01-04",
+          construction_location: "A区",
+          title: "关联日志",
+          overview: "",
+          status: "draft",
+        },
+      ],
+    });
+    expect(await within(panel).findByText(/施工日志 LOG-0009\(sl-9\)/)).toBeInTheDocument();
+  });
+
+  it("brief 缺失但原始 ID 存在时展示不可查询状态并保留 ID", async () => {
+    const panel = await renderWithRecord({
+      site_log_ids: ["sl-gone"],
+      change_record_ids: ["ch-gone"],
+      visit_record_ids: ["vs-gone"],
+      site_logs: [],
+      change_records: [],
+      visit_records: [],
+    });
+    expect(
+      await within(panel).findByText(/施工日志 sl-gone（关联记录当前不可查询）/),
+    ).toBeInTheDocument();
+    expect(within(panel).getByText(/工程变更 ch-gone（关联记录当前不可查询）/)).toBeInTheDocument();
+    expect(within(panel).getByText(/现场签证 vs-gone（关联记录当前不可查询）/)).toBeInTheDocument();
+  });
+
+  it("三类证据 ID 分组展示互不混淆", async () => {
+    const panel = await renderWithRecord({
+      site_log_ids: ["sl-1"],
+      change_record_ids: ["ch-1"],
+      visit_record_ids: ["vs-1"],
+      site_logs: [
+        {
+          id: "sl-1",
+          log_no: "LOG-0001",
+          log_date: "2026-01-04",
+          construction_location: "A区",
+          title: "日志",
+          overview: "",
+          status: "draft",
+        },
+      ],
+      change_records: [
+        { id: "ch-1", code: "BG-001", title: "变更", change_type: "technical", status: "draft" },
+      ],
+      visit_records: [
+        {
+          id: "vs-1",
+          code: "QZ-001",
+          event_type: "site_condition",
+          event_description: "签证",
+          status: "draft",
+        },
+      ],
+    });
+    const text = (await within(panel).findByText(/施工日志 LOG-0001/)).textContent ?? "";
+    expect(text).toMatch(/施工日志 LOG-0001\(sl-1\)/);
+    expect(text).toMatch(/工程变更 BG-001\(ch-1\)/);
+    expect(text).toMatch(/现场签证 QZ-001\(vs-1\)/);
+  });
+
+  it("无原始 ID 且无 brief 时显示无关联证据", async () => {
+    const panel = await renderWithRecord({});
+    expect(await within(panel).findByText("无关联证据")).toBeInTheDocument();
+  });
+
+  it("项目、计划、任务切换时不残留旧证据 ID", async () => {
+    await renderWithRecord({
+      site_log_ids: ["sl-old"],
+      site_logs: [],
+      change_record_ids: [],
+      visit_record_ids: [],
+    });
+    const panel = screen.getByRole("tabpanel");
+    expect(await within(panel).findByText(/sl-old/)).toBeInTheDocument();
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, { progress_records: [] })),
+    );
+    await openEvidence(panel, "T-LACK");
+    expect(await within(panel).findByText("关联 WBS 任务暂无进度填报历史")).toBeInTheDocument();
+    expect(within(panel).queryByText(/sl-old/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("选择计划项目"), { target: { value: "p2" } });
+    const next = openTab("执行偏差分析");
+    expect(await within(next).findByText(/第二项目偏差任务/)).toBeInTheDocument();
+    expect(within(next).queryByText(/sl-old/)).not.toBeInTheDocument();
   });
 });
 

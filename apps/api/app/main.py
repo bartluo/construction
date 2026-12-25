@@ -783,6 +783,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 before_actual_end=record.before_actual_end,
                 after_actual_end=record.after_actual_end,
                 note=record.note,
+                site_log_ids=record.site_log_ids,
+                change_record_ids=record.change_record_ids,
+                visit_record_ids=record.visit_record_ids,
                 site_logs=[
                     ExecutionEvidenceBriefLog(
                         id=brief.id,

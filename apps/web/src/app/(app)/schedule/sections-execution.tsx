@@ -63,16 +63,33 @@ function changedAtValue(value: string): string {
 
 function evidenceLinks(record: ScheduleExecutionEvidenceProgress): string {
   const parts: string[] = [];
-  if (record.site_logs.length) {
-    parts.push(`施工日志 ${record.site_logs.map((item) => item.log_no).join("、")}`);
+  const groups = [
+    {
+      label: "施工日志",
+      ids: record.site_log_ids,
+      briefs: record.site_logs.map((item) => ({ id: item.id, code: item.log_no })),
+    },
+    {
+      label: "工程变更",
+      ids: record.change_record_ids,
+      briefs: record.change_records.map((item) => ({ id: item.id, code: item.code })),
+    },
+    {
+      label: "现场签证",
+      ids: record.visit_record_ids,
+      briefs: record.visit_records.map((item) => ({ id: item.id, code: item.code })),
+    },
+  ];
+  for (const group of groups) {
+    if (!group.ids.length) continue;
+    // 以原始关联 ID 为准；brief 缺失时保留 ID 并说明当前不可查询，不视为从未关联
+    const items = group.ids.map((id) => {
+      const brief = group.briefs.find((item) => item.id === id);
+      return brief?.code ? `${brief.code}(${id})` : `${id}（关联记录当前不可查询）`;
+    });
+    parts.push(`${group.label} ${items.join("、")}`);
   }
-  if (record.change_records.length) {
-    parts.push(`工程变更 ${record.change_records.map((item) => item.code).join("、")}`);
-  }
-  if (record.visit_records.length) {
-    parts.push(`现场签证 ${record.visit_records.map((item) => item.code).join("、")}`);
-  }
-  return parts.length ? parts.join("；") : "—";
+  return parts.length ? parts.join("；") : "无关联证据";
 }
 
 function lagValue(task: { max_lag_days: number | null }): string {
