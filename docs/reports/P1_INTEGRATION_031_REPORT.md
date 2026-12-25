@@ -255,3 +255,80 @@ GET /api/v1/projects/{project_id}/schedule/plans/{plan_id}/execution-deviation?a
 5. 汇总完成率为任务级算术平均，不是按工程量或金额加权的完成率。
 6. 偏差分析为只读快照，不落库、不做趋势对比、不做预警推送；本任务范围内不包含“自动纠偏”“智能预测”等能力。
 7. 真实 PostgreSQL / Redis 依赖用例未在本地执行，其通过情况以 CI `backend-ci` 的 api-test Job 结果为准（本次 success）。
+
+## 附：P1-INTEGRATION-031-FIX-01 修复记录
+
+- 修复提交：`9d60a680d768aba091be184f14a54dcd98bcd3a1`
+- 提交信息：`fix(schedule): correct execution deviation edge cases (P1-INTEGRATION-031-FIX-01)`
+- 范围：仅后端 3 个文件；前端无改动，未新增前端测试；未重做 031，未修改无关模块。
+
+### 一、问题 1：受阻任务开始状态误判
+
+原实现 `is_started = is_done or task.status in STATUS_RUNNING` 遗漏了 `actual_start`，且把 `blocked` 一律当成未开始，导致“受阻但已实际开工”的任务被误报 `start_delay`。
+
+修复方式（`apps/api/app/modules/schedule.py` 的 `_execution_deviation_row`）：
+
+1. 新增 `has_actual_start = task.actual_start is not None`，有实际开始日期即视为已开始。
+2. `start_delay` 仅在“状态明确为 `not_started` 且无 `actual_start` 且基准日期晚于计划开始日期”时产生。
+3. `blocked` 且无 `actual_start` 时不再判定未开始，改为披露数据不足原因“任务状态为受阻且缺少实际开始日期，无法确认是否已开始”。
+4. 逾期未完成、进度落后、逾期完成、关键线路滞后与汇总去重规则均未改动；计划状态机未改动。
+
+### 二、问题 2：`as_of` 日期参数校验
+
+原实现以字符串接收 `as_of` 后在函数体内 `date.fromisoformat()`，非法输入会抛异常导致 HTTP 500。
+
+修复方式（`apps/api/app/api/schedule.py`）：
+
+```python
+as_of: Annotated[date | None, Query(description="分析基准日期，缺省为当前 UTC 日期")] = None
+```
+
+- 由 FastAPI 在路由入口完成日期格式与存在性校验，非法格式或不存在日期返回 422。
+- 不传 `as_of` 时仍为 `None`，服务层沿用当前 UTC 日期。
+- 既有 `variance` 路由未改动。
+
+### 三、新增测试
+
+`apps/api/tests/test_schedule.py` 新增 8 项，`-k execution_deviation` 专项由 11 项增至 19 项：
+
+| 测试名称 | 覆盖点 |
+| --- | --- |
+| `test_execution_deviation_blocked_with_actual_start` | blocked + actual_start 有值：无 `start_delay` |
+| `test_execution_deviation_blocked_without_actual_start` | blocked + actual_start 为空：无 `start_delay`，报告数据不足原因 |
+| `test_execution_deviation_not_started_without_actual_start` | not_started + 无实际开始 + 已过计划开始：正确识别 `start_delay` |
+| `test_execution_deviation_in_progress_with_actual_start` | in_progress + actual_start 有值：保持原判定 |
+| `test_execution_deviation_as_of_valid` | 合法 `as_of` 正常分析并回显 |
+| `test_execution_deviation_as_of_invalid_format` | 非法格式 `not-a-date` 返回 422 |
+| `test_execution_deviation_as_of_nonexistent_date` | `2026-02-30` 返回 422 |
+| `test_execution_deviation_as_of_omitted` | 不传 `as_of` 仍正常工作 |
+
+说明：单任务计划的 CPM 会把该任务判为关键线路，故 blocked 用例只断言“无 `start_delay` 且报告数据不足”，不对关键线路标记作额外断言。
+
+### 四、测试与静态检查结果
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 专项 | `pytest tests/test_schedule.py -k execution_deviation` | 19 passed |
+| 本文件全量 | `pytest tests/test_schedule.py` | 通过（退出码 0） |
+| 后端全量 | `pytest`（排除需本地 PG/Redis 的 4 项环境依赖用例） | **1257 passed, 0 failures, 0 errors** |
+| Ruff | `ruff check app/api/schedule.py app/modules/schedule.py tests/test_schedule.py` | All checks passed |
+| Mypy | `mypy app` | Success: no issues found in 72 source files |
+
+既有测试未删除、未跳过、未降低覆盖；后端全量用例数由 1249 增至 1257，与新增 8 项一致。
+
+### 五、CI 结果
+
+| 工作流 | Run ID | headSha | Job | 结果 |
+| --- | --- | --- | --- | --- |
+| backend-ci | `51788532084` | `9d60a68` | api-test / worker-test / compose-validate | success（attempt 1） |
+| frontend-ci | 未触发 | `9d60a68` | — | 本次仅改动后端文件，未命中前端路径过滤 |
+
+### 六、治理边界
+
+未新增数据库迁移，未执行 upgrade / downgrade，未新增 ORM、表、索引、触发器或 RLS，未修改数据库治理授权状态；仍只使用 InMemory Repository 与现有测试替身。
+
+### 七、遗留边界
+
+1. `blocked` 且缺少 `actual_start` 的任务，开始状态本身无法确认，因此既不判开始滞后，也不进入“正常执行”计数，而是计入数据不足，需由现场补录实际开始日期后才能得到确定结论。
+2. `blocked` 任务若已超过计划完成日期，仍按“未完成”规则判定逾期未完成，该行为在 FIX-01 中保持不变。
+3. 前端未增加 `as_of` 日期选择控件，非法日期仅在直接调用 API 时才会出现，因此本次未新增前端测试。
