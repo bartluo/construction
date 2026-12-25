@@ -15,6 +15,7 @@ import { ActualCostTreePanel } from "./actual-cost-tree-panel";
 import { BudgetComparisonPanel } from "./budget-comparison-panel";
 import { ActualCostAlertPanel } from "./actual-cost-alert-panel";
 import { ActualCostTrendPanel } from "./actual-cost-trend-panel";
+import { ActualCostComparisonPanel } from "./actual-cost-comparison-panel";
 import { ActualCostReportPanel } from "./actual-cost-report-panel";
 import {
   ApiClientError,
@@ -1634,6 +1635,8 @@ export function CostWorkspace() {
           <ActualCostTreePanel projectId={projectId} />
 
           <ActualCostTrendPanel projectId={projectId} />
+
+          <ActualCostComparisonPanel projectId={projectId} />
 
           <ActualCostReportPanel projectId={projectId} />
 
