@@ -535,6 +535,31 @@ const secondDeviation = {
   ],
 };
 
+function progressRecord(index: number, override: Record<string, unknown> = {}) {
+  return {
+    record_id: `pr-${index}`,
+    wbs_task_id: "wbs-1",
+    wbs_task_code: "3.1",
+    changed_at: `2026-01-${String(10 + index).padStart(2, "0")}T09:00:00`,
+    before_percent: index * 10,
+    after_percent: (index + 1) * 10,
+    before_status: "not_started",
+    after_status: "in_progress",
+    before_actual_start: null,
+    after_actual_start: "2026-01-02",
+    before_actual_end: null,
+    after_actual_end: null,
+    note: `第 ${index} 次填报`,
+    site_log_ids: [],
+    site_logs: [],
+    change_record_ids: [],
+    change_records: [],
+    visit_record_ids: [],
+    visit_records: [],
+    ...override,
+  };
+}
+
 function executionEvidence(
   projectId: string,
   planId: string,
@@ -558,6 +583,9 @@ function executionEvidence(
         recorder: "现场记录员",
       },
     ];
+  const progressRecords =
+    (override?.progress_records as Record<string, unknown>[] | undefined) ??
+    [progressRecord(1), progressRecord(0)];
   return {
     project_id: projectId,
     plan_id: planId,
@@ -579,6 +607,12 @@ function executionEvidence(
         ? "施工日志按关联 WBS 任务匹配，仅作现场记录证据，不代表任务已开工或已完成"
         : "未找到关联 WBS 任务的施工日志；施工日志仅作现场记录证据，不代表任务已开工或已完成",
     detail_rule: "日志数量不作为完成率依据",
+    progress_record_count: progressRecords.length,
+    progress_records: progressRecords,
+    progress_traceability:
+      progressRecords.length > 0
+        ? "进度填报历史按关联 WBS 任务匹配，仅作填报追溯，不覆盖计划任务实际进度"
+        : "关联 WBS 任务 3.1 暂无进度填报历史；进度历史仅作填报追溯，不代表计划任务的实际进度",
     ...(override ?? {}),
   };
 }
@@ -1293,6 +1327,214 @@ describe("现场执行证据（P1-INTEGRATION-032）", () => {
       expect(within(panel).queryByText("LOG-OLD")).not.toBeInTheDocument(),
     );
     expect(within(panel).getByText("LOG-0001")).toBeInTheDocument();
+  });
+});
+
+describe("WBS 进度填报历史（P1-INTEGRATION-033）", () => {
+  async function openEvidence(panel: HTMLElement, code = "T-LATE") {
+    fireEvent.click(await within(panel).findByLabelText(`查看 ${code} 现场执行证据`));
+  }
+
+  it("展示进度填报历史与调整前后完成率", async () => {
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText("第 1 次填报")).toBeInTheDocument();
+    expect(within(panel).getByText("第 0 次填报")).toBeInTheDocument();
+    expect(within(panel).getAllByText("10.0%").length).toBeGreaterThan(0);
+    expect(within(panel).getAllByText("20.0%").length).toBeGreaterThan(0);
+    expect(within(panel).getAllByText("0.0%").length).toBeGreaterThan(0);
+  });
+
+  it("多条历史按时间倒序展示", async () => {
+    const records = [
+      progressRecord(3, { note: "最新填报" }),
+      progressRecord(2, { note: "中间填报" }),
+      progressRecord(1, { note: "最早填报" }),
+    ];
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(
+        executionEvidence("p1", "plan-1", "task-late", { progress_records: records }),
+      ),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    await within(panel).findByText("最新填报");
+    const text = panel.textContent ?? "";
+    expect(text.indexOf("最新填报")).toBeLessThan(text.indexOf("中间填报"));
+    expect(text.indexOf("中间填报")).toBeLessThan(text.indexOf("最早填报"));
+  });
+
+  it("展示调整前后状态与实际日期变化", async () => {
+    const record = progressRecord(1, {
+      before_status: "not_started",
+      after_status: "completed",
+      before_actual_end: null,
+      after_actual_end: "2026-01-08",
+    });
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(
+        executionEvidence("p1", "plan-1", "task-late", { progress_records: [record] }),
+      ),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText("completed")).toBeInTheDocument();
+    expect(within(panel).getByText("not_started")).toBeInTheDocument();
+    expect(within(panel).getByText(/→ 2026-01-08/)).toBeInTheDocument();
+  });
+
+  it("展示历史关联的施工日志、工程变更与现场签证证据", async () => {
+    const record = progressRecord(1, {
+      site_logs: [
+        {
+          id: "sl-9",
+          log_no: "LOG-0009",
+          log_date: "2026-01-04",
+          construction_location: "A区",
+          title: "关联日志",
+          overview: "",
+          status: "draft",
+        },
+      ],
+      change_records: [
+        { id: "ch-1", code: "BG-001", title: "结构变更", change_type: "technical", status: "draft" },
+      ],
+      visit_records: [
+        {
+          id: "vs-1",
+          code: "QZ-001",
+          event_type: "site_condition",
+          event_description: "现场签证",
+          status: "draft",
+        },
+      ],
+    });
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(
+        executionEvidence("p1", "plan-1", "task-late", { progress_records: [record] }),
+      ),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText(/施工日志 LOG-0009/)).toBeInTheDocument();
+    expect(within(panel).getByText(/工程变更 BG-001/)).toBeInTheDocument();
+    expect(within(panel).getByText(/现场签证 QZ-001/)).toBeInTheDocument();
+  });
+
+  it("无历史时展示空状态", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(executionEvidence("p1", "plan-1", "task-late", { progress_records: [] })),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无进度填报历史"),
+    ).toBeInTheDocument();
+    expect(within(panel).getByText(/进度历史仅作填报追溯/)).toBeInTheDocument();
+  });
+
+  it("进度历史加载失败可重试", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockRejectedValueOnce(
+      new Error("WBS 历史不可用"),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText(/WBS 历史不可用/)).toBeInTheDocument();
+    fireEvent.click(within(panel).getByText("重试查询现场执行证据"));
+    expect(await within(panel).findByText("第 1 次填报")).toBeInTheDocument();
+  });
+
+  it("项目切换后清空旧进度历史", async () => {
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText("第 1 次填报")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("选择计划项目"), { target: { value: "p2" } });
+    const next = openTab("执行偏差分析");
+    expect(await within(next).findByText(/第二项目偏差任务/)).toBeInTheDocument();
+    expect(within(next).queryByText("第 1 次填报")).not.toBeInTheDocument();
+  });
+
+  it("计划切换后清空旧进度历史", async () => {
+    const extraPlan = { ...plan1, id: "plan-3", code: "PLAN-3", name: "第三计划" };
+    apiMocks.listSchedulePlans.mockResolvedValue(listed([plan1, extraPlan]));
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText("第 1 次填报")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("选择施工计划"), { target: { value: "plan-3" } });
+    expect(await within(panel).findByText(/T-LATE/)).toBeInTheDocument();
+    expect(within(panel).queryByText("第 1 次填报")).not.toBeInTheDocument();
+  });
+
+  it("任务切换后清空旧进度历史", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(
+          executionEvidence(projectId, planId, taskId, {
+            task_code: taskId,
+            progress_records: [progressRecord(1, { note: `任务 ${taskId} 填报` })],
+          }),
+        ),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText("任务 task-late 填报")).toBeInTheDocument();
+    await openEvidence(panel, "T-LACK");
+    expect(await within(panel).findByText("任务 task-lack 填报")).toBeInTheDocument();
+    expect(within(panel).queryByText("任务 task-late 填报")).not.toBeInTheDocument();
+  });
+
+  it("迟到响应不覆盖当前任务的进度历史", async () => {
+    let releaseFirst: (() => void) | undefined;
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirst = () =>
+            resolve(
+              envelope(
+                executionEvidence("p1", "plan-1", "task-late", {
+                  progress_records: [progressRecord(1, { note: "旧任务迟到填报" })],
+                }),
+              ),
+            );
+        }),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    await openEvidence(panel, "T-LACK");
+    expect(await within(panel).findByText("第 1 次填报")).toBeInTheDocument();
+    releaseFirst?.();
+    await waitFor(() =>
+      expect(within(panel).queryByText("旧任务迟到填报")).not.toBeInTheDocument(),
+    );
+    expect(within(panel).getByText("第 1 次填报")).toBeInTheDocument();
+  });
+
+  it("大量历史按展示上限分页并可展开", async () => {
+    const records = Array.from({ length: 25 }, (_, index) => progressRecord(index));
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(
+        executionEvidence("p1", "plan-1", "task-late", { progress_records: records }),
+      ),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText(/共 25 条，当前显示前 20 条/)).toBeInTheDocument();
+    const rows = () => panel.querySelectorAll("tbody tr").length;
+    const firstScreenRows = rows();
+    fireEvent.click(within(panel).getByText("显示更多"));
+    await waitFor(() => expect(rows()).toBe(firstScreenRows + 5));
+    expect(within(panel).queryByText("显示更多")).not.toBeInTheDocument();
   });
 });
 

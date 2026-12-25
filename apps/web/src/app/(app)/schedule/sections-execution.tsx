@@ -3,7 +3,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { getScheduleExecutionDeviation, getScheduleTaskExecutionEvidence } from "@/lib/api-client";
-import type { ScheduleExecutionDeviation, ScheduleExecutionEvidence } from "@/lib/api-client";
+import type {
+  ScheduleExecutionDeviation,
+  ScheduleExecutionEvidence,
+  ScheduleExecutionEvidenceProgress,
+} from "@/lib/api-client";
 
 import { Empty, ErrorText, Metric, SectionCard, TextTable, dateValue, display } from "./schedule-ui";
 import { PLAN_STATUS_LABELS, type SectionProps } from "./types";
@@ -51,6 +55,26 @@ function percentValue(value: number | null): string {
   return value === null ? "—" : `${value.toFixed(1)}%`;
 }
 
+const PROGRESS_LIMIT = 20;
+
+function changedAtValue(value: string): string {
+  return value ? value.replace("T", " ").slice(0, 16) : "—";
+}
+
+function evidenceLinks(record: ScheduleExecutionEvidenceProgress): string {
+  const parts: string[] = [];
+  if (record.site_logs.length) {
+    parts.push(`施工日志 ${record.site_logs.map((item) => item.log_no).join("、")}`);
+  }
+  if (record.change_records.length) {
+    parts.push(`工程变更 ${record.change_records.map((item) => item.code).join("、")}`);
+  }
+  if (record.visit_records.length) {
+    parts.push(`现场签证 ${record.visit_records.map((item) => item.code).join("、")}`);
+  }
+  return parts.length ? parts.join("；") : "—";
+}
+
 function lagValue(task: { max_lag_days: number | null }): string {
   return task.max_lag_days === null ? "—" : `${task.max_lag_days} 天`;
 }
@@ -78,6 +102,7 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
     error: null,
   });
   const [evidenceTick, setEvidenceTick] = useState(0);
+  const [progressLimit, setProgressLimit] = useState(PROGRESS_LIMIT);
 
   // 只接受当前项目与计划的响应：切换项目/计划后旧请求迟到也不覆盖新页面状态。
   const currentRef = useRef({ projectId, planId });
@@ -119,6 +144,7 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
     setSearch("");
     setEvidenceTask(null);
     evidenceTokenRef.current = "";
+    setProgressLimit(PROGRESS_LIMIT);
     setState({ phase: "idle", projectId, planId, result: null, error: null });
     load();
   }, [load, projectId, planId, reloadTick]);
@@ -141,6 +167,7 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
     const token = `${projectId}|${planId}|${target.taskId}|${evidenceTick}`;
     evidenceTokenRef.current = token;
     const isCurrent = () => evidenceTokenRef.current === token;
+    setProgressLimit(PROGRESS_LIMIT);
     setEvidence({
       phase: "loading",
       projectId,
@@ -180,6 +207,8 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
   const planOptions = data.plans;
   const plan = planOptions.find((item) => item.id === planId) ?? null;
   const result = state.result;
+  const progressRows = evidence.result?.progress_records ?? [];
+  const visibleProgress = progressRows.slice(0, progressLimit);
 
   const filteredTasks = (result?.tasks ?? []).filter((task) => {
     if (typeFilter !== "全部" && !task.deviation_types.includes(typeFilter)) return false;
@@ -435,9 +464,14 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
                     value={`${evidence.result.wbs_task_code} ${evidence.result.wbs_task_name}`}
                   />
                   <Metric label="施工日志数量" value={evidence.result.log_count} />
+                  <Metric
+                    label="进度填报历史"
+                    value={evidence.result.progress_record_count}
+                  />
                 </div>
                 <p className="text-xs text-slate-500">{evidence.result.traceability}</p>
                 <p className="text-xs text-slate-500">{evidence.result.detail_rule}</p>
+                <h4 className="text-sm font-medium text-slate-700">施工日志证据</h4>
                 {evidence.result.logs.length ? (
                   <TextTable
                     headers={["日志编号", "施工日期", "标题", "内容", "记录人", "地点", "状态"]}
@@ -453,6 +487,54 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
                   />
                 ) : (
                   <Empty text="关联 WBS 任务暂无施工日志记录" />
+                )}
+                <h4 className="text-sm font-medium text-slate-700">WBS 进度填报历史</h4>
+                <p className="text-xs text-slate-500">{evidence.result.progress_traceability}</p>
+                {progressRows.length ? (
+                  <div className="space-y-2">
+                    <TextTable
+                      headers={[
+                        "填报时间",
+                        "调整前完成率",
+                        "调整后完成率",
+                        "调整前状态",
+                        "调整后状态",
+                        "实际开始（前 → 后）",
+                        "实际完成（前 → 后）",
+                        "填报说明",
+                        "关联证据",
+                      ]}
+                      rows={visibleProgress.map((record) => [
+                        changedAtValue(record.changed_at),
+                        percentValue(record.before_percent),
+                        percentValue(record.after_percent),
+                        record.before_status,
+                        record.after_status,
+                        `${dateValue(record.before_actual_start)} → ${dateValue(record.after_actual_start)}`,
+                        `${dateValue(record.before_actual_end)} → ${dateValue(record.after_actual_end)}`,
+                        record.note || "—",
+                        evidenceLinks(record),
+                      ])}
+                    />
+                    {progressRows.length > PROGRESS_LIMIT ? (
+                      <div className="flex items-center gap-2 text-sm text-slate-600">
+                        <span>
+                          共 {progressRows.length} 条，当前显示前 {visibleProgress.length} 条
+                        </span>
+                        {visibleProgress.length < progressRows.length ? (
+                          <button
+                            type="button"
+                            className="rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-50"
+                            onClick={() => setProgressLimit((value) => value + PROGRESS_LIMIT)}
+                          >
+                            显示更多
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : (
+                  <Empty text="关联 WBS 任务暂无进度填报历史" />
                 )}
               </div>
             )}

@@ -594,8 +594,90 @@ class ExecutionEvidenceLog(BaseModel):
     recorder: str | None = None
 
 
+class ExecutionEvidenceBriefLog(BaseModel):
+    """进度记录关联的施工日志只读摘要。"""
+
+    id: str
+    log_no: str
+    log_date: date | None = None
+    construction_location: str = ""
+    title: str = ""
+    overview: str = ""
+    status: str = ""
+
+
+class ExecutionEvidenceBriefChange(BaseModel):
+    """进度记录关联的工程变更只读摘要。"""
+
+    id: str
+    code: str = ""
+    title: str = ""
+    change_type: str = ""
+    status: str = ""
+
+
+class ExecutionEvidenceBriefVisit(BaseModel):
+    """进度记录关联的现场签证只读摘要。"""
+
+    id: str
+    code: str = ""
+    event_type: str = ""
+    event_description: str = ""
+    status: str = ""
+
+
+class ExecutionEvidenceProgress(BaseModel):
+    """WBS 任务进度填报历史的一条只读快照，不参与计划任务进度计算。"""
+
+    record_id: str
+    wbs_task_id: str
+    wbs_task_code: str
+    changed_at: datetime
+    before_percent: float
+    after_percent: float
+    before_status: str
+    after_status: str
+    before_actual_start: date | None = None
+    after_actual_start: date | None = None
+    before_actual_end: date | None = None
+    after_actual_end: date | None = None
+    note: str = ""
+    site_log_ids: list[str] = Field(default_factory=list)
+    site_logs: list[ExecutionEvidenceBriefLog] = Field(default_factory=list)
+    change_record_ids: list[str] = Field(default_factory=list)
+    change_records: list[ExecutionEvidenceBriefChange] = Field(default_factory=list)
+    visit_record_ids: list[str] = Field(default_factory=list)
+    visit_records: list[ExecutionEvidenceBriefVisit] = Field(default_factory=list)
+
+
+class WbsProgressEvidence(BaseModel):
+    """WBS 进度历史只读快照：字段与 WBS ProgressRecord 一致，不修改 WBS 数据。"""
+
+    id: str
+    project_id: str
+    task_id: str
+    task_code: str
+    changed_at: datetime
+    before_percent: float
+    after_percent: float
+    before_status: str
+    after_status: str
+    before_actual_start: date | None = None
+    after_actual_start: date | None = None
+    before_actual_end: date | None = None
+    after_actual_end: date | None = None
+    note: str = ""
+    site_logs: list[ExecutionEvidenceBriefLog] = Field(default_factory=list)
+    change_records: list[ExecutionEvidenceBriefChange] = Field(default_factory=list)
+    visit_records: list[ExecutionEvidenceBriefVisit] = Field(default_factory=list)
+
+
+WbsHistoryLookup = Callable[[str, str], list[WbsProgressEvidence]]
+"""按项目与 WBS 任务读取进度填报历史只读快照；不修改 WBS 历史。"""
+
+
 class ExecutionEvidence(BaseModel):
-    """计划任务的现场执行证据：施工日志与计划任务按 WBS 任务关联，仅作追溯展示。"""
+    """计划任务的现场执行证据：施工日志与 WBS 进度历史，仅作追溯展示。"""
 
     project_id: str
     plan_id: str
@@ -612,6 +694,9 @@ class ExecutionEvidence(BaseModel):
     log_count: int
     has_logs: bool
     logs: list[ExecutionEvidenceLog]
+    progress_record_count: int
+    progress_records: list[ExecutionEvidenceProgress]
+    progress_traceability: str
     traceability: str
     detail_rule: str
 
@@ -938,9 +1023,11 @@ class InMemoryScheduleRepository:
         *,
         wbs_lookup: WbsLookup,
         site_log_lookup: SiteLogEvidenceLookup | None = None,
+        wbs_history_lookup: WbsHistoryLookup | None = None,
     ) -> None:
         self._wbs_lookup = wbs_lookup
         self._site_log_lookup = site_log_lookup
+        self._wbs_history_lookup = wbs_history_lookup
         self._plans: dict[str, dict[str, SchedulePlan]] = {}
         self._tasks: dict[str, dict[str, dict[str, ScheduleTask]]] = {}
         self._relations: dict[str, dict[str, dict[str, Dependency]]] = {}
@@ -2405,6 +2492,7 @@ class InMemoryScheduleRepository:
             )
         else:
             traceability = "施工日志按关联 WBS 任务匹配，仅作现场记录证据，不代表任务已开工或已完成"
+        records, progress_traceability = self._progress_evidence(project_id, snapshot)
         return ExecutionEvidence(
             project_id=project_id,
             plan_id=plan_id,
@@ -2436,9 +2524,93 @@ class InMemoryScheduleRepository:
                 )
                 for log in matched
             ],
+            progress_record_count=len(records),
+            progress_records=records,
+            progress_traceability=progress_traceability,
             traceability=traceability,
             detail_rule=EXECUTION_EVIDENCE_RULE,
         )
+
+    def _progress_evidence(
+        self, project_id: str, task: ScheduleTask
+    ) -> tuple[list[ExecutionEvidenceProgress], str]:
+        """按 WBS 任务读取进度填报历史快照，按 changed_at 倒序返回；不修改 WBS 数据。
+
+        在计划锁之外调用，避免计划锁与 WBS 历史锁嵌套；查询异常直接向上抛出，
+        不伪造历史记录，也不伪装成“无历史”。
+        """
+        if self._wbs_history_lookup is None:
+            return [], "WBS 进度历史查询能力未接入，无法追溯进度填报历史"
+        if not task.wbs_task_id:
+            return [], "计划任务未关联 WBS 任务，无法追溯进度填报历史"
+        raw = self._wbs_history_lookup(project_id, task.wbs_task_id)
+        matched = sorted(
+            (
+                item
+                for item in raw
+                if item.project_id == project_id and item.task_id == task.wbs_task_id
+            ),
+            key=lambda item: item.changed_at,
+            reverse=True,
+        )
+        records = [
+            ExecutionEvidenceProgress(
+                record_id=item.id,
+                wbs_task_id=item.task_id,
+                wbs_task_code=item.task_code,
+                changed_at=item.changed_at,
+                before_percent=item.before_percent,
+                after_percent=item.after_percent,
+                before_status=item.before_status,
+                after_status=item.after_status,
+                before_actual_start=item.before_actual_start,
+                after_actual_start=item.after_actual_start,
+                before_actual_end=item.before_actual_end,
+                after_actual_end=item.after_actual_end,
+                note=item.note,
+                site_logs=[
+                    ExecutionEvidenceBriefLog(
+                        id=brief.id,
+                        log_no=brief.log_no,
+                        log_date=brief.log_date,
+                        construction_location=brief.construction_location,
+                        title=brief.title,
+                        overview=brief.overview,
+                        status=brief.status,
+                    )
+                    for brief in item.site_logs
+                ],
+                change_records=[
+                    ExecutionEvidenceBriefChange(
+                        id=brief.id,
+                        code=brief.code,
+                        title=brief.title,
+                        change_type=brief.change_type,
+                        status=brief.status,
+                    )
+                    for brief in item.change_records
+                ],
+                visit_records=[
+                    ExecutionEvidenceBriefVisit(
+                        id=brief.id,
+                        code=brief.code,
+                        event_type=brief.event_type,
+                        event_description=brief.event_description,
+                        status=brief.status,
+                    )
+                    for brief in item.visit_records
+                ],
+            )
+            for item in matched
+        ]
+        if not records:
+            traceability = (
+                f"关联 WBS 任务 {task.wbs_task_code} 暂无进度填报历史；"
+                "进度历史仅作填报追溯，不代表计划任务的实际进度"
+            )
+        else:
+            traceability = "进度填报历史按关联 WBS 任务匹配，仅作填报追溯，不覆盖计划任务实际进度"
+        return records, traceability
 
     def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]:
         with self._lock:

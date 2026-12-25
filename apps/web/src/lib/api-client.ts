@@ -10452,6 +10452,54 @@ export interface ScheduleExecutionEvidenceLog {
   recorder: string | null;
 }
 
+export interface ScheduleExecutionEvidenceBriefLog {
+  id: string;
+  log_no: string;
+  log_date: string | null;
+  construction_location: string;
+  title: string;
+  overview: string;
+  status: string;
+}
+
+export interface ScheduleExecutionEvidenceBriefChange {
+  id: string;
+  code: string;
+  title: string;
+  change_type: string;
+  status: string;
+}
+
+export interface ScheduleExecutionEvidenceBriefVisit {
+  id: string;
+  code: string;
+  event_type: string;
+  event_description: string;
+  status: string;
+}
+
+export interface ScheduleExecutionEvidenceProgress {
+  record_id: string;
+  wbs_task_id: string;
+  wbs_task_code: string;
+  changed_at: string;
+  before_percent: number;
+  after_percent: number;
+  before_status: string;
+  after_status: string;
+  before_actual_start: string | null;
+  after_actual_start: string | null;
+  before_actual_end: string | null;
+  after_actual_end: string | null;
+  note: string;
+  site_log_ids: string[];
+  site_logs: ScheduleExecutionEvidenceBriefLog[];
+  change_record_ids: string[];
+  change_records: ScheduleExecutionEvidenceBriefChange[];
+  visit_record_ids: string[];
+  visit_records: ScheduleExecutionEvidenceBriefVisit[];
+}
+
 export interface ScheduleExecutionEvidence {
   project_id: string;
   plan_id: string;
@@ -10468,6 +10516,9 @@ export interface ScheduleExecutionEvidence {
   log_count: number;
   has_logs: boolean;
   logs: ScheduleExecutionEvidenceLog[];
+  progress_record_count: number;
+  progress_records: ScheduleExecutionEvidenceProgress[];
+  progress_traceability: string;
   traceability: string;
   detail_rule: string;
 }

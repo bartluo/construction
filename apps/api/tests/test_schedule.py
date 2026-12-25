@@ -2103,3 +2103,236 @@ def test_execution_evidence_read_only(client: TestClient, project_id: str) -> No
     assert tasks_before == tasks_after
     assert logs_before == logs_after
     assert len(events_before) == len(events_after)
+
+
+def _progress(client: TestClient, project_id: str, wbs_task_id: str, **payload: Any) -> Any:
+    return _data(
+        client.post(f"{BASE}/{project_id}/wbs/{wbs_task_id}/progress", json=payload)
+    )
+
+
+def _change_record(client: TestClient, project_id: str, code: str) -> str:
+    return str(
+        _data(
+            client.post(
+                f"{BASE}/{project_id}/changes",
+                json={
+                    "code": code,
+                    "title": "结构变更",
+                    "change_type": "technical",
+                    "proposed_on": "2026-02-01",
+                    "reason": "现场条件变化",
+                },
+            ),
+            201,
+        )["id"]
+    )
+
+
+def _visit_record(client: TestClient, project_id: str, code: str) -> str:
+    return str(
+        _data(
+            client.post(
+                f"{BASE}/{project_id}/changes/visits",
+                json={
+                    "code": code,
+                    "event_date": "2026-02-05",
+                    "event_location": "C区",
+                    "event_type": "site_condition",
+                    "event_description": "现场签证事件",
+                    "responsible_party": "施工二队",
+                },
+            ),
+            201,
+        )["id"]
+    )
+
+
+def test_execution_evidence_progress_history(client: TestClient, project_id: str) -> None:
+    """一个 WBS 任务多条进度历史：倒序、完成率、状态、实际日期与填报说明。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-PH-A")
+    task = _task(client, project_id, plan_id, "PH-A", wbs["id"], start=0, end=10)
+    _progress(
+        client,
+        project_id,
+        wbs["id"],
+        actual_percent=30,
+        actual_start=_iso(1),
+        note="首次填报",
+    )
+    _progress(client, project_id, wbs["id"], actual_percent=60, actual_end=_iso(6), note="二次填报")
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    records = payload["progress_records"]
+    assert payload["progress_record_count"] == 2
+    assert [item["after_percent"] for item in records] == [60, 30]
+    assert [item["note"] for item in records] == ["二次填报", "首次填报"]
+    assert records[1]["before_percent"] == 0
+    assert records[0]["before_percent"] == 30
+    assert records[0]["before_status"] == records[1]["after_status"]
+    assert records[0]["after_status"]
+    assert records[1]["after_status"] in {"not_started", "in_progress", "completed", "blocked"}
+    assert records[1]["before_actual_start"] is None
+    assert records[1]["after_actual_start"] == _iso(1)
+    assert records[0]["before_actual_end"] is None
+    assert records[0]["after_actual_end"] == _iso(6)
+    assert records[0]["wbs_task_id"] == wbs["id"]
+    assert records[0]["wbs_task_code"] == "WBS-PH-A"
+    assert "仅作填报追溯" in payload["progress_traceability"]
+    assert payload["task_status"] == "not_started"
+
+
+def test_execution_evidence_progress_evidence_links(
+    client: TestClient, project_id: str
+) -> None:
+    """进度历史保留本次填报关联的施工日志、工程变更与现场签证证据。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-PH-B")
+    task = _task(client, project_id, plan_id, "PH-B", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "PH-B 证据日志", "2026-01-03")
+    change_id = _change_record(client, project_id, "BG-PH-001")
+    visit_id = _visit_record(client, project_id, "QZ-PH-001")
+    _progress(
+        client,
+        project_id,
+        wbs["id"],
+        actual_percent=40,
+        site_log_ids=[log["id"]],
+        change_record_ids=[change_id],
+        visit_record_ids=[visit_id],
+    )
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    record = payload["progress_records"][0]
+    assert [item["id"] for item in record["site_logs"]] == [log["id"]]
+    assert record["site_logs"][0]["log_no"] == log["log_no"]
+    assert [item["id"] for item in record["change_records"]] == [change_id]
+    assert record["change_records"][0]["title"] == "结构变更"
+    assert [item["id"] for item in record["visit_records"]] == [visit_id]
+    assert record["visit_records"][0]["event_description"] == "现场签证事件"
+
+
+def test_execution_evidence_progress_empty(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-PH-C")
+    task = _task(client, project_id, plan_id, "PH-C", wbs["id"], start=0, end=10)
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["progress_record_count"] == 0
+    assert payload["progress_records"] == []
+    assert "暂无进度填报历史" in payload["progress_traceability"]
+
+
+def test_execution_evidence_progress_wbs_isolation(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs_a = _wbs(client, project_id, "WBS-PH-D1")
+    wbs_b = _wbs(client, project_id, "WBS-PH-D2")
+    task_a = _task(client, project_id, plan_id, "PH-D1", wbs_a["id"], start=0, end=10)
+    task_b = _task(client, project_id, plan_id, "PH-D2", wbs_b["id"], start=0, end=10)
+    _progress(client, project_id, wbs_b["id"], actual_percent=50, note="B 任务填报")
+    payload_a = _data(_evidence(client, project_id, plan_id, task_a["id"]))
+    payload_b = _data(_evidence(client, project_id, plan_id, task_b["id"]))
+    assert payload_a["progress_record_count"] == 0
+    assert payload_b["progress_record_count"] == 1
+    assert payload_b["progress_records"][0]["note"] == "B 任务填报"
+
+
+def test_execution_evidence_progress_project_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-PH-E")
+    task = _task(client, project_id, plan_id, "PH-E", wbs["id"], start=0, end=10)
+    other_wbs = _wbs(client, other_project_id, "WBS-PH-E")
+    _progress(client, other_project_id, other_wbs["id"], actual_percent=70, note="其他项目填报")
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["progress_record_count"] == 0
+    assert _evidence(client, other_project_id, plan_id, task["id"]).status_code == 404
+
+
+def test_execution_evidence_progress_plan_not_found(client: TestClient, project_id: str) -> None:
+    wbs = _wbs(client, project_id, "WBS-PH-F")
+    assert _evidence(client, project_id, "missing-plan", wbs["id"]).status_code == 404
+
+
+def test_execution_evidence_progress_task_not_found(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    assert _evidence(client, project_id, plan_id, "missing-task").status_code == 404
+
+
+def test_execution_evidence_progress_read_only(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-PH-G")
+    task = _task(client, project_id, plan_id, "PH-G", wbs["id"], start=0, end=10)
+    _progress(client, project_id, wbs["id"], actual_percent=40)
+    wbs_before = _data(client.get(f"{BASE}/{project_id}/wbs/{wbs['id']}"))
+    history_before = _data(client.get(f"{BASE}/{project_id}/progress/history"))
+    tasks_before = _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks")))
+    events_before = _data(client.get(_url(project_id, "/events")))
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["progress_record_count"] == 1
+    assert _data(client.get(f"{BASE}/{project_id}/wbs/{wbs['id']}")) == wbs_before
+    assert _data(client.get(f"{BASE}/{project_id}/progress/history")) == history_before
+    assert _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks"))) == tasks_before
+    assert len(_data(client.get(_url(project_id, "/events")))) == len(events_before)
+    assert _deviation_row(_deviation(client, project_id, plan_id, 5), task["id"])[
+        "actual_percent"
+    ] == 0
+
+
+def test_execution_evidence_progress_lookup_failure_not_faked(project_id: str) -> None:
+    """WBS 历史查询异常时向上抛出，不返回伪造历史，也不伪装成无历史。"""
+    from app.modules.schedule import (
+        InMemoryScheduleRepository,
+        SchedulePlanInput,
+        ScheduleTaskInput,
+    )
+    from app.modules.wbs import WbsTask
+
+    def _broken_history(project: str, task_id: str) -> Any:
+        raise RuntimeError("WBS 历史不可用")
+
+    wbs_task = WbsTask(
+        id="wbs-x",
+        project_id=project_id,
+        code="X",
+        name="异常 WBS",
+        level=1,
+        order_index=0,
+        status="in_progress",
+        owner="项目经理",
+        planned_percent=0,
+        actual_percent=0,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        updated_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    repo = InMemoryScheduleRepository(
+        wbs_lookup=lambda project, task_id: wbs_task,
+        wbs_history_lookup=_broken_history,
+    )
+    plan = repo.create_plan(
+        project_id,
+        SchedulePlanInput.model_validate(
+            {
+                "code": "PLAN-FAIL",
+                "name": "异常计划",
+                "plan_type": "level1",
+                "start_date": _iso(0),
+                "end_date": _iso(10),
+                "compiler": "计划工程师",
+            }
+        ),
+    )
+    task = repo.add_task(
+        project_id,
+        plan.id,
+        ScheduleTaskInput.model_validate(
+            {
+                "code": "PH-H",
+                "wbs_task_id": "wbs-x",
+                "name": "异常任务",
+                "start_date": _iso(0),
+                "end_date": _iso(10),
+            }
+        ),
+    )
+    with pytest.raises(RuntimeError):
+        repo.execution_evidence(project_id, plan.id, task.id)

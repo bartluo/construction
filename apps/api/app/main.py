@@ -99,7 +99,14 @@ from app.modules.procurement_material_link import (
 from app.modules.projects import InMemoryProjectRepository
 from app.modules.quality import InMemoryQualityRepository
 from app.modules.safety import InMemorySafetyRepository
-from app.modules.schedule import InMemoryScheduleRepository, SiteLogEvidence
+from app.modules.schedule import (
+    ExecutionEvidenceBriefChange,
+    ExecutionEvidenceBriefLog,
+    ExecutionEvidenceBriefVisit,
+    InMemoryScheduleRepository,
+    SiteLogEvidence,
+    WbsProgressEvidence,
+)
 from app.modules.settlement import (
     InMemorySettlementRepository,
     UpstreamContract,
@@ -757,9 +764,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for log in app.state.site_log_repository.list_raw_logs(project_id)
         ]
 
+    # WBS 进度历史证据查询同样为惰性闭包：复用 TaskRepository.history 只读能力，
+    # 仅拷贝真实字段，不修改 WBS 历史
+    def _wbs_progress_evidence(project_id: str, task_id: str) -> list[WbsProgressEvidence]:
+        return [
+            WbsProgressEvidence(
+                id=record.id,
+                project_id=record.project_id,
+                task_id=record.task_id,
+                task_code=record.task_code,
+                changed_at=record.changed_at,
+                before_percent=record.before_percent,
+                after_percent=record.after_percent,
+                before_status=record.before_status,
+                after_status=record.after_status,
+                before_actual_start=record.before_actual_start,
+                after_actual_start=record.after_actual_start,
+                before_actual_end=record.before_actual_end,
+                after_actual_end=record.after_actual_end,
+                note=record.note,
+                site_logs=[
+                    ExecutionEvidenceBriefLog(
+                        id=brief.id,
+                        log_no=brief.log_no,
+                        log_date=brief.log_date,
+                        construction_location=brief.construction_location,
+                        title=brief.title,
+                        overview=brief.overview,
+                        status=brief.status,
+                    )
+                    for brief in record.site_logs
+                ],
+                change_records=[
+                    ExecutionEvidenceBriefChange(
+                        id=brief.id,
+                        code=brief.code,
+                        title=brief.title,
+                        change_type=brief.change_type,
+                        status=brief.status,
+                    )
+                    for brief in record.change_records
+                ],
+                visit_records=[
+                    ExecutionEvidenceBriefVisit(
+                        id=brief.id,
+                        code=brief.code,
+                        event_type=brief.event_type,
+                        event_description=brief.event_description,
+                        status=brief.status,
+                    )
+                    for brief in record.visit_records
+                ],
+            )
+            for record in app.state.task_repository.history(project_id, task_id)
+        ]
+
     app.state.schedule_repository = InMemoryScheduleRepository(
         wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
         site_log_lookup=_site_log_evidence,
+        wbs_history_lookup=_wbs_progress_evidence,
     )
 
     # 分包模块只通过只读查询关联 WBS、施工计划、质量、安全、劳务数据，不修改其它模块存储
