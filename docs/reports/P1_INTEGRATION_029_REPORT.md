@@ -199,7 +199,7 @@ backend-ci 因路径过滤（仅 `apps/web/**` 变更）未对 `3f6c366` 运行�
 | 项目 | SHA |
 | --- | --- |
 | 修复提交 | `3f6c366d0dd6e57a8dd40f501f2dd8e1e4409f33` |
-| 本附录报告提交 | `FIX01_REPORT_SHA_PLACEHOLDER` |
+| 本附录报告提交 | `dfe473c7798fd1849ed38119c9e1dda71f816220` |
 
 ### A.7 已知限制
 
