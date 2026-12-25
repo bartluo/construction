@@ -16,7 +16,7 @@ WBS 未分配成本与来源已变更人工费。
 | --- | --- |
 | 实施前基线 SHA | `dac63976d2a6013537cca9def63bac3bd5c19d01` |
 | 功能提交 SHA | `fc05f7cf08b0f9fc8f56648518a58120ea000a32` |
-| 报告提交 SHA | `REPORT_SHA_PLACEHOLDER` |
+| 报告提交 SHA | `755d9be165909572a56c55937ec5decf434fa31c` |
 | backend-ci Run ID | `51721194537`（headSha `fc05f7c`） |
 | frontend-ci Run ID | `51721194668`（headSha `fc05f7c`） |
 
