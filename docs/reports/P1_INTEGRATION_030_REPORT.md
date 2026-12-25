@@ -209,3 +209,8 @@ backend-ci 触发条件为路径过滤 `apps/api/**`、`apps/worker/**`、`.gith
 
 功能提交：`fix(cost): load monthly details only on expansion (P1-INTEGRATION-030-FIX-01)` → `5a1bdb15dbb8fb8afd57ee8f17b4635b13092a02`。
 
+报告提交：`docs: append FIX-01 appendix to P1-INTEGRATION-030 report`（本次提交）。
+
+报告提交仅修改 `docs/**`，不在 `frontend-ci` 路径过滤范围内，因此未对其触发 CI。
+
+
