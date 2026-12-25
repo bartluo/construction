@@ -14,7 +14,7 @@
 | --- | --- |
 | 实施前 HEAD（远程 main） | `8808f59df49a3225f26b0800be7b69deae21f14d` |
 | 功能提交 SHA | `1f0e460f1008b969a9b012c01564607d31bc1a2a` |
-| 报告提交 SHA | `REPORT_SHA_PLACEHOLDER` |
+| 报告提交 SHA | `51dce7af5bb41027895c7126d023a302d64523c7` |
 | backend-ci Run ID | `51727990023`（headSha `1f0e460`） |
 | frontend-ci Run ID | `51727990009`（headSha `1f0e460`） |
 
