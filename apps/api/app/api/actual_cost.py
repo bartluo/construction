@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from app.api.projects import NOTICE, result
 from app.modules.actual_cost import ActualCostService
@@ -37,3 +37,13 @@ def get_budget_comparison(project_id: str, svc: ServiceDep) -> dict[str, Any]:
 @router.get("/alerts", description=NOTICE)
 def get_actual_cost_alerts(project_id: str, svc: ServiceDep) -> dict[str, Any]:
     return result(svc.alerts(project_id))
+
+
+@router.get("/trend", description=NOTICE)
+def get_actual_cost_trend(
+    project_id: str,
+    svc: ServiceDep,
+    start_month: str | None = Query(default=None, description="开始月份 YYYY-MM"),
+    end_month: str | None = Query(default=None, description="结束月份 YYYY-MM"),
+) -> dict[str, Any]:
+    return result(svc.trend(project_id, start_month, end_month))

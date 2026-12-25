@@ -24,11 +24,13 @@
 
 from __future__ import annotations
 
+import re
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
+from app.core.exceptions import BusinessRuleError, NotFoundError
 from app.modules.cost import (
     BUDGET_STATUS_LABELS,
     NEAR_LIMIT_PERCENT,
@@ -265,6 +267,7 @@ class BudgetComparison(BaseModel):
 class BudgetSource(Protocol):
     def list_budgets(self, project_id: str, status: str | None = None) -> list[Budget]: ...
     def summary(self, project_id: str) -> CostSummary: ...
+    def get_expense(self, project_id: str, expense_id: str) -> Any: ...
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +348,129 @@ class ActualCostAlertReport(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# 综合实际成本月度趋势（P1-INTEGRATION-026）
+# ---------------------------------------------------------------------------
+
+MONTH_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+TREND_START_DEFAULT = "2000-01"
+TREND_END_DEFAULT = "2099-12"
+TREND_GROWTH_PERCENT = Decimal("30")
+
+TREND_RULE = (
+    "按自然月升序统计综合实际成本，月度材料成本 = 当月施工日志业务日期（log_date）归集金额"
+    " − 该归集记录对应的冲正金额（冲正按其原归集记录的 log_date 归月，避免跨月重复扣减）；"
+    "月度人工费 = 当月来源成本支出业务日期（spent_on）上 source_changed=false 的有效分摊金额。"
+    "冲正与来源已变更记录都不产生独立月份。累计金额从查询开始月份起逐月累加（查询区间累计，"
+    "不是项目历史全生命周期累计）。查询区间内无成本的月份返回 0.00。"
+    f"与上一个有实际成本的月份相比，本月综合实际成本增幅达到 {TREND_GROWTH_PERCENT}% 且增加金额"
+    "大于零时标记 month_increase，仅表示成本增加、建议核查，不代表异常或违规结论。"
+)
+TREND_DATE_SEMANTICS = (
+    "材料成本日期字段：材料成本归集记录 log_date（施工日志业务日期），不使用查询时间；"
+    "冲正记录没有独立业务日期，按其原归集记录的 log_date 归月。"
+    "人工费日期字段：人工费 WBS 分摊记录本身只有 created_at（分摊登记时间），本阶段不使用它冒充"
+    "业务发生日期；改为追溯其来源成本支出的业务日期 spent_on 归月，语义为「来源成本支出发生日期」。"
+    "日期缺失或无法解析的记录不计入任何月份，单独在 date_issue_* 字段中统计数量与金额，不编造月份。"
+)
+TREND_BOUNDARY = (
+    "本查询只读，不创建、修改或删除任何预算、成本支出、材料归集、冲正或人工费分摊记录，"
+    "不新增成本登记、分摊、预算或付款业务。项目总额直接由两类业务记录得出，不对 WBS 节点求和后"
+    "再累计，WBS 未分配的有效成本仍进入月度趋势。合同金额、采购金额、工资台账金额与传统成本支出"
+    "金额不重复计入综合实际成本。查询区间累计不等于项目历史全生命周期累计。数据仅保存在服务进程"
+    "内存，重启后丢失。"
+)
+
+
+class TrendMonthItem(BaseModel):
+    month: str
+    material_cost: Decimal = ZERO
+    labor_cost: Decimal = ZERO
+    actual_cost: Decimal = ZERO
+    cumulative_material_cost: Decimal = ZERO
+    cumulative_labor_cost: Decimal = ZERO
+    cumulative_actual_cost: Decimal = ZERO
+    material_record_count: int = 0
+    labor_record_count: int = 0
+    material_reversal_amount: Decimal = ZERO
+    month_increase: bool = False
+    previous_active_month: str | None = None
+    previous_month_amount: Decimal | None = None
+    increase_amount: Decimal | None = None
+    increase_percent: Decimal | None = None
+    increase_note: str = ""
+
+
+class TrendDateIssue(BaseModel):
+    cost_type: Literal["material", "labor"]
+    reason: str
+    count: int = 0
+    amount: Decimal = ZERO
+
+
+class ActualCostTrend(BaseModel):
+    project_id: str
+    currency: str
+    start_month: str
+    end_month: str
+    month_count: int = 0
+    monthly_items: list[TrendMonthItem] = Field(default_factory=list)
+    material_total: Decimal = ZERO
+    labor_total: Decimal = ZERO
+    actual_cost_total: Decimal = ZERO
+    cumulative_total: Decimal = ZERO
+    peak_month: str | None = None
+    peak_month_amount: Decimal | None = None
+    active_month_count: int = 0
+    increase_months: list[str] = Field(default_factory=list)
+    growth_threshold_percent: Decimal = TREND_GROWTH_PERCENT
+    material_record_count: int = 0
+    labor_record_count: int = 0
+    material_reversal_amount: Decimal = ZERO
+    excluded_source_changed_labor_count: int = 0
+    excluded_source_changed_labor_amount: Decimal = ZERO
+    date_issues: list[TrendDateIssue] = Field(default_factory=list)
+    date_issue_count: int = 0
+    date_issue_amount: Decimal = ZERO
+    outside_range_material_cost: Decimal = ZERO
+    outside_range_labor_cost: Decimal = ZERO
+    trend_rule: str = TREND_RULE
+    date_semantics: str = TREND_DATE_SEMANTICS
+    boundary: str = TREND_BOUNDARY
+
+
+def _month_of(value: Any) -> str | None:
+    """把业务日期解析为 YYYY-MM；空值或无法解析时返回 None（不编造月份）。"""
+    if value is None:
+        return None
+    text = value.isoformat() if hasattr(value, "isoformat") else str(value).strip()
+    if len(text) < 7 or text[4] != "-":
+        return None
+    month = text[:7]
+    return month if MONTH_PATTERN.match(month) else None
+
+
+def _month_range(start: str, end: str) -> list[str]:
+    year, month = int(start[:4]), int(start[5:7])
+    last = (int(end[:4]), int(end[5:7]))
+    months: list[str] = []
+    while (year, month) <= last:
+        months.append(f"{year:04d}-{month:02d}")
+        month += 1
+        if month > 12:
+            year, month = year + 1, 1
+    return months
+
+
+def _shift_month(month: str, delta: int) -> str:
+    year, value = int(month[:4]), int(month[5:7]) + delta
+    while value <= 0:
+        year, value = year - 1, value + 12
+    while value > 12:
+        year, value = year + 1, value - 12
+    return f"{year:04d}-{value:02d}"
+
+
 class ActualCostService:
     """项目实际成本综合查询：只读组合现有材料归集与人工费分摊记录，不重算成本。"""
 
@@ -403,9 +529,7 @@ class ActualCostService:
             project_id=project_id,
             currency=currencies[0] if len(currencies) == 1 else base.currency,
             budget_status=status,
-            budget_status_label=(
-                "预算币种不一致，无法计算执行率" if mismatch else labels[status]
-            ),
+            budget_status_label=("预算币种不一致，无法计算执行率" if mismatch else labels[status]),
             budget_total=budget_total,
             budget_count=len(budgets),
             actual_cost_total=actual,
@@ -573,6 +697,191 @@ class ActualCostService:
             not_comparable_reason=reason,
         )
 
+    def trend(
+        self, project_id: str, start_month: str | None = None, end_month: str | None = None
+    ) -> ActualCostTrend:
+        """综合实际成本月度趋势：只读复用 023 的有效性规则，按业务日期归月。"""
+        self._projects.get(project_id)
+        start = start_month or TREND_START_DEFAULT
+        end = end_month or TREND_END_DEFAULT
+        for name, value in (("start_month", start), ("end_month", end)):
+            if not MONTH_PATTERN.match(value):
+                raise BusinessRuleError(f"{name} 必须为 YYYY-MM 格式（01–12 月），收到：{value}")
+        if start > end:
+            raise BusinessRuleError(f"start_month（{start}）不能晚于 end_month（{end}）")
+
+        material_amount: dict[str, Decimal] = {}
+        material_reversal: dict[str, Decimal] = {}
+        material_count: dict[str, int] = {}
+        reversal_by_original: dict[str, list[MaterialCostReversalRecord]] = {}
+        for reversal in self._materials.list_reversals(project_id):
+            reversal_by_original.setdefault(reversal.original_allocation_id, []).append(reversal)
+        material_issues: dict[str, list[Decimal]] = {}
+        for material_record in self._materials.list_all(project_id):
+            related = reversal_by_original.get(material_record.id, [])
+            reversed_amount = _money(sum((item.amount for item in related), ZERO))
+            net = _money(material_record.amount - reversed_amount)
+            month = _month_of(material_record.log_date)
+            if month is None:
+                material_issues.setdefault("材料归集记录缺少有效业务日期（log_date）", []).append(
+                    net
+                )
+                continue
+            material_amount[month] = _money(
+                material_amount.get(month, ZERO) + material_record.amount
+            )
+            material_reversal[month] = _money(material_reversal.get(month, ZERO) + reversed_amount)
+            material_count[month] = material_count.get(month, 0) + 1
+
+        expense_month: dict[str, str | None] = {}
+        labor_amount: dict[str, Decimal] = {}
+        labor_count: dict[str, int] = {}
+        labor_issues: dict[str, list[Decimal]] = {}
+        changed_count = 0
+        changed_amount = ZERO
+        for record in self._labor.list_records(project_id):
+            if record.source_changed:
+                changed_count += 1
+                changed_amount = _money(changed_amount + record.amount)
+                continue
+            if record.expense_id not in expense_month:
+                try:
+                    expense = self._costs.get_expense(project_id, record.expense_id)
+                    expense_month[record.expense_id] = _month_of(getattr(expense, "spent_on", None))
+                except NotFoundError:
+                    expense_month[record.expense_id] = None
+            month = expense_month[record.expense_id]
+            if month is None:
+                labor_issues.setdefault(
+                    "人工费分摊记录来源成本支出缺少有效业务日期（spent_on）或支出不存在", []
+                ).append(record.amount)
+                continue
+            labor_amount[month] = _money(labor_amount.get(month, ZERO) + record.amount)
+            labor_count[month] = labor_count.get(month, 0) + 1
+
+        issues: list[TrendDateIssue] = []
+        for reason, problem_items in material_issues.items():
+            issues.append(
+                TrendDateIssue(
+                    cost_type="material",
+                    reason=reason,
+                    count=len(problem_items),
+                    amount=_money(sum(problem_items, ZERO)),
+                )
+            )
+        for reason, problem_items in labor_issues.items():
+            issues.append(
+                TrendDateIssue(
+                    cost_type="labor",
+                    reason=reason,
+                    count=len(problem_items),
+                    amount=_money(sum(problem_items, ZERO)),
+                )
+            )
+
+        # 有业务日期但落在查询区间之外的金额：单独披露，不并入区间累计
+        outside_material = _money(
+            sum(
+                (
+                    material_amount[month] - material_reversal[month]
+                    for month in material_amount
+                    if month < start or month > end
+                ),
+                ZERO,
+            )
+        )
+        outside_labor = _money(
+            sum(
+                (labor_amount[month] for month in labor_amount if month < start or month > end),
+                ZERO,
+            )
+        )
+
+        items: list[TrendMonthItem] = []
+        cumulative_material = ZERO
+        cumulative_labor = ZERO
+        previous: TrendMonthItem | None = None
+        for month in _month_range(start, end):
+            gross = material_amount.get(month, ZERO)
+            reversed_in_month = material_reversal.get(month, ZERO)
+            material = _money(gross - reversed_in_month)
+            labor = labor_amount.get(month, ZERO)
+            actual = _money(material + labor)
+            cumulative_material = _money(cumulative_material + material)
+            cumulative_labor = _money(cumulative_labor + labor)
+            item = TrendMonthItem(
+                month=month,
+                material_cost=material,
+                labor_cost=labor,
+                actual_cost=actual,
+                cumulative_material_cost=cumulative_material,
+                cumulative_labor_cost=cumulative_labor,
+                cumulative_actual_cost=_money(cumulative_material + cumulative_labor),
+                material_record_count=material_count.get(month, 0),
+                labor_record_count=labor_count.get(month, 0),
+                material_reversal_amount=reversed_in_month,
+            )
+            if actual > ZERO and previous is not None:
+                increase = _money(actual - previous.actual_cost)
+                item.previous_active_month = previous.month
+                item.previous_month_amount = previous.actual_cost
+                item.increase_amount = increase
+                if increase > ZERO:
+                    if previous.actual_cost > ZERO:
+                        item.increase_percent = (increase / previous.actual_cost * 100).quantize(
+                            CENT, ROUND_HALF_UP
+                        )
+                    if item.increase_percent is None or (
+                        item.increase_percent >= TREND_GROWTH_PERCENT
+                    ):
+                        item.month_increase = True
+                        base = (
+                            f"上月金额 {previous.actual_cost}，增幅 {item.increase_percent}%"
+                            if item.increase_percent is not None
+                            else "上月金额为 0.00，无法计算增幅"
+                        )
+                        item.increase_note = (
+                            f"{month} 综合实际成本 {actual} 较上一个有成本的月份 "
+                            f"{previous.month}（{base}），成本增加，建议核查当月材料归集"
+                            "与人工费分摊记录。"
+                        )
+            if actual > ZERO:
+                previous = item
+            items.append(item)
+
+        active = [item for item in items if item.actual_cost > ZERO]
+        peak = max(active, key=lambda item: item.actual_cost) if active else None
+        material_total = _money(sum((item.material_cost for item in items), ZERO))
+        labor_total = _money(sum((item.labor_cost for item in items), ZERO))
+        return ActualCostTrend(
+            project_id=project_id,
+            currency=self._costs.summary(project_id).currency,
+            start_month=start,
+            end_month=end,
+            month_count=len(items),
+            monthly_items=items,
+            material_total=material_total,
+            labor_total=labor_total,
+            actual_cost_total=_money(material_total + labor_total),
+            cumulative_total=items[-1].cumulative_actual_cost if items else ZERO,
+            peak_month=peak.month if peak else None,
+            peak_month_amount=peak.actual_cost if peak else None,
+            active_month_count=len(active),
+            increase_months=[item.month for item in items if item.month_increase],
+            material_record_count=sum(item.material_record_count for item in items),
+            labor_record_count=sum(item.labor_record_count for item in items),
+            material_reversal_amount=_money(
+                sum((item.material_reversal_amount for item in items), ZERO)
+            ),
+            excluded_source_changed_labor_count=changed_count,
+            excluded_source_changed_labor_amount=changed_amount,
+            date_issues=issues,
+            date_issue_count=sum(item.count for item in issues),
+            date_issue_amount=_money(sum((item.amount for item in issues), ZERO)),
+            outside_range_material_cost=outside_material,
+            outside_range_labor_cost=outside_labor,
+        )
+
     def wbs_tree(self, project_id: str) -> ActualCostTree:
         self._projects.get(project_id)
         tasks, _normalized, by_parent = wbs_hierarchy(self._wbs.list_tasks(project_id))
@@ -605,9 +914,7 @@ class ActualCostService:
             node.descendant_actual_cost = _money(
                 sum((child.total_actual_cost for child in children), ZERO)
             )
-            node.total_actual_cost = _money(
-                node.direct_actual_cost + node.descendant_actual_cost
-            )
+            node.total_actual_cost = _money(node.direct_actual_cost + node.descendant_actual_cost)
             nodes.append(node)
             return node
 
@@ -653,9 +960,7 @@ class ActualCostService:
         for record in records:
             related = by_original.get(record.id, [])
             reversed_amount = _money(sum((item.amount for item in related), ZERO))
-            reversed_quantity = sum(
-                (item.quantity for item in related), Decimal("0.000")
-            )
+            reversed_quantity = sum((item.quantity for item in related), Decimal("0.000"))
             net = _money(record.amount - reversed_amount)
             # 没有 WBS 任务 ID（或不属于本项目任务集合）时保留为项目级未分配成本
             if record.wbs_task_id and record.wbs_task_id in known:
@@ -784,9 +1089,7 @@ class ActualCostService:
         material_lines = sorted(material_lines, key=lambda line: line.created_at, reverse=True)
         labor_lines = sorted(labor_lines, key=lambda line: line.created_at, reverse=True)
         direct_material = _money(sum((line.net_amount for line in material_lines), ZERO))
-        direct_labor = _money(
-            sum((line.amount for line in labor_lines if line.counted), ZERO)
-        )
+        direct_labor = _money(sum((line.amount for line in labor_lines if line.counted), ZERO))
         changed_lines = [line for line in labor_lines if not line.counted]
         changed_count = len(changed_lines)
         changed_amount = _money(sum((line.amount for line in changed_lines), ZERO))

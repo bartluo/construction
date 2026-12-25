@@ -14,6 +14,7 @@ import { WbsLaborCostPanel } from "./wbs-labor-cost-panel";
 import { ActualCostTreePanel } from "./actual-cost-tree-panel";
 import { BudgetComparisonPanel } from "./budget-comparison-panel";
 import { ActualCostAlertPanel } from "./actual-cost-alert-panel";
+import { ActualCostTrendPanel } from "./actual-cost-trend-panel";
 import {
   ApiClientError,
   cancelCostExpense,
@@ -1630,6 +1631,8 @@ export function CostWorkspace() {
           <BudgetComparisonPanel projectId={projectId} />
 
           <ActualCostTreePanel projectId={projectId} />
+
+          <ActualCostTrendPanel projectId={projectId} />
 
           <section aria-label="成本分析" className="space-y-4">
             <h2 className="text-lg font-semibold">成本分析</h2>

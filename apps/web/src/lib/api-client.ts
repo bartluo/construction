@@ -1259,6 +1259,77 @@ export function getActualCostAlerts(projectId: string) {
   return apiGetEnvelope<ActualCostAlertReport>(`${projectPath(projectId)}/actual-costs/alerts`);
 }
 
+// ---------------- 综合实际成本月度趋势（P1-INTEGRATION-026，运行时内存，重启即丢失） ----------------
+export interface TrendMonthItem {
+  month: string;
+  material_cost: string;
+  labor_cost: string;
+  actual_cost: string;
+  cumulative_material_cost: string;
+  cumulative_labor_cost: string;
+  cumulative_actual_cost: string;
+  material_record_count: number;
+  labor_record_count: number;
+  material_reversal_amount: string;
+  month_increase: boolean;
+  previous_active_month: string | null;
+  previous_month_amount: string | null;
+  increase_amount: string | null;
+  increase_percent: string | null;
+  increase_note: string;
+}
+
+export interface TrendDateIssue {
+  cost_type: "material" | "labor";
+  reason: string;
+  count: number;
+  amount: string;
+}
+
+export interface ActualCostTrend {
+  project_id: string;
+  currency: string;
+  start_month: string;
+  end_month: string;
+  month_count: number;
+  monthly_items: TrendMonthItem[];
+  material_total: string;
+  labor_total: string;
+  actual_cost_total: string;
+  cumulative_total: string;
+  peak_month: string | null;
+  peak_month_amount: string | null;
+  active_month_count: number;
+  increase_months: string[];
+  growth_threshold_percent: string;
+  material_record_count: number;
+  labor_record_count: number;
+  material_reversal_amount: string;
+  excluded_source_changed_labor_count: number;
+  excluded_source_changed_labor_amount: string;
+  date_issues: TrendDateIssue[];
+  date_issue_count: number;
+  date_issue_amount: string;
+  outside_range_material_cost: string;
+  outside_range_labor_cost: string;
+  trend_rule: string;
+  date_semantics: string;
+  boundary: string;
+}
+
+export function getActualCostTrend(
+  projectId: string,
+  range: { startMonth?: string; endMonth?: string } = {},
+) {
+  const params = new URLSearchParams();
+  if (range.startMonth) params.set("start_month", range.startMonth);
+  if (range.endMonth) params.set("end_month", range.endMonth);
+  const query = params.toString();
+  return apiGetEnvelope<ActualCostTrend>(
+    `${projectPath(projectId)}/actual-costs/trend${query ? `?${query}` : ""}`,
+  );
+}
+
 export async function createLaborAllocation(
   projectId: string,
   body: LaborAllocationInput,
