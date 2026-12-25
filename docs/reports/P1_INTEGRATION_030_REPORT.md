@@ -1,4 +1,4 @@
-# P1-INTEGRATION-030 交付报告：月度成本对比明细穿透
+﻿# P1-INTEGRATION-030 交付报告：月度成本对比明细穿透
 
 ## 一、阶段结论
 
@@ -14,7 +14,7 @@
 | --- | --- |
 | 实施前 main SHA | `c7960bb5f7ee1265b40bd3066deba792ecf00e3b` |
 | 功能提交 SHA | `4e72bf3eda52d753ed99542e02601d2955c93518` |
-| 报告提交 SHA | `REPORT_SHA_PLACEHOLDER` |
+| 报告提交 SHA | `ce37b551f57b99f8a9b2894787eb66a9de9a877c` |
 
 ## 三、修改文件
 
