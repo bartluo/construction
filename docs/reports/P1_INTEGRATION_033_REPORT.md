@@ -200,3 +200,98 @@ GET /api/v1/projects/{project_id}/schedule/plans/{plan_id}/tasks/{task_id}/execu
 ## 十、功能提交 SHA
 
 `d4f604c37ecd2e395ada2df8bb951c4abb989e5c`
+
+---
+
+## 附：P1-INTEGRATION-033-FIX-01 修复记录
+
+- 修复提交：`c29f266f295f39eae8526929c7d3fdfe9e25201b`
+- 提交信息：`fix(schedule): preserve WBS progress evidence source IDs (P1-INTEGRATION-033-FIX-01)`
+- 范围：仅修复原始证据关联 ID 的传递与展示；未改 WBS 进度填报规则、施工日志/工程变更/现场签证业务逻辑、施工计划任务实际进度；未新增路由。
+
+### 一、问题原因
+
+WBS `ProgressRecord` 保存了 `site_log_ids`、`change_record_ids`、`visit_record_ids` 三个原始关联 ID 数组，但 033 引入的跨模块只读快照 `WbsProgressEvidence` 只声明了 brief 列表，未声明这三个 ID 字段；`main.py` 的 `_wbs_progress_evidence()` 映射与 `schedule.py` 的 `_progress_evidence()` 映射同样未传递，导致最终 `execution-evidence` 接口返回的 `site_log_ids` / `change_record_ids` / `visit_record_ids` 恒为空数组。
+
+后果：一旦关联业务记录被删除或不可查询，brief 为空，前端无法区分“从未关联证据”和“曾经关联但当前不可查询”。
+
+### 二、修改文件
+
+| 文件 | 变更 |
+| --- | --- |
+| `apps/api/app/modules/schedule.py` | `WbsProgressEvidence` 新增 `site_log_ids`、`change_record_ids`、`visit_record_ids`；`_progress_evidence()` 映射补齐三字段 |
+| `apps/api/app/main.py` | `_wbs_progress_evidence()` 逐项映射 WBS `ProgressRecord` 的三个原始 ID 数组 |
+| `apps/api/tests/test_schedule.py` | 新增 5 项 FIX-01 专项测试与 `_linked_progress` 辅助 |
+| `apps/web/src/app/(app)/schedule/sections-execution.tsx` | `evidenceLinks()` 改为以原始 ID 为准：brief 存在展示“编号(ID)”，brief 缺失展示“ID（关联记录当前不可查询）”；三类证据分别分组；无 ID 显示“无关联证据” |
+| `apps/web/tests/components/schedule-workspace.test.tsx` | 原“历史关联证据”用例补齐原始 ID；新增 5 项 FIX-01 专项测试 |
+
+### 三、原始关联 ID 的传递路径
+
+```
+WBS ProgressRecord.site_log_ids / change_record_ids / visit_record_ids
+  → main.py _wbs_progress_evidence() 逐项赋值（保留原值与原顺序）
+  → schedule.py WbsProgressEvidence（新增三字段）
+  → schedule.py _progress_evidence() 直接透传 item.xxx_ids
+  → ExecutionEvidenceProgress.site_log_ids / change_record_ids / visit_record_ids
+  → GET .../tasks/{task_id}/execution-evidence JSON
+  → 前端 evidenceLinks() 以 ID 为主键匹配 brief
+```
+
+原始 ID 不与 brief 互推：brief 由 WBS `history()` 按原始 ID 重建或使用固化快照，ID 始终以 `ProgressRecord` 为准，不因关联记录删除而丢失。
+
+### 四、删除关联业务记录后的验证结果
+
+`test_execution_evidence_progress_source_ids_survive_deletion` 通过真实 TestClient 验证：
+
+1. 建立含三类证据关联的进度填报，再 `DELETE /api/v1/projects/{project_id}/changes/{change_id}` 删除工程变更。
+2. 调用执行证据接口，返回记录的 `site_log_ids`、`change_record_ids`、`visit_record_ids` 与删除前完全一致（保留原始值与顺序）。
+3. 施工日志、现场签证的 brief 仍按原始 ID 正确对应。
+
+说明：WBS 侧 `history()` 在写入时已固化 brief 快照（`ProgressRecord.site_logs` 等），删除关联单据后快照仍保留，属 WBS 既有行为，本次未改动；本次修复保证的是 ID 不丢，前端在 brief 确实为空时展示“关联记录当前不可查询”。
+
+### 五、新增测试
+
+后端（`pytest tests/test_schedule.py -k execution_evidence`：22 passed，原 17 + 新增 5）：
+
+| 测试名称 | 覆盖点 |
+| --- | --- |
+| `test_execution_evidence_progress_source_ids` | 三类原始 ID 完整传递、顺序不变、ID 与 brief 一一对应 |
+| `test_execution_evidence_progress_source_ids_survive_deletion` | 关联业务记录删除后原始 ID 仍保留 |
+| `test_execution_evidence_progress_ids_wbs_isolation` | 不同 WBS 任务历史 ID 不串入 |
+| `test_execution_evidence_progress_ids_project_isolation` | 不同项目历史 ID 不串入 |
+| `test_execution_evidence_progress_ids_read_only` | 查询只读，WBS 历史、计划任务、事件不变 |
+
+前端（`vitest run tests/components/schedule-workspace.test.tsx`：51 passed，原 46 + 新增 5）：
+
+| 测试名称 | 覆盖点 |
+| --- | --- |
+| brief 存在时展示编号与原始 ID | 正常 brief 展示 |
+| brief 缺失但原始 ID 存在时展示不可查询状态并保留 ID | 不可查询状态 |
+| 三类证据 ID 分组展示互不混淆 | 分组正确 |
+| 无原始 ID 且无 brief 时显示无关联证据 | 无关联证据 |
+| 项目、计划、任务切换时不残留旧证据 ID | 切换清空 |
+
+### 六、全量测试与静态检查
+
+| 检查 | 结果 |
+| --- | --- |
+| 后端全量 `pytest`（排除需本地 PG/Redis 的 4 项环境依赖用例） | **1279 passed / 0 failed / 0 errors**（原 1274 + 新增 5） |
+| 前端 `vitest run` | **43 files / 657 tests passed**（原 652 + 新增 5） |
+| `ruff check app/main.py app/modules/schedule.py tests/test_schedule.py` | All checks passed |
+| `mypy app` | Success: no issues found in 72 source files |
+| `eslint .` / `tsc --noEmit` / `next build` | 退出码 0 / 退出码 0 / `✓ Compiled successfully` |
+
+033 原有 17 项后端、46 项前端专项测试无回归；排序、展示上限、重试与请求代际隔离机制均未改动。
+
+### 七、CI 运行结果
+
+| 工作流 | Run ID | headSha | Job | 结果 |
+| --- | --- | --- | --- | --- |
+| frontend-ci | `51808559479` | `c29f266` | web-check | success（attempt 1） |
+| backend-ci | `51808559523` | `c29f266` | api-test | success（attempt 1） |
+| backend-ci | `51808559523` | `c29f266` | worker-test | success（attempt 1） |
+| backend-ci | `51808559523` | `c29f266` | compose-validate | success（attempt 1） |
+
+### 八、边界确认
+
+未修改 WBS 进度填报规则、施工日志/工程变更/现场签证业务逻辑、施工计划任务实际进度；未新增路由、数据库迁移、ORM、表、索引、触发器或 RLS；未执行 Alembic upgrade / downgrade；仍为 InMemory Repository 只读查询架构。
