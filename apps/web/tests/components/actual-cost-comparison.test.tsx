@@ -222,7 +222,65 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
     setDefaultMocks();
     render(<ActualCostComparisonPanel projectId="p1" />);
     await generate();
-    expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent("确实无成本记录");
+    expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent("确实无有效成本记录");
+  });
+
+  describe("空月份状态判定回归（FIX-01）", () => {
+    it("金额为0且明细成功、记录数为0时显示无有效成本记录", async () => {
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent("确实无有效成本记录");
+      expect(screen.getByLabelText("对比月份-2026-03")).toHaveTextContent("无有效成本记录");
+    });
+
+    it("金额为0但明细接口失败时显示无法确认，不显示无成本记录", async () => {
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_projectId, month) => {
+        if (month === "2026-03") throw new Error("明细服务不可用");
+        return { data: details(month) };
+      });
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      const row = screen.getByLabelText("对比月份-2026-03");
+      expect(row).toHaveTextContent("无法确认");
+      expect(row).not.toHaveTextContent("无有效成本记录");
+      const block = screen.getByLabelText("空月份-2026-03");
+      expect(block).toHaveTextContent("明细接口未返回数据，不能判定为无成本");
+      expect(block).not.toHaveTextContent("确实无有效成本记录");
+    });
+
+    it("金额为0但明细成功且记录数不为0时不得显示无成本记录", async () => {
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_projectId, month) => ({
+        data:
+          month === "2026-03"
+            ? details(month, {
+                material_record_count: 1,
+                labor_record_count: 0,
+                material_original_total: "500.00",
+                material_reversal_total: "500.00",
+              })
+            : details(month),
+      }));
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      const row = screen.getByLabelText("对比月份-2026-03");
+      expect(row).toHaveTextContent("无法确认");
+      expect(row).not.toHaveTextContent("无有效成本记录");
+      expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent(
+        "明细接口返回该月仍有材料或人工费记录",
+      );
+      expect(screen.getByLabelText("空月份-2026-03")).not.toHaveTextContent("确实无有效成本记录");
+    });
+
+    it("明细接口失败时月度表格与空月份披露区域状态一致", async () => {
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async () => {
+        throw new Error("明细服务不可用");
+      });
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      expect(screen.getByLabelText("对比月份-2026-03")).toHaveTextContent("无法确认");
+      expect(screen.getByLabelText("空月份-2026-03")).toHaveTextContent("不能判定为无成本");
+      expect(document.body.textContent).not.toMatch(/无成本记录/);
+    });
   });
 
   it("材料冲正与有效人工费口径说明", async () => {

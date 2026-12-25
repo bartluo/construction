@@ -152,6 +152,33 @@ function contributionLabel(change: number | null): string {
   return "无变化";
 }
 
+type MonthStatus = "no_cost" | "unknown" | "zero_amount_with_records";
+
+/**
+ * 空月份状态只由 027 明细接口结果判定，不依赖综合成本金额：
+ * - 明细缺失（接口失败或未返回）→ unknown，不得显示为无成本；
+ * - 明细成功且材料、有效人工费记录数均为 0 → no_cost；
+ * - 明细成功但仍有记录（即使金额为 0）→ zero_amount_with_records。
+ */
+function monthStatusOf(detail: ActualCostMonthlyDetails | null): MonthStatus {
+  if (detail === null) return "unknown";
+  if (detail.material_record_count === 0 && detail.labor_record_count === 0) return "no_cost";
+  return "zero_amount_with_records";
+}
+
+const MONTH_STATUS_TEXT: Record<MonthStatus, string> = {
+  no_cost: "明细接口返回该月 0 条材料与人工费记录，确实无有效成本记录",
+  unknown: "明细接口未返回数据，不能判定为无成本",
+  zero_amount_with_records:
+    "明细接口返回该月仍有材料或人工费记录，金额为 0 不代表没有记录，不能判定为无成本",
+};
+
+const MONTH_STATUS_BADGE: Record<MonthStatus, string> = {
+  no_cost: "无有效成本记录",
+  unknown: "无法确认",
+  zero_amount_with_records: "无法确认（仍有记录）",
+};
+
 /**
  * 月度成本对比分析（P1-INTEGRATION-029）。
  *
@@ -387,7 +414,10 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
                             <StatusBadge label="环比下降" tone="neutral" />
                           ) : null}
                           {row.actual === 0 ? (
-                            <StatusBadge label="无成本记录" tone="neutral" />
+                            <StatusBadge
+                              label={MONTH_STATUS_BADGE[monthStatusOf(details?.get(row.month) ?? null)]}
+                              tone="neutral"
+                            />
                           ) : null}
                         </td>
                       </tr>
@@ -520,13 +550,10 @@ export function ActualCostComparisonPanel({ projectId }: { projectId: string }) 
             {rows
               .filter((row) => row.actual === 0)
               .map((row) => {
-                const detail = details?.get(row.month) ?? null;
+                const status = monthStatusOf(details?.get(row.month) ?? null);
                 return (
                   <div key={row.month} aria-label={`空月份-${row.month}`}>
-                    {row.month}：
-                    {detail === null
-                      ? "该月明细接口未返回数据，不能判定为无成本"
-                      : "确实无成本记录（明细接口返回该月 0 条成本记录）"}
+                    {row.month}：{MONTH_STATUS_TEXT[status]}
                   </div>
                 );
               })}
