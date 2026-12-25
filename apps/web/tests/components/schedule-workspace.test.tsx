@@ -28,6 +28,7 @@ const apiMocks = vi.hoisted(() => ({
   getScheduleCpm: vi.fn(),
   getScheduleVariance: vi.fn(),
   getScheduleExecutionDeviation: vi.fn(),
+  getScheduleTaskExecutionEvidence: vi.fn(),
   getSchedulePlanWarnings: vi.fn(),
   listScheduleChanges: vi.fn(),
   createScheduleChange: vi.fn(),
@@ -534,9 +535,56 @@ const secondDeviation = {
   ],
 };
 
+function executionEvidence(
+  projectId: string,
+  planId: string,
+  taskId: string,
+  override: Record<string, unknown> | null = null,
+) {
+  const logs =
+    (override?.logs as Record<string, unknown>[] | undefined) ??
+    [
+      {
+        log_id: "sl-1",
+        log_no: "LOG-0001",
+        log_date: "2026-01-03",
+        weekday: "星期六",
+        title: "基础垫层浇筑日志",
+        overview: "完成垫层浇筑 120 平方米",
+        status: "draft",
+        weather: "多云",
+        construction_location: "A区一层",
+        construction_team: "土建一班",
+        recorder: "现场记录员",
+      },
+    ];
+  return {
+    project_id: projectId,
+    plan_id: planId,
+    plan_code: "PLAN-1",
+    plan_name: "主体施工计划",
+    plan_status: "published",
+    task_id: taskId,
+    task_code: "T-LATE",
+    task_name: "逾期关键任务",
+    task_status: "in_progress",
+    wbs_task_id: "wbs-1",
+    wbs_task_code: "3.1",
+    wbs_task_name: "主体结构",
+    log_count: logs.length,
+    has_logs: logs.length > 0,
+    logs,
+    traceability:
+      logs.length > 0
+        ? "施工日志按关联 WBS 任务匹配，仅作现场记录证据，不代表任务已开工或已完成"
+        : "未找到关联 WBS 任务的施工日志；施工日志仅作现场记录证据，不代表任务已开工或已完成",
+    detail_rule: "日志数量不作为完成率依据",
+    ...(override ?? {}),
+  };
+}
+
 async function renderWorkspace() {
-  render(<ScheduleWorkspace />);
-  await waitFor(() => expect(apiMocks.listSchedulePlans).toHaveBeenCalled());
+  render(<ScheduleWorkspace />);  await waitFor(() => expect(apiMocks.listSchedulePlans).toHaveBeenCalled());
   await waitFor(() => expect(screen.getByRole("tabpanel")).toHaveAttribute("data-ready", "true"));
 }
 
@@ -583,8 +631,11 @@ beforeEach(() => {
         ),
       ),
   );
-  apiMocks.getSchedulePlanWarnings.mockResolvedValue(envelope(warnings));
-  apiMocks.listScheduleChanges.mockResolvedValue(envelope(changes));
+  apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+    async (projectId: string, planId: string, taskId: string) =>
+      envelope(executionEvidence(projectId, planId, taskId)),
+  );
+  apiMocks.getSchedulePlanWarnings.mockResolvedValue(envelope(warnings));  apiMocks.listScheduleChanges.mockResolvedValue(envelope(changes));
   apiMocks.createScheduleChange.mockResolvedValue(changes[0]);
   apiMocks.reviewScheduleChange.mockResolvedValue(changes[0]);
   apiMocks.executeScheduleChange.mockResolvedValue(changes[0]);
@@ -1062,8 +1113,190 @@ describe("施工计划与关键线路工作台", () => {
   });
 });
 
-describe("施工计划 API Client 状态筛选契约", () => {
-  it("listSchedulePlans 在真实请求 URL 中携带 status 参数", async () => {
+describe("现场执行证据（P1-INTEGRATION-032）", () => {
+  async function openEvidence(panel: HTMLElement, code = "T-LATE") {
+    fireEvent.click(await within(panel).findByLabelText(`查看 ${code} 现场执行证据`));
+  }
+
+  it("展示任务关联 WBS 与施工日志", async () => {
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText("LOG-0001")).toBeInTheDocument();
+    expect(within(panel).getByText("基础垫层浇筑日志")).toBeInTheDocument();
+    expect(within(panel).getByText("现场记录员")).toBeInTheDocument();
+    expect(within(panel).getByText("施工日志数量")).toBeInTheDocument();
+    expect(apiMocks.getScheduleTaskExecutionEvidence).toHaveBeenCalledWith(
+      "p1",
+      "plan-1",
+      "task-late",
+    );
+  });
+
+  it("展示多条关联施工日志", async () => {
+    const logs = [
+      {
+        log_id: "sl-1",
+        log_no: "LOG-0001",
+        log_date: "2026-01-03",
+        weekday: "星期六",
+        title: "日志一",
+        overview: "内容一",
+        status: "draft",
+        weather: "晴",
+        construction_location: "A区",
+        construction_team: "一班",
+        recorder: "甲",
+      },
+      {
+        log_id: "sl-2",
+        log_no: "LOG-0002",
+        log_date: "2026-01-05",
+        weekday: "星期一",
+        title: "日志二",
+        overview: "内容二",
+        status: "submitted",
+        weather: "雨",
+        construction_location: "B区",
+        construction_team: "二班",
+        recorder: "乙",
+      },
+    ];
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(executionEvidence("p1", "plan-1", "task-late", { logs })),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText("LOG-0001")).toBeInTheDocument();
+    expect(within(panel).getByText("LOG-0002")).toBeInTheDocument();
+  });
+
+  it("无施工日志时展示空状态", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(executionEvidence("p1", "plan-1", "task-late", { logs: [] })),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无施工日志记录"),
+    ).toBeInTheDocument();
+    expect(within(panel).getByText(/未找到关联 WBS 任务的施工日志/)).toBeInTheDocument();
+  });
+
+  it("加载失败展示错误并可重试", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockRejectedValueOnce(
+      new Error("施工日志服务不可用"),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText(/施工日志服务不可用/)).toBeInTheDocument();
+    fireEvent.click(within(panel).getByText("重试查询现场执行证据"));
+    expect(await within(panel).findByText("LOG-0001")).toBeInTheDocument();
+  });
+
+  it("项目切换后清空旧任务证据", async () => {
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText("LOG-0001")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("选择计划项目"), { target: { value: "p2" } });
+    const next = openTab("执行偏差分析");
+    expect(await within(next).findByText(/第二项目偏差任务/)).toBeInTheDocument();
+    expect(within(next).queryByText("LOG-0001")).not.toBeInTheDocument();
+    expect(within(next).getByText(/未选择/)).toBeInTheDocument();
+  });
+
+  it("计划切换后清空旧任务证据", async () => {
+    const extraPlan = { ...plan1, id: "plan-3", code: "PLAN-3", name: "第三计划" };
+    apiMocks.listSchedulePlans.mockResolvedValue(listed([plan1, extraPlan]));
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText("LOG-0001")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("选择施工计划"), { target: { value: "plan-3" } });
+    expect(await within(panel).findByText(/T-LATE/)).toBeInTheDocument();
+    expect(within(panel).queryByText("LOG-0001")).not.toBeInTheDocument();
+  });
+
+  it("任务切换后清空旧任务日志", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(
+          executionEvidence(projectId, planId, taskId, {
+            task_code: taskId,
+            logs: [
+              {
+                log_id: `sl-${taskId}`,
+                log_no: `LOG-${taskId}`,
+                log_date: "2026-01-04",
+                weekday: "星期日",
+                title: `任务 ${taskId} 日志`,
+                overview: "内容",
+                status: "draft",
+                weather: "晴",
+                construction_location: "A区",
+                construction_team: "一班",
+                recorder: "甲",
+              },
+            ],
+          }),
+        ),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText("LOG-task-late")).toBeInTheDocument();
+    await openEvidence(panel, "T-LACK");
+    expect(await within(panel).findByText("LOG-task-lack")).toBeInTheDocument();
+    expect(within(panel).queryByText("LOG-task-late")).not.toBeInTheDocument();
+  });
+
+  it("迟到响应不覆盖当前任务证据", async () => {
+    let releaseFirst: (() => void) | undefined;
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirst = () =>
+            resolve(
+              envelope(
+                executionEvidence("p1", "plan-1", "task-late", {
+                  logs: [
+                    {
+                      log_id: "sl-old",
+                      log_no: "LOG-OLD",
+                      log_date: "2026-01-02",
+                      weekday: "星期五",
+                      title: "旧任务迟到日志",
+                      overview: "旧",
+                      status: "draft",
+                      weather: "晴",
+                      construction_location: "A区",
+                      construction_team: "一班",
+                      recorder: "甲",
+                    },
+                  ],
+                }),
+              ),
+            );
+        }),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    await openEvidence(panel, "T-LACK");
+    expect(await within(panel).findByText("LOG-0001")).toBeInTheDocument();
+    releaseFirst?.();
+    await waitFor(() =>
+      expect(within(panel).queryByText("LOG-OLD")).not.toBeInTheDocument(),
+    );
+    expect(within(panel).getByText("LOG-0001")).toBeInTheDocument();
+  });
+});
+
+describe("施工计划 API Client 状态筛选契约", () => {  it("listSchedulePlans 在真实请求 URL 中携带 status 参数", async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,

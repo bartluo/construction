@@ -557,6 +557,65 @@ class ExecutionDeviation(BaseModel):
     detail_rule: str
 
 
+class SiteLogEvidence(BaseModel):
+    """施工日志只读快照：仅承载计划任务执行证据所需的真实字段，不推断进度。"""
+
+    id: str
+    project_id: str
+    log_no: str
+    log_date: date
+    weekday: str = ""
+    title: str
+    overview: str = ""
+    status: str
+    weather: str
+    construction_location: str
+    construction_team: str = ""
+    wbs_task_ids: list[str] = Field(default_factory=list)
+    recorder: str | None = None
+    created_at: datetime
+
+
+SiteLogEvidenceLookup = Callable[[str], list[SiteLogEvidence]]
+"""按项目读取施工日志只读快照；不修改施工日志，不产生写入事件。"""
+
+
+class ExecutionEvidenceLog(BaseModel):
+    log_id: str
+    log_no: str
+    log_date: date
+    weekday: str = ""
+    title: str
+    overview: str = ""
+    status: str
+    weather: str
+    construction_location: str
+    construction_team: str = ""
+    recorder: str | None = None
+
+
+class ExecutionEvidence(BaseModel):
+    """计划任务的现场执行证据：施工日志与计划任务按 WBS 任务关联，仅作追溯展示。"""
+
+    project_id: str
+    plan_id: str
+    plan_code: str
+    plan_name: str
+    plan_status: str
+    task_id: str
+    task_code: str
+    task_name: str
+    task_status: str
+    wbs_task_id: str
+    wbs_task_code: str
+    wbs_task_name: str
+    log_count: int
+    has_logs: bool
+    logs: list[ExecutionEvidenceLog]
+    traceability: str
+    detail_rule: str
+
+
 class VersionDiffItem(BaseModel):
     task_id: str
     code: str
@@ -852,6 +911,8 @@ class ScheduleRepository(Protocol):
     def execution_deviation(
         self, project_id: str, plan_id: str, today: date | None = None
     ) -> ExecutionDeviation: ...
+    def execution_evidence(self, project_id: str, plan_id: str, task_id: str) -> ExecutionEvidence:
+        ...
     def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]: ...
     def statistics(self, project_id: str) -> ScheduleStatistics: ...
     def list_changes(self, project_id: str, plan_id: str) -> list[ChangeRecord]: ...
@@ -872,8 +933,14 @@ class ScheduleRepository(Protocol):
 class InMemoryScheduleRepository:
     """进程内计划仓储：写操作加锁，校验与写入在同一临界区内完成。"""
 
-    def __init__(self, *, wbs_lookup: WbsLookup) -> None:
+    def __init__(
+        self,
+        *,
+        wbs_lookup: WbsLookup,
+        site_log_lookup: SiteLogEvidenceLookup | None = None,
+    ) -> None:
         self._wbs_lookup = wbs_lookup
+        self._site_log_lookup = site_log_lookup
         self._plans: dict[str, dict[str, SchedulePlan]] = {}
         self._tasks: dict[str, dict[str, dict[str, ScheduleTask]]] = {}
         self._relations: dict[str, dict[str, dict[str, Dependency]]] = {}
@@ -2304,6 +2371,75 @@ class InMemoryScheduleRepository:
                 detail_rule=EXECUTION_DEVIATION_RULE,
             )
 
+    def execution_evidence(
+        self, project_id: str, plan_id: str, task_id: str
+    ) -> ExecutionEvidence:
+        """只读的现场执行证据：按计划任务的 WBS 任务关联查询施工日志。
+
+        只在计划锁内读取计划与任务快照，释放后再查询施工日志仓储，避免计划锁与
+        施工日志锁嵌套。日志仅作为现场记录展示，不推断任务是否开工或完成。
+        """
+        with self._lock:
+            plan = self._require_plan(project_id, plan_id)
+            task = self._require_task(project_id, plan_id, task_id)
+            plan_code, plan_name, plan_status = plan.code, plan.name, plan.status
+            snapshot = task.model_copy(deep=True)
+        logs = self._site_log_lookup(project_id) if self._site_log_lookup else []
+        matched = sorted(
+            (
+                log
+                for log in logs
+                if log.project_id == project_id and snapshot.wbs_task_id in log.wbs_task_ids
+            ),
+            key=lambda item: (item.log_date, item.log_no),
+            reverse=True,
+        )
+        if self._site_log_lookup is None:
+            traceability = "施工日志查询能力未接入，无法追溯现场执行证据"
+        elif not snapshot.wbs_task_id:
+            traceability = "计划任务未关联 WBS 任务，无法追溯施工日志"
+        elif not matched:
+            traceability = (
+                f"未找到关联 WBS 任务 {snapshot.wbs_task_code} 的施工日志；"
+                "施工日志仅作现场记录证据，不代表任务已开工或已完成"
+            )
+        else:
+            traceability = "施工日志按关联 WBS 任务匹配，仅作现场记录证据，不代表任务已开工或已完成"
+        return ExecutionEvidence(
+            project_id=project_id,
+            plan_id=plan_id,
+            plan_code=plan_code,
+            plan_name=plan_name,
+            plan_status=plan_status,
+            task_id=snapshot.id,
+            task_code=snapshot.code,
+            task_name=snapshot.name,
+            task_status=snapshot.status,
+            wbs_task_id=snapshot.wbs_task_id,
+            wbs_task_code=snapshot.wbs_task_code,
+            wbs_task_name=snapshot.wbs_task_name,
+            log_count=len(matched),
+            has_logs=bool(matched),
+            logs=[
+                ExecutionEvidenceLog(
+                    log_id=log.id,
+                    log_no=log.log_no,
+                    log_date=log.log_date,
+                    weekday=log.weekday,
+                    title=log.title,
+                    overview=log.overview,
+                    status=log.status,
+                    weather=log.weather,
+                    construction_location=log.construction_location,
+                    construction_team=log.construction_team,
+                    recorder=log.recorder,
+                )
+                for log in matched
+            ],
+            traceability=traceability,
+            detail_rule=EXECUTION_EVIDENCE_RULE,
+        )
+
     def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]:
         with self._lock:
             self._require_plan(project_id, plan_id)
@@ -2633,6 +2769,12 @@ EXECUTION_DEVIATION_RULE = (
     "滞后天数按“基准日期或实际日期 - 计划日期”的自然日计算，负数不显示为正数；"
     "缺少计划日期或完成率时标记数据不足，不按 0 参与判定；"
     "同一任务可同时存在多个偏差事实，汇总任务数按任务去重。"
+)
+
+EXECUTION_EVIDENCE_RULE = (
+    "现场执行证据按计划任务的 WBS 任务关联匹配施工日志，仅展示施工日志真实字段；"
+    "日志数量不作为完成率、实际工程量或开工/完工依据；"
+    "同一项目内按 wbs_task_id 精确匹配，不混入其他 WBS 任务或其他项目的日志。"
 )
 
 STATUS_DONE = frozenset({"completed", "done", "finished"})

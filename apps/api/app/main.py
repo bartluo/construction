@@ -99,7 +99,7 @@ from app.modules.procurement_material_link import (
 from app.modules.projects import InMemoryProjectRepository
 from app.modules.quality import InMemoryQualityRepository
 from app.modules.safety import InMemorySafetyRepository
-from app.modules.schedule import InMemoryScheduleRepository
+from app.modules.schedule import InMemoryScheduleRepository, SiteLogEvidence
 from app.modules.settlement import (
     InMemorySettlementRepository,
     UpstreamContract,
@@ -735,8 +735,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         site_log_labor_usage_lookup=build_labor_usage_lookup(app),
     )
     # 计划模块只通过只读查询关联 WBS 任务，不修改 WBS 或其它模块存储
+    # 施工日志证据查询为惰性闭包：施工日志仓储在计划仓储之后装配，调用时才解析
+    def _site_log_evidence(project_id: str) -> list[SiteLogEvidence]:
+        return [
+            SiteLogEvidence(
+                id=log.id,
+                project_id=log.project_id,
+                log_no=log.log_no,
+                log_date=log.log_date,
+                weekday=log.weekday,
+                title=log.title,
+                overview=log.overview,
+                status=log.status,
+                weather=log.weather,
+                construction_location=log.construction_location,
+                construction_team=log.construction_team,
+                wbs_task_ids=list(log.wbs_task_ids),
+                recorder=log.events[0].operator if log.events else None,
+                created_at=log.created_at,
+            )
+            for log in app.state.site_log_repository.list_raw_logs(project_id)
+        ]
+
     app.state.schedule_repository = InMemoryScheduleRepository(
         wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
+        site_log_lookup=_site_log_evidence,
     )
 
     # 分包模块只通过只读查询关联 WBS、施工计划、质量、安全、劳务数据，不修改其它模块存储

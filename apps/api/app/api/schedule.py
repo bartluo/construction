@@ -545,6 +545,19 @@ def plan_execution_deviation(
     return result(repo.execution_deviation(project_id, plan_id, as_of))
 
 
+@router.get("/plans/{plan_id}/tasks/{task_id}/execution-evidence", description=NOTICE)
+def plan_task_execution_evidence(
+    project_id: str,
+    plan_id: str,
+    task_id: str,
+    repo: RepositoryDep,
+    projects: ProjectRepositoryDep,
+) -> dict[str, Any]:
+    """计划任务现场执行证据（只读）：按 WBS 任务关联查询施工日志，不修改任何原始数据。"""
+    _ensure_project(project_id, projects)
+    return result(repo.execution_evidence(project_id, plan_id, task_id))
+
+
 @router.get("/plans/{plan_id}/warnings", description=NOTICE)
 def plan_warnings(
     project_id: str, plan_id: str, repo: RepositoryDep, projects: ProjectRepositoryDep

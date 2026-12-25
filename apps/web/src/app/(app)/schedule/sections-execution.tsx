@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { getScheduleExecutionDeviation } from "@/lib/api-client";
-import type { ScheduleExecutionDeviation } from "@/lib/api-client";
+import { getScheduleExecutionDeviation, getScheduleTaskExecutionEvidence } from "@/lib/api-client";
+import type { ScheduleExecutionDeviation, ScheduleExecutionEvidence } from "@/lib/api-client";
 
 import { Empty, ErrorText, Metric, SectionCard, TextTable, dateValue, display } from "./schedule-ui";
 import { PLAN_STATUS_LABELS, type SectionProps } from "./types";
@@ -37,6 +37,16 @@ interface DeviationState {
   error: unknown;
 }
 
+interface EvidenceState {
+  phase: Phase;
+  projectId: string;
+  planId: string;
+  taskId: string | null;
+  taskLabel: string;
+  result: ScheduleExecutionEvidence | null;
+  error: unknown;
+}
+
 function percentValue(value: number | null): string {
   return value === null ? "—" : `${value.toFixed(1)}%`;
 }
@@ -57,10 +67,23 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
   const [typeFilter, setTypeFilter] = useState<string>("全部");
   const [criticalOnly, setCriticalOnly] = useState(false);
   const [search, setSearch] = useState("");
+  const [evidenceTask, setEvidenceTask] = useState<{ id: string; label: string } | null>(null);
+  const [evidence, setEvidence] = useState<EvidenceState>({
+    phase: "idle",
+    projectId,
+    planId,
+    taskId: null,
+    taskLabel: "",
+    result: null,
+    error: null,
+  });
+  const [evidenceTick, setEvidenceTick] = useState(0);
 
   // 只接受当前项目与计划的响应：切换项目/计划后旧请求迟到也不覆盖新页面状态。
   const currentRef = useRef({ projectId, planId });
   currentRef.current = { projectId, planId };
+  // 现场证据的请求代际：项目、计划或任务任一变化都会更换令牌，旧响应一律丢弃。
+  const evidenceTokenRef = useRef<string>("");
 
   const load = useCallback(() => {
     if (!projectId || !planId) {
@@ -94,9 +117,65 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
     setTypeFilter("全部");
     setCriticalOnly(false);
     setSearch("");
+    setEvidenceTask(null);
+    evidenceTokenRef.current = "";
     setState({ phase: "idle", projectId, planId, result: null, error: null });
     load();
   }, [load, projectId, planId, reloadTick]);
+
+  // 现场执行证据：仅在用户选中任务后加载；项目、计划或任务切换时丢弃旧结果。
+  useEffect(() => {
+    if (!evidenceTask) {
+      setEvidence({
+        phase: "idle",
+        projectId,
+        planId,
+        taskId: null,
+        taskLabel: "",
+        result: null,
+        error: null,
+      });
+      return;
+    }
+    const target = { projectId, planId, taskId: evidenceTask.id, label: evidenceTask.label };
+    const token = `${projectId}|${planId}|${target.taskId}|${evidenceTick}`;
+    evidenceTokenRef.current = token;
+    const isCurrent = () => evidenceTokenRef.current === token;
+    setEvidence({
+      phase: "loading",
+      projectId,
+      planId,
+      taskId: target.taskId,
+      taskLabel: target.label,
+      result: null,
+      error: null,
+    });
+    getScheduleTaskExecutionEvidence(projectId, planId, target.taskId)
+      .then((response) => {
+        if (!isCurrent()) return;
+        setEvidence({
+          phase: "ready",
+          projectId,
+          planId,
+          taskId: target.taskId,
+          taskLabel: target.label,
+          result: response.data,
+          error: null,
+        });
+      })
+      .catch((cause: unknown) => {
+        if (!isCurrent()) return;
+        setEvidence({
+          phase: "error",
+          projectId,
+          planId,
+          taskId: target.taskId,
+          taskLabel: target.label,
+          result: null,
+          error: cause,
+        });
+      });
+  }, [evidenceTask, evidenceTick, projectId, planId]);
 
   const planOptions = data.plans;
   const plan = planOptions.find((item) => item.id === planId) ?? null;
@@ -261,7 +340,21 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
                   "数据不足",
                 ]}
                 rows={filteredTasks.map((task) => [
-                  `${task.code} ${task.name}`,
+                  <span key={task.task_id} className="flex flex-col gap-1">
+                    <span>
+                      {task.code} {task.name}
+                    </span>
+                    <button
+                      type="button"
+                      className="w-fit rounded-md border border-slate-300 px-2 py-0.5 text-xs hover:bg-slate-50"
+                      aria-label={`查看 ${task.code} 现场执行证据`}
+                      onClick={() =>
+                        setEvidenceTask({ id: task.task_id, label: `${task.code} ${task.name}` })
+                      }
+                    >
+                      查看现场执行证据
+                    </button>
+                  </span>,
                   STATUS_LABELS[task.status] ?? task.status,
                   `${dateValue(task.planned_start_date)} ~ ${dateValue(task.planned_end_date)}`,
                   `${dateValue(task.actual_start_date)} ~ ${dateValue(task.actual_end_date)}`,
@@ -283,6 +376,85 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
               />
             ) : (
               <Empty text="当前筛选条件下没有任务偏差" />
+            )}
+          </SectionCard>
+
+          <SectionCard
+            title="现场执行证据"
+            description="按计划任务关联的 WBS 任务查询施工日志，仅作现场记录追溯，不代表任务已开工或已完成"
+            actions={
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm text-slate-600">
+                  任务：{evidenceTask ? evidenceTask.label : "未选择"}
+                </span>
+                {evidenceTask ? (
+                  <>
+                    <button
+                      type="button"
+                      className="rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-50"
+                      onClick={() => setEvidenceTick((value) => value + 1)}
+                    >
+                      重新查询
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-50"
+                      onClick={() => setEvidenceTask(null)}
+                    >
+                      关闭
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            }
+          >
+            {!evidenceTask ? (
+              <Empty text="在任务偏差明细中点击“查看现场执行证据”查看关联施工日志" />
+            ) : evidence.phase === "loading" ? (
+              <p className="text-sm text-slate-500">现场执行证据加载中…</p>
+            ) : evidence.phase === "error" ? (
+              <div className="space-y-2">
+                <ErrorText error={evidence.error} />
+                <button
+                  type="button"
+                  className="rounded-md border border-slate-300 px-3 py-1 text-sm hover:bg-slate-50"
+                  onClick={() => setEvidenceTick((value) => value + 1)}
+                >
+                  重试查询现场执行证据
+                </button>
+              </div>
+            ) : evidence.phase !== "ready" || !evidence.result ? (
+              <Empty text="暂无现场执行证据结果" />
+            ) : (
+              <div className="space-y-4">
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <Metric label="任务编码" value={evidence.result.task_code} />
+                  <Metric label="任务名称" value={evidence.result.task_name} />
+                  <Metric
+                    label="WBS 任务"
+                    value={`${evidence.result.wbs_task_code} ${evidence.result.wbs_task_name}`}
+                  />
+                  <Metric label="施工日志数量" value={evidence.result.log_count} />
+                </div>
+                <p className="text-xs text-slate-500">{evidence.result.traceability}</p>
+                <p className="text-xs text-slate-500">{evidence.result.detail_rule}</p>
+                {evidence.result.logs.length ? (
+                  <TextTable
+                    headers={["日志编号", "施工日期", "标题", "内容", "记录人", "地点", "状态"]}
+                    rows={evidence.result.logs.map((log) => [
+                      log.log_no,
+                      dateValue(log.log_date),
+                      log.title,
+                      log.overview || "—",
+                      log.recorder ?? "—",
+                      log.construction_location,
+                      log.status,
+                    ])}
+                  />
+                ) : (
+                  <Empty text="关联 WBS 任务暂无施工日志记录" />
+                )}
+              </div>
             )}
           </SectionCard>
         </>

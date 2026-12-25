@@ -1,4 +1,4 @@
-"""P1-SCHEDULE-001 施工计划与关键线路管理专项测试。
+﻿"""P1-SCHEDULE-001 施工计划与关键线路管理专项测试。
 
 覆盖计划状态机、WBS 只读关联、四种依赖关系、CPM 计算、基准、偏差、
 变更、预警、统计、项目隔离、幂等、并发与失败原子性。
@@ -1945,3 +1945,161 @@ def test_execution_deviation_as_of_omitted(client: TestClient, project_id: str) 
     payload = _data(client.get(_url(project_id, f"/plans/{plan_id}/execution-deviation")))
     assert payload["as_of"]
     assert payload["summary"]["as_of"] == payload["as_of"]
+
+
+SITE_LOG_BASE = "/api/v1/site-logs"
+
+
+def _site_log(client: TestClient, project_id: str, title: str, log_date: str) -> dict[str, Any]:
+    return dict(
+        _data(
+            client.post(
+                f"{SITE_LOG_BASE}/{project_id}/logs",
+                json={
+                    "log_date": log_date,
+                    "weather": "多云",
+                    "construction_location": "A区二层",
+                    "construction_team": "模板一班",
+                    "title": title,
+                    "overview": f"{title} 现场记录",
+                },
+            ),
+            201,
+        )
+    )
+
+
+def _link_site_log(client: TestClient, project_id: str, log_id: str, task_ids: list[str]) -> None:
+    _data(
+        client.post(
+            f"{SITE_LOG_BASE}/{project_id}/logs/{log_id}/wbs-tasks",
+            json={"task_ids": task_ids},
+        )
+    )
+
+
+def _evidence(client: TestClient, project_id: str, plan_id: str, task_id: str) -> Any:
+    return client.get(_url(project_id, f"/plans/{plan_id}/tasks/{task_id}/execution-evidence"))
+
+
+def test_execution_evidence_with_logs(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EV-A")
+    task = _task(
+        client, project_id, plan_id, "EV-A", wbs["id"], start=0, end=10, status="not_started"
+    )
+    log = _site_log(client, project_id, "EV-A 施工日志", "2026-01-03")
+    _link_site_log(client, project_id, log["id"], [wbs["id"]])
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["project_id"] == project_id
+    assert payload["plan_id"] == plan_id
+    assert payload["task_id"] == task["id"]
+    assert payload["task_code"] == "EV-A"
+    assert payload["wbs_task_id"] == wbs["id"]
+    assert payload["wbs_task_code"] == "WBS-EV-A"
+    assert payload["log_count"] == 1
+    assert payload["has_logs"] is True
+    assert payload["logs"][0]["log_id"] == log["id"]
+    assert payload["logs"][0]["log_no"] == log["log_no"]
+    assert payload["logs"][0]["log_date"] == "2026-01-03"
+    assert payload["logs"][0]["title"] == "EV-A 施工日志"
+    assert payload["logs"][0]["overview"] == "EV-A 施工日志 现场记录"
+    assert payload["logs"][0]["recorder"]
+    assert "不代表任务已开工或已完成" in payload["traceability"]
+
+
+def test_execution_evidence_multiple_logs(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EV-B")
+    task = _task(client, project_id, plan_id, "EV-B", wbs["id"], start=0, end=10)
+    first = _site_log(client, project_id, "EV-B 日志一", "2026-01-02")
+    second = _site_log(client, project_id, "EV-B 日志二", "2026-01-05")
+    _link_site_log(client, project_id, first["id"], [wbs["id"]])
+    _link_site_log(client, project_id, second["id"], [wbs["id"]])
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["log_count"] == 2
+    assert [item["log_date"] for item in payload["logs"]] == ["2026-01-05", "2026-01-02"]
+    assert payload["task_status"] == "not_started"
+
+
+def test_execution_evidence_without_logs(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EV-C")
+    task = _task(client, project_id, plan_id, "EV-C", wbs["id"], start=0, end=10)
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["log_count"] == 0
+    assert payload["has_logs"] is False
+    assert payload["logs"] == []
+    assert "未找到关联 WBS 任务" in payload["traceability"]
+
+
+def test_execution_evidence_wbs_isolation(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs_a = _wbs(client, project_id, "WBS-EV-D1")
+    wbs_b = _wbs(client, project_id, "WBS-EV-D2")
+    task_a = _task(client, project_id, plan_id, "EV-D1", wbs_a["id"], start=0, end=10)
+    task_b = _task(client, project_id, plan_id, "EV-D2", wbs_b["id"], start=0, end=10)
+    log_b = _site_log(client, project_id, "EV-D2 专属日志", "2026-01-04")
+    _link_site_log(client, project_id, log_b["id"], [wbs_b["id"]])
+    payload_a = _data(_evidence(client, project_id, plan_id, task_a["id"]))
+    payload_b = _data(_evidence(client, project_id, plan_id, task_b["id"]))
+    assert payload_a["log_count"] == 0
+    assert payload_b["log_count"] == 1
+    assert payload_b["logs"][0]["title"] == "EV-D2 专属日志"
+
+
+def test_execution_evidence_project_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EV-E")
+    task = _task(client, project_id, plan_id, "EV-E", wbs["id"], start=0, end=10)
+    other_wbs = _wbs(client, other_project_id, "WBS-EV-E")
+    other_log = _site_log(client, other_project_id, "其他项目日志", "2026-01-06")
+    _link_site_log(client, other_project_id, other_log["id"], [other_wbs["id"]])
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["log_count"] == 0
+    cross = _evidence(client, other_project_id, plan_id, task["id"])
+    assert cross.status_code == 404
+
+
+def test_execution_evidence_plan_not_found(client: TestClient, project_id: str) -> None:
+    wbs = _wbs(client, project_id, "WBS-EV-F")
+    response = _evidence(client, project_id, "missing-plan", wbs["id"])
+    assert response.status_code == 404
+
+
+def test_execution_evidence_task_not_found(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    response = _evidence(client, project_id, plan_id, "missing-task")
+    assert response.status_code == 404
+
+
+def test_execution_evidence_read_only(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EV-G")
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "EV-G",
+        wbs["id"],
+        start=0,
+        end=10,
+        actual_start=_iso(0),
+        actual_percent=40,
+        status="in_progress",
+    )
+    log = _site_log(client, project_id, "EV-G 日志", "2026-01-02")
+    _link_site_log(client, project_id, log["id"], [wbs["id"]])
+    tasks_before = _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks")))
+    logs_before = _data(client.get(f"{SITE_LOG_BASE}/{project_id}/logs"))
+    events_before = _data(client.get(_url(project_id, "/events")))
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    tasks_after = _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks")))
+    logs_after = _data(client.get(f"{SITE_LOG_BASE}/{project_id}/logs"))
+    events_after = _data(client.get(_url(project_id, "/events")))
+    assert payload["task_status"] == "in_progress"
+    assert tasks_before == tasks_after
+    assert logs_before == logs_after
+    assert len(events_before) == len(events_after)

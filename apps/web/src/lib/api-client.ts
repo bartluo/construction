@@ -10438,8 +10438,51 @@ export function getScheduleExecutionDeviation(
   );
 }
 
-export function getSchedulePlanWarnings(projectId: string, planId: string) {
-  return apiGetEnvelope<ScheduleWarning[]>(
+export interface ScheduleExecutionEvidenceLog {
+  log_id: string;
+  log_no: string;
+  log_date: string;
+  weekday: string;
+  title: string;
+  overview: string;
+  status: string;
+  weather: string;
+  construction_location: string;
+  construction_team: string;
+  recorder: string | null;
+}
+
+export interface ScheduleExecutionEvidence {
+  project_id: string;
+  plan_id: string;
+  plan_code: string;
+  plan_name: string;
+  plan_status: string;
+  task_id: string;
+  task_code: string;
+  task_name: string;
+  task_status: string;
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  log_count: number;
+  has_logs: boolean;
+  logs: ScheduleExecutionEvidenceLog[];
+  traceability: string;
+  detail_rule: string;
+}
+
+export function getScheduleTaskExecutionEvidence(
+  projectId: string,
+  planId: string,
+  taskId: string,
+) {
+  return apiGetEnvelope<ScheduleExecutionEvidence>(
+    `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/tasks/${encodeURIComponent(taskId)}/execution-evidence`,
+  );
+}
+
+export function getSchedulePlanWarnings(projectId: string, planId: string) {  return apiGetEnvelope<ScheduleWarning[]>(
     `${schedulePath(projectId)}/plans/${encodeURIComponent(planId)}/warnings`,
   );
 }
