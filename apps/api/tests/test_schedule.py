@@ -1812,3 +1812,136 @@ def test_execution_deviation_read_only(client: TestClient, project_id: str) -> N
     assert before == after
     assert len(events_before) == len(events_after)
     assert _deviation_row(payload, task["id"])["actual_percent"] == 20
+
+
+def test_execution_deviation_blocked_with_actual_start(client: TestClient, project_id: str) -> None:
+    """受阻任务已有实际开始日期，视为已开始，不得产生开始滞后。"""
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-BLOCKED-STARTED",
+        _wbs(client, project_id, "WBS-ED-F1")["id"],
+        start=0,
+        end=10,
+        actual_start=_iso(1),
+        status="blocked",
+    )
+    _publish_plan(client, project_id, plan_id)
+    payload = _deviation(client, project_id, plan_id, 4)
+    row = _deviation_row(payload, task["id"])
+    assert "start_delay" not in row["deviation_types"]
+    assert row["status"] == "blocked"
+    assert payload["summary"]["start_delay_task_count"] == 0
+    assert payload["deviation_counts"]["start_delay"] == 0
+
+
+def test_execution_deviation_blocked_without_actual_start(
+    client: TestClient, project_id: str
+) -> None:
+    """受阻且无实际开始日期时无法确认开始状态，只披露数据不足原因。"""
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-BLOCKED-UNKNOWN",
+        _wbs(client, project_id, "WBS-ED-F2")["id"],
+        start=0,
+        end=10,
+        status="blocked",
+    )
+    _publish_plan(client, project_id, plan_id)
+    payload = _deviation(client, project_id, plan_id, 4)
+    row = _deviation_row(payload, task["id"])
+    assert "start_delay" not in row["deviation_types"]
+    assert row["is_data_insufficient"] is True
+    assert any("受阻" in reason for reason in row["data_insufficient_reasons"])
+    assert payload["summary"]["start_delay_task_count"] == 0
+    assert payload["summary"]["data_insufficient_task_count"] == 1
+
+
+def test_execution_deviation_not_started_without_actual_start(
+    client: TestClient, project_id: str
+) -> None:
+    """明确未开始且无实际开始日期，超过计划开始日期仍判定开始滞后。"""
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-NOT-STARTED",
+        _wbs(client, project_id, "WBS-ED-F3")["id"],
+        start=0,
+        end=10,
+        status="not_started",
+    )
+    _publish_plan(client, project_id, plan_id)
+    payload = _deviation(client, project_id, plan_id, 4)
+    row = _deviation_row(payload, task["id"])
+    assert "start_delay" in row["deviation_types"]
+    assert row["lag_days_by_type"]["start_delay"] == 4
+    assert row["is_data_insufficient"] is False
+    assert payload["summary"]["start_delay_task_count"] == 1
+
+
+def test_execution_deviation_in_progress_with_actual_start(
+    client: TestClient, project_id: str
+) -> None:
+    """进行中且已有实际开始日期，保持原判定行为：不产生开始滞后。"""
+    plan_id = _plan(client, project_id)["id"]
+    task = _task(
+        client,
+        project_id,
+        plan_id,
+        "ED-IN-PROGRESS",
+        _wbs(client, project_id, "WBS-ED-F4")["id"],
+        start=0,
+        end=10,
+        actual_start=_iso(0),
+        actual_percent=50,
+        status="in_progress",
+    )
+    _publish_plan(client, project_id, plan_id)
+    payload = _deviation(client, project_id, plan_id, 5)
+    row = _deviation_row(payload, task["id"])
+    assert "start_delay" not in row["deviation_types"]
+    assert "overdue_unfinished" not in row["deviation_types"]
+    assert row["is_data_insufficient"] is False
+
+
+def test_execution_deviation_as_of_valid(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    _publish_plan(client, project_id, plan_id)
+    payload = _deviation(client, project_id, plan_id, 3)
+    assert payload["as_of"] == _iso(3)
+    assert payload["summary"]["as_of"] == _iso(3)
+
+
+def test_execution_deviation_as_of_invalid_format(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    _publish_plan(client, project_id, plan_id)
+    response = client.get(
+        _url(project_id, f"/plans/{plan_id}/execution-deviation"),
+        params={"as_of": "not-a-date"},
+    )
+    assert response.status_code == 422
+
+
+def test_execution_deviation_as_of_nonexistent_date(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    _publish_plan(client, project_id, plan_id)
+    response = client.get(
+        _url(project_id, f"/plans/{plan_id}/execution-deviation"),
+        params={"as_of": "2026-02-30"},
+    )
+    assert response.status_code == 422
+
+
+def test_execution_deviation_as_of_omitted(client: TestClient, project_id: str) -> None:
+    plan_id = _plan(client, project_id)["id"]
+    _publish_plan(client, project_id, plan_id)
+    payload = _data(client.get(_url(project_id, f"/plans/{plan_id}/execution-deviation")))
+    assert payload["as_of"]
+    assert payload["summary"]["as_of"] == payload["as_of"]

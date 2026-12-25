@@ -2648,17 +2648,21 @@ def _execution_deviation_row(
 ) -> ExecutionDeviationTask:
     actual_percent = task.actual_percent
     is_done = task.status in STATUS_DONE
-    is_started = is_done or task.status in STATUS_RUNNING
+    # 有实际开始日期即视为已开始；状态为受阻时开始情况无法确认，不能当作未开始。
+    has_actual_start = task.actual_start is not None
+    is_start_unknown = task.status == "blocked" and not has_actual_start and not is_done
     reasons: list[str] = []
     basis: list[str] = []
     lag_days: dict[str, int] = {}
     deviation_types: list[str] = []
 
     if applicable:
-        if not is_started and as_of > task.start_date:
+        if task.status == "not_started" and not has_actual_start and as_of > task.start_date:
             deviation_types.append("start_delay")
             lag_days["start_delay"] = (as_of - task.start_date).days
             basis.append(f"未开始，基准日期 {as_of} 晚于计划开始日期 {task.start_date}")
+        elif is_start_unknown:
+            reasons.append("任务状态为受阻且缺少实际开始日期，无法确认是否已开始")
         if not is_done and as_of > task.end_date:
             deviation_types.append("overdue_unfinished")
             lag_days["overdue_unfinished"] = (as_of - task.end_date).days

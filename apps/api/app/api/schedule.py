@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, status
@@ -537,14 +538,11 @@ def plan_execution_deviation(
     plan_id: str,
     repo: RepositoryDep,
     projects: ProjectRepositoryDep,
-    as_of: str | None = None,
+    as_of: Annotated[date | None, Query(description="分析基准日期，缺省为当前 UTC 日期")] = None,
 ) -> dict[str, Any]:
     """计划执行偏差分析（只读）：汇总与任务偏差均由后端真实任务数据计算。"""
     _ensure_project(project_id, projects)
-    from datetime import date
-
-    today = date.fromisoformat(as_of) if as_of else None
-    return result(repo.execution_deviation(project_id, plan_id, today))
+    return result(repo.execution_deviation(project_id, plan_id, as_of))
 
 
 @router.get("/plans/{plan_id}/warnings", description=NOTICE)
