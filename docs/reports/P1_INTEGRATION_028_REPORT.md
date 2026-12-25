@@ -132,3 +132,85 @@
 3. 预算执行情况为项目当前汇总状态，无法还原历史月份的预算快照（024 口径即如此）。
 4. 趋势章节查询区间固定为该月（`start_month = end_month = 报告月份`），用于展示当月趋势位置。
 5. 明细记录较多时依赖浏览器分页，未做虚拟滚动或摘要折叠。
+
+---
+
+## 附录 A：P1-INTEGRATION-028-FIX-01 打印时标题与基本信息被隐藏
+
+以上第一至第八节为 028 原始交付证据，保持不变；本节记录后续修复。
+
+### A.1 问题
+
+028 打印样式使用了全局隐藏规则：
+
+```css
+aside, nav, header, footer, [data-print-hide] { display: none !important; }
+```
+
+该规则连带隐藏了 `.report-print-area` 内月报自身的 `header`，导致打印时报告标题、项目名称、
+项目编号、报告月份、生成时间、成本币种与统计口径可能一并被隐藏。
+
+### A.2 修复
+
+仅修改 `apps/web/src/app/(app)/cost/actual-cost-report-panel.tsx` 的打印样式：
+
+- 删除全局 `header`、`nav`、`footer` 隐藏规则；
+- 应用外层只隐藏 `aside`、`[data-print-hide]`，以及限定到 AppShell 结构的
+  `body > header/footer`、`.min-h-screen > header/footer`、`main > header/footer`
+  （AppShell 的 Topbar 与 footer 均位于 `.min-h-screen` 子容器内）；
+- 显式恢复正文：`.report-print-area header { display: block !important; }` 与
+  `.report-print-area header h3/h4/div { display: block; visibility: visible !important; }`；
+- 保留“只打印月报正文”（`main .container > *` 隐藏、月报 section 与 `.report-print-area` 恢复）；
+- 保留 `thead { display: table-header-group }`、`tr/li/section { break-inside: avoid }` 与 `@page { margin: 14mm }`；
+- 打印按钮仍在五个接口全部加载完成前禁用（未改动该逻辑）。
+
+未删除或替换任何报告内容，未复制隐藏内容，未修改成本计算、预算、预警、趋势与月度明细口径，
+未修改后端代码、ORM、migration 或数据库。
+
+### A.3 测试补强
+
+`apps/web/tests/components/actual-cost-report.test.tsx` 新增“打印样式回归（FIX-01）”4 项：
+
+1. 打印规则隐藏应用导航（`aside`、`[data-print-hide]`、`.min-h-screen > header/footer`）与操作控件（`.no-print`），
+   且不存在裸 `header` 选择器；同时断言 `.report-print-area header` 被显式恢复；
+2. 打印布局中保留月报标题、项目名称、项目编号、报告月份、生成时间、成本币种与统计口径；
+3. 打印时只显示月报正文（工作台其他面板被排除），且表头跨页重复与行截断保护仍在；
+4. 数据未加载完成时打印按钮禁用，且 DOM 中不存在 `.report-print-area`。
+
+**浏览器人工验证边界**：jsdom 不执行真实打印排版，上述测试是对打印 CSS 规则与正文 DOM 的断言，
+不代表已在真实浏览器中完成打印/另存 PDF 的视觉验证。实际分页、表头重复与标题呈现仍需在浏览器
+“打印预览”中人工确认。
+
+### A.4 本地验证结果（非 CI）
+
+| 检查 | 结果 |
+| --- | --- |
+| 月报专项 `vitest run tests/components/actual-cost-report.test.tsx` | `21 passed`（原 17 项 + 新增 4 项） |
+| 前端全量 `vitest run --no-file-parallelism` | `42 files / 578 tests passed` |
+| ESLint `eslint .` | 退出码 0 |
+| TypeScript `tsc --noEmit` | 退出码 0 |
+| Next.js `next build` | `✓ Compiled successfully`，27/27 静态页 |
+
+本修复未修改后端文件，未重跑后端测试；028 原始交付中的后端回归证据（`1238 passed`、Ruff 通过、
+Mypy 通过）仍然有效。
+
+### A.5 远程 CI
+
+| 工作流 | Run ID | headSha | Job | 状态 |
+| --- | --- | --- | --- | --- |
+| frontend-ci | `51742632844` | `5769947` | web-check | success |
+
+backend-ci 同样因路径过滤（仅 `apps/web/**` 变更）未对修复提交运行。
+
+### A.6 提交
+
+| 项目 | SHA |
+| --- | --- |
+| 修复提交 | `57699474449097752c735225650c13904f2d8909` |
+| 本附录报告提交 | `FIX01_REPORT_SHA_PLACEHOLDER` |
+
+### A.7 已知限制
+
+1. 打印样式为 CSS 规则级修复，真实浏览器打印预览与 PDF 输出需人工确认。
+2. 打印隐藏依赖 AppShell 现有 DOM 结构（`.min-h-screen` 子容器内的 Topbar 与 footer）；
+   若未来布局结构调整，需同步复核这些限定选择器。
