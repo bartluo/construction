@@ -144,7 +144,7 @@
 5. **整改/复查无独立 WBS 字段**：整改与复查通过 `issue_id` 归属到隐患，不单独关联 WBS；这是既有模型的真实结构。
 6. **未建立安全评分/风险等级转换**：按边界要求，未将记录数量转换为安全评分或风险等级，也未提供任何"安全合格"判定。
 7. **前端仅覆盖组件级测试**：未做 E2E 浏览器测试，未验证真实后端联调下的分页或大数据量渲染表现。
-8. **未修改的安全写路径**：`_create_issue_locked` 中的 `_require_wbs` 仍在仓储锁内调用（既有实现，`convert_inspection` 路径），本轮未重构以避免影响既有行为。
+8. ~~**未修改的安全写路径**：`_create_issue_locked` 中的 `_require_wbs` 仍在仓储锁内调用~~ —— 已由 FIX-01 修复，见第十二节。
 
 ## 十一、数据库与授权边界
 
@@ -153,3 +153,82 @@
 - 未新增 Alembic migration，未执行 `alembic upgrade` / `downgrade`；
 - 未连接未经授权的业务数据库；本文所列测试均为 CI 临时进程内测试，不代表生产数据库验证；
 - 未改变任何既有治理状态或历史数据库处置决定。
+
+---
+
+# 附录：P1-INTEGRATION-038-FIX-01 修复记录
+
+## 一、修复目标
+
+修复 `SafetyRepository.convert_inspection() → _create_issue_locked() → _require_wbs()` 在仓储锁内执行 WBS lookup 的锁边界问题，将 WBS 存在性与项目归属校验移到进入仓储锁之前。
+
+## 二、实际修改文件
+
+| 文件 | 修改内容 |
+| --- | --- |
+| `apps/api/app/modules/safety.py` | 新增 `_resolve_wbs()`（锁外 WBS 校验并返回已校验结果）；`convert_inspection()` 改为两阶段；`_create_issue_locked()` 移除 `_require_wbs` 并增加 `wbs_checked` 强制参数；`create_issue()` 改为锁外校验后写入 |
+| `apps/api/tests/test_safety_fix_038.py` | 新增 12 项 FIX-01 专项测试（含锁探针与并发） |
+
+038 只读证据查询（`_safety_evidence`、`SafetyEvidence*` 模型、前端分区）未改动。
+
+## 三、锁外校验证据
+
+`convert_inspection()` 现为两阶段：
+
+```text
+第一阶段（锁外）
+  with self._lock: snapshot = self._inspection_or_404(project_id, inspection_id)
+  wbs_task_id = self._resolve_wbs(project_id, data.wbs_task_id or snapshot.wbs_task_id)
+      └─ 锁外调用 wbs_lookup，任务不存在/不属于当前项目时报错
+
+第二阶段（锁内，原子写入）
+  重新读取 inspection 并复检：记录仍存在、仍属当前项目、仍有不合格项、
+  危险源引用有效、检查记录的 WBS 关联未被改写（否则 ConflictError）
+  逐项调用 _create_issue_locked(..., wbs_checked=True)
+```
+
+- `_create_issue_locked()` 不再执行任何外部 WBS lookup；`wbs_checked` 必须由 `_resolve_wbs` 的成功路径传入，否则抛 `BusinessRuleError("WBS 关联校验必须在仓储锁外完成")`，防止调用方伪造已校验状态。
+- `create_issue()` 同样在锁外调用 `_resolve_wbs`，锁内写入。
+
+**可验证的锁探针**：`_LockProbeRepository` 在 WBS lookup 回调内以 `acquire(blocking=False)` 尝试获取仓储锁。若 lookup 在锁内执行（同线程持锁，RLock 仍可重入），探针会判定为持锁；锁外执行时探针可立即取得锁。测试 `test_convert_wbs_lookup_runs_outside_lock`、`test_create_issue_wbs_lookup_runs_outside_lock`、`test_convert_concurrent_no_duplicate_issues` 断言 `calls` 中全部 `in_lock is False`。
+
+## 四、并发与失败回滚
+
+| 场景 | 结果 |
+| --- | --- |
+| 并发重复转换（6 线程，同一幂等键） | 隐患数等于不合格项数（不重复），全部 lookup 锁外执行 |
+| 锁外校验后检查记录 WBS 被改写 | 抛 `ConflictError`，不产生隐患，不静默使用旧结果 |
+| WBS lookup 抛异常 | 异常直接上抛，隐患数为 0，检查记录 `issue_count` 不变 |
+| 危险源引用无效（多检查项） | `BusinessRuleError`，隐患数为 0，`issue_count` 不变 |
+| 锁内绕过校验直接调用 `_create_issue_locked` | 抛 `BusinessRuleError`，无写入 |
+
+检查记录、项目归属、重复转换、幂等与状态事件语义保持不变（`StatusEvent(action="register", to_status="pending_rectification")`）。
+
+## 五、测试结果
+
+- FIX-01 专项：`tests/test_safety_fix_038.py` **12 passed**
+- 安全模块专项：`tests/test_safety.py` **27 passed**（与 FIX-01 合计 39 passed）
+- 后端全量：`pytest` **1384 passed**（FIX 前 1372，本轮 +12）
+- `ruff check app tests`：All checks passed
+- `mypy app`：Success: no issues found in 72 source files
+- 本轮未改动前端，未重跑前端检查
+
+专项覆盖：WBS lookup 锁外执行、不存在的 WBS 拒绝、跨项目 WBS 拒绝、lookup 异常不产生隐患、失败无部分写入、并发不重复、原流程兼容（真实 TestClient）、转换隐患保留原检查 WBS 关联、旧检查无 WBS 兼容、锁内拒绝未校验写入。
+
+## 六、CI 结果
+
+修复提交 `a3d8496`：
+
+| Workflow | Run ID | Attempt | 结论 | Job 结果 |
+| --- | --- | --- | --- | --- |
+| backend-ci | [51965916950](https://github.com/bartluo/construction/actions/runs/51965916950) | 1 | success | api-test success（Ruff lint / Mypy type check / Pytest）/ worker-test success / compose-validate success |
+
+本轮仅修改后端文件，未触发 frontend-ci。
+
+## 七、边界确认
+
+- 未新增数据库表、ORM、migration、索引、触发器或 RLS，未连接业务数据库；
+- 未改变安全检查、隐患、整改与复查的业务状态语义；
+- 未修改 038 只读证据查询功能；
+- 未重构无关安全模块。
+
