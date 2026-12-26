@@ -3589,7 +3589,9 @@ def test_execution_evidence_equipment_explicit_link(client: TestClient, project_
     task = _task(client, project_id, plan_id, "EQ-A", wbs["id"], start=0, end=10)
     log = _site_log(client, project_id, "EQ-A 施工日志", "2026-02-03")
     asset = _equipment_asset(client, project_id, "塔吊 A")
-    _equipment_records(client, project_id, log["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])])
+    _equipment_records(
+        client, project_id, log["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])]
+    )
 
     payload = _equipment_evidence(client, project_id, plan_id, task["id"])
     assert payload["equipment_log_count"] == 1
@@ -3642,7 +3644,10 @@ def test_execution_evidence_equipment_multi_assets_same_log(
     assert payload["equipment_log_count"] == 1
     assert payload["equipment_record_count"] == 2
     assert payload["equipment_count"] == 2
-    assert {row["equipment_name"] for row in payload["equipment_records"]} == {"塔吊 B1", "挖掘机 B2"}
+    assert {row["equipment_name"] for row in payload["equipment_records"]} == {
+        "塔吊 B1",
+        "挖掘机 B2",
+    }
 
 
 def test_execution_evidence_equipment_multi_logs(client: TestClient, project_id: str) -> None:
@@ -3653,7 +3658,9 @@ def test_execution_evidence_equipment_multi_logs(client: TestClient, project_id:
     asset = _equipment_asset(client, project_id, "塔吊 C")
     first = _site_log(client, project_id, "EQ-C 日志一", "2026-02-05")
     second = _site_log(client, project_id, "EQ-C 日志二", "2026-02-06")
-    _equipment_records(client, project_id, first["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])])
+    _equipment_records(
+        client, project_id, first["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])]
+    )
     _equipment_records(
         client,
         project_id,
@@ -3677,8 +3684,14 @@ def test_execution_evidence_equipment_wbs_isolation(client: TestClient, project_
     task_b = _task(client, project_id, plan_id, "EQ-D2", wbs_b["id"], start=0, end=10)
     log = _site_log(client, project_id, "EQ-D 施工日志", "2026-02-07")
     _equipment_records(client, project_id, log["id"], [_equipment_item(wbs_task_id=wbs_b["id"])])
-    assert _equipment_evidence(client, project_id, plan_id, task_a["id"])["equipment_record_count"] == 0
-    assert _equipment_evidence(client, project_id, plan_id, task_b["id"])["equipment_record_count"] == 1
+    assert (
+        _equipment_evidence(client, project_id, plan_id, task_a["id"])["equipment_record_count"]
+        == 0
+    )
+    assert (
+        _equipment_evidence(client, project_id, plan_id, task_b["id"])["equipment_record_count"]
+        == 1
+    )
 
 
 def test_execution_evidence_equipment_project_isolation(
@@ -3783,7 +3796,9 @@ def test_execution_evidence_equipment_profile_unavailable(
     task = _task(client, project_id, plan_id, "EQ-U", wbs["id"], start=0, end=10)
     log = _site_log(client, project_id, "EQ-U 施工日志", "2026-02-14")
     asset = _equipment_asset(client, project_id, "塔吊 U")
-    _equipment_records(client, project_id, log["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])])
+    _equipment_records(
+        client, project_id, log["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])]
+    )
     repository = client.app.state.equipment_repository
 
     def _broken(project: str, equipment_id: str) -> Any:
@@ -3843,13 +3858,16 @@ def test_execution_evidence_equipment_read_only(client: TestClient, project_id: 
     task = _task(client, project_id, plan_id, "EQ-L", wbs["id"], start=0, end=10)
     log = _site_log(client, project_id, "EQ-L 施工日志", "2026-02-16")
     asset = _equipment_asset(client, project_id, "塔吊 L")
-    _equipment_records(client, project_id, log["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])])
+    _equipment_records(
+        client, project_id, log["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])]
+    )
     equipment_before = _data(client.get(f"/api/v1/projects/{project_id}/equipment/equipment"))
     log_before = _data(client.get(f"/api/v1/site-logs/{project_id}/logs/{log['id']}"))
     tasks_before = _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks")))
     payload = _equipment_evidence(client, project_id, plan_id, task["id"])
     assert payload["equipment_record_count"] == 1
-    assert _data(client.get(f"/api/v1/projects/{project_id}/equipment/equipment")) == equipment_before
+    equipment_after = _data(client.get(f"/api/v1/projects/{project_id}/equipment/equipment"))
+    assert equipment_after == equipment_before
     assert _data(client.get(f"/api/v1/site-logs/{project_id}/logs/{log['id']}")) == log_before
     assert _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks"))) == tasks_before
 
