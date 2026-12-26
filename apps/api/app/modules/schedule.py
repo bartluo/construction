@@ -909,6 +909,63 @@ MaterialEvidenceLookup = Callable[[str, str], MaterialEvidence]
 """按项目与 WBS 任务读取材料实际消耗证据只读快照。"""
 
 
+class EquipmentEvidenceProfile(BaseModel):
+    """设备档案只读摘要：仅用于证据展示，不改变设备状态机。"""
+
+    equipment_id: str
+    code: str = ""
+    name: str = ""
+    category: str = ""
+    model: str = ""
+    specification: str = ""
+    unit: str = ""
+    status: str = ""
+    location: str = ""
+    ownership: str = ""
+    owner_unit: str = ""
+
+
+class EquipmentEvidenceRecord(BaseModel):
+    """一条施工日志设备投入记录只读快照。"""
+
+    usage_record_id: str
+    site_log_id: str
+    log_no: str
+    log_date: date
+    log_title: str
+    equipment_id: str | None = None
+    equipment_name: str = ""
+    equipment_no: str = ""
+    usage_location: str = ""
+    machine_shift: Decimal | None = None
+    usage_hours: Decimal | None = None
+    work_status: str = ""
+    fault_status: str = ""
+    remark: str = ""
+    profile_status: str
+    profile_unavailable_reason: str = ""
+    profile: EquipmentEvidenceProfile | None = None
+
+
+class EquipmentEvidence(BaseModel):
+    """WBS 任务的设备实际投入证据只读快照。"""
+
+    log_count: int
+    record_count: int
+    equipment_count: int
+    linked_profile_count: int
+    unlinked_profile_count: int
+    unavailable_profile_count: int
+    total_machine_shift: Decimal
+    total_usage_hours: Decimal
+    records: list[EquipmentEvidenceRecord]
+    traceability: str = ""
+
+
+EquipmentEvidenceLookup = Callable[[str, str], EquipmentEvidence]
+"""按项目与 WBS 任务读取设备实际投入证据只读快照。"""
+
+
 class ExecutionEvidence(BaseModel):
     """计划任务的现场执行证据：施工日志、WBS 进度历史与工程试验检测，仅作追溯展示。"""
 
@@ -952,6 +1009,16 @@ class ExecutionEvidence(BaseModel):
     material_logs: list[MaterialEvidenceLog]
     material_allocations: list[MaterialEvidenceAllocation]
     material_traceability: str
+    equipment_log_count: int
+    equipment_record_count: int
+    equipment_count: int
+    equipment_linked_profile_count: int
+    equipment_unlinked_profile_count: int
+    equipment_unavailable_profile_count: int
+    equipment_total_machine_shift: Decimal
+    equipment_total_usage_hours: Decimal
+    equipment_records: list[EquipmentEvidenceRecord]
+    equipment_traceability: str
     traceability: str
     detail_rule: str
 
@@ -1281,12 +1348,14 @@ class InMemoryScheduleRepository:
         wbs_history_lookup: WbsHistoryLookup | None = None,
         testing_lookup: TestingEvidenceLookup | None = None,
         material_lookup: MaterialEvidenceLookup | None = None,
+        equipment_lookup: EquipmentEvidenceLookup | None = None,
     ) -> None:
         self._wbs_lookup = wbs_lookup
         self._site_log_lookup = site_log_lookup
         self._wbs_history_lookup = wbs_history_lookup
         self._testing_lookup = testing_lookup
         self._material_lookup = material_lookup
+        self._equipment_lookup = equipment_lookup
         self._plans: dict[str, dict[str, SchedulePlan]] = {}
         self._tasks: dict[str, dict[str, dict[str, ScheduleTask]]] = {}
         self._relations: dict[str, dict[str, dict[str, Dependency]]] = {}
@@ -2754,6 +2823,7 @@ class InMemoryScheduleRepository:
         records, progress_traceability = self._progress_evidence(project_id, snapshot)
         testing, testing_traceability = self._testing_evidence(project_id, snapshot)
         material, material_traceability = self._material_evidence(project_id, snapshot)
+        equipment, equipment_traceability = self._equipment_evidence(project_id, snapshot)
         return ExecutionEvidence(
             project_id=project_id,
             plan_id=plan_id,
@@ -2810,6 +2880,16 @@ class InMemoryScheduleRepository:
             material_logs=material.logs,
             material_allocations=material.allocations,
             material_traceability=material_traceability,
+            equipment_log_count=equipment.log_count,
+            equipment_record_count=equipment.record_count,
+            equipment_count=equipment.equipment_count,
+            equipment_linked_profile_count=equipment.linked_profile_count,
+            equipment_unlinked_profile_count=equipment.unlinked_profile_count,
+            equipment_unavailable_profile_count=equipment.unavailable_profile_count,
+            equipment_total_machine_shift=equipment.total_machine_shift,
+            equipment_total_usage_hours=equipment.total_usage_hours,
+            equipment_records=equipment.records,
+            equipment_traceability=equipment_traceability,
             traceability=traceability,
             detail_rule=EXECUTION_EVIDENCE_RULE,
         )
@@ -3004,6 +3084,45 @@ class InMemoryScheduleRepository:
             traceability += "；存在来源不可追溯的使用数量"
         if evidence.unverifiable_amount_quantity > 0:
             traceability += "；存在金额不可核实的数量，未按材料目录价推算"
+        return evidence, traceability
+
+    def _equipment_evidence(
+        self, project_id: str, task: ScheduleTask
+    ) -> tuple[EquipmentEvidence, str]:
+        """按 WBS 任务读取设备实际投入证据；在计划锁之外调用。
+
+        关联仅使用施工日志设备投入记录的显式 wbs_task_id 与当前任务精确匹配，
+        不按设备编号、名称、地点或日期推断归属；查询异常直接向上抛出。
+        """
+        empty = EquipmentEvidence(
+            log_count=0,
+            record_count=0,
+            equipment_count=0,
+            linked_profile_count=0,
+            unlinked_profile_count=0,
+            unavailable_profile_count=0,
+            total_machine_shift=Decimal("0"),
+            total_usage_hours=Decimal("0"),
+            records=[],
+        )
+        if self._equipment_lookup is None:
+            return empty, "设备投入证据查询能力未接入，无法追溯设备实际投入"
+        if not task.wbs_task_id:
+            return empty, "计划任务未关联 WBS 任务，无法追溯设备实际投入证据"
+        evidence = self._equipment_lookup(project_id, task.wbs_task_id)
+        if not evidence.record_count:
+            return evidence, (
+                f"未找到关联 WBS 任务 {task.wbs_task_code} 的设备投入记录；"
+                "设备投入台班与时长不作为工程量或完成率依据"
+            )
+        traceability = (
+            "设备实际投入按施工日志设备投入记录的显式 WBS 任务关联匹配；"
+            "台班与使用时长仅为现场记录，不作为工程量、完成率或费用依据"
+        )
+        if evidence.unlinked_profile_count:
+            traceability += "；存在未关联设备档案的投入记录"
+        if evidence.unavailable_profile_count:
+            traceability += "；存在设备档案暂不可查询的投入记录"
         return evidence, traceability
 
     def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]:

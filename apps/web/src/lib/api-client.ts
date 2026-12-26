@@ -10674,6 +10674,40 @@ export interface ScheduleExecutionEvidenceMaterialAllocation {
   reversals: ScheduleExecutionEvidenceMaterialReversal[];
 }
 
+export interface ScheduleExecutionEvidenceEquipmentProfile {
+  equipment_id: string;
+  code: string;
+  name: string;
+  category: string;
+  model: string;
+  specification: string;
+  unit: string;
+  status: string;
+  location: string;
+  ownership: string;
+  owner_unit: string;
+}
+
+export interface ScheduleExecutionEvidenceEquipmentRecord {
+  usage_record_id: string;
+  site_log_id: string;
+  log_no: string;
+  log_date: string;
+  log_title: string;
+  equipment_id: string | null;
+  equipment_name: string;
+  equipment_no: string;
+  usage_location: string;
+  machine_shift: string | null;
+  usage_hours: string | null;
+  work_status: string;
+  fault_status: string;
+  remark: string;
+  profile_status: "linked" | "unlinked" | "unavailable";
+  profile_unavailable_reason: string;
+  profile: ScheduleExecutionEvidenceEquipmentProfile | null;
+}
+
 export interface ScheduleExecutionEvidence {
   project_id: string;
   plan_id: string;
@@ -10715,6 +10749,16 @@ export interface ScheduleExecutionEvidence {
   material_logs: ScheduleExecutionEvidenceMaterialLog[];
   material_allocations: ScheduleExecutionEvidenceMaterialAllocation[];
   material_traceability: string;
+  equipment_log_count: number;
+  equipment_record_count: number;
+  equipment_count: number;
+  equipment_linked_profile_count: number;
+  equipment_unlinked_profile_count: number;
+  equipment_unavailable_profile_count: number;
+  equipment_total_machine_shift: string;
+  equipment_total_usage_hours: string;
+  equipment_records: ScheduleExecutionEvidenceEquipmentRecord[];
+  equipment_traceability: string;
   traceability: string;
   detail_rule: string;
 }

@@ -3514,3 +3514,381 @@ def test_execution_evidence_material_without_wbs_link(project_id: str) -> None:
     assert evidence.allocation_count == 0
     assert evidence.logs == []
     assert "未关联 WBS 任务" in traceability
+
+
+# ---------------------------------------------------------------------------
+# P1-INTEGRATION-036：设备实际投入证据联动
+# ---------------------------------------------------------------------------
+
+
+def _equipment_asset(
+    client: TestClient, project_id: str, name: str, **overrides: Any
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "name": name,
+        "category": "起重机械",
+        "model": "QTZ80",
+        "specification": "80t·m",
+        "unit": "台",
+        "source": "owned",
+        "owner_unit": "自有",
+    }
+    body.update(overrides)
+    return dict(
+        _data(client.post(f"/api/v1/projects/{project_id}/equipment/equipment", json=body), 201)
+    )
+
+
+def _equipment_records(
+    client: TestClient, project_id: str, log_id: str, items: list[dict[str, Any]]
+) -> dict[str, Any]:
+    return _data(
+        client.put(
+            f"/api/v1/site-logs/{project_id}/logs/{log_id}/equipment-records",
+            json=items,
+        )
+    )
+
+
+def _equipment_evidence(
+    client: TestClient, project_id: str, plan_id: str, task_id: str
+) -> dict[str, Any]:
+    return _data(_evidence(client, project_id, plan_id, task_id))
+
+
+def _equipment_item(
+    asset: dict[str, Any] | None = None,
+    *,
+    wbs_task_id: str | None = None,
+    machine_shift: str = "1.5",
+    usage_hours: str = "12.50",
+    **overrides: Any,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "equipment_name": asset["name"] if asset else "塔吊",
+        "equipment_no": asset["code"] if asset else "EQ-NO-1",
+        "usage_location": "A区",
+        "machine_shift": machine_shift,
+        "usage_hours": usage_hours,
+        "work_status": "正常作业",
+        "fault_status": "无故障",
+        "remark": "现场投入",
+    }
+    if asset:
+        item["equipment_id"] = asset["id"]
+    if wbs_task_id:
+        item["wbs_task_id"] = wbs_task_id
+    item.update(overrides)
+    return item
+
+
+def test_execution_evidence_equipment_explicit_link(client: TestClient, project_id: str) -> None:
+    """显式 WBS 关联的设备投入记录通过执行证据 API 返回，字段来自真实模型。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EQ-A")
+    task = _task(client, project_id, plan_id, "EQ-A", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "EQ-A 施工日志", "2026-02-03")
+    asset = _equipment_asset(client, project_id, "塔吊 A")
+    _equipment_records(client, project_id, log["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])])
+
+    payload = _equipment_evidence(client, project_id, plan_id, task["id"])
+    assert payload["equipment_log_count"] == 1
+    assert payload["equipment_record_count"] == 1
+    assert payload["equipment_count"] == 1
+    assert payload["equipment_linked_profile_count"] == 1
+    row = payload["equipment_records"][0]
+    assert row["site_log_id"] == log["id"]
+    assert row["log_no"] == log["log_no"]
+    assert row["log_date"] == "2026-02-03"
+    assert row["log_title"] == "EQ-A 施工日志"
+    assert row["equipment_id"] == asset["id"]
+    assert row["equipment_name"] == "塔吊 A"
+    assert row["equipment_no"] == asset["code"]
+    assert row["usage_location"] == "A区"
+    assert row["machine_shift"] == "1.50"
+    assert row["usage_hours"] == "12.50"
+    assert row["work_status"] == "正常作业"
+    assert row["fault_status"] == "无故障"
+    assert row["remark"] == "现场投入"
+    assert row["profile_status"] == "linked"
+    assert row["profile"]["equipment_id"] == asset["id"]
+    assert row["profile"]["code"] == asset["code"]
+    assert row["profile"]["name"] == "塔吊 A"
+    assert row["profile"]["category"] == "起重机械"
+    assert row["profile"]["status"] == asset["status"]
+    assert "不作为工程量" in payload["equipment_traceability"]
+
+
+def test_execution_evidence_equipment_multi_assets_same_log(
+    client: TestClient, project_id: str
+) -> None:
+    """同一施工日志多台设备投入记录均保留。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EQ-B")
+    task = _task(client, project_id, plan_id, "EQ-B", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "EQ-B 施工日志", "2026-02-04")
+    first = _equipment_asset(client, project_id, "塔吊 B1")
+    second = _equipment_asset(client, project_id, "挖掘机 B2", category="土方机械")
+    _equipment_records(
+        client,
+        project_id,
+        log["id"],
+        [
+            _equipment_item(first, wbs_task_id=wbs["id"]),
+            _equipment_item(second, wbs_task_id=wbs["id"], machine_shift="0.5", usage_hours="4"),
+        ],
+    )
+    payload = _equipment_evidence(client, project_id, plan_id, task["id"])
+    assert payload["equipment_log_count"] == 1
+    assert payload["equipment_record_count"] == 2
+    assert payload["equipment_count"] == 2
+    assert {row["equipment_name"] for row in payload["equipment_records"]} == {"塔吊 B1", "挖掘机 B2"}
+
+
+def test_execution_evidence_equipment_multi_logs(client: TestClient, project_id: str) -> None:
+    """同一设备在多条施工日志的多条投入记录均保留。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EQ-C")
+    task = _task(client, project_id, plan_id, "EQ-C", wbs["id"], start=0, end=10)
+    asset = _equipment_asset(client, project_id, "塔吊 C")
+    first = _site_log(client, project_id, "EQ-C 日志一", "2026-02-05")
+    second = _site_log(client, project_id, "EQ-C 日志二", "2026-02-06")
+    _equipment_records(client, project_id, first["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])])
+    _equipment_records(
+        client,
+        project_id,
+        second["id"],
+        [_equipment_item(asset, wbs_task_id=wbs["id"], machine_shift="2", usage_hours="16")],
+    )
+    payload = _equipment_evidence(client, project_id, plan_id, task["id"])
+    assert payload["equipment_log_count"] == 2
+    assert payload["equipment_record_count"] == 2
+    assert payload["equipment_count"] == 1
+    assert Decimal(payload["equipment_total_machine_shift"]) == Decimal("3.5")
+    assert Decimal(payload["equipment_total_usage_hours"]) == Decimal("28.5")
+
+
+def test_execution_evidence_equipment_wbs_isolation(client: TestClient, project_id: str) -> None:
+    """不同 WBS 任务的设备投入记录隔离。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs_a = _wbs(client, project_id, "WBS-EQ-D1")
+    wbs_b = _wbs(client, project_id, "WBS-EQ-D2")
+    task_a = _task(client, project_id, plan_id, "EQ-D1", wbs_a["id"], start=0, end=10)
+    task_b = _task(client, project_id, plan_id, "EQ-D2", wbs_b["id"], start=0, end=10)
+    log = _site_log(client, project_id, "EQ-D 施工日志", "2026-02-07")
+    _equipment_records(client, project_id, log["id"], [_equipment_item(wbs_task_id=wbs_b["id"])])
+    assert _equipment_evidence(client, project_id, plan_id, task_a["id"])["equipment_record_count"] == 0
+    assert _equipment_evidence(client, project_id, plan_id, task_b["id"])["equipment_record_count"] == 1
+
+
+def test_execution_evidence_equipment_project_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    """不同项目的设备投入记录隔离。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EQ-E")
+    task = _task(client, project_id, plan_id, "EQ-E", wbs["id"], start=0, end=10)
+    other_wbs = _wbs(client, other_project_id, "WBS-EQ-E2")
+    other_log = _site_log(client, other_project_id, "其他项目设备日志", "2026-02-08")
+    _equipment_records(
+        client, other_project_id, other_log["id"], [_equipment_item(wbs_task_id=other_wbs["id"])]
+    )
+    payload = _equipment_evidence(client, project_id, plan_id, task["id"])
+    assert payload["equipment_record_count"] == 0
+    assert payload["equipment_records"] == []
+
+
+def test_equipment_records_reject_missing_wbs(client: TestClient, project_id: str) -> None:
+    """不存在的 WBS 任务拒绝关联。"""
+    log = _site_log(client, project_id, "EQ-F 施工日志", "2026-02-09")
+    response = client.put(
+        f"/api/v1/site-logs/{project_id}/logs/{log['id']}/equipment-records",
+        json=[_equipment_item(wbs_task_id="wbs-not-exist-036")],
+    )
+    assert response.status_code == 422
+    assert "WBS 任务不存在" in response.text
+
+
+def test_equipment_records_reject_cross_project_wbs(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    """跨项目 WBS 任务拒绝关联。"""
+    other_wbs = _wbs(client, other_project_id, "WBS-EQ-G2")
+    log = _site_log(client, project_id, "EQ-G 施工日志", "2026-02-10")
+    response = client.put(
+        f"/api/v1/site-logs/{project_id}/logs/{log['id']}/equipment-records",
+        json=[_equipment_item(wbs_task_id=other_wbs["id"])],
+    )
+    assert response.status_code == 422
+    assert "不属于当前项目" in response.text
+
+
+def test_equipment_records_legacy_without_wbs(client: TestClient, project_id: str) -> None:
+    """未填写 WBS 的旧请求仍兼容，且不会被归入任何计划任务。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EQ-H")
+    task = _task(client, project_id, plan_id, "EQ-H", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "EQ-H 施工日志", "2026-02-11")
+    detail = _equipment_records(client, project_id, log["id"], [_equipment_item()])
+    assert detail["equipment_records"][0]["wbs_task_id"] is None
+    payload = _equipment_evidence(client, project_id, plan_id, task["id"])
+    assert payload["equipment_record_count"] == 0
+
+
+def test_equipment_records_other_wbs_not_attributed(client: TestClient, project_id: str) -> None:
+    """未关联 WBS 的设备投入不被按设备编号或名称错误归属。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EQ-I")
+    task = _task(client, project_id, plan_id, "EQ-I", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "EQ-I 施工日志", "2026-02-12")
+    _equipment_records(
+        client,
+        project_id,
+        log["id"],
+        [_equipment_item(equipment_no="EQ-SHARED-1", usage_location="A区")],
+    )
+    payload = _equipment_evidence(client, project_id, plan_id, task["id"])
+    assert payload["equipment_record_count"] == 0
+    assert "未找到关联 WBS 任务" in payload["equipment_traceability"]
+
+
+def test_execution_evidence_equipment_profile_missing(
+    client: TestClient, project_id: str
+) -> None:
+    """设备档案不存在时明确标记未关联设备档案。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EQ-J")
+    task = _task(client, project_id, plan_id, "EQ-J", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "EQ-J 施工日志", "2026-02-13")
+    _equipment_records(
+        client,
+        project_id,
+        log["id"],
+        [_equipment_item(wbs_task_id=wbs["id"], equipment_no="EQ-ORPHAN-1")],
+    )
+    payload = _equipment_evidence(client, project_id, plan_id, task["id"])
+    row = payload["equipment_records"][0]
+    assert row["profile_status"] == "unlinked"
+    assert row["profile"] is None
+    assert "未关联设备档案" in row["profile_unavailable_reason"]
+    assert payload["equipment_unlinked_profile_count"] == 1
+
+
+def test_execution_evidence_equipment_profile_unavailable(
+    client: TestClient, project_id: str
+) -> None:
+    """设备档案查询异常时标记不可查询，不伪装为未关联或空记录。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EQ-U")
+    task = _task(client, project_id, plan_id, "EQ-U", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "EQ-U 施工日志", "2026-02-14")
+    asset = _equipment_asset(client, project_id, "塔吊 U")
+    _equipment_records(client, project_id, log["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])])
+    repository = client.app.state.equipment_repository
+
+    def _broken(project: str, equipment_id: str) -> Any:
+        raise RuntimeError("设备仓储不可用")
+
+    repository.get_equipment = _broken  # type: ignore[method-assign]
+    payload = _equipment_evidence(client, project_id, plan_id, task["id"])
+    row = payload["equipment_records"][0]
+    assert row["profile_status"] == "unavailable"
+    assert row["profile"] is None
+    assert "设备档案暂不可查询" in row["profile_unavailable_reason"]
+    assert payload["equipment_unavailable_profile_count"] == 1
+    assert payload["equipment_linked_profile_count"] == 0
+    assert "设备档案暂不可查询" in payload["equipment_traceability"]
+
+
+def test_execution_evidence_equipment_lookup_failure_not_faked(project_id: str) -> None:
+    """设备投入查询异常时向上抛出，不伪装为空记录。"""
+
+    def _broken(project: str, wbs_task_id: str) -> Any:
+        raise RuntimeError("设备投入查询不可用")
+
+    repo, plan_id, task_id = _testing_repo(project_id, equipment_lookup=_broken)
+    with pytest.raises(RuntimeError, match="设备投入查询不可用"):
+        repo.execution_evidence(project_id, plan_id, task_id)
+
+
+def test_execution_evidence_equipment_decimal_precision(
+    client: TestClient, project_id: str
+) -> None:
+    """台班与使用时长保持 Decimal 原精度，不转浮点。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EQ-K")
+    task = _task(client, project_id, plan_id, "EQ-K", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "EQ-K 施工日志", "2026-02-15")
+    _equipment_records(
+        client,
+        project_id,
+        log["id"],
+        [
+            _equipment_item(wbs_task_id=wbs["id"], machine_shift="0.75", usage_hours="7.25"),
+            _equipment_item(wbs_task_id=wbs["id"], machine_shift="1.25", usage_hours="2.75"),
+        ],
+    )
+    payload = _equipment_evidence(client, project_id, plan_id, task["id"])
+    shifts = [row["machine_shift"] for row in payload["equipment_records"]]
+    hours = [row["usage_hours"] for row in payload["equipment_records"]]
+    assert all(isinstance(value, str) for value in shifts + hours)
+    assert Decimal(payload["equipment_total_machine_shift"]) == Decimal("2.000")
+    assert Decimal(payload["equipment_total_usage_hours"]) == Decimal("10.000")
+
+
+def test_execution_evidence_equipment_read_only(client: TestClient, project_id: str) -> None:
+    """查询前后设备档案、设备管理记录与施工日志均不变。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-EQ-L")
+    task = _task(client, project_id, plan_id, "EQ-L", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "EQ-L 施工日志", "2026-02-16")
+    asset = _equipment_asset(client, project_id, "塔吊 L")
+    _equipment_records(client, project_id, log["id"], [_equipment_item(asset, wbs_task_id=wbs["id"])])
+    equipment_before = _data(client.get(f"/api/v1/projects/{project_id}/equipment/equipment"))
+    log_before = _data(client.get(f"/api/v1/site-logs/{project_id}/logs/{log['id']}"))
+    tasks_before = _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks")))
+    payload = _equipment_evidence(client, project_id, plan_id, task["id"])
+    assert payload["equipment_record_count"] == 1
+    assert _data(client.get(f"/api/v1/projects/{project_id}/equipment/equipment")) == equipment_before
+    assert _data(client.get(f"/api/v1/site-logs/{project_id}/logs/{log['id']}")) == log_before
+    assert _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks"))) == tasks_before
+
+
+def test_execution_evidence_equipment_capability_missing(project_id: str) -> None:
+    """设备投入证据查询能力未接入时明确说明原因。"""
+    repo, plan_id, task_id = _testing_repo(project_id)
+    evidence = repo.execution_evidence(project_id, plan_id, task_id)
+    assert evidence.equipment_record_count == 0
+    assert evidence.equipment_records == []
+    assert "查询能力未接入" in evidence.equipment_traceability
+
+
+def test_execution_evidence_equipment_without_wbs_link(project_id: str) -> None:
+    """计划任务未关联 WBS 任务时明确说明，不按设备编号推断归属。"""
+    from app.modules.schedule import InMemoryScheduleRepository, ScheduleTask
+
+    repo = InMemoryScheduleRepository(
+        wbs_lookup=lambda project, task_id: pytest.fail("未关联 WBS 时不应校验 WBS"),
+        equipment_lookup=lambda project, wbs_task_id: pytest.fail("未关联 WBS 时不应查询设备"),
+    )
+    task = ScheduleTask(
+        id="task-036-n",
+        project_id=project_id,
+        plan_id="plan-036-n",
+        code="T-036-N",
+        name="未关联 WBS 任务",
+        wbs_task_id="",
+        wbs_task_code="",
+        wbs_task_name="",
+        duration_days=1,
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 1, 1),
+        status="not_started",
+        is_milestone=False,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        updated_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    evidence, traceability = repo._equipment_evidence(project_id, task)
+    assert evidence.record_count == 0
+    assert evidence.records == []
+    assert "未关联 WBS 任务" in traceability

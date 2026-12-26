@@ -101,6 +101,9 @@ from app.modules.projects import InMemoryProjectRepository
 from app.modules.quality import InMemoryQualityRepository
 from app.modules.safety import InMemorySafetyRepository
 from app.modules.schedule import (
+    EquipmentEvidence,
+    EquipmentEvidenceProfile,
+    EquipmentEvidenceRecord,
     ExecutionEvidenceBriefChange,
     ExecutionEvidenceBriefLog,
     ExecutionEvidenceBriefVisit,
@@ -1153,12 +1156,97 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allocations=allocations,
         )
 
+    # 设备实际投入证据：仅按施工日志设备投入记录的显式 wbs_task_id 匹配当前任务，
+    # 设备档案通过设备仓储只读查询，不改变设备状态、分配、维修或费用
+    def _equipment_evidence(project_id: str, wbs_task_id: str) -> EquipmentEvidence:
+        equipment_repository = app.state.equipment_repository
+        records: list[EquipmentEvidenceRecord] = []
+        log_ids: set[str] = set()
+        for log in app.state.site_log_repository.list_raw_logs(project_id):
+            if log.project_id != project_id:
+                continue
+            for item in log.equipment_records:
+                if item.wbs_task_id != wbs_task_id:
+                    continue
+                log_ids.add(log.id)
+                profile_status = "unlinked"
+                reason = ""
+                profile: EquipmentEvidenceProfile | None = None
+                if item.equipment_id:
+                    try:
+                        asset = equipment_repository.get_equipment(project_id, item.equipment_id)
+                    except NotFoundError:
+                        profile_status = "unlinked"
+                        reason = "设备档案不存在或不属于当前项目"
+                    except Exception as exc:
+                        profile_status = "unavailable"
+                        reason = f"设备档案暂不可查询：{exc}"
+                    else:
+                        profile_status = "linked"
+                        profile = EquipmentEvidenceProfile(
+                            equipment_id=asset.id,
+                            code=asset.code,
+                            name=asset.name,
+                            category=asset.category,
+                            model=asset.model,
+                            specification=asset.specification,
+                            unit=asset.unit,
+                            status=asset.status,
+                            location=asset.current_location,
+                            ownership=asset.source,
+                            owner_unit=asset.owner_unit,
+                        )
+                else:
+                    reason = "投入记录未关联设备档案"
+                records.append(
+                    EquipmentEvidenceRecord(
+                        usage_record_id=item.id,
+                        site_log_id=log.id,
+                        log_no=log.log_no,
+                        log_date=log.log_date,
+                        log_title=log.title,
+                        equipment_id=item.equipment_id,
+                        equipment_name=item.equipment_name,
+                        equipment_no=item.equipment_no,
+                        usage_location=item.usage_location,
+                        machine_shift=item.machine_shift,
+                        usage_hours=item.usage_hours,
+                        work_status=item.work_status,
+                        fault_status=item.fault_status,
+                        remark=item.remark,
+                        profile_status=profile_status,
+                        profile_unavailable_reason=reason,
+                        profile=profile,
+                    )
+                )
+        records.sort(key=lambda row: (row.log_date, row.log_no, row.usage_record_id), reverse=True)
+        return EquipmentEvidence(
+            log_count=len(log_ids),
+            record_count=len(records),
+            equipment_count=len(
+                {row.equipment_id for row in records if row.equipment_id}
+            ),
+            linked_profile_count=sum(1 for row in records if row.profile_status == "linked"),
+            unlinked_profile_count=sum(1 for row in records if row.profile_status == "unlinked"),
+            unavailable_profile_count=sum(
+                1 for row in records if row.profile_status == "unavailable"
+            ),
+            total_machine_shift=sum(
+                (row.machine_shift or Decimal("0") for row in records), Decimal("0")
+            ),
+            total_usage_hours=sum(
+                (row.usage_hours or Decimal("0") for row in records), Decimal("0")
+            ),
+            records=records,
+        )
+
     app.state.schedule_repository = InMemoryScheduleRepository(
         wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
         site_log_lookup=_site_log_evidence,
         wbs_history_lookup=_wbs_progress_evidence,
         testing_lookup=_testing_evidence,
         material_lookup=_material_evidence,
+        equipment_lookup=_equipment_evidence,
     )
 
     # 分包模块只通过只读查询关联 WBS、施工计划、质量、安全、劳务数据，不修改其它模块存储

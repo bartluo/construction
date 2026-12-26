@@ -171,6 +171,8 @@ class EquipmentInput(_NormalizedInput):
     usage_hours: Decimal | None = None
     work_status: str = Field(default="", max_length=200)
     fault_status: str = Field(default="", max_length=200)
+    # 该设备投入记录关联的 WBS 施工任务（证据追溯，不修改任务进度/设备状态/费用）
+    wbs_task_id: str | None = Field(default=None, max_length=64)
     remark: str = Field(default="", max_length=1000)
 
     @model_validator(mode="after")
@@ -325,6 +327,7 @@ class EquipmentRecord(BaseModel):
     usage_hours: Decimal | None = None
     work_status: str = ""
     fault_status: str = ""
+    wbs_task_id: str | None = None
     remark: str = ""
 
 
@@ -1190,6 +1193,8 @@ class InMemorySiteLogRepository:
             self._writable(self._require_log(project_id, log_id))
         for item in items:
             self._check_equipment(project_id, item.equipment_id)
+            # 每条设备投入记录可关联一个 WBS 任务，未填写时保持为空
+            self._check_wbs(project_id, item.wbs_task_id)
         with self._lock:
             self._require_project(project_id)
             log = self._require_log(project_id, log_id)

@@ -6,6 +6,7 @@ import { getScheduleExecutionDeviation, getScheduleTaskExecutionEvidence } from 
 import type {
   ScheduleExecutionDeviation,
   ScheduleExecutionEvidence,
+  ScheduleExecutionEvidenceEquipmentRecord,
   ScheduleExecutionEvidenceMaterialAllocation,
   ScheduleExecutionEvidenceProgress,
 } from "@/lib/api-client";
@@ -288,6 +289,88 @@ function MaterialEvidenceSection({ result }: { result: ScheduleExecutionEvidence
         </div>
       ) : (
         <Empty text="关联 WBS 任务暂无材料实际消耗证据" />
+      )}
+    </>
+  );
+}
+
+function equipmentProfileStatusLabel(row: ScheduleExecutionEvidenceEquipmentRecord): string {
+  if (row.profile_status === "linked") return "已关联设备档案";
+  if (row.profile_status === "unavailable") return "设备档案暂不可查询";
+  return "未关联设备档案";
+}
+
+function EquipmentEvidenceSection({ result }: { result: ScheduleExecutionEvidence }) {
+  const records = result.equipment_records ?? [];
+  const groups: { log: ScheduleExecutionEvidenceEquipmentRecord; items: ScheduleExecutionEvidenceEquipmentRecord[] }[] = [];
+  for (const record of records) {
+    const group = groups.find((item) => item.log.site_log_id === record.site_log_id);
+    if (group) {
+      group.items.push(record);
+    } else {
+      groups.push({ log: record, items: [record] });
+    }
+  }
+  return (
+    <>
+      <h4 className="text-sm font-medium text-slate-700">设备实际投入证据</h4>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="关联施工日志数量" value={result.equipment_log_count} />
+        <Metric label="设备投入记录数量" value={result.equipment_record_count} />
+        <Metric label="涉及设备数量" value={result.equipment_count} />
+        <Metric label="已关联设备档案数量" value={result.equipment_linked_profile_count} />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="未关联设备档案数量" value={result.equipment_unlinked_profile_count} />
+        <Metric label="设备档案不可查询数量" value={result.equipment_unavailable_profile_count} />
+        <Metric label="使用台班合计" value={result.equipment_total_machine_shift} />
+        <Metric label="使用时长合计" value={result.equipment_total_usage_hours} />
+      </div>
+      <p className="text-xs text-slate-500">{result.equipment_traceability}</p>
+      {records.length ? (
+        <div className="space-y-3">
+          {groups.map((group) => (
+            <div key={group.log.site_log_id} className="rounded-md border border-slate-200 p-3">
+              <div className="text-sm text-slate-700">
+                <span className="font-medium">{group.log.log_no}</span>
+                <span className="ml-2 text-xs text-slate-500">
+                  {dateValue(group.log.log_date)}｜{display(group.log.log_title)}
+                </span>
+              </div>
+              {group.items.map((row) => (
+                <div key={row.usage_record_id} className="mt-2 pl-2 text-xs text-slate-600">
+                  <div>
+                    投入记录 {row.usage_record_id}｜设备编号 {display(row.equipment_no)}｜设备名称{" "}
+                    {display(row.equipment_name)}｜使用地点 {display(row.usage_location)}
+                  </div>
+                  <div className="mt-1">
+                    使用台班 {display(row.machine_shift)}｜使用时长 {display(row.usage_hours)}｜工作状态{" "}
+                    {display(row.work_status)}｜故障状态 {display(row.fault_status)}｜备注{" "}
+                    {display(row.remark)}
+                  </div>
+                  <div className="mt-1">
+                    {row.profile_status === "linked" && row.profile ? (
+                      <span className="text-emerald-600">
+                        {equipmentProfileStatusLabel(row)}｜档案 {display(row.profile.code)}｜
+                        {display(row.profile.name)}｜类别 {display(row.profile.category)}｜状态{" "}
+                        {display(row.profile.status)}
+                      </span>
+                    ) : (
+                      <span className="text-amber-600">
+                        {equipmentProfileStatusLabel(row)}：{display(row.profile_unavailable_reason)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ))}
+          <p className="text-xs text-slate-500">
+            设备投入记录仅作为现场执行证据，不作为工程量、完成率或费用依据
+          </p>
+        </div>
+      ) : (
+        <Empty text="关联 WBS 任务暂无设备实际投入证据" />
       )}
     </>
   );
@@ -865,6 +948,7 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
                 )}
                 <TestingEvidenceSection result={evidence.result} />
                 <MaterialEvidenceSection result={evidence.result} />
+                <EquipmentEvidenceSection result={evidence.result} />
               </div>
             )}
           </SectionCard>

@@ -660,6 +660,17 @@ function executionEvidence(
     material_allocations: [],
     material_traceability:
       "未找到关联 WBS 任务 3.1 的材料实际消耗归集记录；材料消耗数量不作为工程量或完成率依据",
+    equipment_log_count: 0,
+    equipment_record_count: 0,
+    equipment_count: 0,
+    equipment_linked_profile_count: 0,
+    equipment_unlinked_profile_count: 0,
+    equipment_unavailable_profile_count: 0,
+    equipment_total_machine_shift: "0",
+    equipment_total_usage_hours: "0",
+    equipment_records: [],
+    equipment_traceability:
+      "未找到关联 WBS 任务 3.1 的设备投入记录；设备投入台班与时长不作为工程量或完成率依据",
     ...(override ?? {}),
   };
 }
@@ -2418,6 +2429,326 @@ describe("材料实际消耗证据（P1-INTEGRATION-035）", () => {
     await waitFor(() =>
       expect(within(panel).queryByText(/LOG-0035/)).not.toBeInTheDocument(),
     );
+  });
+});
+
+describe("设备实际投入证据（P1-INTEGRATION-036）", () => {
+  async function openEvidence(panel: HTMLElement, code = "T-LATE") {
+    fireEvent.click(await within(panel).findByLabelText(`查看 ${code} 现场执行证据`));
+  }
+
+  function equipmentProfile(overrides: Record<string, unknown> = {}) {
+    return {
+      equipment_id: "eq-1",
+      code: "EQ-036-1",
+      name: "塔吊 1 号",
+      category: "起重机械",
+      model: "QTZ80",
+      specification: "80t·m",
+      unit: "台",
+      status: "in_use",
+      location: "A区",
+      ownership: "owned",
+      owner_unit: "自有",
+      ...overrides,
+    };
+  }
+
+  function equipmentRow(overrides: Record<string, unknown> = {}) {
+    return {
+      usage_record_id: "eqr-1",
+      site_log_id: "log-1",
+      log_no: "LOG-0036",
+      log_date: "2026-04-01",
+      log_title: "主体施工日志",
+      equipment_id: "eq-1",
+      equipment_name: "塔吊 1 号",
+      equipment_no: "EQ-036-1",
+      usage_location: "A区三层",
+      machine_shift: "1.50",
+      usage_hours: "12.00",
+      work_status: "正常作业",
+      fault_status: "无故障",
+      remark: "现场投入",
+      profile_status: "linked",
+      profile_unavailable_reason: "",
+      profile: equipmentProfile(),
+      ...overrides,
+    };
+  }
+
+  function equipmentOverrides(records: Record<string, unknown>[], extra: Record<string, unknown> = {}) {
+    return {
+      equipment_log_count: new Set(records.map((row) => row.site_log_id)).size,
+      equipment_record_count: records.length,
+      equipment_count: new Set(records.map((row) => row.equipment_id)).size,
+      equipment_linked_profile_count: records.filter((row) => row.profile_status === "linked").length,
+      equipment_unlinked_profile_count: records.filter((row) => row.profile_status === "unlinked").length,
+      equipment_unavailable_profile_count: records.filter((row) => row.profile_status === "unavailable")
+        .length,
+      equipment_total_machine_shift: records
+        .reduce((total, row) => total + Number(row.machine_shift ?? 0), 0)
+        .toFixed(2),
+      equipment_total_usage_hours: records
+        .reduce((total, row) => total + Number(row.usage_hours ?? 0), 0)
+        .toFixed(2),
+      equipment_records: records,
+      equipment_traceability:
+        "设备实际投入按施工日志设备投入记录的显式 WBS 任务关联匹配；台班与使用时长仅为现场记录",
+      ...extra,
+    };
+  }
+
+  async function renderWithEquipment(
+    records: Record<string, unknown>[],
+    extra: Record<string, unknown> = {},
+  ) {
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(
+        executionEvidence("p1", "plan-1", "task-late", equipmentOverrides(records, extra)),
+      ),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    return panel;
+  }
+
+  it("设备投入证据正常展示日志、设备与状态", async () => {
+    const panel = await renderWithEquipment([equipmentRow()]);
+    expect(await within(panel).findByText("设备实际投入证据")).toBeInTheDocument();
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0036"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("投入记录 eqr-1");
+    expect(text).toContain("设备编号 EQ-036-1");
+    expect(text).toContain("设备名称 塔吊 1 号");
+    expect(text).toContain("使用地点 A区三层");
+    expect(text).toContain("工作状态 正常作业");
+    expect(text).toContain("故障状态 无故障");
+    expect(text).toContain("备注 现场投入");
+    expect(within(panel).getAllByText(/已关联设备档案/).length).toBeGreaterThan(0);
+    expect(text).toContain("不作为工程量");
+  });
+
+  it("多条设备投入记录逐条展示", async () => {
+    const panel = await renderWithEquipment([
+      equipmentRow(),
+      equipmentRow({
+        usage_record_id: "eqr-2",
+        equipment_id: "eq-2",
+        equipment_name: "挖掘机",
+        equipment_no: "EQ-036-2",
+        profile: equipmentProfile({ equipment_id: "eq-2", code: "EQ-036-2", name: "挖掘机" }),
+      }),
+    ]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("投入记录 eqr-1"));
+    await waitFor(() => expect(panel.textContent ?? "").toContain("投入记录 eqr-2"));
+    expect(within(panel).getAllByText(/已关联设备档案/).length).toBeGreaterThan(1);
+  });
+
+  it("多施工日志分组展示", async () => {
+    const panel = await renderWithEquipment([
+      equipmentRow(),
+      equipmentRow({
+        usage_record_id: "eqr-3",
+        site_log_id: "log-2",
+        log_no: "LOG-0037",
+        log_date: "2026-04-02",
+        log_title: "二次施工日志",
+        equipment_id: "eq-2",
+        equipment_name: "汽车吊",
+        equipment_no: "EQ-036-2",
+        profile: equipmentProfile({ equipment_id: "eq-2", code: "EQ-036-2", name: "汽车吊" }),
+      }),
+    ]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0036"));
+    expect(panel.textContent ?? "").toContain("LOG-0037");
+    expect(
+      within(panel).getByText(/涉及设备数量/).parentElement?.textContent,
+    ).toContain("2");
+  });
+
+  it("台班与使用时长按原精度展示", async () => {
+    const panel = await renderWithEquipment([
+      equipmentRow({ machine_shift: "0.75", usage_hours: "7.25" }),
+    ]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("使用台班 0.75"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("使用时长 7.25");
+    expect(text).toContain("0.75");
+    expect(within(panel).getByText(/使用台班合计/).parentElement?.textContent).toContain("0.75");
+  });
+
+  it("未关联设备档案时显示提示", async () => {
+    const panel = await renderWithEquipment([
+      equipmentRow({
+        equipment_id: null,
+        profile_status: "unlinked",
+        profile: null,
+        profile_unavailable_reason: "投入记录未关联设备档案",
+      }),
+    ]);
+    expect(
+      await within(panel).findByText(/未关联设备档案：投入记录未关联设备档案/),
+    ).toBeInTheDocument();
+  });
+
+  it("设备档案不存在时显示不可查询原因", async () => {
+    const panel = await renderWithEquipment([
+      equipmentRow({
+        profile_status: "unlinked",
+        profile: null,
+        profile_unavailable_reason: "设备档案不存在或不属于当前项目",
+      }),
+    ]);
+    expect(
+      await within(panel).findByText(/未关联设备档案：设备档案不存在或不属于当前项目/),
+    ).toBeInTheDocument();
+  });
+
+  it("设备档案查询异常时显示暂不可查询", async () => {
+    const panel = await renderWithEquipment([
+      equipmentRow({
+        profile_status: "unavailable",
+        profile: null,
+        profile_unavailable_reason: "设备档案暂不可查询：设备仓储不可用",
+      }),
+    ]);
+    expect(await within(panel).findByText(/设备档案暂不可查询/)).toBeInTheDocument();
+    expect(panel.textContent ?? "").toContain("设备仓储不可用");
+  });
+
+  it("无设备投入证据时显示空状态", async () => {
+    const panel = await renderWithEquipment([], {
+      equipment_traceability:
+        "未找到关联 WBS 任务 3.1 的设备投入记录；设备投入台班与时长不作为工程量或完成率依据",
+    });
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无设备实际投入证据"),
+    ).toBeInTheDocument();
+  });
+
+  it("设备证据查询失败时提供重试", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockRejectedValueOnce(
+      new Error("设备投入查询失败"),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText(/设备投入查询失败/)).toBeInTheDocument();
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(
+        executionEvidence("p1", "plan-1", "task-late", equipmentOverrides([equipmentRow()])),
+      ),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "重试查询现场执行证据" }));
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0036"));
+  });
+
+  it("项目切换时清空旧设备证据", async () => {
+    const panel = await renderWithEquipment([equipmentRow()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0036"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    fireEvent.change(screen.getByLabelText("选择计划项目"), { target: { value: "p2" } });
+    const next = openTab("执行偏差分析");
+    expect(await within(next).findByText(/第二项目偏差任务/)).toBeInTheDocument();
+    expect(within(next).queryByText(/LOG-0036/)).not.toBeInTheDocument();
+  });
+
+  it("任务切换时清空旧设备证据", async () => {
+    const panel = await renderWithEquipment([equipmentRow()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0036"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    await openEvidence(panel, "T-LACK");
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无设备实际投入证据"),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByText(/LOG-0036/)).not.toBeInTheDocument();
+  });
+
+  it("迟到设备证据响应不覆盖当前任务", async () => {
+    let releaseFirst: (() => void) | undefined;
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirst = () =>
+            resolve(
+              envelope(
+                executionEvidence(
+                  "p1",
+                  "plan-1",
+                  "task-late",
+                  equipmentOverrides([equipmentRow()]),
+                ),
+              ),
+            );
+        }),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    await openEvidence(panel, "T-LACK");
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无设备实际投入证据"),
+    ).toBeInTheDocument();
+    releaseFirst?.();
+    await waitFor(() =>
+      expect(within(panel).queryByText(/LOG-0036/)).not.toBeInTheDocument(),
+    );
+  });
+
+  it("未关联 WBS 的设备投入不归入计划任务", async () => {
+    const panel = await renderWithEquipment([], {
+      equipment_record_count: 0,
+      equipment_records: [],
+      equipment_traceability:
+        "未找到关联 WBS 任务 3.1 的设备投入记录；未关联 WBS 的设备投入记录不计入任何计划任务",
+    });
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无设备实际投入证据"),
+    ).toBeInTheDocument();
+    expect(panel.textContent ?? "").toContain("未关联 WBS 的设备投入记录不计入任何计划任务");
+  });
+
+  it("032—035 既有分区无回归", async () => {
+    const panel = await renderWithEquipment([equipmentRow()], {
+      testing_plans: [
+        {
+          plan_id: "tp-1",
+          plan_no: "TP-036",
+          wbs_task_id: "wbs-1",
+          wbs_task_code: "3.1",
+          test_category: "混凝土",
+          test_item: "抗压强度",
+          status: "active",
+          samples: [],
+        },
+      ],
+      material_logs: [
+        {
+          site_log_id: "log-1",
+          log_no: "LOG-0036",
+          log_date: "2026-04-01",
+          status: "submitted",
+          title: "主体施工日志",
+          construction_location: "A区",
+          usages: [],
+        },
+      ],
+      material_site_log_count: 1,
+    });
+    expect(await within(panel).findByText("施工日志证据")).toBeInTheDocument();
+    expect(within(panel).getByText("WBS 进度填报历史")).toBeInTheDocument();
+    expect(within(panel).getByText("工程试验检测证据")).toBeInTheDocument();
+    expect(within(panel).getByText("材料实际消耗证据")).toBeInTheDocument();
+    expect(within(panel).getByText("设备实际投入证据")).toBeInTheDocument();
+    expect(panel.textContent ?? "").toContain("TP-036");
   });
 });
 
