@@ -4460,3 +4460,590 @@ def test_execution_evidence_labor_capability_missing(project_id: str) -> None:
     assert evidence.labor_record_count == 0
     assert evidence.labor_records == []
     assert "查询能力未接入" in evidence.labor_traceability
+
+
+# ---------------------------------------------------------------------------
+# P1-INTEGRATION-038：安全检查与隐患整改证据联动
+# ---------------------------------------------------------------------------
+
+SAFETY_BASE = "/api/v1/projects"
+
+
+def _safety_url(project_id: str, suffix: str = "") -> str:
+    return f"{SAFETY_BASE}/{project_id}/safety{suffix}"
+
+
+def _safety_inspection(
+    client: TestClient, project_id: str, *, items: list[dict[str, Any]] | None = None, **extra: Any
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "title": "主体结构安全综合检查",
+        "type": "comprehensive",
+        "area": "主体结构区",
+        "location": "三层东侧",
+        "inspector": "安全员王五",
+        "inspected_at": datetime(2026, 6, 1, 9, tzinfo=UTC).isoformat(),
+        "items": items
+        if items is not None
+        else [
+            {"name": "临边防护", "result": "qualified"},
+            {"name": "安全网挂设", "result": "unqualified", "note": "破损未更换"},
+        ],
+        "description": "节前安全综合检查",
+        **extra,
+    }
+    return dict(_data(client.post(_safety_url(project_id, "/inspections"), json=payload), 201))
+
+
+def _safety_issue(client: TestClient, project_id: str, **extra: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "title": "临边防护栏杆缺失",
+        "type": "fall",
+        "severity": "major",
+        "location": "三层临边",
+        "description": "防护栏杆缺失一段，安全网破损",
+        "responsible_unit": "土建一队",
+        "responsible_person": "张三",
+        "rectification_deadline": "2026-06-20",
+        "discovered_at": "2026-06-01",
+        **extra,
+    }
+    return dict(_data(client.post(_safety_url(project_id, "/issues"), json=payload), 201))
+
+
+def _safety_rectification(
+    client: TestClient, project_id: str, issue_id: str, **extra: Any
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "responsible_unit": "土建一队",
+        "responsible_person": "张三",
+        "deadline": "2026-06-18",
+        "requirement": "补齐临边防护栏杆并更换破损安全网",
+        "measures": "加装 1.2m 高防护栏杆",
+        **extra,
+    }
+    response = client.post(
+        _safety_url(project_id, f"/issues/{issue_id}/rectifications"), json=payload
+    )
+    return dict(_data(response, 201))
+
+
+def _safety_submit(client: TestClient, project_id: str, rectification_id: str) -> dict[str, Any]:
+    payload = {
+        "operator": "张三",
+        "completion_description": "已补齐防护栏杆并更换安全网",
+        "completion_result": "符合规范要求",
+        "completed_at": datetime(2026, 6, 10, 10, tzinfo=UTC).isoformat(),
+    }
+    return dict(
+        _data(
+            client.post(
+                _safety_url(project_id, f"/rectifications/{rectification_id}/submit"), json=payload
+            )
+        )
+    )
+
+
+def _safety_review(
+    client: TestClient, project_id: str, issue_id: str, result: str = "passed", **extra: Any
+) -> dict[str, Any]:
+    payload = {
+        "reviewer": "复查员赵六",
+        "reviewed_at": "2026-06-12",
+        "result": result,
+        "opinion": "复查通过" if result == "passed" else "防护高度不足，退回整改",
+        **extra,
+    }
+    response = client.post(_safety_url(project_id, f"/issues/{issue_id}/reviews"), json=payload)
+    return dict(_data(response, 201))
+
+
+def _safety_evidence(
+    client: TestClient, project_id: str, plan_id: str, task_id: str
+) -> dict[str, Any]:
+    return dict(_data(_evidence(client, project_id, plan_id, task_id)))
+
+
+def _safety_snapshot(client: TestClient, project_id: str) -> dict[str, Any]:
+    return {
+        name: list(
+            _data(client.get(_safety_url(project_id, f"/{name}"), params={"limit": 100}))
+        )
+        for name in ("inspections", "issues", "rectifications", "reviews")
+    }
+
+
+def test_execution_evidence_safety_inspection_explicit_link(
+    client: TestClient, project_id: str
+) -> None:
+    """显式 WBS 关联的安全检查记录通过执行证据接口返回真实字段。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-A")
+    task = _task(client, project_id, plan_id, "SF-A", wbs["id"], start=0, end=10)
+    inspection = _safety_inspection(client, project_id, wbs_task_id=wbs["id"])
+    payload = _safety_evidence(client, project_id, plan_id, task["id"])
+    assert payload["safety_inspection_count"] == 1
+    assert payload["safety_issue_count"] == 0
+    row = payload["safety_inspections"][0]
+    assert row["inspection_id"] == inspection["id"]
+    assert row["inspection_code"] == inspection["code"]
+    assert row["title"] == "主体结构安全综合检查"
+    assert row["inspection_type"] == "comprehensive"
+    assert row["area"] == "主体结构区"
+    assert row["location"] == "三层东侧"
+    assert row["inspector"] == "安全员王五"
+    assert row["result"] == "unqualified"
+    assert row["item_count"] == 2
+    assert row["unqualified_item_count"] == 1
+    assert "安全网挂设：unqualified" in row["content"]
+    assert payload["safety_unqualified_inspection_count"] == 1
+    assert "检查通过不代表隐患已整改" in payload["safety_traceability"]
+
+
+def test_execution_evidence_safety_issue_explicit_link(client: TestClient, project_id: str) -> None:
+    """显式 WBS 关联的隐患及其整改、复查记录通过执行证据接口返回。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-B")
+    task = _task(client, project_id, plan_id, "SF-B", wbs["id"], start=0, end=10)
+    inspection = _safety_inspection(client, project_id, wbs_task_id=wbs["id"])
+    issue = _safety_issue(
+        client, project_id, wbs_task_id=wbs["id"], inspection_id=inspection["id"]
+    )
+    rectification = _safety_rectification(client, project_id, issue["id"])
+    payload = _safety_evidence(client, project_id, plan_id, task["id"])
+    assert payload["safety_issue_count"] == 1
+    row = payload["safety_issues"][0]
+    assert row["issue_id"] == issue["id"]
+    assert row["issue_code"] == issue["code"]
+    assert row["title"] == "临边防护栏杆缺失"
+    assert row["description"] == "防护栏杆缺失一段，安全网破损"
+    assert row["severity"] == "major"
+    assert row["location"] == "三层临边"
+    assert row["status"] == "rectifying"
+    assert row["responsible_unit"] == "土建一队"
+    assert row["responsible_person"] == "张三"
+    assert row["rectification_deadline"] == "2026-06-20"
+    assert row["inspection_id"] == inspection["id"]
+    assert row["inspection_code"] == inspection["code"]
+    assert row["closed_by_review"] is False
+    assert len(row["rectifications"]) == 1
+    rec = row["rectifications"][0]
+    assert rec["rectification_id"] == rectification["id"]
+    assert rec["rectification_code"] == rectification["code"]
+    assert rec["responsible_unit"] == "土建一队"
+    assert rec["requirement"] == "补齐临边防护栏杆并更换破损安全网"
+    assert rec["deadline"] == "2026-06-18"
+    assert rec["status"] == "pending"
+    assert row["reviews"] == []
+    assert payload["safety_rectification_count"] == 1
+    assert payload["safety_open_issue_count"] == 1
+    assert payload["safety_closed_issue_count"] == 0
+    assert "未闭环隐患" in payload["safety_traceability"]
+
+
+def test_execution_evidence_safety_multi_inspections(client: TestClient, project_id: str) -> None:
+    """同一任务多条安全检查记录逐条保留，不合并。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-C")
+    task = _task(client, project_id, plan_id, "SF-C", wbs["id"], start=0, end=10)
+    first = _safety_inspection(
+        client,
+        project_id,
+        wbs_task_id=wbs["id"],
+        title="日常巡查",
+        type="daily",
+        inspected_at=datetime(2026, 6, 1, 8, tzinfo=UTC).isoformat(),
+        items=[{"name": "临边防护", "result": "qualified"}],
+    )
+    second = _safety_inspection(
+        client,
+        project_id,
+        wbs_task_id=wbs["id"],
+        title="专项检查",
+        type="special",
+        inspected_at=datetime(2026, 6, 2, 8, tzinfo=UTC).isoformat(),
+        items=[{"name": "安全网", "result": "unqualified", "note": "破损"}],
+    )
+    payload = _safety_evidence(client, project_id, plan_id, task["id"])
+    assert payload["safety_inspection_count"] == 2
+    codes = [row["inspection_code"] for row in payload["safety_inspections"]]
+    assert set(codes) == {first["code"], second["code"]}
+    # 按检查时间倒序，最新在前
+    assert codes[0] == second["code"]
+    results = {row["inspection_code"]: row["result"] for row in payload["safety_inspections"]}
+    assert results[first["code"]] == "qualified"
+    assert results[second["code"]] == "unqualified"
+    assert payload["safety_unqualified_inspection_count"] == 1
+
+
+def test_execution_evidence_safety_multi_issues(client: TestClient, project_id: str) -> None:
+    """同一任务多个隐患记录及其整改逐条保留。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-D")
+    task = _task(client, project_id, plan_id, "SF-D", wbs["id"], start=0, end=10)
+    first = _safety_issue(client, project_id, wbs_task_id=wbs["id"], title="临边防护缺失")
+    second = _safety_issue(
+        client,
+        project_id,
+        wbs_task_id=wbs["id"],
+        title="配电箱未上锁",
+        type="electric",
+        severity="critical",
+        location="二层配电间",
+    )
+    _safety_rectification(client, project_id, first["id"])
+    _safety_rectification(
+        client,
+        project_id,
+        second["id"],
+        requirement="配电箱加锁并设置警示标识",
+        responsible_unit="机电队",
+    )
+    payload = _safety_evidence(client, project_id, plan_id, task["id"])
+    assert payload["safety_issue_count"] == 2
+    titles = {row["title"] for row in payload["safety_issues"]}
+    assert titles == {"临边防护缺失", "配电箱未上锁"}
+    by_title = {row["title"]: row for row in payload["safety_issues"]}
+    assert by_title["配电箱未上锁"]["severity"] == "critical"
+    assert by_title["配电箱未上锁"]["location"] == "二层配电间"
+    assert len(by_title["临边防护缺失"]["rectifications"]) == 1
+    assert len(by_title["配电箱未上锁"]["rectifications"]) == 1
+    assert payload["safety_rectification_count"] == 2
+    assert payload["safety_open_issue_count"] == 2
+
+
+def test_execution_evidence_safety_rectification_and_review_separate(
+    client: TestClient, project_id: str
+) -> None:
+    """整改状态与复查结果分别展示：提交整改不等同复查通过。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-E")
+    task = _task(client, project_id, plan_id, "SF-E", wbs["id"], start=0, end=10)
+    submitted_issue = _safety_issue(client, project_id, wbs_task_id=wbs["id"], title="已提交未复查")
+    rec = _safety_rectification(client, project_id, submitted_issue["id"])
+    _safety_submit(client, project_id, rec["id"])
+    closed_issue = _safety_issue(client, project_id, wbs_task_id=wbs["id"], title="已复查通过")
+    closed_rec = _safety_rectification(client, project_id, closed_issue["id"])
+    _safety_submit(client, project_id, closed_rec["id"])
+    review = _safety_review(client, project_id, closed_issue["id"], "passed")
+    payload = _safety_evidence(client, project_id, plan_id, task["id"])
+    assert payload["safety_issue_count"] == 2
+    assert payload["safety_submitted_rectification_count"] == 1
+    assert payload["safety_passed_rectification_count"] == 1
+    assert payload["safety_review_count"] == 1
+    assert payload["safety_passed_review_count"] == 1
+    assert payload["safety_closed_issue_count"] == 1
+    assert payload["safety_open_issue_count"] == 1
+    by_title = {row["title"]: row for row in payload["safety_issues"]}
+    submitted_row = by_title["已提交未复查"]
+    assert submitted_row["status"] == "pending_review"
+    assert submitted_row["rectifications"][0]["status"] == "submitted"
+    assert submitted_row["reviews"] == []
+    assert submitted_row["closed_by_review"] is False
+    closed_row = by_title["已复查通过"]
+    assert closed_row["status"] == "closed"
+    assert closed_row["rectifications"][0]["status"] == "passed"
+    assert closed_row["rectifications"][0]["completed_at"] is not None
+    assert len(closed_row["reviews"]) == 1
+    assert closed_row["reviews"][0]["review_id"] == review["id"]
+    assert closed_row["reviews"][0]["review_code"] == review["code"]
+    assert closed_row["reviews"][0]["result"] == "passed"
+    assert closed_row["reviews"][0]["opinion"] == "复查通过"
+    assert closed_row["closed_by_review"] is True
+
+
+def test_execution_evidence_safety_failed_review_not_closed(
+    client: TestClient, project_id: str
+) -> None:
+    """复查不通过的隐患不显示为闭环。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-F")
+    task = _task(client, project_id, plan_id, "SF-F", wbs["id"], start=0, end=10)
+    issue = _safety_issue(client, project_id, wbs_task_id=wbs["id"])
+    rec = _safety_rectification(client, project_id, issue["id"])
+    _safety_submit(client, project_id, rec["id"])
+    _safety_review(client, project_id, issue["id"], "failed")
+    payload = _safety_evidence(client, project_id, plan_id, task["id"])
+    row = payload["safety_issues"][0]
+    assert row["status"] != "closed"
+    assert row["closed_by_review"] is False
+    assert row["reviews"][0]["result"] == "failed"
+    assert payload["safety_passed_review_count"] == 0
+    assert payload["safety_closed_issue_count"] == 0
+    assert payload["safety_open_issue_count"] == 1
+
+
+def test_execution_evidence_safety_wbs_isolation(client: TestClient, project_id: str) -> None:
+    """同一项目不同 WBS 任务的安全记录互相隔离。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs_a = _wbs(client, project_id, "WBS-SF-G1")
+    wbs_b = _wbs(client, project_id, "WBS-SF-G2")
+    task_a = _task(client, project_id, plan_id, "SF-G1", wbs_a["id"], start=0, end=10)
+    task_b = _task(client, project_id, plan_id, "SF-G2", wbs_b["id"], start=0, end=10)
+    inspection_a = _safety_inspection(
+        client, project_id, wbs_task_id=wbs_a["id"], title="A 任务检查"
+    )
+    inspection_b = _safety_inspection(
+        client, project_id, wbs_task_id=wbs_b["id"], title="B 任务检查"
+    )
+    _safety_issue(client, project_id, wbs_task_id=wbs_a["id"], title="A 任务隐患")
+    _safety_issue(client, project_id, wbs_task_id=wbs_b["id"], title="B 任务隐患")
+    payload_a = _safety_evidence(client, project_id, plan_id, task_a["id"])
+    payload_b = _safety_evidence(client, project_id, plan_id, task_b["id"])
+    assert [row["inspection_code"] for row in payload_a["safety_inspections"]] == [
+        inspection_a["code"]
+    ]
+    assert [row["title"] for row in payload_a["safety_issues"]] == ["A 任务隐患"]
+    assert [row["inspection_code"] for row in payload_b["safety_inspections"]] == [
+        inspection_b["code"]
+    ]
+    assert [row["title"] for row in payload_b["safety_issues"]] == ["B 任务隐患"]
+
+
+def test_execution_evidence_safety_project_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    """不同项目的安全记录互相隔离。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-H")
+    task = _task(client, project_id, plan_id, "SF-H", wbs["id"], start=0, end=10)
+    other_wbs = _wbs(client, other_project_id, "WBS-SF-H2")
+    _safety_inspection(client, other_project_id, wbs_task_id=other_wbs["id"])
+    _safety_issue(client, other_project_id, wbs_task_id=other_wbs["id"])
+    payload = _safety_evidence(client, project_id, plan_id, task["id"])
+    assert payload["safety_inspection_count"] == 0
+    assert payload["safety_issue_count"] == 0
+    assert payload["safety_inspections"] == []
+    assert payload["safety_issues"] == []
+    assert "未找到关联 WBS 任务" in payload["safety_traceability"]
+    # 其他项目任务不可通过本项目计划访问
+    response = client.get(
+        _url(project_id, f"/plans/{plan_id}/tasks/{task['id']}/execution-evidence")
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["project_id"] == project_id
+
+
+def test_safety_inspection_reject_missing_wbs(client: TestClient, project_id: str) -> None:
+    """不存在的 WBS 任务拒绝安全检查关联，且不留下部分记录。"""
+    before = _safety_snapshot(client, project_id)
+    response = client.post(
+        _safety_url(project_id, "/inspections"),
+        json={
+            "title": "非法关联检查",
+            "type": "daily",
+            "inspector": "安全员",
+            "inspected_at": datetime(2026, 6, 1, 9, tzinfo=UTC).isoformat(),
+            "items": [{"name": "临边防护", "result": "qualified"}],
+            "wbs_task_id": "wbs-not-exist-038",
+        },
+    )
+    # WBS 只读校验经 task_repository.get 抛出 NotFoundError，API 统一返回 404
+    assert response.status_code == 404
+    assert "WBS" in response.text
+    assert _safety_snapshot(client, project_id) == before
+
+
+def test_safety_issue_reject_missing_wbs(client: TestClient, project_id: str) -> None:
+    """不存在的 WBS 任务拒绝隐患关联，且不留下部分记录。"""
+    before = _safety_snapshot(client, project_id)
+    response = client.post(
+        _safety_url(project_id, "/issues"),
+        json={
+            "title": "非法关联隐患",
+            "type": "fall",
+            "severity": "minor",
+            "location": "三层",
+            "responsible_unit": "土建一队",
+            "responsible_person": "张三",
+            "rectification_deadline": "2026-06-20",
+            "wbs_task_id": "wbs-not-exist-038",
+        },
+    )
+    # WBS 只读校验经 task_repository.get 抛出 NotFoundError，API 统一返回 404
+    assert response.status_code == 404
+    assert "WBS" in response.text
+    assert _safety_snapshot(client, project_id) == before
+
+
+def test_safety_records_reject_cross_project_wbs(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    """跨项目 WBS 任务拒绝安全检查与隐患关联。"""
+    other_wbs = _wbs(client, other_project_id, "WBS-SF-I2")
+    inspection = client.post(
+        _safety_url(project_id, "/inspections"),
+        json={
+            "title": "跨项目检查",
+            "type": "daily",
+            "inspector": "安全员",
+            "inspected_at": datetime(2026, 6, 1, 9, tzinfo=UTC).isoformat(),
+            "items": [{"name": "临边防护", "result": "qualified"}],
+            "wbs_task_id": other_wbs["id"],
+        },
+    )
+    assert inspection.status_code == 404
+    assert "WBS" in inspection.text
+    issue = client.post(
+        _safety_url(project_id, "/issues"),
+        json={
+            "title": "跨项目隐患",
+            "type": "fall",
+            "severity": "minor",
+            "location": "三层",
+            "responsible_unit": "土建一队",
+            "responsible_person": "张三",
+            "rectification_deadline": "2026-06-20",
+            "wbs_task_id": other_wbs["id"],
+        },
+    )
+    assert issue.status_code == 404
+    assert "WBS" in issue.text
+    assert _safety_snapshot(client, project_id)["inspections"] == []
+    assert _safety_snapshot(client, project_id)["issues"] == []
+
+
+def test_execution_evidence_safety_legacy_without_wbs(client: TestClient, project_id: str) -> None:
+    """旧记录未填写 WBS 时兼容，且不归入任何计划任务。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-J")
+    task = _task(client, project_id, plan_id, "SF-J", wbs["id"], start=0, end=10)
+    inspection = _safety_inspection(client, project_id)
+    issue = _safety_issue(client, project_id)
+    assert inspection["wbs_task_id"] is None
+    assert issue["wbs_task_id"] is None
+    payload = _safety_evidence(client, project_id, plan_id, task["id"])
+    assert payload["safety_inspection_count"] == 0
+    assert payload["safety_issue_count"] == 0
+
+
+def test_execution_evidence_safety_unlinked_not_attributed(
+    client: TestClient, project_id: str
+) -> None:
+    """未关联 WBS 的记录不按检查名称、隐患描述、责任班组或区域错误归属。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-K")
+    task = _task(client, project_id, plan_id, "SF-K", wbs["id"], start=0, end=10)
+    _safety_inspection(
+        client,
+        project_id,
+        title="主体结构安全综合检查",
+        area="主体结构区",
+        location="三层东侧",
+    )
+    _safety_issue(
+        client,
+        project_id,
+        title="临边防护栏杆缺失",
+        location="三层临边",
+        responsible_unit="一公司",
+    )
+    payload = _safety_evidence(client, project_id, plan_id, task["id"])
+    assert payload["safety_inspection_count"] == 0
+    assert payload["safety_issue_count"] == 0
+    assert "缺少记录不代表该任务安全合格" in payload["safety_traceability"]
+
+
+def test_execution_evidence_safety_lookup_failure_not_faked(project_id: str) -> None:
+    """安全检查与隐患整改查询异常时向上抛出，不伪装为空记录或检查通过。"""
+
+    def _broken(project: str, wbs_task_id: str) -> Any:
+        raise RuntimeError("安全仓储不可用")
+
+    repo, plan_id, task_id = _testing_repo(project_id, safety_lookup=_broken)
+    with pytest.raises(RuntimeError, match="安全仓储不可用"):
+        repo.execution_evidence(project_id, plan_id, task_id)
+
+
+def test_execution_evidence_safety_capability_missing(project_id: str) -> None:
+    """安全检查证据查询能力未接入时明确说明原因。"""
+    repo, plan_id, task_id = _testing_repo(project_id)
+    evidence = repo.execution_evidence(project_id, plan_id, task_id)
+    assert evidence.safety_inspection_count == 0
+    assert evidence.safety_issues == []
+    assert "查询能力未接入" in evidence.safety_traceability
+
+
+def test_execution_evidence_safety_read_only(client: TestClient, project_id: str) -> None:
+    """查询前后安全检查、隐患、整改与复查记录均不变。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-L")
+    task = _task(client, project_id, plan_id, "SF-L", wbs["id"], start=0, end=10)
+    _safety_inspection(client, project_id, wbs_task_id=wbs["id"])
+    issue = _safety_issue(client, project_id, wbs_task_id=wbs["id"])
+    rec = _safety_rectification(client, project_id, issue["id"])
+    _safety_submit(client, project_id, rec["id"])
+    before = _safety_snapshot(client, project_id)
+    payload = _safety_evidence(client, project_id, plan_id, task["id"])
+    assert payload["safety_inspection_count"] == 1
+    assert payload["safety_issue_count"] == 1
+    after = _safety_snapshot(client, project_id)
+    assert after == before
+    # 隐患仍处于待复查，未被查询自动关闭
+    issue_after = _data(client.get(_safety_url(project_id, f"/issues/{issue['id']}")))
+    assert issue_after["status"] == "pending_review"
+
+
+def test_execution_evidence_safety_open_issue_not_closed(
+    client: TestClient, project_id: str
+) -> None:
+    """未整改完成的隐患不显示为已闭环，也不计入已复查通过。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-M")
+    task = _task(client, project_id, plan_id, "SF-M", wbs["id"], start=0, end=10)
+    issue = _safety_issue(client, project_id, wbs_task_id=wbs["id"])
+    _safety_rectification(client, project_id, issue["id"])
+    payload = _safety_evidence(client, project_id, plan_id, task["id"])
+    row = payload["safety_issues"][0]
+    assert row["status"] == "rectifying"
+    assert row["closed_at"] is None
+    assert row["closed_by_review"] is False
+    assert row["rectifications"][0]["status"] == "pending"
+    assert row["rectifications"][0]["completed_at"] is None
+    assert payload["safety_closed_issue_count"] == 0
+    assert payload["safety_passed_review_count"] == 0
+
+
+def test_execution_evidence_safety_json_response(client: TestClient, project_id: str) -> None:
+    """真实 TestClient 调用执行证据接口，校验最终 JSON 中的安全证据分区。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-SF-N")
+    task = _task(client, project_id, plan_id, "SF-N", wbs["id"], start=0, end=10)
+    inspection = _safety_inspection(client, project_id, wbs_task_id=wbs["id"])
+    issue = _safety_issue(
+        client, project_id, wbs_task_id=wbs["id"], inspection_id=inspection["id"]
+    )
+    rec = _safety_rectification(client, project_id, issue["id"])
+    _safety_submit(client, project_id, rec["id"])
+    _safety_review(client, project_id, issue["id"], "passed")
+    response = _evidence(client, project_id, plan_id, task["id"])
+    assert response.status_code == 200
+    body = response.json()
+    assert body["notice"]
+    data = body["data"]
+    assert data["project_id"] == project_id
+    assert data["plan_id"] == plan_id
+    assert data["task_id"] == task["id"]
+    assert data["safety_inspection_count"] == 1
+    assert data["safety_issue_count"] == 1
+    assert data["safety_closed_issue_count"] == 1
+    assert data["safety_review_count"] == 1
+    assert data["safety_passed_review_count"] == 1
+    inspection_json = data["safety_inspections"][0]
+    assert inspection_json["inspection_code"] == inspection["code"]
+    issue_json = data["safety_issues"][0]
+    assert issue_json["issue_code"] == issue["code"]
+    assert issue_json["rectifications"][0]["rectification_code"] == rec["code"]
+    assert issue_json["reviews"][0]["result"] == "passed"
+    assert issue_json["closed_by_review"] is True
+    assert "safety_traceability" in data
+    # 既有 032—037 分区字段保持存在
+    for key in (
+        "logs",
+        "progress_records",
+        "testing_plans",
+        "material_logs",
+        "equipment_records",
+        "labor_records",
+    ):
+        assert key in data

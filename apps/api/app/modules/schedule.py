@@ -1041,6 +1041,106 @@ LaborEvidenceLookup = Callable[[str, str], LaborEvidence]
 """按项目与 WBS 任务读取劳务实际投入证据只读快照。"""
 
 
+class SafetyEvidenceInspection(BaseModel):
+    """一条安全检查记录只读快照：仅用于证据追溯，不改变检查结论或状态。"""
+
+    inspection_id: str
+    inspection_code: str
+    title: str
+    inspection_type: str
+    area: str
+    location: str
+    inspector: str
+    inspected_at: datetime
+    content: str
+    item_count: int
+    unqualified_item_count: int
+    result: str
+    issue_count: int
+    site_log_id: str | None = None
+    hazard_id: str | None = None
+
+
+class SafetyEvidenceRectification(BaseModel):
+    """一条安全隐患整改记录只读快照：提交整改不等同于复查通过。"""
+
+    rectification_id: str
+    rectification_code: str
+    responsible_unit: str
+    responsible_person: str
+    requirement: str
+    measures: str
+    deadline: date
+    status: str
+    completed_at: datetime | None = None
+    completion_description: str = ""
+    completion_result: str = ""
+    returned_count: int = 0
+    return_reason: str = ""
+
+
+class SafetyEvidenceReview(BaseModel):
+    """一条安全隐患复查记录只读快照：复查结论仅作原始记录展示。"""
+
+    review_id: str
+    review_code: str
+    rectification_id: str
+    reviewer: str
+    reviewed_at: date
+    result: str
+    opinion: str
+
+
+class SafetyEvidenceIssue(BaseModel):
+    """一条安全隐患及其整改、复查记录只读快照。
+
+    隐患、整改与复查分别独立展示：检查结论合格不代表隐患已整改，
+    提交整改不代表复查通过，只有复查通过的整改才标记为已闭环。
+    """
+
+    issue_id: str
+    issue_code: str
+    title: str
+    issue_type: str
+    description: str
+    severity: str
+    location: str
+    status: str
+    responsible_unit: str
+    responsible_person: str
+    rectification_deadline: date
+    discovered_at: date
+    inspection_id: str | None = None
+    inspection_code: str = ""
+    hazard_id: str | None = None
+    closed_at: datetime | None = None
+    closed_by_review: bool = False
+    rectifications: list[SafetyEvidenceRectification]
+    reviews: list[SafetyEvidenceReview]
+
+
+class SafetyEvidence(BaseModel):
+    """WBS 任务的安全检查与隐患整改证据只读快照。"""
+
+    inspection_count: int
+    unqualified_inspection_count: int
+    issue_count: int
+    closed_issue_count: int
+    open_issue_count: int
+    rectification_count: int
+    submitted_rectification_count: int
+    passed_rectification_count: int
+    review_count: int
+    passed_review_count: int
+    inspections: list[SafetyEvidenceInspection]
+    issues: list[SafetyEvidenceIssue]
+    traceability: str = ""
+
+
+SafetyEvidenceLookup = Callable[[str, str], SafetyEvidence]
+"""按项目与 WBS 任务读取安全检查与隐患整改证据只读快照。"""
+
+
 class ExecutionEvidence(BaseModel):
     """计划任务的现场执行证据：施工日志、WBS 进度历史与工程试验检测，仅作追溯展示。"""
 
@@ -1110,6 +1210,19 @@ class ExecutionEvidence(BaseModel):
     labor_unavailable_team_count: int
     labor_records: list[LaborEvidenceRecord]
     labor_traceability: str
+    safety_inspection_count: int
+    safety_unqualified_inspection_count: int
+    safety_issue_count: int
+    safety_closed_issue_count: int
+    safety_open_issue_count: int
+    safety_rectification_count: int
+    safety_submitted_rectification_count: int
+    safety_passed_rectification_count: int
+    safety_review_count: int
+    safety_passed_review_count: int
+    safety_inspections: list[SafetyEvidenceInspection]
+    safety_issues: list[SafetyEvidenceIssue]
+    safety_traceability: str
     traceability: str
     detail_rule: str
 
@@ -1441,6 +1554,7 @@ class InMemoryScheduleRepository:
         material_lookup: MaterialEvidenceLookup | None = None,
         equipment_lookup: EquipmentEvidenceLookup | None = None,
         labor_lookup: LaborEvidenceLookup | None = None,
+        safety_lookup: SafetyEvidenceLookup | None = None,
     ) -> None:
         self._wbs_lookup = wbs_lookup
         self._site_log_lookup = site_log_lookup
@@ -1449,6 +1563,7 @@ class InMemoryScheduleRepository:
         self._material_lookup = material_lookup
         self._equipment_lookup = equipment_lookup
         self._labor_lookup = labor_lookup
+        self._safety_lookup = safety_lookup
         self._plans: dict[str, dict[str, SchedulePlan]] = {}
         self._tasks: dict[str, dict[str, dict[str, ScheduleTask]]] = {}
         self._relations: dict[str, dict[str, dict[str, Dependency]]] = {}
@@ -2918,6 +3033,7 @@ class InMemoryScheduleRepository:
         material, material_traceability = self._material_evidence(project_id, snapshot)
         equipment, equipment_traceability = self._equipment_evidence(project_id, snapshot)
         labor, labor_traceability = self._labor_evidence(project_id, snapshot)
+        safety, safety_traceability = self._safety_evidence(project_id, snapshot)
         return ExecutionEvidence(
             project_id=project_id,
             plan_id=plan_id,
@@ -3000,6 +3116,19 @@ class InMemoryScheduleRepository:
             labor_unavailable_team_count=labor.unavailable_team_count,
             labor_records=labor.records,
             labor_traceability=labor_traceability,
+            safety_inspection_count=safety.inspection_count,
+            safety_unqualified_inspection_count=safety.unqualified_inspection_count,
+            safety_issue_count=safety.issue_count,
+            safety_closed_issue_count=safety.closed_issue_count,
+            safety_open_issue_count=safety.open_issue_count,
+            safety_rectification_count=safety.rectification_count,
+            safety_submitted_rectification_count=safety.submitted_rectification_count,
+            safety_passed_rectification_count=safety.passed_rectification_count,
+            safety_review_count=safety.review_count,
+            safety_passed_review_count=safety.passed_review_count,
+            safety_inspections=safety.inspections,
+            safety_issues=safety.issues,
+            safety_traceability=safety_traceability,
             traceability=traceability,
             detail_rule=EXECUTION_EVIDENCE_RULE,
         )
@@ -3276,6 +3405,47 @@ class InMemoryScheduleRepository:
             traceability += "；存在未关联劳务组织档案的投入记录"
         if evidence.unavailable_company_count or evidence.unavailable_team_count:
             traceability += "；存在劳务组织档案暂不可查询的投入记录"
+        return evidence, traceability
+
+    def _safety_evidence(self, project_id: str, task: ScheduleTask) -> tuple[SafetyEvidence, str]:
+        """按 WBS 任务读取安全检查与隐患整改证据；在计划锁之外调用。
+
+        关联仅使用安全检查、安全隐患记录的显式 wbs_task_id 与当前任务精确匹配，
+        不按检查名称、隐患描述、责任班组或区域推断归属；查询异常直接向上抛出，
+        不伪装为空记录，也不视为安全检查通过。
+        """
+        empty = SafetyEvidence(
+            inspection_count=0,
+            unqualified_inspection_count=0,
+            issue_count=0,
+            closed_issue_count=0,
+            open_issue_count=0,
+            rectification_count=0,
+            submitted_rectification_count=0,
+            passed_rectification_count=0,
+            review_count=0,
+            passed_review_count=0,
+            inspections=[],
+            issues=[],
+        )
+        if self._safety_lookup is None:
+            return empty, "安全检查与隐患整改证据查询能力未接入，无法追溯安全检查记录"
+        if not task.wbs_task_id:
+            return empty, "计划任务未关联 WBS 任务，无法追溯安全检查与隐患整改证据"
+        evidence = self._safety_lookup(project_id, task.wbs_task_id)
+        if not evidence.inspection_count and not evidence.issue_count:
+            return evidence, (
+                f"未找到关联 WBS 任务 {task.wbs_task_code} 的安全检查与安全隐患记录；"
+                "缺少记录不代表该任务安全合格"
+            )
+        traceability = (
+            "安全检查与安全隐患按显式 WBS 任务关联匹配；检查结论仅作原始记录展示，"
+            "检查通过不代表隐患已整改，提交整改不代表复查通过，缺少记录不作为安全合格依据"
+        )
+        if evidence.open_issue_count:
+            traceability += f"；存在 {evidence.open_issue_count} 条未闭环隐患"
+        if evidence.unqualified_inspection_count:
+            traceability += f"；存在 {evidence.unqualified_inspection_count} 条不合格安全检查记录"
         return evidence, traceability
 
     def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]:

@@ -10,6 +10,8 @@ import type {
   ScheduleExecutionEvidenceLaborRecord,
   ScheduleExecutionEvidenceMaterialAllocation,
   ScheduleExecutionEvidenceProgress,
+  ScheduleExecutionEvidenceSafetyInspection,
+  ScheduleExecutionEvidenceSafetyIssue,
 } from "@/lib/api-client";
 
 import { Empty, ErrorText, Metric, SectionCard, TextTable, dateValue, display } from "./schedule-ui";
@@ -473,6 +475,211 @@ function EquipmentEvidenceSection({ result }: { result: ScheduleExecutionEvidenc
         </div>
       ) : (
         <Empty text="关联 WBS 任务暂无设备实际投入证据" />
+      )}
+    </>
+  );
+}
+
+// 安全检查与隐患整改标签：仅如实翻译原始业务状态，不转成安全合格结论
+const SAFETY_INSPECTION_TYPE_LABELS: Record<string, string> = {
+  daily: "日常检查",
+  special: "专项检查",
+  comprehensive: "综合检查",
+  pre_holiday: "节前检查",
+  resume: "复工检查",
+};
+
+const SAFETY_INSPECTION_RESULT_LABELS: Record<string, string> = {
+  qualified: "检查结论：合格（检查记录原始结论）",
+  unqualified: "检查结论：不合格（检查记录原始结论）",
+};
+
+const SAFETY_ISSUE_STATUS_LABELS: Record<string, string> = {
+  pending_rectification: "待整改",
+  rectifying: "整改中",
+  pending_review: "待复查",
+  closed: "已关闭",
+  escalated: "已升级",
+};
+
+const SAFETY_RECTIFICATION_STATUS_LABELS: Record<string, string> = {
+  pending: "整改待开始",
+  processing: "整改进行中",
+  submitted: "已提交整改结果（待复查）",
+  returned: "复查退回整改",
+  overdue: "整改逾期",
+  passed: "复查通过",
+  failed: "复查未通过",
+};
+
+const SAFETY_SEVERITY_LABELS: Record<string, string> = {
+  minor: "一般隐患",
+  major: "较大隐患",
+  critical: "重大隐患",
+};
+
+const SAFETY_ISSUE_TYPE_LABELS: Record<string, string> = {
+  fall: "高处坠落",
+  collapse: "坍塌",
+  lifting: "起重吊装",
+  electric: "临时用电",
+  fire: "消防安全",
+  protection: "防护设施",
+  document: "资料管理",
+  other: "其他",
+};
+
+const SAFETY_REVIEW_RESULT_LABELS: Record<string, string> = {
+  passed: "复查通过",
+  failed: "复查未通过",
+};
+
+function safetyInspectionStatusLabel(row: ScheduleExecutionEvidenceSafetyInspection): string {
+  if (row.result === "unqualified") return "检查结论不合格";
+  return "检查结论合格";
+}
+
+function safetyIssueLoopStatus(row: ScheduleExecutionEvidenceSafetyIssue): string {
+  // 只有复查通过的隐患才显示已闭环；提交整改或检查通过都不视为闭环
+  if (row.closed_by_review) return "已复查闭环";
+  if (row.status === "closed") return "隐患已关闭（未找到复查通过记录）";
+  return "未闭环";
+}
+
+function SafetyEvidenceSection({ result }: { result: ScheduleExecutionEvidence }) {
+  const inspections = result.safety_inspections ?? [];
+  const issues = result.safety_issues ?? [];
+  return (
+    <>
+      <h4 className="text-sm font-medium text-slate-700">安全检查与隐患整改证据</h4>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="安全检查记录数量" value={result.safety_inspection_count} />
+        <Metric label="不合格检查记录数量" value={result.safety_unqualified_inspection_count} />
+        <Metric label="安全隐患数量" value={result.safety_issue_count} />
+        <Metric label="未闭环隐患数量" value={result.safety_open_issue_count} />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="整改任务数量" value={result.safety_rectification_count} />
+        <Metric label="已提交待复查整改数量" value={result.safety_submitted_rectification_count} />
+        <Metric label="复查记录数量" value={result.safety_review_count} />
+        <Metric label="复查通过数量" value={result.safety_passed_review_count} />
+      </div>
+      <p className="text-xs text-slate-500">{result.safety_traceability}</p>
+      <h5 className="text-sm text-slate-700">安全检查摘要</h5>
+      {inspections.length ? (
+        <div className="space-y-2">
+          {inspections.map((row) => (
+            <div key={row.inspection_id} className="rounded-md border border-slate-200 p-3 text-xs text-slate-600">
+              <div className="text-sm text-slate-700">
+                <span className="font-medium">{row.inspection_code}</span>
+                <span className="ml-2 text-xs text-slate-500">
+                  {display(row.inspected_at ? row.inspected_at.slice(0, 10) : "")}｜
+                  {labelOf(SAFETY_INSPECTION_TYPE_LABELS, row.inspection_type)}｜{display(row.title)}
+                </span>
+              </div>
+              <div className="mt-1">
+                检查人员 {display(row.inspector)}｜检查区域 {display(row.area)}｜检查地点{" "}
+                {display(row.location)}
+              </div>
+              <div className="mt-1">检查内容 {display(row.content)}</div>
+              <div className="mt-1">
+                检查项 {row.item_count} 项｜不合格项 {row.unqualified_item_count} 项｜检查结论{" "}
+                {labelOf(SAFETY_INSPECTION_RESULT_LABELS, row.result)}｜记录状态{" "}
+                {safetyInspectionStatusLabel(row)}｜关联隐患 {row.issue_count} 条｜来源记录{" "}
+                {row.inspection_id}
+              </div>
+            </div>
+          ))}
+          <p className="text-xs text-slate-500">
+            检查结论为安全检查记录原始结论，检查通过不代表隐患已整改
+          </p>
+        </div>
+      ) : (
+        <Empty text="关联 WBS 任务暂无安全检查记录" />
+      )}
+      <h5 className="text-sm text-slate-700">安全隐患清单</h5>
+      {issues.length ? (
+        <div className="space-y-3">
+          {issues.map((issue) => (
+            <div key={issue.issue_id} className="rounded-md border border-slate-200 p-3 text-xs text-slate-600">
+              <div className="text-sm text-slate-700">
+                <span className="font-medium">{issue.issue_code}</span>
+                <span className="ml-2 text-xs text-slate-500">
+                  {display(issue.title)}｜{labelOf(SAFETY_SEVERITY_LABELS, issue.severity)}｜
+                  {labelOf(SAFETY_ISSUE_TYPE_LABELS, issue.issue_type)}
+                </span>
+              </div>
+              <div className="mt-1">
+                隐患描述 {display(issue.description)}｜隐患地点 {display(issue.location)}｜发现日期{" "}
+                {dateValue(issue.discovered_at)}｜整改期限 {dateValue(issue.rectification_deadline)}
+              </div>
+              <div className="mt-1">
+                责任单位 {display(issue.responsible_unit)}｜责任人{" "}
+                {display(issue.responsible_person)}｜整改状态{" "}
+                {labelOf(SAFETY_ISSUE_STATUS_LABELS, issue.status)}｜闭环状态{" "}
+                <span className={issue.closed_by_review ? "text-emerald-600" : "text-amber-600"}>
+                  {safetyIssueLoopStatus(issue)}
+                </span>
+              </div>
+              <div className="mt-1">
+                来源记录 {issue.issue_id}
+                {issue.inspection_code ? `｜来源安全检查 ${issue.inspection_code}` : ""}
+              </div>
+              <div className="mt-2 pl-2">
+                <div className="text-slate-700">整改记录 {issue.rectifications.length} 条</div>
+                {issue.rectifications.length ? (
+                  issue.rectifications.map((row) => (
+                    <div key={row.rectification_id} className="mt-1 border-l-2 border-slate-200 pl-2">
+                      <div>
+                        {row.rectification_code}｜整改责任单位 {display(row.responsible_unit)}｜责任人{" "}
+                        {display(row.responsible_person)}｜整改期限 {dateValue(row.deadline)}
+                      </div>
+                      <div className="mt-1">整改要求 {display(row.requirement)}｜整改措施 {display(row.measures)}</div>
+                      <div className="mt-1">
+                        整改状态 {labelOf(SAFETY_RECTIFICATION_STATUS_LABELS, row.status)}｜完成时间{" "}
+                        {row.completed_at ? changedAtValue(row.completed_at) : "—"}
+                      </div>
+                      {row.completion_description || row.completion_result ? (
+                        <div className="mt-1">
+                          整改完成说明 {display(row.completion_description)}｜整改完成结果{" "}
+                          {display(row.completion_result)}
+                        </div>
+                      ) : null}
+                      {row.returned_count ? (
+                        <div className="mt-1 text-amber-600">
+                          已退回 {row.returned_count} 次｜退回原因 {display(row.return_reason)}
+                        </div>
+                      ) : null}
+                    </div>
+                  ))
+                ) : (
+                  <div className="mt-1 text-slate-500">暂无整改记录</div>
+                )}
+              </div>
+              <div className="mt-2 pl-2">
+                <div className="text-slate-700">复查记录 {issue.reviews.length} 条</div>
+                {issue.reviews.length ? (
+                  issue.reviews.map((row) => (
+                    <div key={row.review_id} className="mt-1 border-l-2 border-slate-200 pl-2">
+                      <span className={row.result === "passed" ? "text-emerald-600" : "text-amber-600"}>
+                        {row.review_code}｜{labelOf(SAFETY_REVIEW_RESULT_LABELS, row.result)}
+                      </span>
+                      ｜复查人 {display(row.reviewer)}｜复查日期 {dateValue(row.reviewed_at)}｜复查意见{" "}
+                      {display(row.opinion)}｜来源复查记录 {row.review_id}
+                    </div>
+                  ))
+                ) : (
+                  <div className="mt-1 text-slate-500">暂无复查记录</div>
+                )}
+              </div>
+            </div>
+          ))}
+          <p className="text-xs text-slate-500">
+            安全检查与隐患整改仅作证据追溯，未完成整改或未复查通过的隐患不视为已闭环；缺少记录不作为安全合格依据
+          </p>
+        </div>
+      ) : (
+        <Empty text="关联 WBS 任务暂无安全隐患记录" />
       )}
     </>
   );
@@ -1052,6 +1259,7 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
                 <MaterialEvidenceSection result={evidence.result} />
                 <EquipmentEvidenceSection result={evidence.result} />
                 <LaborEvidenceSection result={evidence.result} />
+                <SafetyEvidenceSection result={evidence.result} />
               </div>
             )}
           </SectionCard>

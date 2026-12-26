@@ -688,6 +688,20 @@ function executionEvidence(
     labor_records: [],
     labor_traceability:
       "未找到关联 WBS 任务 3.1 的劳务投入记录；施工日志人数不作为正式考勤或工资结算依据",
+    safety_inspection_count: 0,
+    safety_unqualified_inspection_count: 0,
+    safety_issue_count: 0,
+    safety_closed_issue_count: 0,
+    safety_open_issue_count: 0,
+    safety_rectification_count: 0,
+    safety_submitted_rectification_count: 0,
+    safety_passed_rectification_count: 0,
+    safety_review_count: 0,
+    safety_passed_review_count: 0,
+    safety_inspections: [],
+    safety_issues: [],
+    safety_traceability:
+      "未找到关联 WBS 任务 3.1 的安全检查与安全隐患记录；缺少记录不代表该任务安全合格",
     ...(override ?? {}),
   };
 }
@@ -3157,5 +3171,513 @@ describe("施工计划 API Client 状态筛选契约", () => {  it("listSchedule
     expect(requestUrl.searchParams.get("search")).toBe("主体");
     expect(requestUrl.searchParams.get("page")).toBe("1");
     expect(response.data).toEqual([plan1]);
+  });
+});
+
+describe("安全检查与隐患整改证据（P1-INTEGRATION-038）", () => {
+  async function openEvidence(panel: HTMLElement, code = "T-LATE") {
+    fireEvent.click(await within(panel).findByLabelText(`查看 ${code} 现场执行证据`));
+  }
+
+  function safetyInspection(overrides: Record<string, unknown> = {}) {
+    return {
+      inspection_id: "ins-1",
+      inspection_code: "SIN-038-0001",
+      title: "主体结构安全综合检查",
+      inspection_type: "comprehensive",
+      area: "主体结构区",
+      location: "三层东侧",
+      inspector: "安全员王五",
+      inspected_at: "2026-06-01T09:00:00+00:00",
+      content: "临边防护：qualified；安全网挂设：unqualified（破损未更换）",
+      item_count: 2,
+      unqualified_item_count: 1,
+      result: "unqualified",
+      issue_count: 1,
+      site_log_id: null,
+      hazard_id: null,
+      ...overrides,
+    };
+  }
+
+  function safetyRectification(overrides: Record<string, unknown> = {}) {
+    return {
+      rectification_id: "rec-1",
+      rectification_code: "SRC-038-0001",
+      responsible_unit: "土建一队",
+      responsible_person: "张三",
+      requirement: "补齐临边防护栏杆并更换破损安全网",
+      measures: "加装 1.2m 高防护栏杆",
+      deadline: "2026-06-18",
+      status: "pending",
+      completed_at: null,
+      completion_description: "",
+      completion_result: "",
+      returned_count: 0,
+      return_reason: "",
+      ...overrides,
+    };
+  }
+
+  function safetyReview(overrides: Record<string, unknown> = {}) {
+    return {
+      review_id: "rev-1",
+      review_code: "SRV-038-0001",
+      rectification_id: "rec-1",
+      reviewer: "复查员赵六",
+      reviewed_at: "2026-06-12",
+      result: "passed",
+      opinion: "复查通过",
+      ...overrides,
+    };
+  }
+
+  function safetyIssue(overrides: Record<string, unknown> = {}) {
+    return {
+      issue_id: "iss-1",
+      issue_code: "SIS-038-0001",
+      title: "临边防护栏杆缺失",
+      issue_type: "fall",
+      description: "防护栏杆缺失一段，安全网破损",
+      severity: "major",
+      location: "三层临边",
+      status: "rectifying",
+      responsible_unit: "土建一队",
+      responsible_person: "张三",
+      rectification_deadline: "2026-06-20",
+      discovered_at: "2026-06-01",
+      inspection_id: "ins-1",
+      inspection_code: "SIN-038-0001",
+      hazard_id: null,
+      closed_at: null,
+      closed_by_review: false,
+      rectifications: [safetyRectification()],
+      reviews: [],
+      ...overrides,
+    };
+  }
+
+  function safetyOverrides(
+    inspections: Record<string, unknown>[],
+    issues: Record<string, unknown>[],
+    extra: Record<string, unknown> = {},
+  ) {
+    const rectificationStatuses = issues.flatMap(
+      (issue) => (issue.rectifications as Record<string, unknown>[]).map((row) => row.status),
+    );
+    const reviewRows = issues.flatMap(
+      (issue) => issue.reviews as Record<string, unknown>[],
+    );
+    return {
+      safety_inspection_count: inspections.length,
+      safety_unqualified_inspection_count: inspections.filter(
+        (row) => row.result === "unqualified",
+      ).length,
+      safety_issue_count: issues.length,
+      safety_closed_issue_count: issues.filter((row) => row.status === "closed").length,
+      safety_open_issue_count: issues.filter((row) => row.status !== "closed").length,
+      safety_rectification_count: rectificationStatuses.length,
+      safety_submitted_rectification_count: rectificationStatuses.filter(
+        (status) => status === "submitted",
+      ).length,
+      safety_passed_rectification_count: rectificationStatuses.filter(
+        (status) => status === "passed",
+      ).length,
+      safety_review_count: reviewRows.length,
+      safety_passed_review_count: reviewRows.filter((row) => row.result === "passed").length,
+      safety_inspections: inspections,
+      safety_issues: issues,
+      safety_traceability:
+        "安全检查与安全隐患按显式 WBS 任务关联匹配；检查通过不代表隐患已整改，提交整改不代表复查通过",
+      ...extra,
+    };
+  }
+
+  async function renderWithSafety(
+    inspections: Record<string, unknown>[],
+    issues: Record<string, unknown>[],
+    extra: Record<string, unknown> = {},
+  ) {
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(
+        executionEvidence("p1", "plan-1", "task-late", safetyOverrides(inspections, issues, extra)),
+      ),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    return panel;
+  }
+
+  it("安全检查与隐患证据正常展示", async () => {
+    const panel = await renderWithSafety([safetyInspection()], [safetyIssue()]);
+    expect(await within(panel).findByText("安全检查与隐患整改证据")).toBeInTheDocument();
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SIN-038-0001"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("检查人员 安全员王五");
+    expect(text).toContain("检查区域 主体结构区");
+    expect(text).toContain("检查内容 临边防护：qualified");
+    expect(text).toContain("检查结论：不合格（检查记录原始结论）");
+    expect(text).toContain("SIS-038-0001");
+    expect(text).toContain("隐患描述 防护栏杆缺失一段，安全网破损");
+    expect(text).toContain("较大隐患");
+    expect(text).toContain("整改责任单位 土建一队");
+    expect(text).toContain("整改要求 补齐临边防护栏杆并更换破损安全网");
+    expect(text).toContain("整改期限 2026-06-18");
+    expect(text).toContain("来源记录 iss-1");
+    expect(text).toContain("暂无复查记录");
+    expect(text).toContain("不作为安全合格依据");
+  });
+
+  it("多条安全检查记录分别展示", async () => {
+    const panel = await renderWithSafety(
+      [
+        safetyInspection(),
+        safetyInspection({
+          inspection_id: "ins-2",
+          inspection_code: "SIN-038-0002",
+          title: "日常巡查",
+          inspection_type: "daily",
+          result: "qualified",
+          unqualified_item_count: 0,
+        }),
+      ],
+      [],
+    );
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SIN-038-0002"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("SIN-038-0001");
+    expect(text).toContain("日常检查");
+    expect(text).toContain("检查结论：合格（检查记录原始结论）");
+    expect(
+      within(panel).getByText(/安全检查记录数量/).parentElement?.textContent,
+    ).toContain("2");
+  });
+
+  it("多个隐患及各自整改记录分别展示", async () => {
+    const panel = await renderWithSafety(
+      [],
+      [
+        safetyIssue(),
+        safetyIssue({
+          issue_id: "iss-2",
+          issue_code: "SIS-038-0002",
+          title: "配电箱未上锁",
+          issue_type: "electric",
+          severity: "critical",
+          rectifications: [
+            safetyRectification({
+              rectification_id: "rec-2",
+              rectification_code: "SRC-038-0002",
+              requirement: "配电箱加锁并设置警示标识",
+              responsible_unit: "机电队",
+            }),
+          ],
+        }),
+      ],
+    );
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SIS-038-0002"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("重大隐患");
+    expect(text).toContain("SRC-038-0001");
+    expect(text).toContain("SRC-038-0002");
+    expect(text).toContain("机电队");
+    expect(
+      within(panel).getByText(/安全隐患数量/).parentElement?.textContent,
+    ).toContain("2");
+  });
+
+  it("整改中隐患显示为未闭环", async () => {
+    const panel = await renderWithSafety([], [safetyIssue()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SIS-038-0001"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("整改状态 整改中");
+    expect(text).toContain("未闭环");
+    expect(text).not.toContain("已复查闭环");
+    expect(text).toContain("暂无复查记录");
+  });
+
+  it("待复查隐患不显示为闭环", async () => {
+    const panel = await renderWithSafety(
+      [],
+      [
+        safetyIssue({
+          status: "pending_review",
+          rectifications: [
+            safetyRectification({
+              status: "submitted",
+              completed_at: "2026-06-10T10:00:00+00:00",
+              completion_description: "已补齐防护栏杆并更换安全网",
+              completion_result: "符合规范要求",
+            }),
+          ],
+        }),
+      ],
+    );
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SIS-038-0001"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("整改状态 待复查");
+    expect(text).toContain("已提交整改结果（待复查）");
+    expect(text).toContain("完成时间 2026-06-10 10:00");
+    expect(text).toContain("未闭环");
+    expect(text).not.toContain("已复查闭环");
+    expect(text).toContain("已提交待复查整改数量");
+  });
+
+  it("复查通过后显示整改状态与复查结果", async () => {
+    const panel = await renderWithSafety(
+      [safetyInspection()],
+      [
+        safetyIssue({
+          status: "closed",
+          closed_at: "2026-06-12T09:00:00+00:00",
+          closed_by_review: true,
+          rectifications: [safetyRectification({ status: "passed" })],
+          reviews: [safetyReview()],
+        }),
+      ],
+    );
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SRV-038-0001"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("已复查闭环");
+    expect(text).toContain("复查通过");
+    expect(text).toContain("复查意见 复查通过");
+    expect(text).toContain("复查人 复查员赵六");
+    expect(text).toContain("来源复查记录 rev-1");
+    expect(
+      within(panel).getByText(/复查通过数量/).parentElement?.textContent,
+    ).toContain("1");
+  });
+
+  it("复查未通过时不显示为闭环", async () => {
+    const panel = await renderWithSafety(
+      [],
+      [
+        safetyIssue({
+          status: "rectifying",
+          rectifications: [safetyRectification({ status: "failed" })],
+          reviews: [
+            safetyReview({ result: "failed", opinion: "防护高度不足，退回整改" }),
+          ],
+        }),
+      ],
+    );
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SRV-038-0001"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("复查未通过");
+    expect(text).toContain("防护高度不足，退回整改");
+    expect(text).toContain("未闭环");
+    expect(text).not.toContain("已复查闭环");
+  });
+
+  it("无安全检查与隐患记录时显示空状态", async () => {
+    const panel = await renderWithSafety([], [], {
+      safety_traceability:
+        "未找到关联 WBS 任务 3.1 的安全检查与安全隐患记录；缺少记录不代表该任务安全合格",
+    });
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无安全检查记录"),
+    ).toBeInTheDocument();
+    expect(within(panel).getByText("关联 WBS 任务暂无安全隐患记录")).toBeInTheDocument();
+    expect(panel.textContent ?? "").toContain("缺少记录不代表该任务安全合格");
+  });
+
+  it("未关联状态显示未找到关联 WBS 任务", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(executionEvidence("p1", "plan-1", "task-late", {})),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    await waitFor(() =>
+      expect(panel.textContent ?? "").toContain("未找到关联 WBS 任务 3.1 的安全检查与安全隐患记录"),
+    );
+    expect(
+      within(panel).getByText("关联 WBS 任务暂无安全检查记录"),
+    ).toBeInTheDocument();
+  });
+
+  it("查询失败时提供重试入口", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockRejectedValueOnce(
+      new Error("安全检查查询失败"),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText(/安全检查查询失败/)).toBeInTheDocument();
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(
+        executionEvidence(
+          "p1",
+          "plan-1",
+          "task-late",
+          safetyOverrides([safetyInspection()], [safetyIssue()]),
+        ),
+      ),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "重试查询现场执行证据" }));
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SIN-038-0001"));
+  });
+
+  it("项目切换时清空旧安全证据", async () => {
+    const panel = await renderWithSafety([safetyInspection()], [safetyIssue()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SIN-038-0001"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    fireEvent.change(screen.getByLabelText("选择计划项目"), { target: { value: "p2" } });
+    const next = openTab("执行偏差分析");
+    expect(await within(next).findByText(/第二项目偏差任务/)).toBeInTheDocument();
+    expect(within(next).queryByText(/SIN-038-0001/)).not.toBeInTheDocument();
+  });
+
+  it("计划切换时清空旧安全证据", async () => {
+    const extraPlan = { ...plan1, id: "plan-3", code: "PLAN-3", name: "第三计划" };
+    apiMocks.listSchedulePlans.mockResolvedValue(listed([plan1, extraPlan]));
+    const panel = await renderWithSafety([safetyInspection()], [safetyIssue()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SIN-038-0001"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    fireEvent.change(screen.getByLabelText("选择施工计划"), { target: { value: "plan-3" } });
+    await waitFor(() =>
+      expect(within(panel).queryByText(/SIN-038-0001/)).not.toBeInTheDocument(),
+    );
+  });
+
+  it("任务切换时清空旧安全证据", async () => {
+    const panel = await renderWithSafety([safetyInspection()], [safetyIssue()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SIN-038-0001"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    await openEvidence(panel, "T-LACK");
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无安全隐患记录"),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByText(/SIN-038-0001/)).not.toBeInTheDocument();
+  });
+
+  it("迟到安全证据响应不覆盖当前任务", async () => {
+    let releaseFirst: (() => void) | undefined;
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirst = () =>
+            resolve(
+              envelope(
+                executionEvidence(
+                  "p1",
+                  "plan-1",
+                  "task-late",
+                  safetyOverrides([safetyInspection()], [safetyIssue()]),
+                ),
+              ),
+            );
+        }),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    await openEvidence(panel, "T-LACK");
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无安全检查记录"),
+    ).toBeInTheDocument();
+    releaseFirst?.();
+    await waitFor(() =>
+      expect(within(panel).queryByText(/SIN-038-0001/)).not.toBeInTheDocument(),
+    );
+  });
+
+  it("032—037 既有证据分区无回归", async () => {
+    const panel = await renderWithSafety([safetyInspection()], [safetyIssue()], {
+      equipment_records: [
+        {
+          usage_record_id: "eqr-1",
+          site_log_id: "log-1",
+          log_no: "LOG-0036",
+          log_date: "2026-05-03",
+          log_title: "主体施工日志",
+          equipment_id: "eq-1",
+          equipment_name: "塔吊",
+          equipment_no: "EQ-036",
+          usage_location: "A区",
+          machine_shift: "2.50",
+          usage_hours: "8.00",
+          work_status: "working",
+          fault_status: "none",
+          remark: "设备投入记录",
+          profile_status: "linked",
+          profile_unavailable_reason: "",
+          profile: {
+            equipment_id: "eq-1",
+            code: "EQ-036",
+            name: "塔吊",
+            category: "起重设备",
+            model: "QTZ63",
+            specification: "",
+            unit: "台",
+            status: "in_use",
+            location: "A区",
+            ownership: "leased",
+            owner_unit: "设备公司",
+          },
+        },
+      ],
+      labor_records: [
+        {
+          usage_record_id: "lbr-1",
+          site_log_id: "log-1",
+          log_no: "LOG-0037",
+          log_date: "2026-05-03",
+          log_title: "主体施工日志",
+          company_id: "co-1",
+          labor_company: "宏建劳务",
+          team_id: "tm-1",
+          team: "钢筋一班",
+          trade: "钢筋工",
+          attendance_count: 12,
+          working_count: 10,
+          absence_count: 2,
+          work_content: "钢筋绑扎",
+          remark: "",
+          company_profile_status: "linked",
+          company_unavailable_reason: "",
+          company_profile: {
+            company_id: "co-1",
+            code: "LC-037",
+            name: "宏建劳务",
+            credit_code: "",
+            qualification_level: "劳务分包一级",
+            status: "active",
+          },
+          team_profile_status: "linked",
+          team_unavailable_reason: "",
+          team_profile: {
+            team_id: "tm-1",
+            code: "TM-037",
+            name: "钢筋一班",
+            company_id: "co-1",
+            leader: "班组长",
+            trade: "钢筋工",
+            work_area: "A区",
+            status: "active",
+          },
+        },
+      ],
+    });
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SIN-038-0001"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("施工日志证据");
+    expect(text).toContain("WBS 进度填报历史");
+    expect(text).toContain("工程试验检测证据");
+    expect(text).toContain("材料实际消耗证据");
+    expect(text).toContain("设备实际投入证据");
+    expect(text).toContain("劳务实际投入证据");
+    expect(text).toContain("LOG-0036");
+    expect(text).toContain("LOG-0037");
   });
 });

@@ -119,6 +119,11 @@ from app.modules.schedule import (
     MaterialEvidenceMovement,
     MaterialEvidenceReversal,
     MaterialEvidenceUsage,
+    SafetyEvidence,
+    SafetyEvidenceInspection,
+    SafetyEvidenceIssue,
+    SafetyEvidenceRectification,
+    SafetyEvidenceReview,
     SiteLogEvidence,
     TestingEvidenceOrder,
     TestingEvidenceParameter,
@@ -1357,6 +1362,147 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             records=records,
         )
 
+    # 安全检查与隐患整改证据：仅按安全检查、安全隐患记录的显式 wbs_task_id 匹配当前任务，
+    # 全部读取安全仓储只读快照，不改变检查结论、隐患状态、整改或复查记录
+    def _safety_evidence(project_id: str, wbs_task_id: str) -> SafetyEvidence:
+        safety_repository = app.state.safety_repository
+        inspections: list[SafetyEvidenceInspection] = []
+        for item in safety_repository.list_raw_inspections(project_id):
+            if item.project_id != project_id or item.wbs_task_id != wbs_task_id:
+                continue
+            inspections.append(
+                SafetyEvidenceInspection(
+                    inspection_id=item.id,
+                    inspection_code=item.code,
+                    title=item.title,
+                    inspection_type=item.type,
+                    area=item.area,
+                    location=item.location,
+                    inspector=item.inspector,
+                    inspected_at=item.inspected_at,
+                    content="；".join(
+                        part
+                        for part in (
+                            item.description,
+                            "；".join(
+                                f"{row.name}：{row.result}"
+                                + (f"（{row.note}）" if row.note else "")
+                                for row in item.items
+                            ),
+                        )
+                        if part
+                    ),
+                    item_count=len(item.items),
+                    unqualified_item_count=sum(
+                        1 for row in item.items if row.result == "unqualified"
+                    ),
+                    result=item.result,
+                    issue_count=item.issue_count,
+                    site_log_id=item.site_log_id,
+                    hazard_id=item.hazard_id,
+                )
+            )
+        issues = [
+            item
+            for item in safety_repository.list_raw_issues(project_id)
+            if item.project_id == project_id and item.wbs_task_id == wbs_task_id
+        ]
+        rectifications = safety_repository.list_raw_rectifications(project_id)
+        reviews = safety_repository.list_raw_reviews(project_id)
+        inspection_codes = {row.inspection_id: row.inspection_code for row in inspections}
+        issue_rows: list[SafetyEvidenceIssue] = []
+        for issue in issues:
+            issue_reviews = sorted(
+                (row for row in reviews if row.issue_id == issue.id),
+                key=lambda row: (row.reviewed_at, row.code),
+                reverse=True,
+            )
+            rectification_rows = sorted(
+                (
+                    SafetyEvidenceRectification(
+                        rectification_id=row.id,
+                        rectification_code=row.code,
+                        responsible_unit=row.responsible_unit,
+                        responsible_person=row.responsible_person,
+                        requirement=row.requirement,
+                        measures=row.measures,
+                        deadline=row.deadline,
+                        status=row.status,
+                        completed_at=row.completed_at,
+                        completion_description=row.completion_description,
+                        completion_result=row.completion_result,
+                        returned_count=row.returned_count,
+                        return_reason=row.return_reason,
+                    )
+                    for row in rectifications
+                    if row.project_id == project_id and row.issue_id == issue.id
+                ),
+                key=lambda row: row.rectification_code,
+                reverse=True,
+            )
+            issue_rows.append(
+                SafetyEvidenceIssue(
+                    issue_id=issue.id,
+                    issue_code=issue.code,
+                    title=issue.title,
+                    issue_type=issue.type,
+                    description=issue.description,
+                    severity=issue.severity,
+                    location=issue.location,
+                    status=issue.status,
+                    responsible_unit=issue.responsible_unit,
+                    responsible_person=issue.responsible_person,
+                    rectification_deadline=issue.rectification_deadline,
+                    discovered_at=issue.discovered_at,
+                    inspection_id=issue.inspection_id,
+                    inspection_code=inspection_codes.get(issue.inspection_id or "", ""),
+                    hazard_id=issue.hazard_id,
+                    closed_at=issue.closed_at,
+                    # 只有复查通过的隐患才算闭环，隐患状态关闭但无复查记录时不标记
+                    closed_by_review=any(row.result == "passed" for row in issue_reviews),
+                    rectifications=rectification_rows,
+                    reviews=[
+                        SafetyEvidenceReview(
+                            review_id=row.id,
+                            review_code=row.code,
+                            rectification_id=row.rectification_id,
+                            reviewer=row.reviewer,
+                            reviewed_at=row.reviewed_at,
+                            result=row.result,
+                            opinion=row.opinion,
+                        )
+                        for row in issue_reviews
+                    ],
+                )
+            )
+        inspections.sort(key=lambda row: (row.inspected_at, row.inspection_code), reverse=True)
+        issue_rows.sort(key=lambda row: (row.discovered_at, row.issue_code), reverse=True)
+        rectification_statuses = [
+            row.status for issue in issue_rows for row in issue.rectifications
+        ]
+        return SafetyEvidence(
+            inspection_count=len(inspections),
+            unqualified_inspection_count=sum(
+                1 for row in inspections if row.result == "unqualified"
+            ),
+            issue_count=len(issue_rows),
+            closed_issue_count=sum(1 for row in issue_rows if row.status == "closed"),
+            open_issue_count=sum(1 for row in issue_rows if row.status != "closed"),
+            rectification_count=len(rectification_statuses),
+            submitted_rectification_count=sum(
+                1 for row in rectification_statuses if row == "submitted"
+            ),
+            passed_rectification_count=sum(
+                1 for row in rectification_statuses if row == "passed"
+            ),
+            review_count=sum(len(row.reviews) for row in issue_rows),
+            passed_review_count=sum(
+                1 for row in issue_rows for review in row.reviews if review.result == "passed"
+            ),
+            inspections=inspections,
+            issues=issue_rows,
+        )
+
     app.state.schedule_repository = InMemoryScheduleRepository(
         wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
         site_log_lookup=_site_log_evidence,
@@ -1365,6 +1511,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         material_lookup=_material_evidence,
         equipment_lookup=_equipment_evidence,
         labor_lookup=_labor_evidence,
+        safety_lookup=_safety_evidence,
     )
 
     # 分包模块只通过只读查询关联 WBS、施工计划、质量、安全、劳务数据，不修改其它模块存储

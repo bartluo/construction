@@ -10752,6 +10752,72 @@ export interface ScheduleExecutionEvidenceLaborRecord {
   team_profile: ScheduleExecutionEvidenceLaborTeam | null;
 }
 
+export interface ScheduleExecutionEvidenceSafetyInspection {
+  inspection_id: string;
+  inspection_code: string;
+  title: string;
+  inspection_type: string;
+  area: string;
+  location: string;
+  inspector: string;
+  inspected_at: string;
+  content: string;
+  item_count: number;
+  unqualified_item_count: number;
+  result: "qualified" | "unqualified";
+  issue_count: number;
+  site_log_id: string | null;
+  hazard_id: string | null;
+}
+
+export interface ScheduleExecutionEvidenceSafetyRectification {
+  rectification_id: string;
+  rectification_code: string;
+  responsible_unit: string;
+  responsible_person: string;
+  requirement: string;
+  measures: string;
+  deadline: string;
+  status: string;
+  completed_at: string | null;
+  completion_description: string;
+  completion_result: string;
+  returned_count: number;
+  return_reason: string;
+}
+
+export interface ScheduleExecutionEvidenceSafetyReview {
+  review_id: string;
+  review_code: string;
+  rectification_id: string;
+  reviewer: string;
+  reviewed_at: string;
+  result: "passed" | "failed";
+  opinion: string;
+}
+
+export interface ScheduleExecutionEvidenceSafetyIssue {
+  issue_id: string;
+  issue_code: string;
+  title: string;
+  issue_type: string;
+  description: string;
+  severity: string;
+  location: string;
+  status: string;
+  responsible_unit: string;
+  responsible_person: string;
+  rectification_deadline: string;
+  discovered_at: string;
+  inspection_id: string | null;
+  inspection_code: string;
+  hazard_id: string | null;
+  closed_at: string | null;
+  closed_by_review: boolean;
+  rectifications: ScheduleExecutionEvidenceSafetyRectification[];
+  reviews: ScheduleExecutionEvidenceSafetyReview[];
+}
+
 export interface ScheduleExecutionEvidence {
   project_id: string;
   plan_id: string;
@@ -10819,6 +10885,19 @@ export interface ScheduleExecutionEvidence {
   labor_unavailable_team_count: number;
   labor_records: ScheduleExecutionEvidenceLaborRecord[];
   labor_traceability: string;
+  safety_inspection_count: number;
+  safety_unqualified_inspection_count: number;
+  safety_issue_count: number;
+  safety_closed_issue_count: number;
+  safety_open_issue_count: number;
+  safety_rectification_count: number;
+  safety_submitted_rectification_count: number;
+  safety_passed_rectification_count: number;
+  safety_review_count: number;
+  safety_passed_review_count: number;
+  safety_inspections: ScheduleExecutionEvidenceSafetyInspection[];
+  safety_issues: ScheduleExecutionEvidenceSafetyIssue[];
+  safety_traceability: string;
   traceability: string;
   detail_rule: string;
 }

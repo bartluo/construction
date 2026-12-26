@@ -1308,6 +1308,8 @@ class SafetyRepository(Protocol):
         self, project_id: str, *, issue_id: str | None = None
     ) -> list[Review]: ...
 
+    def list_raw_inspections(self, project_id: str) -> list[Inspection]: ...
+
     def list_raw_issues(self, project_id: str) -> list[SafetyIssue]: ...
 
     def list_raw_rectifications(self, project_id: str) -> list[Rectification]: ...
@@ -2555,6 +2557,11 @@ class InMemorySafetyRepository:
         if issue_id:
             items = [item for item in items if item.issue_id == issue_id]
         return [self._copy(item) for item in reversed(items)]
+
+    def list_raw_inspections(self, project_id: str) -> list[Inspection]:
+        """跨模块只读快照：不修改任何安全检查记录。"""
+        with self._lock:
+            return [self._copy(item) for item in self._ins(project_id).values()]
 
     def list_raw_issues(self, project_id: str) -> list[SafetyIssue]:
         """跨模块只读快照：不触发逾期同步，不修改任何隐患记录。"""
