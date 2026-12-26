@@ -190,7 +190,7 @@
 - `_create_issue_locked()` 不再执行任何外部 WBS lookup；`wbs_checked` 必须由 `_resolve_wbs` 的成功路径传入，否则抛 `BusinessRuleError("WBS 关联校验必须在仓储锁外完成")`，防止调用方伪造已校验状态。
 - `create_issue()` 同样在锁外调用 `_resolve_wbs`，锁内写入。
 
-**可验证的锁探针**：`_LockProbeRepository` 在 WBS lookup 回调内以 `acquire(blocking=False)` 尝试获取仓储锁。若 lookup 在锁内执行（同线程持锁，RLock 仍可重入），探针会判定为持锁；锁外执行时探针可立即取得锁。测试 `test_convert_wbs_lookup_runs_outside_lock`、`test_create_issue_wbs_lookup_runs_outside_lock`、`test_convert_concurrent_no_duplicate_issues` 断言 `calls` 中全部 `in_lock is False`。
+**可验证的锁探针**：`_LockProbeRepository` 在 WBS lookup 回调内由独立线程以非阻塞方式尝试获取仓储锁（详见 FIX-02 附录；FIX-01 初版的同线程探针因 RLock 可重入而无效，已修正）。锁内执行时独立线程获取失败，判定为持锁；锁外执行时独立线程立即可得锁。测试 `test_convert_wbs_lookup_runs_outside_lock`、`test_create_issue_wbs_lookup_runs_outside_lock`、`test_convert_concurrent_no_duplicate_issues` 断言 `calls` 中全部 `in_lock is False`。
 
 ## 四、并发与失败回滚
 
@@ -231,4 +231,59 @@
 - 未改变安全检查、隐患、整改与复查的业务状态语义；
 - 未修改 038 只读证据查询功能；
 - 未重构无关安全模块。
+
+---
+
+# 附录：P1-INTEGRATION-038-FIX-02 锁探针修正
+
+## 一、修正原因
+
+FIX-01 的 `_LockProbeRepository._probe_lookup()` 在 WBS lookup 回调中由当前线程调用 `self._lock.acquire(blocking=False)`。仓储使用 `threading.RLock`，同线程可重入获取，因此该探针在锁内、锁外都能成功获取锁，无法证明 lookup 是否在锁外执行。
+
+## 二、探针实现
+
+修改文件：`apps/api/tests/test_safety_fix_038.py`（仅测试文件，业务实现未改动）。
+
+- 新增 `probe_lock_from_other_thread()`：启动独立线程 `safety-lock-probe`，在该线程内用 `self._lock.acquire(blocking=False)` 非阻塞尝试获取仓储锁，取得后立即释放；`join(timeout=5)` 并断言线程已结束。返回 `True` 表示锁被占用（lookup 在锁内）。
+- `_probe_lookup()` 改为调用该独立线程探针，并将真实结果记入 `calls`（`(project_id, task_id, in_lock)`）。
+- 探针只读：不写入任何仓储数据，也不改变 lookup 的返回值语义。
+- 探针为同步等待（`join`），lookup 期间持有当前线程，保证判定与 lookup 时刻一致。
+
+## 三、探针自检结果
+
+| 自检用例 | 断言 | 结果 |
+| --- | --- | --- |
+| `test_probe_detects_lock_held_inside_repository_lock` | 锁外探针返回 `False`；`with repo._lock:` 内探针返回 `True`；退出锁后恢复 `False` | passed |
+| `test_probe_flags_lookup_inside_lock` | 人为在 `with repo._lock:` 内调用 `_probe_lookup`，记录为 `("p1", "wbs-1", True)` | passed |
+
+自检证明：探针能识别锁被占用（旧探针在同线程 RLock 重入下会错误返回“锁外”），因此锁外断言具有实际验证能力。
+
+## 四、专项与全量测试结果
+
+- FIX-02 专项：`tests/test_safety_fix_038.py` **14 passed**（12 项 FIX-01 用例 + 2 项探针自检）
+- 安全模块回归：`tests/test_safety.py` **27 passed**（与 FIX-02 合计 41 passed）
+- 后端全量：`pytest` **1386 passed**（FIX-01 后 1384，本轮 +2 自检）
+- `ruff check app tests`：All checks passed
+- `mypy app`：Success: no issues found in 72 source files
+- 未改动前端，未重跑前端检查
+
+覆盖的锁外/边界场景：`convert_inspection` 锁外 lookup、`create_issue` 锁外 lookup、不存在的 WBS 拒绝转换、跨项目 WBS 拒绝转换、lookup 异常不产生隐患、多检查项失败无部分写入、并发重复转换不重复、两阶段之间检查记录 WBS 变更时拒绝写入（`ConflictError`）、旧检查无 WBS 兼容、真实 TestClient 转换流程兼容。
+
+## 五、CI 结果
+
+测试提交 `4ee1039`：
+
+| Workflow | Run ID | Attempt | 结论 | Job 结果 |
+| --- | --- | --- | --- | --- |
+| backend-ci | [51967644221](https://github.com/bartluo/construction/actions/runs/51967644221) | 1 | success | api-test success（Ruff lint / Mypy type check / Pytest）/ worker-test success / compose-validate success |
+
+本轮仅修改后端测试文件，未触发 frontend-ci。
+
+## 六、边界确认
+
+- 未改变 FIX-01 的两阶段转换流程、WBS 项目归属校验、幂等、状态事件与隐患生成逻辑；
+- 未新增数据库表、ORM、migration、索引、触发器或 RLS，未连接业务数据库；
+- 未修改 P1-INTEGRATION-038 前端只读证据功能；
+- 未删除或放宽任何既有断言，未跳过任何测试。
+
 
