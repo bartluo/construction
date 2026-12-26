@@ -1526,6 +1526,17 @@ class InMemorySafetyRepository:
         changes = {name: value for name, value in patch.model_dump(exclude_unset=True).items()}
         return model.model_copy(update=changes) if changes else model
 
+    def _resolve_wbs(self, project_id: str, task_id: str | None) -> str | None:
+        """WBS 关联只读校验：必须在仓储锁外调用，返回已校验的关联结果。
+
+        返回 `None` 表示未关联 WBS（或未注入 lookup）；返回任务 ID 表示该任务
+        已在当前项目中确认存在。校验结果只能由本方法产生，调用方不能自造。
+        """
+        if not task_id or self._wbs_lookup is None:
+            return None
+        self._require_wbs(project_id, task_id)
+        return task_id
+
     def _require_wbs(self, project_id: str, task_id: str | None) -> None:
         """WBS 关联只读校验：任务不存在时报业务错误，不写入任何数据。"""
         if not task_id or self._wbs_lookup is None:
@@ -2073,8 +2084,17 @@ class InMemorySafetyRepository:
     def convert_inspection(
         self, project_id: str, inspection_id: str, data: InspectionConvertInput
     ) -> list[SafetyIssue]:
+        # 第一阶段（锁外）：读取检查记录快照，确认本次转换使用的 WBS 任务并完成只读校验
+        with self._lock:
+            snapshot = self._inspection_or_404(project_id, inspection_id)
+        wbs_task_id = self._resolve_wbs(
+            project_id, data.wbs_task_id or snapshot.wbs_task_id
+        )
+        # 第二阶段（锁内）：重新校验检查记录仍存在、仍属当前项目且允许转换后原子写入
         with self._lock:
             inspection = self._inspection_or_404(project_id, inspection_id)
+            if inspection.project_id != project_id:
+                raise NotFoundError("安全检查记录不存在")
             failed = {
                 item.id: item
                 for item in inspection.items
@@ -2088,6 +2108,12 @@ class InMemorySafetyRepository:
                 )
             hazard_id = data.hazard_id or inspection.hazard_id
             self._check_hazard_ref(project_id, hazard_id)
+            # 转换期间检查记录被重新关联时，已校验的 WBS 任务不再适用，必须拒绝而非静默改写
+            if inspection.wbs_task_id != snapshot.wbs_task_id:
+                raise ConflictError(
+                    "安全检查记录的 WBS 关联已被修改，请重新发起隐患转换",
+                    details=[{"field": "wbs_task_id"}],
+                )
             created: list[SafetyIssue] = []
             key = data.idempotency_key
             for item_id in data.item_ids:
@@ -2108,7 +2134,7 @@ class InMemorySafetyRepository:
                         description=data.description or item.note,
                         hazard_id=hazard_id,
                         inspection_id=inspection.id,
-                        wbs_task_id=data.wbs_task_id or inspection.wbs_task_id,
+                        wbs_task_id=wbs_task_id,
                         responsible_unit=data.responsible_unit,
                         responsible_person=data.responsible_person,
                         rectification_deadline=data.rectification_deadline,
@@ -2116,6 +2142,7 @@ class InMemorySafetyRepository:
                         idempotency_key=idempotency,
                     ),
                     created_at=_now(),
+                    wbs_checked=True,
                 )
                 created.append(issue)
             self._ins(project_id)[inspection_id] = inspection.model_copy(
@@ -2176,10 +2203,23 @@ class InMemorySafetyRepository:
         return [self._copy(item) for item in reversed(items)]
 
     def _create_issue_locked(
-        self, project_id: str, data: IssueInput, *, created_at: datetime | None = None
+        self,
+        project_id: str,
+        data: IssueInput,
+        *,
+        created_at: datetime | None = None,
+        wbs_checked: bool = False,
     ) -> SafetyIssue:
-        """隐患登记的锁内实现；调用方负责持有锁并完成前置校验。"""
-        self._require_wbs(project_id, data.wbs_task_id)
+        """隐患登记的锁内实现；调用方负责持有锁并完成前置校验。
+
+        锁内不执行任何外部 WBS lookup：`wbs_checked=True` 表示调用方已在锁外
+        通过 `_resolve_wbs` 完成校验；否则拒绝写入，避免绕过 WBS 校验。
+        """
+        if not wbs_checked:
+            raise BusinessRuleError(
+                "WBS 关联校验必须在仓储锁外完成",
+                details=[{"field": "wbs_task_id"}],
+            )
         self._check_hazard_ref(project_id, data.hazard_id)
         if data.inspection_id and data.inspection_id not in self._ins(project_id):
             raise BusinessRuleError(
@@ -2229,8 +2269,10 @@ class InMemorySafetyRepository:
         return record
 
     def create_issue(self, project_id: str, data: IssueInput) -> SafetyIssue:
+        # WBS 关联校验必须在仓储锁外执行
+        self._resolve_wbs(project_id, data.wbs_task_id)
         with self._lock:
-            return self._copy(self._create_issue_locked(project_id, data))
+            return self._copy(self._create_issue_locked(project_id, data, wbs_checked=True))
 
     def get_issue(self, project_id: str, issue_id: str) -> SafetyIssue:
         self._sync_overdue(project_id)
