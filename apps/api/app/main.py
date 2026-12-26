@@ -105,6 +105,11 @@ from app.modules.schedule import (
     ExecutionEvidenceBriefVisit,
     InMemoryScheduleRepository,
     SiteLogEvidence,
+    TestingEvidenceOrder,
+    TestingEvidenceParameter,
+    TestingEvidencePlan,
+    TestingEvidenceReport,
+    TestingEvidenceSample,
     WbsProgressEvidence,
 )
 from app.modules.settlement import (
@@ -822,10 +827,119 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for record in app.state.task_repository.history(project_id, task_id)
         ]
 
+    def _testing_report_evidence(report: Any) -> TestingEvidenceReport:
+        return TestingEvidenceReport(
+            report_id=report.id,
+            report_no=report.report_no,
+            sample_id=report.sample_id,
+            order_id=report.order_id,
+            agency_name=report.agency_name,
+            report_date=report.report_date,
+            test_item=report.test_item,
+            parameters=[
+                TestingEvidenceParameter(
+                    parameter=item.parameter,
+                    result_value=item.result_value,
+                    unit=item.unit,
+                    standard_desc=item.standard_desc,
+                    conclusion=item.conclusion,
+                )
+                for item in report.parameters
+            ],
+            conclusion=report.conclusion,
+            review_status=report.review_status,
+            remark=report.remark,
+        )
+
+    # 工程试验检测证据：仅使用显式关联字段（计划 wbs_task_id → 取样 plan_id →
+    # 委托 items[].sample_id → 报告 sample_id + order_id），只读拷贝，不修改检测数据
+    def _testing_evidence(project_id: str, wbs_task_id: str) -> list[Any]:
+        repo = app.state.testing_repository
+        samples = repo.list_samples(project_id)
+        orders = repo.list_orders(project_id)
+        reports = repo.list_reports(project_id)
+        plan_evidence = []
+        for plan in repo.list_plans(project_id):
+            if plan.project_id != project_id or plan.wbs_task_id != wbs_task_id:
+                continue
+            plan_samples = []
+            for sample in samples:
+                if sample.project_id != project_id or sample.plan_id != plan.id:
+                    continue
+                sample_orders = []
+                for order in sorted(orders, key=lambda row: (row.order_no, row.id)):
+                    if order.project_id != project_id:
+                        continue
+                    if sample.id not in {item.sample_id for item in order.items}:
+                        continue
+                    order_reports = [
+                        _testing_report_evidence(report)
+                        for report in sorted(
+                            reports, key=lambda row: (row.report_no, row.id)
+                        )
+                        if report.project_id == project_id
+                        and report.order_id == order.id
+                        and report.sample_id == sample.id
+                    ]
+                    sample_orders.append(
+                        TestingEvidenceOrder(
+                            order_id=order.id,
+                            order_no=order.order_no,
+                            agency_name=order.agency_name,
+                            order_date=order.order_date,
+                            submit_date=order.submit_date,
+                            expected_report_date=order.expected_report_date,
+                            status=order.status,
+                            sample_ids=[item.sample_id for item in order.items],
+                            reports=order_reports,
+                        )
+                    )
+                plan_samples.append(
+                    TestingEvidenceSample(
+                        sample_id=sample.id,
+                        sample_no=sample.sample_no,
+                        plan_id=plan.id,
+                        sample_date=sample.sample_date,
+                        sample_name=sample.sample_name,
+                        specification=sample.specification,
+                        batch_no=sample.batch_no,
+                        sample_quantity=sample.sample_quantity,
+                        unit=sample.unit,
+                        status=sample.status,
+                        site_log_id=sample.site_log_id,
+                        orders=sample_orders,
+                        reports=[
+                            _testing_report_evidence(report)
+                            for report in sorted(
+                                reports, key=lambda row: (row.report_no, row.id)
+                            )
+                            if report.project_id == project_id
+                            and report.sample_id == sample.id
+                        ],
+                    )
+                )
+            plan_evidence.append(
+                TestingEvidencePlan(
+                    plan_id=plan.id,
+                    plan_no=plan.plan_no,
+                    test_category=plan.test_category,
+                    test_item=plan.test_item,
+                    material_name=plan.material_name,
+                    component=plan.component,
+                    location=plan.location,
+                    planned_sample_date=plan.planned_sample_date,
+                    planned_submit_date=plan.planned_submit_date,
+                    status=plan.status,
+                    samples=plan_samples,
+                )
+            )
+        return plan_evidence
+
     app.state.schedule_repository = InMemoryScheduleRepository(
         wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
         site_log_lookup=_site_log_evidence,
         wbs_history_lookup=_wbs_progress_evidence,
+        testing_lookup=_testing_evidence,
     )
 
     # 分包模块只通过只读查询关联 WBS、施工计划、质量、安全、劳务数据，不修改其它模块存储

@@ -10500,6 +10500,70 @@ export interface ScheduleExecutionEvidenceProgress {
   visit_records: ScheduleExecutionEvidenceBriefVisit[];
 }
 
+export interface ScheduleExecutionEvidenceTestingParameter {
+  parameter: string;
+  result_value: string | null;
+  unit: string;
+  standard_desc: string;
+  conclusion: string;
+}
+
+export interface ScheduleExecutionEvidenceTestingReport {
+  report_id: string;
+  report_no: string;
+  sample_id: string;
+  order_id: string;
+  agency_name: string;
+  report_date: string;
+  test_item: string;
+  parameters: ScheduleExecutionEvidenceTestingParameter[];
+  conclusion: string;
+  review_status: string;
+  remark: string;
+}
+
+export interface ScheduleExecutionEvidenceTestingOrder {
+  order_id: string;
+  order_no: string;
+  agency_name: string;
+  order_date: string;
+  submit_date: string | null;
+  expected_report_date: string | null;
+  status: string;
+  sample_ids: string[];
+  reports: ScheduleExecutionEvidenceTestingReport[];
+}
+
+export interface ScheduleExecutionEvidenceTestingSample {
+  sample_id: string;
+  sample_no: string;
+  plan_id: string;
+  sample_date: string;
+  sample_name: string;
+  specification: string;
+  batch_no: string;
+  sample_quantity: string | null;
+  unit: string;
+  status: string;
+  site_log_id: string | null;
+  orders: ScheduleExecutionEvidenceTestingOrder[];
+  reports: ScheduleExecutionEvidenceTestingReport[];
+}
+
+export interface ScheduleExecutionEvidenceTestingPlan {
+  plan_id: string;
+  plan_no: string;
+  test_category: string;
+  test_item: string;
+  material_name: string;
+  component: string;
+  location: string;
+  planned_sample_date: string | null;
+  planned_submit_date: string | null;
+  status: string;
+  samples: ScheduleExecutionEvidenceTestingSample[];
+}
+
 export interface ScheduleExecutionEvidence {
   project_id: string;
   plan_id: string;
@@ -10519,6 +10583,12 @@ export interface ScheduleExecutionEvidence {
   progress_record_count: number;
   progress_records: ScheduleExecutionEvidenceProgress[];
   progress_traceability: string;
+  testing_plan_count: number;
+  testing_sample_count: number;
+  testing_order_count: number;
+  testing_report_count: number;
+  testing_plans: ScheduleExecutionEvidenceTestingPlan[];
+  testing_traceability: string;
   traceability: string;
   detail_rule: string;
 }

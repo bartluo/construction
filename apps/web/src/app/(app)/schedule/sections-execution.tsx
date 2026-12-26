@@ -96,6 +96,159 @@ function lagValue(task: { max_lag_days: number | null }): string {
   return task.max_lag_days === null ? "—" : `${task.max_lag_days} 天`;
 }
 
+// 检测报告原始结论与状态标签：仅如实翻译，不转成质量验收结论
+const TESTING_CONCLUSION_LABELS: Record<string, string> = {
+  pass: "检测结论：合格（报告原始结论）",
+  fail: "检测结论：不合格（报告原始结论）",
+  undetermined: "检测结论：待定（报告原始结论）",
+};
+
+const TESTING_REVIEW_LABELS: Record<string, string> = {
+  pending: "报告待审核",
+  reviewed: "报告已复核",
+};
+
+const TESTING_PLAN_STATUS_LABELS: Record<string, string> = {
+  active: "计划执行中",
+  cancelled: "计划已取消",
+};
+
+const TESTING_SAMPLE_STATUS_LABELS: Record<string, string> = {
+  draft: "取样草稿",
+  sampled: "已取样",
+  submitted: "已送检",
+  testing: "检测中",
+  reported: "已出报告",
+  cancelled: "取样已取消",
+  returned: "取样已退回",
+};
+
+const TESTING_ORDER_STATUS_LABELS: Record<string, string> = {
+  draft: "委托草稿",
+  submitted: "已提交委托",
+  testing: "委托检测中",
+  reported: "委托已出报告",
+  cancelled: "委托已取消",
+  returned: "委托已退回",
+};
+
+function labelOf(labels: Record<string, string>, value: string): string {
+  return labels[value] ?? value;
+}
+
+function TestingEvidenceSection({ result }: { result: ScheduleExecutionEvidence }) {
+  const plans = result.testing_plans ?? [];
+  return (
+    <>
+      <h4 className="text-sm font-medium text-slate-700">工程试验检测证据</h4>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="检测计划数量" value={result.testing_plan_count} />
+        <Metric label="取样记录数量" value={result.testing_sample_count} />
+        <Metric label="送检委托数量" value={result.testing_order_count} />
+        <Metric label="检测报告数量" value={result.testing_report_count} />
+      </div>
+      <p className="text-xs text-slate-500">{result.testing_traceability}</p>
+      {plans.length ? (
+        <div className="space-y-3">
+          {plans.map((plan) => (
+            <div key={plan.plan_id} className="rounded-md border border-slate-200 p-3">
+              <div className="flex flex-wrap items-center gap-2 text-sm text-slate-700">
+                <span className="font-medium">{plan.plan_no}</span>
+                <span className="text-slate-500">{plan.test_category}</span>
+                <span>{plan.test_item}</span>
+                <span className="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
+                  {labelOf(TESTING_PLAN_STATUS_LABELS, plan.status)}
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-slate-500">
+                材料：{display(plan.material_name)}；构件：{display(plan.component)}；部位：
+                {display(plan.location)}；计划取样：{dateValue(plan.planned_sample_date)}；
+                计划送检：{dateValue(plan.planned_submit_date)}
+              </p>
+              {plan.samples.length ? (
+                <div className="mt-2 space-y-2">
+                  {plan.samples.map((sample) => (
+                    <div key={sample.sample_id} className="space-y-2 pl-2">
+                      <div className="text-xs text-slate-600">
+                        <span className="font-medium">取样 {sample.sample_no}</span>
+                        （{labelOf(TESTING_SAMPLE_STATUS_LABELS, sample.status)}）｜
+                        {sample.sample_name}｜规格 {display(sample.specification)}｜批号{" "}
+                        {display(sample.batch_no)}｜数量 {display(sample.sample_quantity)}
+                        {sample.unit}｜取样日期 {dateValue(sample.sample_date)}｜关联施工日志{" "}
+                        {display(sample.site_log_id)}
+                      </div>
+                      {sample.orders.length ? (
+                        sample.orders.map((order) => (
+                          <div key={order.order_id} className="pl-2 text-xs text-slate-600">
+                            <span className="font-medium">送检委托 {order.order_no}</span>
+                            （{labelOf(TESTING_ORDER_STATUS_LABELS, order.status)}）｜
+                            {order.agency_name}｜委托日期 {dateValue(order.order_date)}｜送检日期{" "}
+                            {dateValue(order.submit_date)}｜预计报告{" "}
+                            {dateValue(order.expected_report_date)}｜关联样品{" "}
+                            {order.sample_ids.join("、") || "—"}
+                            {order.reports.length ? (
+                              order.reports.map((report) => (
+                                <div
+                                  key={report.report_id}
+                                  className="mt-1 rounded bg-slate-50 p-2 text-xs text-slate-600"
+                                >
+                                  报告 {report.report_no}｜{report.test_item}｜报告日期{" "}
+                                  {dateValue(report.report_date)}｜
+                                  {labelOf(TESTING_CONCLUSION_LABELS, report.conclusion)}｜
+                                  {labelOf(TESTING_REVIEW_LABELS, report.review_status)}
+                                  {report.remark ? `｜备注 ${report.remark}` : ""}
+                                  {report.parameters.length ? (
+                                    <div className="mt-1">
+                                      检测参数：
+                                      {report.parameters
+                                        .map(
+                                          (item) =>
+                                            `${item.parameter}=${display(item.result_value)}${
+                                              item.unit ? ` ${item.unit}` : ""
+                                            }（${labelOf(
+                                              TESTING_CONCLUSION_LABELS,
+                                              item.conclusion,
+                                            )}）`,
+                                        )
+                                        .join("；")}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              ))
+                            ) : (
+                              <div className="mt-1 text-xs text-slate-500">
+                                该委托暂无检测报告
+                              </div>
+                            )}
+                          </div>
+                        ))
+                      ) : (
+                        <div className="pl-2 text-xs text-slate-500">该样品暂无送检委托</div>
+                      )}
+                      {sample.reports.length ? (
+                        <div className="pl-2 text-xs text-slate-500">
+                          样品全部检测报告：{sample.reports.map((row) => row.report_no).join("、")}
+                        </div>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="mt-2 text-xs text-slate-500">该检测计划暂无取样记录</div>
+              )}
+            </div>
+          ))}
+          <p className="text-xs text-slate-500">
+            检测报告为试验检测证据，不等同于项目正式验收结论，也不自动改变任务进度或质量状态
+          </p>
+        </div>
+      ) : (
+        <Empty text="关联 WBS 任务暂无工程试验检测记录" />
+      )}
+    </>
+  );
+}
+
 export function ExecutionDeviationSection({ projectId, planId, data }: SectionProps) {
   const [state, setState] = useState<DeviationState>({
     phase: "idle",
@@ -553,6 +706,7 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
                 ) : (
                   <Empty text="关联 WBS 任务暂无进度填报历史" />
                 )}
+                <TestingEvidenceSection result={evidence.result} />
               </div>
             )}
           </SectionCard>

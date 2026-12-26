@@ -2444,3 +2444,465 @@ def test_execution_evidence_progress_ids_read_only(client: TestClient, project_i
     assert _data(client.get(f"{BASE}/{project_id}/progress/history")) == history_before
     assert _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks"))) == tasks_before
     assert len(_data(client.get(_url(project_id, "/events")))) == len(events_before)
+
+
+# ---------------------------------------------------------------------------
+# P1-INTEGRATION-034：工程试验检测证据联动
+# ---------------------------------------------------------------------------
+
+TESTING_BASE = "/api/v1/testing"
+
+
+def _testing_plan(
+    client: TestClient, project_id: str, plan_no: str, wbs_task_id: str | None
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "plan_no": plan_no,
+        "test_category": "混凝土",
+        "test_item": "抗压强度",
+        "material_name": "C30 混凝土",
+        "component": "二层柱",
+        "location": "A区二层",
+        "planned_sample_date": "2026-01-06",
+        "planned_submit_date": "2026-01-07",
+    }
+    if wbs_task_id is not None:
+        body["wbs_task_id"] = wbs_task_id
+    return dict(_data(client.post(f"{TESTING_BASE}/{project_id}/plans", json=body), 201))
+
+
+def _testing_sample(
+    client: TestClient,
+    project_id: str,
+    sample_no: str,
+    plan_id: str | None,
+    status: str | None = None,
+    site_log_id: str | None = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "sample_no": sample_no,
+        "sample_date": "2026-01-06",
+        "sample_name": "C30 混凝土试块",
+        "specification": "150mm",
+        "batch_no": "B-001",
+        "sample_quantity": "3",
+        "unit": "组",
+    }
+    if plan_id is not None:
+        body["plan_id"] = plan_id
+    if site_log_id is not None:
+        body["site_log_id"] = site_log_id
+    sample = dict(_data(client.post(f"{TESTING_BASE}/{project_id}/samples", json=body), 201))
+    if status:
+        _data(
+            client.post(
+                f"{TESTING_BASE}/{project_id}/samples/{sample['id']}/advance",
+                params={"target": status},
+                json={"comment": "状态推进"},
+            )
+        )
+    return sample
+
+
+def _testing_order(
+    client: TestClient,
+    project_id: str,
+    order_no: str,
+    sample_ids: list[str],
+    status: str | None = None,
+) -> dict[str, Any]:
+    order = dict(
+        _data(
+            client.post(
+                f"{TESTING_BASE}/{project_id}/orders",
+                json={
+                    "order_no": order_no,
+                    "agency_name": "第三方检测中心",
+                    "order_date": "2026-01-07",
+                    "items": [{"sample_id": sample_id} for sample_id in sample_ids],
+                    "test_items": "抗压强度",
+                },
+            ),
+            201,
+        )
+    )
+    if status:
+        _data(
+            client.post(
+                f"{TESTING_BASE}/{project_id}/orders/{order['id']}/advance",
+                params={"target": status},
+                json={"comment": "状态推进"},
+            )
+        )
+    return order
+
+
+def _testing_report(
+    client: TestClient,
+    project_id: str,
+    report_no: str,
+    sample_id: str,
+    order_id: str,
+    conclusion: str = "pass",
+    review_status: str = "pending",
+) -> dict[str, Any]:
+    return dict(
+        _data(
+            client.post(
+                f"{TESTING_BASE}/{project_id}/reports",
+                json={
+                    "report_no": report_no,
+                    "order_id": order_id,
+                    "sample_id": sample_id,
+                    "agency_name": "第三方检测中心",
+                    "report_date": "2026-01-10",
+                    "test_item": "抗压强度",
+                    "parameters": [
+                        {
+                            "parameter": "28d 抗压强度",
+                            "result_value": "38.25",
+                            "unit": "MPa",
+                            "conclusion": conclusion,
+                        }
+                    ],
+                    "conclusion": conclusion,
+                    "review_status": review_status,
+                    "remark": "第三方检测原始记录",
+                },
+            ),
+            201,
+        )
+    )
+
+
+def _testing_snapshot(client: TestClient, project_id: str) -> dict[str, Any]:
+    return {
+        name: _data(client.get(f"{TESTING_BASE}/{project_id}/{name}"))["items"]
+        for name in ("plans", "samples", "orders", "reports")
+    }
+
+
+def test_execution_evidence_testing_chain(client: TestClient, project_id: str) -> None:
+    """检测计划 → 取样 → 委托 → 报告按显式字段串联，报告参数保留 Decimal 原值。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-TST-A")
+    task = _task(client, project_id, plan_id, "TST-A", wbs["id"], start=0, end=10)
+    testing_plan = _testing_plan(client, project_id, "TP-034-A", wbs["id"])
+    site_log = _site_log(client, project_id, "TST-A 取样日志", "2026-01-06")
+    sample = _testing_sample(
+        client, project_id, "S-034-A", testing_plan["id"], site_log_id=site_log["id"]
+    )
+    order = _testing_order(client, project_id, "ORD-034-A", [sample["id"]])
+    report = _testing_report(client, project_id, "RPT-034-A", sample["id"], order["id"])
+
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["testing_plan_count"] == 1
+    assert payload["testing_sample_count"] == 1
+    assert payload["testing_order_count"] == 1
+    assert payload["testing_report_count"] == 1
+    plan_row = payload["testing_plans"][0]
+    assert plan_row["plan_id"] == testing_plan["id"]
+    assert plan_row["plan_no"] == "TP-034-A"
+    assert plan_row["test_category"] == "混凝土"
+    assert plan_row["test_item"] == "抗压强度"
+    assert plan_row["material_name"] == "C30 混凝土"
+    assert plan_row["component"] == "二层柱"
+    assert plan_row["location"] == "A区二层"
+    assert plan_row["planned_sample_date"] == "2026-01-06"
+    assert plan_row["planned_submit_date"] == "2026-01-07"
+    assert plan_row["status"] == "active"
+    sample_row = plan_row["samples"][0]
+    assert sample_row["sample_id"] == sample["id"]
+    assert sample_row["plan_id"] == testing_plan["id"]
+    assert sample_row["sample_date"] == "2026-01-06"
+    assert sample_row["sample_name"] == "C30 混凝土试块"
+    assert sample_row["specification"] == "150mm"
+    assert sample_row["batch_no"] == "B-001"
+    assert sample_row["sample_quantity"] == "3.00"
+    assert sample_row["unit"] == "组"
+    assert sample_row["site_log_id"] == site_log["id"]
+    order_row = sample_row["orders"][0]
+    assert order_row["order_id"] == order["id"]
+    assert order_row["agency_name"] == "第三方检测中心"
+    assert order_row["order_date"] == "2026-01-07"
+    assert order_row["sample_ids"] == [sample["id"]]
+    report_row = order_row["reports"][0]
+    assert report_row["report_id"] == report["id"]
+    assert report_row["sample_id"] == sample["id"]
+    assert report_row["order_id"] == order["id"]
+    assert report_row["report_date"] == "2026-01-10"
+    assert report_row["test_item"] == "抗压强度"
+    assert report_row["conclusion"] == "pass"
+    assert report_row["review_status"] == "pending"
+    assert report_row["parameters"][0]["result_value"] == "38.250"
+    assert "不等同于项目正式验收结论" in payload["testing_traceability"]
+
+
+def test_execution_evidence_testing_multiple_plans_samples_reports(
+    client: TestClient, project_id: str
+) -> None:
+    """一个 WBS 任务多个检测计划；一个计划多取样；一个样品多委托多报告完整表达。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-TST-B")
+    task = _task(client, project_id, plan_id, "TST-B", wbs["id"], start=0, end=10)
+    plan_b1 = _testing_plan(client, project_id, "TP-034-B1", wbs["id"])
+    _testing_plan(client, project_id, "TP-034-B2", wbs["id"])
+    sample_1 = _testing_sample(client, project_id, "S-034-B1", plan_b1["id"])
+    sample_2 = _testing_sample(client, project_id, "S-034-B2", plan_b1["id"])
+    order_1 = _testing_order(client, project_id, "ORD-034-B1", [sample_1["id"]])
+    order_2 = _testing_order(client, project_id, "ORD-034-B2", [sample_1["id"]])
+    report_1 = _testing_report(
+        client, project_id, "RPT-034-B1", sample_1["id"], order_1["id"], conclusion="pass"
+    )
+    report_2 = _testing_report(
+        client, project_id, "RPT-034-B2", sample_1["id"], order_2["id"], conclusion="fail"
+    )
+
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["testing_plan_count"] == 2
+    assert payload["testing_sample_count"] == 2
+    assert payload["testing_order_count"] == 2
+    assert payload["testing_report_count"] == 2
+    assert [row["plan_no"] for row in payload["testing_plans"]] == ["TP-034-B1", "TP-034-B2"]
+    first_plan = payload["testing_plans"][0]
+    assert {row["sample_id"] for row in first_plan["samples"]} == {sample_1["id"], sample_2["id"]}
+    sample_row = next(
+        row for row in first_plan["samples"] if row["sample_id"] == sample_1["id"]
+    )
+    assert [row["order_id"] for row in sample_row["orders"]] == [order_1["id"], order_2["id"]]
+    assert {row["report_id"] for row in sample_row["reports"]} == {
+        report_1["id"],
+        report_2["id"],
+    }
+    by_order = {row["order_id"]: row for row in sample_row["orders"]}
+    assert [row["report_id"] for row in by_order[order_1["id"]]["reports"]] == [report_1["id"]]
+    assert [row["report_id"] for row in by_order[order_2["id"]]["reports"]] == [report_2["id"]]
+    assert payload["testing_plans"][1]["samples"] == []
+
+
+def test_execution_evidence_testing_conclusions_and_review_status(
+    client: TestClient, project_id: str
+) -> None:
+    """pass/fail/undetermined 原始结论与待审核状态如实保留，不转成质量结论。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-TST-C")
+    task = _task(client, project_id, plan_id, "TST-C", wbs["id"], start=0, end=10)
+    testing_plan = _testing_plan(client, project_id, "TP-034-C", wbs["id"])
+    sample = _testing_sample(client, project_id, "S-034-C", testing_plan["id"])
+    order = _testing_order(client, project_id, "ORD-034-C", [sample["id"]])
+    _testing_report(client, project_id, "RPT-034-C1", sample["id"], order["id"], "pass")
+    _testing_report(client, project_id, "RPT-034-C2", sample["id"], order["id"], "fail")
+    _testing_report(client, project_id, "RPT-034-C3", sample["id"], order["id"], "undetermined")
+
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    reports = payload["testing_plans"][0]["samples"][0]["reports"]
+    assert [row["conclusion"] for row in reports] == ["pass", "fail", "undetermined"]
+    assert {row["review_status"] for row in reports} == {"pending"}
+    assert payload["task_status"] == "not_started"
+    assert "不等同于项目正式验收结论" in payload["testing_traceability"]
+    assert "自动改变任务进度" in payload["testing_traceability"]
+
+
+def test_execution_evidence_testing_cancelled_and_returned(
+    client: TestClient, project_id: str
+) -> None:
+    """已取消计划、已退回取样、已取消委托按真实状态展示。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-TST-D")
+    task = _task(client, project_id, plan_id, "TST-D", wbs["id"], start=0, end=10)
+    cancelled_plan = _testing_plan(client, project_id, "TP-034-D1", wbs["id"])
+    _data(
+        client.post(
+            f"{TESTING_BASE}/{project_id}/plans/{cancelled_plan['id']}/cancel",
+            json={"comment": "计划取消"},
+        )
+    )
+    returned_sample = _testing_sample(client, project_id, "S-034-D2", cancelled_plan["id"])
+    _testing_sample(
+        client, project_id, "S-034-D1", cancelled_plan["id"], status="cancelled"
+    )
+    cancelled_order = _testing_order(
+        client, project_id, "ORD-034-D1", [returned_sample["id"]], status="cancelled"
+    )
+
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    plan_row = payload["testing_plans"][0]
+    assert plan_row["plan_id"] == cancelled_plan["id"]
+    assert plan_row["status"] == "cancelled"
+    statuses = {row["sample_no"]: row["status"] for row in plan_row["samples"]}
+    assert statuses["S-034-D1"] == "cancelled"
+    assert statuses["S-034-D2"] == "draft"
+    sample_row = next(
+        row for row in plan_row["samples"] if row["sample_id"] == returned_sample["id"]
+    )
+    assert [row["order_id"] for row in sample_row["orders"]] == [cancelled_order["id"]]
+    assert sample_row["orders"][0]["status"] == "cancelled"
+
+
+def test_execution_evidence_testing_returned_sample_status(
+    client: TestClient, project_id: str
+) -> None:
+    """取样退回状态如实展示。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-TST-E")
+    task = _task(client, project_id, plan_id, "TST-E", wbs["id"], start=0, end=10)
+    testing_plan = _testing_plan(client, project_id, "TP-034-E", wbs["id"])
+    sample = _testing_sample(client, project_id, "S-034-E", testing_plan["id"])
+    for target in ("sampled", "submitted", "returned"):
+        _data(
+            client.post(
+                f"{TESTING_BASE}/{project_id}/samples/{sample['id']}/advance",
+                params={"target": target},
+                json={"comment": f"推进至 {target}"},
+            )
+        )
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["testing_plans"][0]["samples"][0]["status"] == "returned"
+
+
+def test_execution_evidence_testing_requires_explicit_wbs_link(
+    client: TestClient, project_id: str
+) -> None:
+    """未关联 WBS 的检测计划不按名称或材料推测归属。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-TST-F")
+    task = _task(client, project_id, plan_id, "TST-F", wbs["id"], start=0, end=10)
+    unlinked = _testing_plan(client, project_id, "TP-034-F", None)
+    sample = _testing_sample(client, project_id, "S-034-F", unlinked["id"])
+    order = _testing_order(client, project_id, "ORD-034-F", [sample["id"]])
+    _testing_report(client, project_id, "RPT-034-F", sample["id"], order["id"])
+
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["testing_plan_count"] == 0
+    assert payload["testing_plans"] == []
+    assert "未找到关联 WBS 任务" in payload["testing_traceability"]
+
+
+def test_execution_evidence_testing_wbs_isolation(client: TestClient, project_id: str) -> None:
+    """其他 WBS 任务的检测计划不混入当前任务。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs_a = _wbs(client, project_id, "WBS-TST-G1")
+    wbs_b = _wbs(client, project_id, "WBS-TST-G2")
+    task_a = _task(client, project_id, plan_id, "TST-G1", wbs_a["id"], start=0, end=10)
+    task_b = _task(client, project_id, plan_id, "TST-G2", wbs_b["id"], start=0, end=10)
+    plan_b = _testing_plan(client, project_id, "TP-034-G2", wbs_b["id"])
+    _testing_sample(client, project_id, "S-034-G2", plan_b["id"])
+
+    payload_a = _data(_evidence(client, project_id, plan_id, task_a["id"]))
+    payload_b = _data(_evidence(client, project_id, plan_id, task_b["id"]))
+    assert payload_a["testing_plan_count"] == 0
+    assert payload_b["testing_plan_count"] == 1
+    assert payload_b["testing_plans"][0]["plan_id"] == plan_b["id"]
+
+
+def test_execution_evidence_testing_project_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    """其他项目的检测记录不混入当前项目。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-TST-H")
+    task = _task(client, project_id, plan_id, "TST-H", wbs["id"], start=0, end=10)
+    other_wbs = _wbs(client, other_project_id, "WBS-TST-H")
+    other_plan = _testing_plan(client, other_project_id, "TP-034-H", other_wbs["id"])
+    _testing_sample(client, other_project_id, "S-034-H", other_plan["id"])
+
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["testing_plan_count"] == 0
+    assert payload["testing_plans"] == []
+
+
+def test_execution_evidence_testing_read_only(client: TestClient, project_id: str) -> None:
+    """查询前后检测计划、取样、委托、报告与计划任务进度、WBS 历史均不变。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-TST-I")
+    task = _task(client, project_id, plan_id, "TST-I", wbs["id"], start=0, end=10)
+    testing_plan = _testing_plan(client, project_id, "TP-034-I", wbs["id"])
+    sample = _testing_sample(client, project_id, "S-034-I", testing_plan["id"])
+    order = _testing_order(client, project_id, "ORD-034-I", [sample["id"]])
+    _testing_report(client, project_id, "RPT-034-I", sample["id"], order["id"])
+    _progress(client, project_id, wbs["id"], actual_percent=40, note="已推进")
+
+    testing_before = _testing_snapshot(client, project_id)
+    history_before = _data(client.get(f"{BASE}/{project_id}/progress/history"))
+    tasks_before = _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks")))
+    events_before = _data(client.get(_url(project_id, "/events")))
+    payload = _data(_evidence(client, project_id, plan_id, task["id"]))
+    assert payload["testing_plan_count"] == 1
+    assert _testing_snapshot(client, project_id) == testing_before
+    assert _data(client.get(f"{BASE}/{project_id}/progress/history")) == history_before
+    assert _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks"))) == tasks_before
+    assert len(_data(client.get(_url(project_id, "/events")))) == len(events_before)
+
+
+def _testing_repo(project_id: str, **lookups: Any) -> Any:
+    from app.modules.schedule import (
+        InMemoryScheduleRepository,
+        SchedulePlanInput,
+        ScheduleTaskInput,
+    )
+    from app.modules.wbs import WbsTask
+
+    wbs_task = WbsTask(
+        id="wbs-034-x",
+        project_id=project_id,
+        code="WBS-034-X",
+        name="试验检测异常 WBS",
+        level=1,
+        order_index=0,
+        status="in_progress",
+        owner="项目经理",
+        planned_percent=0,
+        actual_percent=0,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        updated_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    repo = InMemoryScheduleRepository(
+        wbs_lookup=lambda project, task_id: wbs_task, **lookups
+    )
+    plan = repo.create_plan(
+        project_id,
+        SchedulePlanInput.model_validate(
+            {
+                "code": "PLAN-034-X",
+                "name": "试验检测异常计划",
+                "plan_type": "level1",
+                "start_date": _iso(0),
+                "end_date": _iso(10),
+                "compiler": "计划工程师",
+            }
+        ),
+    )
+    task = repo.add_task(
+        project_id,
+        plan.id,
+        ScheduleTaskInput.model_validate(
+            {
+                "code": "T-034-X",
+                "name": "试验检测异常任务",
+                "wbs_task_id": wbs_task.id,
+                "start_date": _iso(0),
+                "end_date": _iso(5),
+            }
+        ),
+    )
+    return repo, plan.id, task.id
+
+
+def test_execution_evidence_testing_lookup_failure_not_faked(project_id: str) -> None:
+    """试验检测查询异常时向上抛出，不返回伪造空数据，也不伪装成没有检测记录。"""
+
+    def _broken_testing(project: str, wbs_task_id: str) -> Any:
+        raise RuntimeError("试验检测仓储不可用")
+
+    repo, plan_id, task_id = _testing_repo(project_id, testing_lookup=_broken_testing)
+    with pytest.raises(RuntimeError, match="试验检测仓储不可用"):
+        repo.execution_evidence(project_id, plan_id, task_id)
+
+
+def test_execution_evidence_testing_capability_missing(project_id: str) -> None:
+    """查询能力未接入时明确说明，不伪装成“没有检测记录”。"""
+    repo, plan_id, task_id = _testing_repo(project_id)
+    evidence = repo.execution_evidence(project_id, plan_id, task_id)
+    assert evidence.testing_plan_count == 0
+    assert evidence.testing_plans == []
+    assert "查询能力未接入" in evidence.testing_traceability

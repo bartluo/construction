@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from threading import RLock
 from typing import Any, Literal, Protocol
 from uuid import uuid4
@@ -679,8 +680,89 @@ WbsHistoryLookup = Callable[[str, str], list[WbsProgressEvidence]]
 """按项目与 WBS 任务读取进度填报历史只读快照；不修改 WBS 历史。"""
 
 
+class TestingEvidenceParameter(BaseModel):
+    """检测报告参数只读快照：Decimal 原值保留，不参与任何进度计算。"""
+
+    parameter: str
+    result_value: Decimal | None = None
+    unit: str = ""
+    standard_desc: str = ""
+    conclusion: str
+
+
+class TestingEvidenceReport(BaseModel):
+    report_id: str
+    report_no: str
+    sample_id: str
+    order_id: str
+    agency_name: str
+    report_date: date
+    test_item: str
+    parameters: list[TestingEvidenceParameter] = Field(default_factory=list)
+    conclusion: str
+    review_status: str
+    remark: str
+
+
+class TestingEvidenceOrder(BaseModel):
+    order_id: str
+    order_no: str
+    agency_name: str
+    order_date: date
+    submit_date: date | None = None
+    expected_report_date: date | None = None
+    status: str
+    sample_ids: list[str] = Field(default_factory=list)
+    reports: list[TestingEvidenceReport] = Field(default_factory=list)
+
+
+class TestingEvidenceSample(BaseModel):
+    sample_id: str
+    sample_no: str
+    plan_id: str
+    sample_date: date
+    sample_name: str
+    specification: str
+    batch_no: str
+    sample_quantity: Decimal | None = None
+    unit: str
+    status: str
+    site_log_id: str | None = None
+    orders: list[TestingEvidenceOrder] = Field(default_factory=list)
+    reports: list[TestingEvidenceReport] = Field(default_factory=list)
+
+
+class TestingEvidencePlan(BaseModel):
+    plan_id: str
+    plan_no: str
+    test_category: str
+    test_item: str
+    material_name: str
+    component: str
+    location: str
+    planned_sample_date: date | None = None
+    planned_submit_date: date | None = None
+    status: str
+    samples: list[TestingEvidenceSample] = Field(default_factory=list)
+
+
+class TestingEvidence(BaseModel):
+    """WBS 任务的工程试验检测证据只读快照：仅按显式关联字段串联，不推断归属。"""
+
+    plan_count: int
+    sample_count: int
+    order_count: int
+    report_count: int
+    plans: list[TestingEvidencePlan]
+    traceability: str = ""
+
+
+TestingEvidenceLookup = Callable[[str, str], list[TestingEvidencePlan]]
+"""按项目与 WBS 任务读取检测计划及其取样/委托/报告只读快照。"""
+
+
 class ExecutionEvidence(BaseModel):
-    """计划任务的现场执行证据：施工日志与 WBS 进度历史，仅作追溯展示。"""
+    """计划任务的现场执行证据：施工日志、WBS 进度历史与工程试验检测，仅作追溯展示。"""
 
     project_id: str
     plan_id: str
@@ -700,6 +782,12 @@ class ExecutionEvidence(BaseModel):
     progress_record_count: int
     progress_records: list[ExecutionEvidenceProgress]
     progress_traceability: str
+    testing_plan_count: int
+    testing_sample_count: int
+    testing_order_count: int
+    testing_report_count: int
+    testing_plans: list[TestingEvidencePlan]
+    testing_traceability: str
     traceability: str
     detail_rule: str
 
@@ -1027,10 +1115,12 @@ class InMemoryScheduleRepository:
         wbs_lookup: WbsLookup,
         site_log_lookup: SiteLogEvidenceLookup | None = None,
         wbs_history_lookup: WbsHistoryLookup | None = None,
+        testing_lookup: TestingEvidenceLookup | None = None,
     ) -> None:
         self._wbs_lookup = wbs_lookup
         self._site_log_lookup = site_log_lookup
         self._wbs_history_lookup = wbs_history_lookup
+        self._testing_lookup = testing_lookup
         self._plans: dict[str, dict[str, SchedulePlan]] = {}
         self._tasks: dict[str, dict[str, dict[str, ScheduleTask]]] = {}
         self._relations: dict[str, dict[str, dict[str, Dependency]]] = {}
@@ -2496,6 +2586,7 @@ class InMemoryScheduleRepository:
         else:
             traceability = "施工日志按关联 WBS 任务匹配，仅作现场记录证据，不代表任务已开工或已完成"
         records, progress_traceability = self._progress_evidence(project_id, snapshot)
+        testing, testing_traceability = self._testing_evidence(project_id, snapshot)
         return ExecutionEvidence(
             project_id=project_id,
             plan_id=plan_id,
@@ -2530,6 +2621,12 @@ class InMemoryScheduleRepository:
             progress_record_count=len(records),
             progress_records=records,
             progress_traceability=progress_traceability,
+            testing_plan_count=testing.plan_count,
+            testing_sample_count=testing.sample_count,
+            testing_order_count=testing.order_count,
+            testing_report_count=testing.report_count,
+            testing_plans=testing.plans,
+            testing_traceability=testing_traceability,
             traceability=traceability,
             detail_rule=EXECUTION_EVIDENCE_RULE,
         )
@@ -2617,6 +2714,66 @@ class InMemoryScheduleRepository:
         else:
             traceability = "进度填报历史按关联 WBS 任务匹配，仅作填报追溯，不覆盖计划任务实际进度"
         return records, traceability
+
+    def _testing_evidence(
+        self, project_id: str, task: ScheduleTask
+    ) -> tuple[TestingEvidence, str]:
+        """按 WBS 任务读取试验检测证据快照；在计划锁之外调用，避免跨仓储锁嵌套。
+
+        关联链路仅使用显式字段：检测计划 wbs_task_id → 取样 plan_id → 委托
+        items[].sample_id → 报告 sample_id + order_id。查询异常直接向上抛出，
+        不伪装成“没有检测记录”。
+        """
+        empty = TestingEvidence(
+            plan_count=0, sample_count=0, order_count=0, report_count=0, plans=[]
+        )
+        if self._testing_lookup is None:
+            return empty, "工程试验检测查询能力未接入，无法追溯检测证据"
+        if not task.wbs_task_id:
+            return empty, "计划任务未关联 WBS 任务，无法追溯工程试验检测证据"
+        plans = sorted(
+            self._testing_lookup(project_id, task.wbs_task_id),
+            key=lambda item: (item.plan_no, item.plan_id),
+        )
+        if not plans:
+            return empty, (
+                f"未找到关联 WBS 任务 {task.wbs_task_code} 的工程试验检测计划；"
+                "检测报告仅作试验检测证据，不等同于项目正式验收结论"
+            )
+        sample_count = sum(len(item.samples) for item in plans)
+        order_count = sum(len(sample.orders) for item in plans for sample in item.samples)
+        report_count = len(
+            {
+                report.report_id
+                for item in plans
+                for sample in item.samples
+                for report in [
+                    *sample.reports,
+                    *(report for order in sample.orders for report in order.reports),
+                ]
+            }
+        )
+        evidence = TestingEvidence(
+            plan_count=len(plans),
+            sample_count=sample_count,
+            order_count=order_count,
+            report_count=report_count,
+            plans=plans,
+        )
+        if not sample_count:
+            traceability = (
+                "检测计划暂无取样记录；检测报告仅作试验检测证据，不等同于项目正式验收结论"
+            )
+        elif not report_count:
+            traceability = (
+                "取样记录尚未出具检测报告；检测报告仅作试验检测证据，不等同于项目正式验收结论"
+            )
+        else:
+            traceability = (
+                "工程试验检测按 WBS 任务显式关联匹配；检测报告结论仅作原始记录展示，"
+                "不等同于项目正式验收结论，也不自动改变任务进度或质量状态"
+            )
+        return evidence, traceability
 
     def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]:
         with self._lock:

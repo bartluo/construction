@@ -586,6 +586,10 @@ function executionEvidence(
   const progressRecords =
     (override?.progress_records as Record<string, unknown>[] | undefined) ??
     [progressRecord(1), progressRecord(0)];
+  const testingPlans =
+    (override?.testing_plans as
+      | { samples: { orders: { reports: unknown[] }[]; reports: unknown[] }[] }[]
+      | undefined) ?? [];
   return {
     project_id: projectId,
     plan_id: planId,
@@ -613,6 +617,32 @@ function executionEvidence(
       progressRecords.length > 0
         ? "进度填报历史按关联 WBS 任务匹配，仅作填报追溯，不覆盖计划任务实际进度"
         : "关联 WBS 任务 3.1 暂无进度填报历史；进度历史仅作填报追溯，不代表计划任务的实际进度",
+    testing_plan_count: testingPlans.length,
+    testing_sample_count: testingPlans.reduce(
+      (total, plan) => total + plan.samples.length,
+      0,
+    ),
+    testing_order_count: testingPlans.reduce(
+      (total, plan) =>
+        total + plan.samples.reduce((inner, sample) => inner + sample.orders.length, 0),
+      0,
+    ),
+    testing_report_count: testingPlans.reduce(
+      (total, plan) =>
+        total +
+        plan.samples.reduce(
+          (inner, sample) =>
+            inner +
+            sample.reports.length +
+            sample.orders.reduce((deep, order) => deep + order.reports.length, 0),
+          0,
+        ),
+      0,
+    ),
+    testing_plans: testingPlans,
+    testing_traceability: testingPlans.length
+      ? "工程试验检测按 WBS 任务显式关联匹配；检测报告结论仅作原始记录展示，不等同于项目正式验收结论"
+      : "未找到关联 WBS 任务 3.1 的工程试验检测计划；检测报告仅作试验检测证据，不等同于项目正式验收结论",
     ...(override ?? {}),
   };
 }
@@ -1654,6 +1684,352 @@ describe("WBS 进度历史原始证据关联 ID（P1-INTEGRATION-033-FIX-01）",
     const next = openTab("执行偏差分析");
     expect(await within(next).findByText(/第二项目偏差任务/)).toBeInTheDocument();
     expect(within(next).queryByText(/sl-old/)).not.toBeInTheDocument();
+  });
+});
+
+describe("工程试验检测证据（P1-INTEGRATION-034）", () => {
+  async function openEvidence(panel: HTMLElement, code = "T-LATE") {
+    fireEvent.click(await within(panel).findByLabelText(`查看 ${code} 现场执行证据`));
+  }
+
+  function testingReport(no: string, conclusion: string, reviewStatus = "pending") {
+    return {
+      report_id: `rpt-${no}`,
+      report_no: no,
+      sample_id: "sp-1",
+      order_id: "ord-1",
+      agency_name: "第三方检测中心",
+      report_date: "2026-01-10",
+      test_item: "抗压强度",
+      parameters: [
+        {
+          parameter: "28d 抗压强度",
+          result_value: "38.250",
+          unit: "MPa",
+          standard_desc: "≥30.0",
+          conclusion,
+        },
+      ],
+      conclusion,
+      review_status: reviewStatus,
+      remark: "",
+    };
+  }
+
+  function testingSample(
+    no: string,
+    orders: Record<string, unknown>[] = [],
+    reports: Record<string, unknown>[] = [],
+    status = "draft",
+  ) {
+    return {
+      sample_id: `sp-${no}`,
+      sample_no: no,
+      plan_id: "tp-1",
+      sample_date: "2026-01-06",
+      sample_name: "C30 混凝土试块",
+      specification: "150mm",
+      batch_no: "B-001",
+      sample_quantity: "3.00",
+      unit: "组",
+      status,
+      site_log_id: null,
+      orders,
+      reports,
+    };
+  }
+
+  function testingPlan(
+    no: string,
+    samples: Record<string, unknown>[] = [],
+    status = "active",
+  ) {
+    return {
+      plan_id: `tp-${no}`,
+      plan_no: no,
+      test_category: "混凝土",
+      test_item: "抗压强度",
+      material_name: "C30 混凝土",
+      component: "二层柱",
+      location: "A区二层",
+      planned_sample_date: "2026-01-06",
+      planned_submit_date: "2026-01-07",
+      status,
+      samples,
+    };
+  }
+
+  async function renderWithTesting(plans: Record<string, unknown>[]) {
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(executionEvidence("p1", "plan-1", "task-late", { testing_plans: plans })),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    return panel;
+  }
+
+  it("检测计划、取样、委托、报告按链路正常展示", async () => {
+    const panel = await renderWithTesting([
+      testingPlan(
+        "TP-034-1",
+        [
+          testingSample(
+            "S-034-1",
+            [
+              {
+                order_id: "ord-1",
+                order_no: "ORD-034-1",
+                agency_name: "第三方检测中心",
+                order_date: "2026-01-07",
+                submit_date: "2026-01-07",
+                expected_report_date: "2026-01-12",
+                status: "reported",
+                sample_ids: ["sp-S-034-1"],
+                reports: [testingReport("RPT-034-1", "pass")],
+              },
+            ],
+            [testingReport("RPT-034-1", "pass")],
+          ),
+        ],
+      ),
+    ]);
+    expect(await within(panel).findByText("工程试验检测证据")).toBeInTheDocument();
+    expect(within(panel).getByText("TP-034-1")).toBeInTheDocument();
+    expect(within(panel).getByText(/取样 S-034-1/)).toBeInTheDocument();
+    expect(within(panel).getByText(/送检委托 ORD-034-1/)).toBeInTheDocument();
+    expect(within(panel).getByText(/报告 RPT-034-1/)).toBeInTheDocument();
+  });
+
+  it("多个检测计划正确分组", async () => {
+    const panel = await renderWithTesting([
+      testingPlan("TP-034-A", [testingSample("S-A")]),
+      testingPlan("TP-034-B", [testingSample("S-B")]),
+    ]);
+    expect(await within(panel).findByText("TP-034-A")).toBeInTheDocument();
+    expect(within(panel).getByText("TP-034-B")).toBeInTheDocument();
+    expect(within(panel).getByText(/取样 S-A/)).toBeInTheDocument();
+    expect(within(panel).getByText(/取样 S-B/)).toBeInTheDocument();
+  });
+
+  it("三种检测结论标签与待审核状态正确展示", async () => {
+    const reports = [
+      testingReport("RPT-P", "pass"),
+      testingReport("RPT-F", "fail"),
+      testingReport("RPT-U", "undetermined"),
+    ];
+    const panel = await renderWithTesting([
+      testingPlan("TP-034-C", [testingSample("S-C", [], reports)]),
+    ]);
+    await waitFor(() =>
+      expect(panel.textContent ?? "").toContain("样品全部检测报告：RPT-P、RPT-F、RPT-U"),
+    );
+    const text = panel.textContent ?? "";
+    expect(text).not.toContain("检测结论：合格");
+    expect(text).not.toContain("报告已复核");
+  });
+
+  it("委托内报告展示三种原始结论标签与待审核状态", async () => {
+    const reports = [
+      testingReport("RPT-P", "pass"),
+      testingReport("RPT-F", "fail"),
+      testingReport("RPT-U", "undetermined"),
+    ];
+    const panel = await renderWithTesting([
+      testingPlan("TP-034-C2", [
+        testingSample(
+          "S-C2",
+          [
+            {
+              order_id: "ord-1",
+              order_no: "ORD-034-C2",
+              agency_name: "检测中心",
+              order_date: "2026-01-07",
+              submit_date: null,
+              expected_report_date: null,
+              status: "reported",
+              sample_ids: ["sp-S-C2"],
+              reports,
+            },
+          ],
+          reports,
+        ),
+      ]),
+    ]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("报告 RPT-P"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("检测结论：合格（报告原始结论）");
+    expect(text).toContain("检测结论：不合格（报告原始结论）");
+    expect(text).toContain("检测结论：待定（报告原始结论）");
+    expect(within(panel).getAllByText(/报告待审核/).length).toBe(3);
+    expect(text).not.toContain("报告已复核");
+    expect(text).toContain("28d 抗压强度=38.250 MPa（检测结论：合格（报告原始结论））");
+  });
+
+  it("一个样品多委托多报告完整展示", async () => {
+    const panel = await renderWithTesting([
+      testingPlan("TP-034-D", [
+        testingSample(
+          "S-D",
+          [
+            {
+              order_id: "ord-d1",
+              order_no: "ORD-D1",
+              agency_name: "检测中心",
+              order_date: "2026-01-07",
+              submit_date: null,
+              expected_report_date: null,
+              status: "reported",
+              sample_ids: ["sp-S-D"],
+              reports: [testingReport("RPT-D1", "pass")],
+            },
+            {
+              order_id: "ord-d2",
+              order_no: "ORD-D2",
+              agency_name: "检测中心",
+              order_date: "2026-01-08",
+              submit_date: null,
+              expected_report_date: null,
+              status: "reported",
+              sample_ids: ["sp-S-D"],
+              reports: [testingReport("RPT-D2", "fail")],
+            },
+          ],
+          [testingReport("RPT-D1", "pass"), testingReport("RPT-D2", "fail")],
+        ),
+      ]),
+    ]);
+    expect(await within(panel).findByText(/报告 RPT-D1/)).toBeInTheDocument();
+    expect(within(panel).getByText(/报告 RPT-D2/)).toBeInTheDocument();
+    expect(within(panel).getByText(/样品全部检测报告：RPT-D1、RPT-D2/)).toBeInTheDocument();
+  });
+
+  it("无报告时不显示检测合格", async () => {
+    const panel = await renderWithTesting([
+      testingPlan("TP-034-E", [testingSample("S-E")]),
+    ]);
+    expect(await within(panel).findByText("该样品暂无送检委托")).toBeInTheDocument();
+    expect(within(panel).queryByText(/检测结论：合格/)).not.toBeInTheDocument();
+    expect(within(panel).queryByText(/检测合格/)).not.toBeInTheDocument();
+  });
+
+  it("取消、退回状态按真实状态展示", async () => {
+    const panel = await renderWithTesting([
+      testingPlan(
+        "TP-034-F",
+        [
+          testingSample(
+            "S-F1",
+            [
+              {
+                order_id: "ord-f1",
+                order_no: "ORD-F1",
+                agency_name: "检测中心",
+                order_date: "2026-01-07",
+                submit_date: null,
+                expected_report_date: null,
+                status: "cancelled",
+                sample_ids: ["sp-S-F1"],
+                reports: [],
+              },
+            ],
+            [],
+            "cancelled",
+          ),
+          testingSample("S-F2", [], [], "returned"),
+        ],
+        "cancelled",
+      ),
+    ]);
+    expect(await within(panel).findByText(/计划已取消/)).toBeInTheDocument();
+    expect(within(panel).getByText(/取样已取消/)).toBeInTheDocument();
+    expect(within(panel).getByText(/委托已取消/)).toBeInTheDocument();
+    expect(within(panel).getByText(/取样已退回/)).toBeInTheDocument();
+  });
+
+  it("无关联检测记录时显示空状态", async () => {
+    const panel = await renderWithTesting([]);
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无工程试验检测记录"),
+    ).toBeInTheDocument();
+    expect(within(panel).getByText(/不等同于项目正式验收结论/)).toBeInTheDocument();
+  });
+
+  it("检测证据查询失败时提供重试", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockRejectedValueOnce(
+      new Error("试验检测查询失败"),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText(/试验检测查询失败/)).toBeInTheDocument();
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(
+        executionEvidence("p1", "plan-1", "task-late", {
+          testing_plans: [testingPlan("TP-034-G", [testingSample("S-G")])],
+        }),
+      ),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "重试查询现场执行证据" }));
+    expect(await within(panel).findByText("TP-034-G")).toBeInTheDocument();
+  });
+
+  it("项目、计划、任务切换时清空旧检测证据", async () => {
+    const panel = await renderWithTesting([
+      testingPlan("TP-034-OLD", [testingSample("S-OLD")]),
+    ]);
+    expect(await within(panel).findByText("TP-034-OLD")).toBeInTheDocument();
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, { testing_plans: [] })),
+    );
+    await openEvidence(panel, "T-LACK");
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无工程试验检测记录"),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByText("TP-034-OLD")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("选择计划项目"), { target: { value: "p2" } });
+    const next = openTab("执行偏差分析");
+    expect(await within(next).findByText(/第二项目偏差任务/)).toBeInTheDocument();
+    expect(within(next).queryByText("TP-034-OLD")).not.toBeInTheDocument();
+  });
+
+  it("迟到检测证据响应不覆盖当前任务", async () => {
+    let releaseFirst: (() => void) | undefined;
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirst = () =>
+            resolve(
+              envelope(
+                executionEvidence("p1", "plan-1", "task-late", {
+                  testing_plans: [testingPlan("TP-034-STALE", [testingSample("S-STALE")])],
+                }),
+              ),
+            );
+        }),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    await openEvidence(panel, "T-LACK");
+    expect(await within(panel).findByText(/未找到关联 WBS 任务 3.1 的工程试验检测计划/)).toBeInTheDocument();
+    releaseFirst?.();
+    await waitFor(() =>
+      expect(within(panel).queryByText("TP-034-STALE")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("032 施工日志与 033 进度历史分区无回归", async () => {
+    const panel = await renderWithTesting([
+      testingPlan("TP-034-H", [testingSample("S-H")]),
+    ]);
+    expect(await within(panel).findByText("施工日志证据")).toBeInTheDocument();
+    expect(within(panel).getByText("LOG-0001")).toBeInTheDocument();
+    expect(within(panel).getByText("WBS 进度填报历史")).toBeInTheDocument();
+    expect(within(panel).getByText("第 1 次填报")).toBeInTheDocument();
+    expect(within(panel).getByText("工程试验检测证据")).toBeInTheDocument();
+    expect(within(panel).getByText("TP-034-H")).toBeInTheDocument();
   });
 });
 
