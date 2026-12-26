@@ -1,11 +1,12 @@
 ﻿"""P1-INTEGRATION-038-FIX-01：安全检查转隐患的 WBS 锁外校验专项测试。
 
-用可观测的锁探针（WBS lookup 回调内尝试获取仓储锁）与真实并发，验证
+用可观测的锁探针（WBS lookup 回调内由独立线程非阻塞获取仓储锁）与真实并发，验证
 `convert_inspection()` 与 `create_issue()` 的 WBS lookup 在仓储锁外执行。
 """
 
 from __future__ import annotations
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -51,10 +52,13 @@ class _WbsTask:
 
 
 class _LockProbeRepository(InMemorySafetyRepository):
-    """锁探针仓储：记录每次 WBS lookup 时仓储锁是否可被独立获取。
+    """锁探针仓储：记录每次 WBS lookup 时仓储锁是否可被独立线程获取。
 
-    如果 WBS lookup 在仓储锁内执行（同一线程持锁），探针线程无法在超时前
-    取得锁，`in_lock` 为 True；锁外执行时探针可立即取得锁，`in_lock` 为 False。
+    仓储使用 `threading.RLock`，同线程可重入获取，因此在 lookup 回调中由当前
+    线程获取锁无法区分锁内/锁外。探针改为另起独立线程，用 `acquire(blocking=False)`
+    尝试获取仓储锁：若 lookup 在锁内执行，持锁线程无法被抢占，独立线程获取失败，
+    `in_lock` 为 True；锁外执行时独立线程立即可得锁，`in_lock` 为 False。
+    独立线程取得锁后立即释放，不修改任何仓储数据。
     """
 
     def __init__(self, tasks: dict[str, str]) -> None:
@@ -63,11 +67,24 @@ class _LockProbeRepository(InMemorySafetyRepository):
         self._raise_error = False
         super().__init__(wbs_lookup=self._probe_lookup)
 
+    def probe_lock_from_other_thread(self) -> bool:
+        """由独立线程非阻塞探测仓储锁：返回 True 表示锁被占用。"""
+        result: dict[str, bool] = {}
+
+        def probe() -> None:
+            acquired = self._lock.acquire(blocking=False)
+            result["acquired"] = acquired
+            if acquired:
+                self._lock.release()
+
+        thread = threading.Thread(target=probe, name="safety-lock-probe")
+        thread.start()
+        thread.join(timeout=5)
+        assert not thread.is_alive(), "锁探针线程未能在 5 秒内结束"
+        return not result["acquired"]
+
     def _probe_lookup(self, project_id: str, task_id: str) -> Any:
-        acquired = self._lock.acquire(blocking=False)
-        in_lock = not acquired
-        if acquired:
-            self._lock.release()
+        in_lock = self.probe_lock_from_other_thread()
         self.calls.append((project_id, task_id, in_lock))
         if self._raise_error:
             raise RuntimeError("WBS 仓储不可用")
@@ -75,6 +92,25 @@ class _LockProbeRepository(InMemorySafetyRepository):
         if owner is None or owner != project_id:
             raise NotFoundError("WBS 任务不存在")
         return _WbsTask(task_id, owner)
+
+
+def test_probe_detects_lock_held_inside_repository_lock() -> None:
+    """探针自检：在仓储锁内调用探针时必须识别锁被占用，证明探针有效。"""
+    repo = _LockProbeRepository({"wbs-1": "p1"})
+    # 锁外：独立线程可取得锁
+    assert repo.probe_lock_from_other_thread() is False
+    with repo._lock:
+        # 锁内：持锁线程是当前线程，RLock 同线程可重入，独立线程必须获取失败
+        assert repo.probe_lock_from_other_thread() is True
+    assert repo.probe_lock_from_other_thread() is False
+
+
+def test_probe_flags_lookup_inside_lock() -> None:
+    """探针自检：人为在仓储锁内触发 lookup 时，记录必须标记为锁内执行。"""
+    repo = _LockProbeRepository({"wbs-1": "p1"})
+    with repo._lock:
+        repo._probe_lookup("p1", "wbs-1")
+    assert repo.calls == [("p1", "wbs-1", True)]
 
 
 def _inspection_input(**extra: Any) -> InspectionInput:
