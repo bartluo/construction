@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -104,6 +105,13 @@ from app.modules.schedule import (
     ExecutionEvidenceBriefLog,
     ExecutionEvidenceBriefVisit,
     InMemoryScheduleRepository,
+    MaterialEvidence,
+    MaterialEvidenceAllocation,
+    MaterialEvidenceAllocationSource,
+    MaterialEvidenceLog,
+    MaterialEvidenceMovement,
+    MaterialEvidenceReversal,
+    MaterialEvidenceUsage,
     SiteLogEvidence,
     TestingEvidenceOrder,
     TestingEvidenceParameter,
@@ -935,11 +943,222 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return plan_evidence
 
+    # 材料实际消耗证据：归集记录与冲正记录仅按 wbs_task_id 精确匹配当前任务，
+    # 复用现场物料追溯与材料成本归集只读查询，不写任何库存、采购或归集数据
+    def _material_evidence(project_id: str, wbs_task_id: str) -> Any:
+        cost_service = app.state.material_cost_service
+        trace_service = app.state.site_material_trace_service
+        records = [
+            record
+            for record in cost_service.list_records(project_id)
+            if record.project_id == project_id and record.wbs_task_id == wbs_task_id
+        ]
+        reversals = [
+            reversal
+            for reversal in cost_service.list_reversals(project_id)
+            if reversal.project_id == project_id and reversal.wbs_task_id == wbs_task_id
+        ]
+        reversals_by_record: dict[str, list[Any]] = {}
+        for reversal in reversals:
+            reversals_by_record.setdefault(reversal.original_allocation_id, []).append(reversal)
+        logs: dict[str, MaterialEvidenceLog] = {}
+        site_log_repository = app.state.site_log_repository
+        wbs_log_ids = {
+            log.id
+            for log in site_log_repository.list_raw_logs(project_id)
+            if log.project_id == project_id
+            and any(record.wbs_task_id == wbs_task_id for record in log.material_records)
+        }
+        for site_log_id in sorted(wbs_log_ids):
+            log_trace = trace_service.site_log_trace(project_id, site_log_id)
+            usages = [
+                MaterialEvidenceUsage(
+                    usage_record_id=usage.usage_record_id,
+                    material_id=usage.material_id,
+                    material_code=usage.material_code,
+                    material_name=usage.material_name,
+                    specification=usage.specification,
+                    unit=usage.unit,
+                    usage_location=usage.usage_location,
+                    used_quantity=usage.used_quantity,
+                    issued_quantity=usage.issued_quantity,
+                    difference_quantity=usage.difference_quantity,
+                    traceable=usage.traceable,
+                    untraceable_reason=usage.untraceable_reason,
+                    movements=[
+                        MaterialEvidenceMovement(
+                            movement_id=link.movement_id,
+                            movement_document_id=(
+                                link.movement.document_id if link.movement else ""
+                            ),
+                            movement_document_code=(
+                                link.movement.document_code if link.movement else ""
+                            ),
+                            warehouse_id=link.warehouse_id,
+                            warehouse_name=link.warehouse_name,
+                            quantity=link.movement.quantity if link.movement else Decimal("0"),
+                            date=link.movement.date if link.movement else "",
+                            linked_quantity=link.linked_quantity,
+                            allocation_status=link.allocation_status,
+                            traceable=link.traceable,
+                            untraceable_reason=link.untraceable_reason,
+                            sources=[
+                                MaterialEvidenceAllocationSource(
+                                    allocation_id=source.allocation_id,
+                                    inbound_movement_id=source.inbound_movement_id,
+                                    receipt_id=source.receipt_id,
+                                    allocated_quantity=source.allocated_quantity,
+                                    status=source.status,
+                                    order_id=source.procurement.order_id,
+                                    order_code=source.procurement.order_code,
+                                    order_line_id="",
+                                    procurement_receipt_id=(
+                                        source.procurement.procurement_receipt_id
+                                    ),
+                                    traceable=source.traceable,
+                                    untraceable_reason=source.untraceable_reason,
+                                )
+                                for source in link.sources
+                            ],
+                        )
+                        for link in usage.links
+                    ],
+                )
+                for usage in log_trace.usages
+                if usage.wbs_task_id == wbs_task_id
+            ]
+            if not usages:
+                continue
+            logs[log_trace.site_log_id] = MaterialEvidenceLog(
+                site_log_id=log_trace.site_log_id,
+                log_no=log_trace.log_no,
+                log_date=log_trace.log_date,
+                status=log_trace.status,
+                title=log_trace.title,
+                construction_location=log_trace.construction_location,
+                usages=usages,
+            )
+        allocations = []
+        for record in sorted(records, key=lambda item: (item.log_date, item.created_at, item.id)):
+            record_reversals = sorted(
+                reversals_by_record.get(record.id, []), key=lambda item: item.created_at
+            )
+            reversed_quantity = sum(
+                (item.quantity for item in record_reversals), Decimal("0")
+            )
+            reversed_amount = sum((item.amount for item in record_reversals), Decimal("0"))
+            allocations.append(
+                MaterialEvidenceAllocation(
+                    record_id=record.id,
+                    site_log_id=record.site_log_id,
+                    log_no=record.log_no,
+                    log_date=record.log_date,
+                    usage_record_id=record.usage_record_id,
+                    movement_id=record.movement_id,
+                    movement_document_id=record.movement_document_id,
+                    movement_document_code=record.movement_document_code,
+                    allocation_id=record.allocation_id,
+                    request_id=record.request_id,
+                    requested_quantity=record.requested_quantity,
+                    material_id=record.material_id,
+                    material_code=record.material_code,
+                    material_name=record.material_name,
+                    specification=record.specification,
+                    unit=record.unit,
+                    wbs_task_id=record.wbs_task_id,
+                    wbs_task_code=record.wbs_task_code,
+                    wbs_task_name=record.wbs_task_name,
+                    inbound_movement_id=record.inbound_movement_id,
+                    warehouse_id=record.warehouse_id,
+                    warehouse_name=record.warehouse_name,
+                    quantity=record.quantity,
+                    unit_price=record.unit_price,
+                    tax_rate=record.tax_rate,
+                    amount=record.amount,
+                    price_source=record.price_source,
+                    subject_id=record.subject_id,
+                    subject_code=record.subject_code,
+                    subject_name=record.subject_name,
+                    order_id=record.order_id,
+                    order_code=record.order_code,
+                    order_line_id=record.order_line_id,
+                    procurement_receipt_id=record.procurement_receipt_id,
+                    receipt_id=record.receipt_id,
+                    note=record.note,
+                    created_at=record.created_at,
+                    reversed_quantity=reversed_quantity,
+                    remaining_quantity=record.quantity - reversed_quantity,
+                    reversed_amount=reversed_amount,
+                    remaining_amount=record.amount - reversed_amount,
+                    reversals=[
+                        MaterialEvidenceReversal(
+                            reversal_id=item.id,
+                            quantity=item.quantity,
+                            amount=item.amount,
+                            reason=item.reason,
+                            unit_price=item.unit_price,
+                            tax_rate=item.tax_rate,
+                            created_at=item.created_at,
+                        )
+                        for item in record_reversals
+                    ],
+                )
+            )
+        usage_rows = [usage for log in logs.values() for usage in log.usages]
+        return MaterialEvidence(
+            site_log_count=len(logs),
+            usage_count=len(usage_rows),
+            movement_count=sum(len(usage.movements) for usage in usage_rows),
+            allocation_source_count=sum(
+                len(movement.sources) for usage in usage_rows for movement in usage.movements
+            ),
+            allocation_count=len(allocations),
+            reversal_count=len(reversals),
+            registered_usage_quantity=sum(
+                (usage.used_quantity or Decimal("0") for usage in usage_rows), Decimal("0")
+            ),
+            issued_quantity=sum((usage.issued_quantity for usage in usage_rows), Decimal("0")),
+            verified_source_quantity=sum(
+                (
+                    source.allocated_quantity
+                    for usage in usage_rows
+                    for movement in usage.movements
+                    for source in movement.sources
+                    if source.traceable
+                ),
+                Decimal("0"),
+            ),
+            allocated_quantity=sum((row.quantity for row in allocations), Decimal("0")),
+            reversed_quantity=sum((row.reversed_quantity for row in allocations), Decimal("0")),
+            remaining_effective_quantity=sum(
+                (row.remaining_quantity for row in allocations), Decimal("0")
+            ),
+            untraceable_quantity=sum(
+                (
+                    usage.used_quantity or Decimal("0")
+                    for usage in usage_rows
+                    if not usage.traceable
+                ),
+                Decimal("0"),
+            ),
+            unverifiable_amount_quantity=sum(
+                (
+                    row.quantity
+                    for row in allocations
+                    if not row.price_source or row.price_source == "unavailable"
+                ),
+                Decimal("0"),
+            ),
+            logs=sorted(logs.values(), key=lambda item: (item.log_date, item.log_no), reverse=True),
+            allocations=allocations,
+        )
+
     app.state.schedule_repository = InMemoryScheduleRepository(
         wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
         site_log_lookup=_site_log_evidence,
         wbs_history_lookup=_wbs_progress_evidence,
         testing_lookup=_testing_evidence,
+        material_lookup=_material_evidence,
     )
 
     # 分包模块只通过只读查询关联 WBS、施工计划、质量、安全、劳务数据，不修改其它模块存储

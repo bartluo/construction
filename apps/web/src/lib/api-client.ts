@@ -10564,6 +10564,116 @@ export interface ScheduleExecutionEvidenceTestingPlan {
   samples: ScheduleExecutionEvidenceTestingSample[];
 }
 
+export interface ScheduleExecutionEvidenceMaterialSource {
+  allocation_id: string;
+  inbound_movement_id: string;
+  receipt_id: string;
+  allocated_quantity: string;
+  status: string;
+  order_id: string;
+  order_code: string;
+  order_line_id: string;
+  procurement_receipt_id: string;
+  traceable: boolean;
+  untraceable_reason: string;
+}
+
+export interface ScheduleExecutionEvidenceMaterialMovement {
+  movement_id: string;
+  movement_document_id: string;
+  movement_document_code: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  quantity: string;
+  date: string;
+  linked_quantity: string;
+  allocation_status: string;
+  traceable: boolean;
+  untraceable_reason: string;
+  sources: ScheduleExecutionEvidenceMaterialSource[];
+}
+
+export interface ScheduleExecutionEvidenceMaterialUsage {
+  usage_record_id: string;
+  material_id: string | null;
+  material_code: string;
+  material_name: string;
+  specification: string;
+  unit: string;
+  usage_location: string;
+  used_quantity: string | null;
+  issued_quantity: string;
+  difference_quantity: string | null;
+  traceable: boolean;
+  untraceable_reason: string;
+  movements: ScheduleExecutionEvidenceMaterialMovement[];
+}
+
+export interface ScheduleExecutionEvidenceMaterialLog {
+  site_log_id: string;
+  log_no: string;
+  log_date: string;
+  status: string;
+  title: string;
+  construction_location: string;
+  usages: ScheduleExecutionEvidenceMaterialUsage[];
+}
+
+export interface ScheduleExecutionEvidenceMaterialReversal {
+  reversal_id: string;
+  quantity: string;
+  amount: string;
+  reason: string;
+  unit_price: string;
+  tax_rate: string;
+  created_at: string;
+}
+
+export interface ScheduleExecutionEvidenceMaterialAllocation {
+  record_id: string;
+  site_log_id: string;
+  log_no: string;
+  log_date: string;
+  usage_record_id: string;
+  movement_id: string;
+  movement_document_id: string;
+  movement_document_code: string;
+  allocation_id: string;
+  request_id: string;
+  requested_quantity: string;
+  material_id: string;
+  material_code: string;
+  material_name: string;
+  specification: string;
+  unit: string;
+  wbs_task_id: string | null;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  inbound_movement_id: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  quantity: string;
+  unit_price: string;
+  tax_rate: string;
+  amount: string;
+  price_source: string;
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  order_id: string;
+  order_code: string;
+  order_line_id: string;
+  procurement_receipt_id: string;
+  receipt_id: string;
+  note: string;
+  created_at: string;
+  reversed_quantity: string;
+  remaining_quantity: string;
+  reversed_amount: string;
+  remaining_amount: string;
+  reversals: ScheduleExecutionEvidenceMaterialReversal[];
+}
+
 export interface ScheduleExecutionEvidence {
   project_id: string;
   plan_id: string;
@@ -10589,6 +10699,22 @@ export interface ScheduleExecutionEvidence {
   testing_report_count: number;
   testing_plans: ScheduleExecutionEvidenceTestingPlan[];
   testing_traceability: string;
+  material_site_log_count: number;
+  material_usage_count: number;
+  material_movement_count: number;
+  material_allocation_count: number;
+  material_reversal_count: number;
+  material_registered_usage_quantity: string;
+  material_issued_quantity: string;
+  material_verified_source_quantity: string;
+  material_allocated_quantity: string;
+  material_reversed_quantity: string;
+  material_remaining_effective_quantity: string;
+  material_untraceable_quantity: string;
+  material_unverifiable_amount_quantity: string;
+  material_logs: ScheduleExecutionEvidenceMaterialLog[];
+  material_allocations: ScheduleExecutionEvidenceMaterialAllocation[];
+  material_traceability: string;
   traceability: string;
   detail_rule: string;
 }

@@ -6,6 +6,7 @@ import { getScheduleExecutionDeviation, getScheduleTaskExecutionEvidence } from 
 import type {
   ScheduleExecutionDeviation,
   ScheduleExecutionEvidence,
+  ScheduleExecutionEvidenceMaterialAllocation,
   ScheduleExecutionEvidenceProgress,
 } from "@/lib/api-client";
 
@@ -134,6 +135,162 @@ const TESTING_ORDER_STATUS_LABELS: Record<string, string> = {
 
 function labelOf(labels: Record<string, string>, value: string): string {
   return labels[value] ?? value;
+}
+
+function materialStatusLabel(row: ScheduleExecutionEvidenceMaterialAllocation): string {
+  const remaining = Number(row.remaining_quantity);
+  const reversed = Number(row.reversed_quantity);
+  if (reversed > 0 && remaining === 0) return "已全部冲正";
+  if (reversed > 0) return "存在冲正";
+  return "已归集";
+}
+
+function MaterialEvidenceSection({ result }: { result: ScheduleExecutionEvidence }) {
+  const logs = result.material_logs ?? [];
+  const allocations = result.material_allocations ?? [];
+  const hasEvidence = logs.length > 0 || allocations.length > 0;
+  return (
+    <>
+      <h4 className="text-sm font-medium text-slate-700">材料实际消耗证据</h4>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="关联施工日志数量" value={result.material_site_log_count} />
+        <Metric label="材料使用记录数量" value={result.material_usage_count} />
+        <Metric label="库存出库流水数量" value={result.material_movement_count} />
+        <Metric label="成本归集记录数量" value={result.material_allocation_count} />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="冲正记录数量" value={result.material_reversal_count} />
+        <Metric label="登记使用数量" value={result.material_registered_usage_quantity} />
+        <Metric label="库存出库数量" value={result.material_issued_quantity} />
+        <Metric label="已核实来源数量" value={result.material_verified_source_quantity} />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="已归集数量" value={result.material_allocated_quantity} />
+        <Metric label="已冲正数量" value={result.material_reversed_quantity} />
+        <Metric label="剩余有效数量" value={result.material_remaining_effective_quantity} />
+        <Metric label="来源不可追溯数量" value={result.material_untraceable_quantity} />
+      </div>
+      <p className="text-xs text-slate-500">{result.material_traceability}</p>
+      {hasEvidence ? (
+        <div className="space-y-3">
+          <div>
+            <p className="text-xs font-medium text-slate-600">按施工日志分组的材料使用记录</p>
+            <div className="mt-2 space-y-2">
+              {logs.map((log) => (
+                <div key={log.site_log_id} className="rounded-md border border-slate-200 p-3">
+                  <div className="text-sm text-slate-700">
+                    <span className="font-medium">{log.log_no}</span>
+                    <span className="ml-2 text-xs text-slate-500">
+                      {dateValue(log.log_date)}｜{display(log.title)}｜{display(log.status)}
+                    </span>
+                  </div>
+                  {log.usages.map((usage) => (
+                    <div key={usage.usage_record_id} className="mt-2 pl-2 text-xs text-slate-600">
+                      <div>
+                        使用记录 {usage.usage_record_id}｜{display(usage.material_code)}｜
+                        {display(usage.material_name)}｜规格 {display(usage.specification)}｜
+                        登记使用 {display(usage.used_quantity)}
+                        {usage.unit}｜出库 {display(usage.issued_quantity)}
+                        {usage.unit}
+                        {usage.traceable ? (
+                          <span className="ml-1 text-emerald-600">来源可追溯</span>
+                        ) : (
+                          <span className="ml-1 text-amber-600">
+                            来源不可追溯：{display(usage.untraceable_reason)}
+                          </span>
+                        )}
+                      </div>
+                      {usage.movements.length ? (
+                        usage.movements.map((movement) => (
+                          <div
+                            key={movement.movement_id}
+                            className="mt-1 rounded bg-slate-50 p-2 text-xs text-slate-600"
+                          >
+                            出库流水 {display(movement.movement_document_code)}｜数量{" "}
+                            {display(movement.quantity)}｜已分配 {display(movement.linked_quantity)}｜
+                            {display(movement.allocation_status)}
+                            {movement.sources.length ? (
+                              movement.sources.map((source) => (
+                                <div key={source.allocation_id} className="mt-1 pl-2">
+                                  来源分配 {source.allocation_id}｜分配数量{" "}
+                                  {display(source.allocated_quantity)}｜入库流水{" "}
+                                  {source.inbound_movement_id}｜入库单 {source.receipt_id}｜
+                                  {source.order_code
+                                    ? `采购订单 ${source.order_code}`
+                                    : "采购来源不可追溯"}
+                                </div>
+                              ))
+                            ) : (
+                              <div className="mt-1 pl-2 text-xs text-slate-500">
+                                该出库流水暂无来源分配
+                              </div>
+                            )}
+                          </div>
+                        ))
+                      ) : (
+                        <div className="mt-1 pl-2 text-xs text-slate-500">
+                          该使用记录暂无出库流水关联
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          </div>
+          <div>
+            <p className="text-xs font-medium text-slate-600">
+              材料成本归集记录与冲正历史
+            </p>
+            <div className="mt-2 space-y-2">
+              {allocations.length ? (
+                allocations.map((row) => (
+                  <div key={row.record_id} className="rounded-md border border-slate-200 p-3">
+                    <div className="flex flex-wrap items-center gap-2 text-sm text-slate-700">
+                      <span className="font-medium">
+                        {display(row.material_code)} {display(row.material_name)}
+                      </span>
+                      <span className="text-xs text-slate-500">
+                        日志 {row.log_no}｜{dateValue(row.log_date)}
+                      </span>
+                      <span className="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
+                        {materialStatusLabel(row)}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-500">
+                      归集记录 {row.record_id}｜归集数量 {display(row.quantity)}
+                      {row.unit}｜单价 {display(row.unit_price)}｜税率 {display(row.tax_rate)}｜
+                      金额 {row.amount === "0" || !row.price_source ? "金额不可核实" : row.amount}｜
+                      价格来源 {display(row.price_source)}｜冲正数量 {display(row.reversed_quantity)}
+                      ｜冲正金额 {display(row.reversed_amount)}｜剩余有效数量{" "}
+                      {display(row.remaining_quantity)}｜剩余有效金额 {display(row.remaining_amount)}
+                    </p>
+                    {row.reversals.length ? (
+                      <div className="mt-1 rounded bg-slate-50 p-2 text-xs text-slate-600">
+                        {row.reversals.map((reversal) => (
+                          <div key={reversal.reversal_id}>
+                            冲正 {reversal.reversal_id}｜数量 {display(reversal.quantity)}｜金额{" "}
+                            {display(reversal.amount)}｜原因 {display(reversal.reason)}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ))
+              ) : (
+                <Empty text="关联 WBS 任务暂无材料成本归集记录" />
+              )}
+            </div>
+          </div>
+          <p className="text-xs text-slate-500">
+            材料消耗数量不作为工程量或完成率依据；登记使用、库存出库、已核实来源与已归集数量口径不同
+          </p>
+        </div>
+      ) : (
+        <Empty text="关联 WBS 任务暂无材料实际消耗证据" />
+      )}
+    </>
+  );
 }
 
 function TestingEvidenceSection({ result }: { result: ScheduleExecutionEvidence }) {
@@ -707,6 +864,7 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
                   <Empty text="关联 WBS 任务暂无进度填报历史" />
                 )}
                 <TestingEvidenceSection result={evidence.result} />
+                <MaterialEvidenceSection result={evidence.result} />
               </div>
             )}
           </SectionCard>

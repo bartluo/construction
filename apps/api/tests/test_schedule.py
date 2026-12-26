@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -2906,3 +2907,610 @@ def test_execution_evidence_testing_capability_missing(project_id: str) -> None:
     assert evidence.testing_plan_count == 0
     assert evidence.testing_plans == []
     assert "查询能力未接入" in evidence.testing_traceability
+
+
+# ---------------------------------------------------------------------------
+# P1-INTEGRATION-035：材料实际消耗证据联动
+# ---------------------------------------------------------------------------
+
+from tests.test_material_cost_fix01 import (  # noqa: E402
+    _allocate_cost,
+    _allocate_issue,
+    _curl,
+    _issue,
+    _link_usage,
+    _setup_source,
+)
+from tests.test_material_cost_fix01 import _data as _mc_data  # noqa: E402
+from tests.test_material_cost_fix01 import _log as _mc_log  # noqa: E402
+from tests.test_material_cost_fix01 import _materials as _mc_materials  # noqa: E402
+from tests.test_material_cost_fix01 import _usage as _mc_usage  # noqa: E402
+from tests.test_material_cost_fix01 import _wbs as _mc_wbs  # noqa: E402
+
+
+def _schedule_task_for(
+    client: TestClient, project_id: str, plan_id: str, code: str, wbs_task_id: str
+) -> dict[str, Any]:
+    return _task(client, project_id, plan_id, code, wbs_task_id, start=0, end=10)
+
+
+def _material_chain(
+    client: TestClient,
+    project_id: str,
+    *,
+    usage_quantity: str = "5",
+    unit_price: str = "100",
+    with_procurement: bool = True,
+) -> dict[str, Any]:
+    """建立 采购→入库→来源分配→出库→日志物料使用→使用关联→成本归集 完整链路。"""
+    materials = _mc_materials(client, project_id)
+    source = _setup_source(
+        client,
+        project_id,
+        materials,
+        quantity=usage_quantity,
+        unit_price=unit_price,
+        with_procurement=with_procurement,
+    )
+    issue = _issue(
+        client, project_id, materials["warehouse_id"], materials["material_id"], usage_quantity
+    )
+    allocation = _allocate_issue(
+        client,
+        project_id,
+        outbound_movement_id=issue["movement"]["id"],
+        inbound_movement_id=source["inbound"]["id"],
+        quantity=usage_quantity,
+    )
+    wbs = _mc_wbs(client, project_id)
+    log_id = _mc_log(client, project_id, wbs["id"], "2026-03-10")
+    usage_id = _mc_usage(
+        client,
+        project_id,
+        log_id,
+        material_id=materials["material_id"],
+        quantity=usage_quantity,
+        wbs_task_id=wbs["id"],
+    )
+    _link_usage(
+        client,
+        project_id,
+        site_log_id=log_id,
+        usage_record_id=usage_id,
+        movement_id=issue["movement"]["id"],
+    )
+    record = _mc_data(
+        _allocate_cost(
+            client,
+            project_id,
+            site_log_id=log_id,
+            usage_record_id=usage_id,
+            movement_id=issue["movement"]["id"],
+            allocation_id=allocation["id"],
+        ),
+        201,
+    )["record"]
+    return {
+        "materials": materials,
+        "source": source,
+        "issue": issue,
+        "allocation": allocation,
+        "wbs": wbs,
+        "log_id": log_id,
+        "usage_id": usage_id,
+        "record": record,
+    }
+
+
+def _material_evidence(client: TestClient, project_id: str, plan_id: str, task_id: str) -> Any:
+    return _data(_evidence(client, project_id, plan_id, task_id))
+
+
+def test_execution_evidence_material_allocation_chain(
+    client: TestClient, project_id: str
+) -> None:
+    """当前 WBS 任务可查询材料归集记录，链路字段完整且来自真实模型。"""
+    plan_id = _plan(client, project_id)["id"]
+    ctx = _material_chain(client, project_id)
+    task = _schedule_task_for(client, project_id, plan_id, "MAT-A", ctx["wbs"]["id"])
+    payload = _material_evidence(client, project_id, plan_id, task["id"])
+    assert payload["material_site_log_count"] == 1
+    assert payload["material_usage_count"] == 1
+    assert payload["material_movement_count"] == 1
+    assert payload["material_allocation_count"] == 1
+    assert payload["material_reversal_count"] == 0
+    row = payload["material_allocations"][0]
+    record = ctx["record"]
+    assert row["record_id"] == record["id"]
+    assert row["site_log_id"] == ctx["log_id"]
+    assert row["log_no"] == record["log_no"]
+    assert row["log_date"] == record["log_date"]
+    assert row["usage_record_id"] == ctx["usage_id"]
+    assert row["movement_id"] == ctx["issue"]["movement"]["id"]
+    assert row["movement_document_code"] == record["movement_document_code"]
+    assert row["allocation_id"] == ctx["allocation"]["id"]
+    assert row["material_id"] == ctx["materials"]["material_id"]
+    assert row["material_name"] == record["material_name"]
+    assert row["wbs_task_id"] == ctx["wbs"]["id"]
+    assert row["inbound_movement_id"] == ctx["source"]["inbound"]["id"]
+    assert row["quantity"] == record["quantity"]
+    assert row["unit_price"] == record["unit_price"]
+    assert row["tax_rate"] == record["tax_rate"]
+    assert row["amount"] == record["amount"]
+    assert row["price_source"] == record["price_source"]
+    assert row["order_id"] == record["order_id"]
+    assert row["order_line_id"] == record["order_line_id"]
+    assert row["receipt_id"] == record["receipt_id"]
+    assert row["procurement_receipt_id"] == record["procurement_receipt_id"]
+    assert row["reversed_quantity"] == "0"
+    assert row["remaining_quantity"] == row["quantity"]
+    log_row = payload["material_logs"][0]
+    assert log_row["site_log_id"] == ctx["log_id"]
+    usage_row = log_row["usages"][0]
+    assert usage_row["usage_record_id"] == ctx["usage_id"]
+    assert usage_row["used_quantity"] == "5.00"
+    movement_row = usage_row["movements"][0]
+    assert movement_row["movement_id"] == ctx["issue"]["movement"]["id"]
+    assert movement_row["traceable"] is True
+    assert movement_row["sources"][0]["allocation_id"] == ctx["allocation"]["id"]
+    assert movement_row["sources"][0]["inbound_movement_id"] == ctx["source"]["inbound"]["id"]
+    assert movement_row["sources"][0]["order_id"] == record["order_id"]
+
+
+def test_execution_evidence_material_wbs_isolation(client: TestClient, project_id: str) -> None:
+    """其他 WBS 任务的归集记录不混入当前任务。"""
+    plan_id = _plan(client, project_id)["id"]
+    ctx = _material_chain(client, project_id)
+    other_wbs = _mc_wbs(client, project_id)
+    task_other = _schedule_task_for(client, project_id, plan_id, "MAT-B2", other_wbs["id"])
+    task_own = _schedule_task_for(client, project_id, plan_id, "MAT-B1", ctx["wbs"]["id"])
+    payload_other = _material_evidence(client, project_id, plan_id, task_other["id"])
+    payload_own = _material_evidence(client, project_id, plan_id, task_own["id"])
+    assert payload_other["material_allocation_count"] == 0
+    assert payload_other["material_allocations"] == []
+    assert payload_own["material_allocation_count"] >= 1
+
+
+def test_execution_evidence_material_project_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    """其他项目的材料归集记录不混入当前项目。"""
+    plan_id = _plan(client, project_id)["id"]
+    other_ctx = _material_chain(client, other_project_id)
+    own_wbs = _mc_wbs(client, project_id)
+    task = _schedule_task_for(client, project_id, plan_id, "MAT-C", own_wbs["id"])
+    payload = _material_evidence(client, project_id, plan_id, task["id"])
+    assert payload["material_allocation_count"] == 0
+    assert payload["material_logs"] == []
+    assert payload["material_allocated_quantity"] == "0"
+    assert other_ctx["record"]["wbs_task_id"] != own_wbs["id"]
+
+
+def test_execution_evidence_material_multi_usages_same_log(
+    client: TestClient, project_id: str
+) -> None:
+    """同一施工日志多条材料使用记录完整展示。"""
+    plan_id = _plan(client, project_id)["id"]
+    ctx = _material_chain(client, project_id)
+    log_detail = _data(
+        client.put(
+            f"/api/v1/site-logs/{project_id}/logs/{ctx['log_id']}/material-records",
+            json=[
+                {
+                    "material_id": ctx["materials"]["material_id"],
+                    "material_name": "钢筋",
+                    "specification": "HRB400",
+                    "used_quantity": "5",
+                    "unit": "吨",
+                    "usage_location": "A区",
+                    "wbs_task_id": ctx["wbs"]["id"],
+                },
+                {
+                    "material_id": ctx["materials"]["material_id"],
+                    "material_name": "钢板",
+                    "specification": "Q235",
+                    "used_quantity": "2",
+                    "unit": "吨",
+                    "usage_location": "A区",
+                    "wbs_task_id": ctx["wbs"]["id"],
+                },
+            ],
+        )
+    )
+    assert len(log_detail["material_records"]) == 2
+    task = _schedule_task_for(client, project_id, plan_id, "MAT-D", ctx["wbs"]["id"])
+    payload = _material_evidence(client, project_id, plan_id, task["id"])
+    assert payload["material_site_log_count"] == 1
+    assert payload["material_usage_count"] == 2
+    names = {row["material_name"] for row in payload["material_logs"][0]["usages"]}
+    assert names == {"钢筋", "钢板"}
+
+
+def test_execution_evidence_material_multi_movements(client: TestClient, project_id: str) -> None:
+    """同一使用记录关联多条出库流水逐条保留。"""
+    plan_id = _plan(client, project_id)["id"]
+    materials = _mc_materials(client, project_id)
+    src_a = _setup_source(client, project_id, materials, quantity="5", unit_price="100")
+    src_b = _setup_source(client, project_id, materials, quantity="3", unit_price="200")
+    issue_a = _issue(client, project_id, materials["warehouse_id"], materials["material_id"], "5")
+    issue_b = _issue(client, project_id, materials["warehouse_id"], materials["material_id"], "3")
+    for issue, src, qty in ((issue_a, src_a, "5"), (issue_b, src_b, "3")):
+        _allocate_issue(
+            client,
+            project_id,
+            outbound_movement_id=issue["movement"]["id"],
+            inbound_movement_id=src["inbound"]["id"],
+            quantity=qty,
+        )
+    wbs = _mc_wbs(client, project_id)
+    log_id = _mc_log(client, project_id, wbs["id"], "2026-03-11")
+    usage_id = _mc_usage(
+        client,
+        project_id,
+        log_id,
+        material_id=materials["material_id"],
+        quantity="8",
+        wbs_task_id=wbs["id"],
+    )
+    for movement in (issue_a["movement"]["id"], issue_b["movement"]["id"]):
+        _link_usage(
+            client,
+            project_id,
+            site_log_id=log_id,
+            usage_record_id=usage_id,
+            movement_id=movement,
+        )
+    task = _schedule_task_for(client, project_id, plan_id, "MAT-E", wbs["id"])
+    payload = _material_evidence(client, project_id, plan_id, task["id"])
+    usage_row = payload["material_logs"][0]["usages"][0]
+    assert len(usage_row["movements"]) == 2
+    assert {row["movement_id"] for row in usage_row["movements"]} == {
+        issue_a["movement"]["id"],
+        issue_b["movement"]["id"],
+    }
+    assert payload["material_movement_count"] == 2
+
+
+def test_execution_evidence_material_multi_sources(client: TestClient, project_id: str) -> None:
+    """同一出库流水多条来源分配时逐条保留，不合并为单一采购来源。"""
+    plan_id = _plan(client, project_id)["id"]
+    materials = _mc_materials(client, project_id)
+    src_a = _setup_source(client, project_id, materials, quantity="3", unit_price="100")
+    src_b = _setup_source(client, project_id, materials, quantity="2", unit_price="300")
+    issue = _issue(client, project_id, materials["warehouse_id"], materials["material_id"], "5")
+    for src, qty in ((src_a, "3"), (src_b, "2")):
+        _allocate_issue(
+            client,
+            project_id,
+            outbound_movement_id=issue["movement"]["id"],
+            inbound_movement_id=src["inbound"]["id"],
+            quantity=qty,
+        )
+    wbs = _mc_wbs(client, project_id)
+    log_id = _mc_log(client, project_id, wbs["id"], "2026-03-12")
+    usage_id = _mc_usage(
+        client,
+        project_id,
+        log_id,
+        material_id=materials["material_id"],
+        quantity="5",
+        wbs_task_id=wbs["id"],
+    )
+    _link_usage(
+        client,
+        project_id,
+        site_log_id=log_id,
+        usage_record_id=usage_id,
+        movement_id=issue["movement"]["id"],
+    )
+    task = _schedule_task_for(client, project_id, plan_id, "MAT-F", wbs["id"])
+    payload = _material_evidence(client, project_id, plan_id, task["id"])
+    movement_row = payload["material_logs"][0]["usages"][0]["movements"][0]
+    assert len(movement_row["sources"]) == 2
+    inbound_ids = {row["inbound_movement_id"] for row in movement_row["sources"]}
+    assert inbound_ids == {src_a["inbound"]["id"], src_b["inbound"]["id"]}
+    order_ids = {row["order_id"] for row in movement_row["sources"]}
+    assert len(order_ids) == 2
+    assert all(row["traceable"] for row in movement_row["sources"])
+
+
+def test_execution_evidence_material_multiple_procurement_sources(
+    client: TestClient, project_id: str
+) -> None:
+    """多个采购来源的完整追溯：不同订单、不同单价分别保留。"""
+    plan_id = _plan(client, project_id)["id"]
+    materials = _mc_materials(client, project_id)
+    src_a = _setup_source(client, project_id, materials, quantity="2", unit_price="100")
+    src_b = _setup_source(client, project_id, materials, quantity="2", unit_price="400")
+    assert src_a["order"]["id"] != src_b["order"]["id"]
+    issue = _issue(client, project_id, materials["warehouse_id"], materials["material_id"], "4")
+    for src in (src_a, src_b):
+        _allocate_issue(
+            client,
+            project_id,
+            outbound_movement_id=issue["movement"]["id"],
+            inbound_movement_id=src["inbound"]["id"],
+            quantity="2",
+        )
+    wbs = _mc_wbs(client, project_id)
+    log_id = _mc_log(client, project_id, wbs["id"], "2026-03-13")
+    usage_id = _mc_usage(
+        client,
+        project_id,
+        log_id,
+        material_id=materials["material_id"],
+        quantity="4",
+        wbs_task_id=wbs["id"],
+    )
+    _link_usage(
+        client,
+        project_id,
+        site_log_id=log_id,
+        usage_record_id=usage_id,
+        movement_id=issue["movement"]["id"],
+    )
+    task = _schedule_task_for(client, project_id, plan_id, "MAT-G", wbs["id"])
+    payload = _material_evidence(client, project_id, plan_id, task["id"])
+    sources = payload["material_logs"][0]["usages"][0]["movements"][0]["sources"]
+    by_inbound = {row["inbound_movement_id"]: row for row in sources}
+    assert by_inbound[src_a["inbound"]["id"]]["order_id"] == src_a["order"]["id"]
+    assert by_inbound[src_b["inbound"]["id"]]["order_id"] == src_b["order"]["id"]
+    assert by_inbound[src_a["inbound"]["id"]]["allocated_quantity"] == "2.000"
+
+
+def test_execution_evidence_material_unpriced_not_zero(
+    client: TestClient, project_id: str
+) -> None:
+    """采购来源缺失时来源不可追溯，归集金额不显示为 0 元，不得按目录价推算。"""
+    plan_id = _plan(client, project_id)["id"]
+    materials = _mc_materials(client, project_id)
+    src = _setup_source(
+        client, project_id, materials, quantity="5", unit_price="100", with_procurement=False
+    )
+    issue = _issue(client, project_id, materials["warehouse_id"], materials["material_id"], "5")
+    allocation = _allocate_issue(
+        client,
+        project_id,
+        outbound_movement_id=issue["movement"]["id"],
+        inbound_movement_id=src["inbound"]["id"],
+        quantity="5",
+    )
+    wbs = _mc_wbs(client, project_id)
+    log_id = _mc_log(client, project_id, wbs["id"], "2026-03-14")
+    usage_id = _mc_usage(
+        client,
+        project_id,
+        log_id,
+        material_id=materials["material_id"],
+        quantity="5",
+        wbs_task_id=wbs["id"],
+    )
+    _link_usage(
+        client,
+        project_id,
+        site_log_id=log_id,
+        usage_record_id=usage_id,
+        movement_id=issue["movement"]["id"],
+    )
+    response = _allocate_cost(
+        client,
+        project_id,
+        site_log_id=log_id,
+        usage_record_id=usage_id,
+        movement_id=issue["movement"]["id"],
+        allocation_id=allocation["id"],
+    )
+    assert response.status_code in (400, 409, 422), response.text
+    task = _schedule_task_for(client, project_id, plan_id, "MAT-H", wbs["id"])
+    payload = _material_evidence(client, project_id, plan_id, task["id"])
+    assert payload["material_allocation_count"] == 0
+    movement_row = payload["material_logs"][0]["usages"][0]["movements"][0]
+    source_row = movement_row["sources"][0]
+    assert source_row["inbound_movement_id"] == src["inbound"]["id"]
+    assert source_row["order_id"] == ""
+    assert source_row["order_code"] == ""
+    assert payload["material_allocated_quantity"] == "0"
+
+
+def test_execution_evidence_material_partial_reversal(
+    client: TestClient, project_id: str
+) -> None:
+    """部分冲正：原归集保留，剩余有效数量与金额按正数冲减计算。"""
+    plan_id = _plan(client, project_id)["id"]
+    ctx = _material_chain(client, project_id, usage_quantity="5")
+    record = ctx["record"]
+    reversal = _data(
+        client.post(
+            _curl(project_id, "/reversals"),
+            json={
+                "original_allocation_id": record["id"],
+                "request_id": "rev-partial-1",
+                "quantity": "2",
+                "reason": "现场退料",
+            },
+        ),
+        201,
+    )["record"]
+    task = _schedule_task_for(client, project_id, plan_id, "MAT-I", ctx["wbs"]["id"])
+    payload = _material_evidence(client, project_id, plan_id, task["id"])
+    assert payload["material_reversal_count"] == 1
+    row = payload["material_allocations"][0]
+    assert row["record_id"] == record["id"]
+    assert row["quantity"] == record["quantity"]
+    assert row["amount"] == record["amount"]
+    assert row["reversed_quantity"] == reversal["quantity"]
+    assert row["reversed_amount"] == reversal["amount"]
+    assert Decimal(row["remaining_quantity"]) == Decimal(record["quantity"]) - Decimal(
+        reversal["quantity"]
+    )
+    assert Decimal(row["remaining_amount"]) == Decimal(record["amount"]) - Decimal(
+        reversal["amount"]
+    )
+    assert row["reversals"][0]["reversal_id"] == reversal["id"]
+    assert row["reversals"][0]["reason"] == "现场退料"
+    assert payload["material_reversed_quantity"] == reversal["quantity"]
+
+
+def test_execution_evidence_material_full_reversal(
+    client: TestClient, project_id: str
+) -> None:
+    """全部冲正后剩余数量与金额为零，原归集记录仍保留。"""
+    plan_id = _plan(client, project_id)["id"]
+    ctx = _material_chain(client, project_id, usage_quantity="5")
+    record = ctx["record"]
+    _data(
+        client.post(
+            _curl(project_id, "/reversals"),
+            json={
+                "original_allocation_id": record["id"],
+                "request_id": "rev-full-1",
+                "quantity": record["quantity"],
+                "reason": "全部退回",
+            },
+        ),
+        201,
+    )
+    task = _schedule_task_for(client, project_id, plan_id, "MAT-J", ctx["wbs"]["id"])
+    payload = _material_evidence(client, project_id, plan_id, task["id"])
+    row = payload["material_allocations"][0]
+    assert row["record_id"] == record["id"]
+    assert Decimal(row["remaining_quantity"]) == 0
+    assert Decimal(row["remaining_amount"]) == 0
+    assert Decimal(payload["material_remaining_effective_quantity"]) == 0
+    assert payload["material_allocated_quantity"] == record["quantity"]
+
+
+def test_execution_evidence_material_reversal_not_double_counted(
+    client: TestClient, project_id: str
+) -> None:
+    """多次冲正不重复扣减：冲正金额只按冲正记录各计一次。"""
+    plan_id = _plan(client, project_id)["id"]
+    ctx = _material_chain(client, project_id, usage_quantity="6")
+    record = ctx["record"]
+    first = _data(
+        client.post(
+            _curl(project_id, "/reversals"),
+            json={
+                "original_allocation_id": record["id"],
+                "request_id": "rev-twice-1",
+                "quantity": "2",
+                "reason": "第一次冲正",
+            },
+        ),
+        201,
+    )["record"]
+    second = _data(
+        client.post(
+            _curl(project_id, "/reversals"),
+            json={
+                "original_allocation_id": record["id"],
+                "request_id": "rev-twice-2",
+                "quantity": "1",
+                "reason": "第二次冲正",
+            },
+        ),
+        201,
+    )["record"]
+    task = _schedule_task_for(client, project_id, plan_id, "MAT-K", ctx["wbs"]["id"])
+    payload = _material_evidence(client, project_id, plan_id, task["id"])
+    row = payload["material_allocations"][0]
+    assert len(row["reversals"]) == 2
+    expected_quantity = Decimal(first["quantity"]) + Decimal(second["quantity"])
+    expected_amount = Decimal(first["amount"]) + Decimal(second["amount"])
+    assert Decimal(row["reversed_quantity"]) == expected_quantity
+    assert Decimal(row["reversed_amount"]) == expected_amount
+    assert Decimal(row["remaining_quantity"]) == Decimal(record["quantity"]) - expected_quantity
+    assert Decimal(row["remaining_amount"]) == Decimal(record["amount"]) - expected_amount
+    assert payload["material_reversed_quantity"] == str(expected_quantity)
+
+
+def test_execution_evidence_material_read_only(client: TestClient, project_id: str) -> None:
+    """查询前后材料、库存、采购、施工日志、归集与冲正数据均不变。"""
+    plan_id = _plan(client, project_id)["id"]
+    ctx = _material_chain(client, project_id)
+    _data(
+        client.post(
+            _curl(project_id, "/reversals"),
+            json={
+                "original_allocation_id": ctx["record"]["id"],
+                "request_id": "rev-readonly-1",
+                "quantity": "1",
+                "reason": "只读校验",
+            },
+        ),
+        201,
+    )
+    task = _schedule_task_for(client, project_id, plan_id, "MAT-L", ctx["wbs"]["id"])
+    before = {
+        "records": _data(client.get(_curl(project_id, "/allocations"))),
+        "reversals": _data(client.get(_curl(project_id, "/reversals"))),
+        "log": _data(
+            client.get(f"/api/v1/site-logs/{project_id}/logs/{ctx['log_id']}")
+        ),
+        "movements": _data(client.get(f"/api/v1/projects/{project_id}/materials/movements")),
+        "tasks": _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks"))),
+    }
+    payload = _material_evidence(client, project_id, plan_id, task["id"])
+    assert payload["material_allocation_count"] == 1
+    assert _data(client.get(_curl(project_id, "/allocations"))) == before["records"]
+    assert _data(client.get(_curl(project_id, "/reversals"))) == before["reversals"]
+    assert (
+        _data(client.get(f"/api/v1/site-logs/{project_id}/logs/{ctx['log_id']}"))
+        == before["log"]
+    )
+    assert (
+        _data(client.get(f"/api/v1/projects/{project_id}/materials/movements"))
+        == before["movements"]
+    )
+    assert _data(client.get(_url(project_id, f"/plans/{plan_id}/tasks"))) == before["tasks"]
+
+
+def test_execution_evidence_material_lookup_failure_not_faked(project_id: str) -> None:
+    """材料消耗查询异常时向上抛出，不伪装成没有材料消耗记录。"""
+
+    def _broken_material(project: str, wbs_task_id: str) -> Any:
+        raise RuntimeError("材料消耗仓储不可用")
+
+    repo, plan_id, task_id = _testing_repo(project_id, material_lookup=_broken_material)
+    with pytest.raises(RuntimeError, match="材料消耗仓储不可用"):
+        repo.execution_evidence(project_id, plan_id, task_id)
+
+
+def test_execution_evidence_material_capability_missing(project_id: str) -> None:
+    """材料消耗查询能力未接入时明确说明。"""
+    repo, plan_id, task_id = _testing_repo(project_id)
+    evidence = repo.execution_evidence(project_id, plan_id, task_id)
+    assert evidence.material_allocation_count == 0
+    assert evidence.material_allocations == []
+    assert "查询能力未接入" in evidence.material_traceability
+
+
+def test_execution_evidence_material_without_wbs_link(project_id: str) -> None:
+    """计划任务未关联 WBS 任务时明确说明，不按名称或数量推测归属。"""
+    from app.modules.schedule import ScheduleTask
+
+    repo, plan_id, task_id = _testing_repo(
+        project_id,
+        material_lookup=lambda project, wbs_task_id: pytest.fail("未关联 WBS 时不应查询材料"),
+    )
+    task = ScheduleTask(
+        id=task_id,
+        project_id=project_id,
+        plan_id=plan_id,
+        code="T-035-X",
+        name="无 WBS 关联任务",
+        wbs_task_id="",
+        wbs_task_code="",
+        wbs_task_name="",
+        duration_days=1,
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 1, 1),
+        status="not_started",
+        is_milestone=False,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        updated_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    evidence, traceability = repo._material_evidence(project_id, task)
+    assert evidence.allocation_count == 0
+    assert evidence.logs == []
+    assert "未关联 WBS 任务" in traceability

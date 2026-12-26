@@ -761,6 +761,154 @@ TestingEvidenceLookup = Callable[[str, str], list[TestingEvidencePlan]]
 """按项目与 WBS 任务读取检测计划及其取样/委托/报告只读快照。"""
 
 
+class MaterialEvidenceAllocationSource(BaseModel):
+    """一条来源分配只读快照：出库流水 → 入库流水 → 入库单 → 采购订单明细。"""
+
+    allocation_id: str
+    inbound_movement_id: str
+    receipt_id: str
+    allocated_quantity: Decimal
+    status: str
+    order_id: str = ""
+    order_code: str = ""
+    order_line_id: str = ""
+    procurement_receipt_id: str = ""
+    traceable: bool
+    untraceable_reason: str = ""
+
+
+class MaterialEvidenceMovement(BaseModel):
+    """一条库存出库流水只读快照及其来源分配明细。"""
+
+    movement_id: str
+    movement_document_id: str = ""
+    movement_document_code: str = ""
+    warehouse_id: str = ""
+    warehouse_name: str = ""
+    quantity: Decimal
+    date: str = ""
+    linked_quantity: Decimal = Decimal("0")
+    allocation_status: str = "unallocated"
+    traceable: bool
+    untraceable_reason: str = ""
+    sources: list[MaterialEvidenceAllocationSource] = Field(default_factory=list)
+
+
+class MaterialEvidenceUsage(BaseModel):
+    """一条施工日志物料使用记录只读快照。"""
+
+    usage_record_id: str
+    material_id: str | None = None
+    material_code: str = ""
+    material_name: str = ""
+    specification: str = ""
+    unit: str = ""
+    usage_location: str = ""
+    used_quantity: Decimal | None = None
+    issued_quantity: Decimal = Decimal("0")
+    difference_quantity: Decimal | None = None
+    traceable: bool
+    untraceable_reason: str = ""
+    movements: list[MaterialEvidenceMovement] = Field(default_factory=list)
+
+
+class MaterialEvidenceLog(BaseModel):
+    """按施工日志分组的物料使用记录。"""
+
+    site_log_id: str
+    log_no: str = ""
+    log_date: str = ""
+    status: str = ""
+    title: str = ""
+    construction_location: str = ""
+    usages: list[MaterialEvidenceUsage] = Field(default_factory=list)
+
+
+class MaterialEvidenceReversal(BaseModel):
+    """不可变冲正记录只读快照：数量与金额均为正数冲减额。"""
+
+    reversal_id: str
+    quantity: Decimal
+    amount: Decimal
+    reason: str
+    unit_price: Decimal
+    tax_rate: Decimal
+    created_at: datetime
+
+
+class MaterialEvidenceAllocation(BaseModel):
+    """一条材料实际消耗成本归集记录及其冲正与剩余有效口径。"""
+
+    record_id: str
+    site_log_id: str
+    log_no: str
+    log_date: str
+    usage_record_id: str
+    movement_id: str
+    movement_document_id: str
+    movement_document_code: str
+    allocation_id: str
+    request_id: str
+    requested_quantity: Decimal
+    material_id: str
+    material_code: str
+    material_name: str
+    specification: str
+    unit: str
+    wbs_task_id: str | None = None
+    wbs_task_code: str = ""
+    wbs_task_name: str = ""
+    inbound_movement_id: str
+    warehouse_id: str
+    warehouse_name: str
+    quantity: Decimal
+    unit_price: Decimal
+    tax_rate: Decimal
+    amount: Decimal
+    price_source: str
+    subject_id: str
+    subject_code: str
+    subject_name: str
+    order_id: str
+    order_code: str
+    order_line_id: str
+    procurement_receipt_id: str
+    receipt_id: str
+    note: str
+    created_at: datetime
+    reversed_quantity: Decimal
+    remaining_quantity: Decimal
+    reversed_amount: Decimal
+    remaining_amount: Decimal
+    reversals: list[MaterialEvidenceReversal] = Field(default_factory=list)
+
+
+class MaterialEvidence(BaseModel):
+    """WBS 任务的现场材料实际消耗证据只读快照。"""
+
+    site_log_count: int
+    usage_count: int
+    movement_count: int
+    allocation_source_count: int
+    allocation_count: int
+    reversal_count: int
+    registered_usage_quantity: Decimal
+    issued_quantity: Decimal
+    verified_source_quantity: Decimal
+    allocated_quantity: Decimal
+    reversed_quantity: Decimal
+    remaining_effective_quantity: Decimal
+    untraceable_quantity: Decimal
+    unverifiable_amount_quantity: Decimal
+    logs: list[MaterialEvidenceLog]
+    allocations: list[MaterialEvidenceAllocation]
+    traceability: str = ""
+
+
+MaterialEvidenceLookup = Callable[[str, str], MaterialEvidence]
+"""按项目与 WBS 任务读取材料实际消耗证据只读快照。"""
+
+
 class ExecutionEvidence(BaseModel):
     """计划任务的现场执行证据：施工日志、WBS 进度历史与工程试验检测，仅作追溯展示。"""
 
@@ -788,6 +936,22 @@ class ExecutionEvidence(BaseModel):
     testing_report_count: int
     testing_plans: list[TestingEvidencePlan]
     testing_traceability: str
+    material_site_log_count: int
+    material_usage_count: int
+    material_movement_count: int
+    material_allocation_count: int
+    material_reversal_count: int
+    material_registered_usage_quantity: Decimal
+    material_issued_quantity: Decimal
+    material_verified_source_quantity: Decimal
+    material_allocated_quantity: Decimal
+    material_reversed_quantity: Decimal
+    material_remaining_effective_quantity: Decimal
+    material_untraceable_quantity: Decimal
+    material_unverifiable_amount_quantity: Decimal
+    material_logs: list[MaterialEvidenceLog]
+    material_allocations: list[MaterialEvidenceAllocation]
+    material_traceability: str
     traceability: str
     detail_rule: str
 
@@ -1116,11 +1280,13 @@ class InMemoryScheduleRepository:
         site_log_lookup: SiteLogEvidenceLookup | None = None,
         wbs_history_lookup: WbsHistoryLookup | None = None,
         testing_lookup: TestingEvidenceLookup | None = None,
+        material_lookup: MaterialEvidenceLookup | None = None,
     ) -> None:
         self._wbs_lookup = wbs_lookup
         self._site_log_lookup = site_log_lookup
         self._wbs_history_lookup = wbs_history_lookup
         self._testing_lookup = testing_lookup
+        self._material_lookup = material_lookup
         self._plans: dict[str, dict[str, SchedulePlan]] = {}
         self._tasks: dict[str, dict[str, dict[str, ScheduleTask]]] = {}
         self._relations: dict[str, dict[str, dict[str, Dependency]]] = {}
@@ -2587,6 +2753,7 @@ class InMemoryScheduleRepository:
             traceability = "施工日志按关联 WBS 任务匹配，仅作现场记录证据，不代表任务已开工或已完成"
         records, progress_traceability = self._progress_evidence(project_id, snapshot)
         testing, testing_traceability = self._testing_evidence(project_id, snapshot)
+        material, material_traceability = self._material_evidence(project_id, snapshot)
         return ExecutionEvidence(
             project_id=project_id,
             plan_id=plan_id,
@@ -2627,6 +2794,22 @@ class InMemoryScheduleRepository:
             testing_report_count=testing.report_count,
             testing_plans=testing.plans,
             testing_traceability=testing_traceability,
+            material_site_log_count=material.site_log_count,
+            material_usage_count=material.usage_count,
+            material_movement_count=material.movement_count,
+            material_allocation_count=material.allocation_count,
+            material_reversal_count=material.reversal_count,
+            material_registered_usage_quantity=material.registered_usage_quantity,
+            material_issued_quantity=material.issued_quantity,
+            material_verified_source_quantity=material.verified_source_quantity,
+            material_allocated_quantity=material.allocated_quantity,
+            material_reversed_quantity=material.reversed_quantity,
+            material_remaining_effective_quantity=material.remaining_effective_quantity,
+            material_untraceable_quantity=material.untraceable_quantity,
+            material_unverifiable_amount_quantity=material.unverifiable_amount_quantity,
+            material_logs=material.logs,
+            material_allocations=material.allocations,
+            material_traceability=material_traceability,
             traceability=traceability,
             detail_rule=EXECUTION_EVIDENCE_RULE,
         )
@@ -2773,6 +2956,54 @@ class InMemoryScheduleRepository:
                 "工程试验检测按 WBS 任务显式关联匹配；检测报告结论仅作原始记录展示，"
                 "不等同于项目正式验收结论，也不自动改变任务进度或质量状态"
             )
+        return evidence, traceability
+
+    def _material_evidence(
+        self, project_id: str, task: ScheduleTask
+    ) -> tuple[MaterialEvidence, str]:
+        """按 WBS 任务读取现场材料实际消耗证据；在计划锁之外调用。
+
+        关联入口仅使用显式字段：材料成本归集记录与冲正记录的 wbs_task_id 与当前任务
+        精确相等。查询异常直接向上抛出，不伪装成“没有材料消耗记录”。
+        """
+        empty = MaterialEvidence(
+            site_log_count=0,
+            usage_count=0,
+            movement_count=0,
+            allocation_source_count=0,
+            allocation_count=0,
+            reversal_count=0,
+            registered_usage_quantity=Decimal("0"),
+            issued_quantity=Decimal("0"),
+            verified_source_quantity=Decimal("0"),
+            allocated_quantity=Decimal("0"),
+            reversed_quantity=Decimal("0"),
+            remaining_effective_quantity=Decimal("0"),
+            untraceable_quantity=Decimal("0"),
+            unverifiable_amount_quantity=Decimal("0"),
+            logs=[],
+            allocations=[],
+        )
+        if self._material_lookup is None:
+            return empty, "材料实际消耗查询能力未接入，无法追溯材料消耗证据"
+        if not task.wbs_task_id:
+            return empty, "计划任务未关联 WBS 任务，无法追溯材料实际消耗证据"
+        evidence = self._material_lookup(project_id, task.wbs_task_id)
+        if not evidence.allocation_count and not evidence.usage_count:
+            return evidence, (
+                f"未找到关联 WBS 任务 {task.wbs_task_code} 的材料实际消耗归集记录；"
+                "材料消耗数量不作为工程量或完成率依据"
+            )
+        traceability = (
+            "材料实际消耗按 WBS 任务显式关联匹配；登记使用数量、库存出库数量、"
+            "已核实来源数量与已归集数量口径不同，不可互相替代，也不推断工程完成率"
+        )
+        if evidence.reversal_count:
+            traceability += "；存在冲正记录，冲正金额为成本冲减，不重复扣减"
+        if evidence.untraceable_quantity > 0:
+            traceability += "；存在来源不可追溯的使用数量"
+        if evidence.unverifiable_amount_quantity > 0:
+            traceability += "；存在金额不可核实的数量，未按材料目录价推算"
         return evidence, traceability
 
     def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]:

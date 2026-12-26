@@ -643,6 +643,23 @@ function executionEvidence(
     testing_traceability: testingPlans.length
       ? "工程试验检测按 WBS 任务显式关联匹配；检测报告结论仅作原始记录展示，不等同于项目正式验收结论"
       : "未找到关联 WBS 任务 3.1 的工程试验检测计划；检测报告仅作试验检测证据，不等同于项目正式验收结论",
+    material_site_log_count: 0,
+    material_usage_count: 0,
+    material_movement_count: 0,
+    material_allocation_count: 0,
+    material_reversal_count: 0,
+    material_registered_usage_quantity: "0",
+    material_issued_quantity: "0",
+    material_verified_source_quantity: "0",
+    material_allocated_quantity: "0",
+    material_reversed_quantity: "0",
+    material_remaining_effective_quantity: "0",
+    material_untraceable_quantity: "0",
+    material_unverifiable_amount_quantity: "0",
+    material_logs: [],
+    material_allocations: [],
+    material_traceability:
+      "未找到关联 WBS 任务 3.1 的材料实际消耗归集记录；材料消耗数量不作为工程量或完成率依据",
     ...(override ?? {}),
   };
 }
@@ -2030,6 +2047,377 @@ describe("工程试验检测证据（P1-INTEGRATION-034）", () => {
     expect(within(panel).getByText("第 1 次填报")).toBeInTheDocument();
     expect(within(panel).getByText("工程试验检测证据")).toBeInTheDocument();
     expect(within(panel).getByText("TP-034-H")).toBeInTheDocument();
+  });
+});
+
+describe("材料实际消耗证据（P1-INTEGRATION-035）", () => {
+  async function openEvidence(panel: HTMLElement, code = "T-LATE") {
+    fireEvent.click(await within(panel).findByLabelText(`查看 ${code} 现场执行证据`));
+  }
+
+  function sourceRow(overrides: Record<string, unknown> = {}) {
+    return {
+      allocation_id: "al-1",
+      inbound_movement_id: "in-1",
+      receipt_id: "rc-1",
+      allocated_quantity: "5.000",
+      status: "active",
+      order_id: "po-1",
+      order_code: "PO-035-1",
+      order_line_id: "",
+      procurement_receipt_id: "",
+      traceable: true,
+      untraceable_reason: "",
+      ...overrides,
+    };
+  }
+
+  function movementRow(
+    sources: Record<string, unknown>[] = [sourceRow()],
+    overrides: Record<string, unknown> = {},
+  ) {
+    return {
+      movement_id: "mv-1",
+      movement_document_id: "doc-1",
+      movement_document_code: "ISSUE-035-1",
+      warehouse_id: "wh-1",
+      warehouse_name: "主材库",
+      quantity: "5.000",
+      date: "2026-03-10",
+      linked_quantity: "5.000",
+      allocation_status: "allocated",
+      traceable: true,
+      untraceable_reason: "",
+      sources,
+      ...overrides,
+    };
+  }
+
+  function usageRow(
+    movements: Record<string, unknown>[] = [movementRow()],
+    overrides: Record<string, unknown> = {},
+  ) {
+    return {
+      usage_record_id: "us-1",
+      material_id: "mat-1",
+      material_code: "M-035",
+      material_name: "钢筋",
+      specification: "HRB400",
+      unit: "吨",
+      usage_location: "A区",
+      used_quantity: "5.00",
+      issued_quantity: "5.000",
+      difference_quantity: "0.000",
+      traceable: true,
+      untraceable_reason: "",
+      movements,
+      ...overrides,
+    };
+  }
+
+  function logRow(usages: Record<string, unknown>[] = [usageRow()]) {
+    return {
+      site_log_id: "log-1",
+      log_no: "LOG-0035",
+      log_date: "2026-03-10",
+      status: "submitted",
+      title: "施工日志",
+      construction_location: "A区",
+      usages,
+    };
+  }
+
+  function allocationRow(
+    reversals: Record<string, unknown>[] = [],
+    overrides: Record<string, unknown> = {},
+  ) {
+    return {
+      record_id: "rec-1",
+      site_log_id: "log-1",
+      log_no: "LOG-0035",
+      log_date: "2026-03-10",
+      usage_record_id: "us-1",
+      movement_id: "mv-1",
+      movement_document_id: "doc-1",
+      movement_document_code: "ISSUE-035-1",
+      allocation_id: "al-1",
+      request_id: "req-1",
+      requested_quantity: "5.000",
+      material_id: "mat-1",
+      material_code: "M-035",
+      material_name: "钢筋",
+      specification: "HRB400",
+      unit: "吨",
+      wbs_task_id: "wbs-3",
+      wbs_task_code: "3.1",
+      wbs_task_name: "主体结构",
+      inbound_movement_id: "in-1",
+      warehouse_id: "wh-1",
+      warehouse_name: "主材库",
+      quantity: "5.00",
+      unit_price: "100.00",
+      tax_rate: "13.00",
+      amount: "500.00",
+      price_source: "procurement",
+      subject_id: "sub-1",
+      subject_code: "5401",
+      subject_name: "工程施工",
+      order_id: "po-1",
+      order_code: "PO-035-1",
+      order_line_id: "pol-1",
+      procurement_receipt_id: "",
+      receipt_id: "rc-1",
+      note: "",
+      created_at: "2026-03-10T08:00:00+00:00",
+      reversed_quantity: "0",
+      remaining_quantity: "5.00",
+      reversed_amount: "0",
+      remaining_amount: "500.00",
+      reversals,
+      ...overrides,
+    };
+  }
+
+  async function renderWithMaterial(overrides: Record<string, unknown>) {
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(executionEvidence("p1", "plan-1", "task-late", overrides)),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    return panel;
+  }
+
+  it("材料消耗证据正常展示", async () => {
+    const panel = await renderWithMaterial({
+      material_logs: [logRow()],
+      material_allocations: [allocationRow()],
+      material_allocation_count: 1,
+      material_usage_count: 1,
+    });
+    expect(await within(panel).findByText("材料实际消耗证据")).toBeInTheDocument();
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0035"));
+    expect(within(panel).getByText(/材料成本归集记录与冲正历史/)).toBeInTheDocument();
+    expect(within(panel).getByText(/采购订单 PO-035-1/)).toBeInTheDocument();
+    expect(within(panel).getAllByText("已归集").length).toBeGreaterThan(0);
+  });
+
+  it("多条材料使用记录与多条出库流水逐条展示", async () => {
+    const panel = await renderWithMaterial({
+      material_logs: [
+        logRow([
+          usageRow(
+            [
+              movementRow(),
+              movementRow([sourceRow()], {
+                movement_id: "mv-2",
+                movement_document_code: "ISSUE-035-2",
+              }),
+            ],
+            { usage_record_id: "us-1" },
+          ),
+          usageRow([movementRow()], {
+            usage_record_id: "us-2",
+            material_name: "钢板",
+            material_code: "M-036",
+          }),
+        ]),
+      ],
+      material_usage_count: 2,
+      material_movement_count: 3,
+    });
+    await waitFor(() => expect(panel.textContent ?? "").toContain("使用记录 us-1"));
+    await waitFor(() => expect(panel.textContent ?? "").toContain("使用记录 us-2"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("ISSUE-035-1");
+    expect(text).toContain("ISSUE-035-2");
+  });
+
+  it("同一出库流水多采购来源分别展示", async () => {
+    const panel = await renderWithMaterial({
+      material_logs: [
+        logRow([
+          usageRow([
+            movementRow([
+              sourceRow(),
+              sourceRow({
+                allocation_id: "al-2",
+                inbound_movement_id: "in-2",
+                order_id: "po-2",
+                order_code: "PO-035-2",
+              }),
+            ]),
+          ]),
+        ]),
+      ],
+    });
+    expect(await within(panel).findByText(/采购订单 PO-035-1/)).toBeInTheDocument();
+    expect(within(panel).getByText(/采购订单 PO-035-2/)).toBeInTheDocument();
+  });
+
+  it("采购来源缺失时显示采购来源不可追溯", async () => {
+    const panel = await renderWithMaterial({
+      material_logs: [
+        logRow([
+          usageRow([
+            movementRow([sourceRow({ order_id: "", order_code: "" })]),
+          ]),
+        ]),
+      ],
+    });
+    expect(await within(panel).findByText(/采购来源不可追溯/)).toBeInTheDocument();
+  });
+
+  it("金额不可核实时不显示为 0 元", async () => {
+    const panel = await renderWithMaterial({
+      material_logs: [logRow()],
+      material_allocations: [allocationRow([], { amount: "0", price_source: "" })],
+      material_allocation_count: 1,
+    });
+    await waitFor(() => expect(panel.textContent ?? "").toContain("金额不可核实"));
+    expect(panel.textContent ?? "").not.toContain("金额 0.00｜");
+  });
+
+  it("部分冲正展示冲正数量、金额与剩余有效", async () => {
+    const panel = await renderWithMaterial({
+      material_logs: [logRow()],
+      material_allocations: [
+        allocationRow(
+          [
+            {
+              reversal_id: "rev-1",
+              quantity: "2.00",
+              amount: "200.00",
+              reason: "现场退料",
+              unit_price: "100.00",
+              tax_rate: "13.00",
+              created_at: "2026-03-11T08:00:00+00:00",
+            },
+          ],
+          { reversed_quantity: "2.00", remaining_quantity: "3.00", reversed_amount: "200.00", remaining_amount: "300.00" },
+        ),
+      ],
+      material_allocation_count: 1,
+      material_reversal_count: 1,
+    });
+    expect(await within(panel).findByText(/存在冲正/)).toBeInTheDocument();
+    expect(within(panel).getByText(/冲正 rev-1/)).toBeInTheDocument();
+    expect(within(panel).getByText(/原因 现场退料/)).toBeInTheDocument();
+  });
+
+  it("全部冲正后显示已全部冲正", async () => {
+    const panel = await renderWithMaterial({
+      material_logs: [logRow()],
+      material_allocations: [
+        allocationRow(
+          [
+            {
+              reversal_id: "rev-2",
+              quantity: "5.00",
+              amount: "500.00",
+              reason: "全部退回",
+              unit_price: "100.00",
+              tax_rate: "13.00",
+              created_at: "2026-03-12T08:00:00+00:00",
+            },
+          ],
+          { reversed_quantity: "5.00", remaining_quantity: "0.00", reversed_amount: "500.00", remaining_amount: "0.00" },
+        ),
+      ],
+      material_allocation_count: 1,
+      material_reversal_count: 1,
+    });
+    expect(await within(panel).findByText(/已全部冲正/)).toBeInTheDocument();
+  });
+
+  it("无材料证据时显示空状态", async () => {
+    const panel = await renderWithMaterial({});
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无材料实际消耗证据"),
+    ).toBeInTheDocument();
+    expect(within(panel).getByText(/材料消耗数量不作为工程量或完成率依据/)).toBeInTheDocument();
+  });
+
+  it("材料证据查询失败时提供重试", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockRejectedValueOnce(
+      new Error("材料消耗查询失败"),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText(/材料消耗查询失败/)).toBeInTheDocument();
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(
+        executionEvidence("p1", "plan-1", "task-late", {
+          material_logs: [logRow()],
+          material_allocation_count: 1,
+        }),
+      ),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "重试查询现场执行证据" }));
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0035"));
+  });
+
+  it("项目切换时清空旧材料证据", async () => {
+    const panel = await renderWithMaterial({
+      material_logs: [logRow()],
+      material_allocation_count: 1,
+    });
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0035"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    fireEvent.change(screen.getByLabelText("选择计划项目"), { target: { value: "p2" } });
+    const next = openTab("执行偏差分析");
+    expect(await within(next).findByText(/第二项目偏差任务/)).toBeInTheDocument();
+    expect(within(next).queryByText(/LOG-0035/)).not.toBeInTheDocument();
+  });
+
+  it("任务切换时清空旧材料证据", async () => {
+    const panel = await renderWithMaterial({
+      material_logs: [logRow()],
+      material_allocation_count: 1,
+    });
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0035"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    await openEvidence(panel, "T-LACK");
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无材料实际消耗证据"),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByText(/LOG-0035/)).not.toBeInTheDocument();
+  });
+
+  it("迟到材料证据响应不覆盖当前任务", async () => {
+    let releaseFirst: (() => void) | undefined;
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirst = () =>
+            resolve(
+              envelope(
+                executionEvidence("p1", "plan-1", "task-late", {
+                  material_logs: [logRow()],
+                  material_allocation_count: 1,
+                }),
+              ),
+            );
+        }),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    await openEvidence(panel, "T-LACK");
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无材料实际消耗证据"),
+    ).toBeInTheDocument();
+    releaseFirst?.();
+    await waitFor(() =>
+      expect(within(panel).queryByText(/LOG-0035/)).not.toBeInTheDocument(),
+    );
   });
 });
 
