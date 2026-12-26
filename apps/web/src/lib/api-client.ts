@@ -10708,6 +10708,50 @@ export interface ScheduleExecutionEvidenceEquipmentRecord {
   profile: ScheduleExecutionEvidenceEquipmentProfile | null;
 }
 
+export interface ScheduleExecutionEvidenceLaborCompany {
+  company_id: string;
+  code: string;
+  name: string;
+  credit_code: string;
+  qualification_level: string;
+  status: string;
+}
+
+export interface ScheduleExecutionEvidenceLaborTeam {
+  team_id: string;
+  code: string;
+  name: string;
+  company_id: string | null;
+  leader: string;
+  trade: string;
+  work_area: string;
+  status: string;
+}
+
+export interface ScheduleExecutionEvidenceLaborRecord {
+  usage_record_id: string;
+  site_log_id: string;
+  log_no: string;
+  log_date: string;
+  log_title: string;
+  company_id: string | null;
+  labor_company: string;
+  team_id: string | null;
+  team: string;
+  trade: string;
+  attendance_count: number;
+  working_count: number;
+  absence_count: number;
+  work_content: string;
+  remark: string;
+  company_profile_status: "linked" | "unlinked" | "unavailable";
+  company_unavailable_reason: string;
+  company_profile: ScheduleExecutionEvidenceLaborCompany | null;
+  team_profile_status: "linked" | "unlinked" | "unavailable";
+  team_unavailable_reason: string;
+  team_profile: ScheduleExecutionEvidenceLaborTeam | null;
+}
+
 export interface ScheduleExecutionEvidence {
   project_id: string;
   plan_id: string;
@@ -10759,6 +10803,22 @@ export interface ScheduleExecutionEvidence {
   equipment_total_usage_hours: string;
   equipment_records: ScheduleExecutionEvidenceEquipmentRecord[];
   equipment_traceability: string;
+  labor_log_count: number;
+  labor_record_count: number;
+  labor_company_count: number;
+  labor_team_count: number;
+  labor_trade_count: number;
+  labor_total_attendance_count: number;
+  labor_total_working_count: number;
+  labor_total_absence_count: number;
+  labor_linked_company_count: number;
+  labor_unlinked_company_count: number;
+  labor_unavailable_company_count: number;
+  labor_linked_team_count: number;
+  labor_unlinked_team_count: number;
+  labor_unavailable_team_count: number;
+  labor_records: ScheduleExecutionEvidenceLaborRecord[];
+  labor_traceability: string;
   traceability: string;
   detail_rule: string;
 }

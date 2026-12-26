@@ -108,6 +108,10 @@ from app.modules.schedule import (
     ExecutionEvidenceBriefLog,
     ExecutionEvidenceBriefVisit,
     InMemoryScheduleRepository,
+    LaborEvidence,
+    LaborEvidenceCompany,
+    LaborEvidenceRecord,
+    LaborEvidenceTeam,
     MaterialEvidence,
     MaterialEvidenceAllocation,
     MaterialEvidenceAllocationSource,
@@ -1240,6 +1244,119 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             records=records,
         )
 
+    # 劳务实际投入证据：仅按施工日志人员投入记录的显式 wbs_task_id 匹配当前任务，
+    # 劳务公司与班组档案通过劳务仓储只读查询，不改变考勤、工资、人工费或组织档案
+    def _labor_evidence(project_id: str, wbs_task_id: str) -> LaborEvidence:
+        labor_repository = app.state.labor_repository
+        records: list[LaborEvidenceRecord] = []
+        log_ids: set[str] = set()
+        for log in app.state.site_log_repository.list_raw_logs(project_id):
+            if log.project_id != project_id:
+                continue
+            for item in log.labor_records:
+                if item.wbs_task_id != wbs_task_id:
+                    continue
+                log_ids.add(log.id)
+                company_status = "unlinked"
+                company_reason = ""
+                company: LaborEvidenceCompany | None = None
+                if item.company_id:
+                    try:
+                        obj = labor_repository.get_company(project_id, item.company_id)
+                    except NotFoundError:
+                        company_reason = "劳务公司档案不存在或不属于当前项目"
+                    except Exception as exc:
+                        company_status = "unavailable"
+                        company_reason = f"劳务公司档案暂不可查询：{exc}"
+                    else:
+                        company_status = "linked"
+                        company = LaborEvidenceCompany(
+                            company_id=obj.id,
+                            code=obj.code,
+                            name=obj.name,
+                            credit_code=obj.credit_code,
+                            qualification_level=obj.qualification_level,
+                            status=obj.status,
+                        )
+                else:
+                    company_reason = "投入记录未关联劳务公司档案"
+                team_status = "unlinked"
+                team_reason = ""
+                team: LaborEvidenceTeam | None = None
+                if item.team_id:
+                    try:
+                        team_obj = labor_repository.get_team(project_id, item.team_id)
+                    except NotFoundError:
+                        team_reason = "劳务班组档案不存在或不属于当前项目"
+                    except Exception as exc:
+                        team_status = "unavailable"
+                        team_reason = f"劳务班组档案暂不可查询：{exc}"
+                    else:
+                        team_status = "linked"
+                        team = LaborEvidenceTeam(
+                            team_id=team_obj.id,
+                            code=team_obj.code,
+                            name=team_obj.name,
+                            company_id=team_obj.company_id,
+                            leader=team_obj.leader,
+                            trade=team_obj.trade,
+                            work_area=team_obj.work_area,
+                            status=team_obj.status,
+                        )
+                else:
+                    team_reason = "投入记录未关联劳务班组档案"
+                records.append(
+                    LaborEvidenceRecord(
+                        usage_record_id=item.id,
+                        site_log_id=log.id,
+                        log_no=log.log_no,
+                        log_date=log.log_date,
+                        log_title=log.title,
+                        company_id=item.company_id,
+                        labor_company=item.labor_company,
+                        team_id=item.team_id,
+                        team=item.team,
+                        trade=item.trade,
+                        attendance_count=item.attendance_count,
+                        working_count=item.working_count,
+                        absence_count=item.absence_count,
+                        work_content=item.work_content,
+                        remark=item.remark,
+                        company_profile_status=company_status,
+                        company_unavailable_reason=company_reason,
+                        company_profile=company,
+                        team_profile_status=team_status,
+                        team_unavailable_reason=team_reason,
+                        team_profile=team,
+                    )
+                )
+        records.sort(key=lambda row: (row.log_date, row.log_no, row.usage_record_id), reverse=True)
+        return LaborEvidence(
+            log_count=len(log_ids),
+            record_count=len(records),
+            company_count=len({row.company_id for row in records if row.company_id}),
+            team_count=len({row.team_id for row in records if row.team_id}),
+            trade_count=len({row.trade for row in records if row.trade}),
+            total_attendance_count=sum(row.attendance_count for row in records),
+            total_working_count=sum(row.working_count for row in records),
+            total_absence_count=sum(row.absence_count for row in records),
+            linked_company_count=sum(
+                1 for row in records if row.company_profile_status == "linked"
+            ),
+            unlinked_company_count=sum(
+                1 for row in records if row.company_profile_status == "unlinked"
+            ),
+            unavailable_company_count=sum(
+                1 for row in records if row.company_profile_status == "unavailable"
+            ),
+            linked_team_count=sum(1 for row in records if row.team_profile_status == "linked"),
+            unlinked_team_count=sum(1 for row in records if row.team_profile_status == "unlinked"),
+            unavailable_team_count=sum(
+                1 for row in records if row.team_profile_status == "unavailable"
+            ),
+            records=records,
+        )
+
     app.state.schedule_repository = InMemoryScheduleRepository(
         wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
         site_log_lookup=_site_log_evidence,
@@ -1247,6 +1364,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         testing_lookup=_testing_evidence,
         material_lookup=_material_evidence,
         equipment_lookup=_equipment_evidence,
+        labor_lookup=_labor_evidence,
     )
 
     # 分包模块只通过只读查询关联 WBS、施工计划、质量、安全、劳务数据，不修改其它模块存储

@@ -3910,3 +3910,553 @@ def test_execution_evidence_equipment_without_wbs_link(project_id: str) -> None:
     assert evidence.record_count == 0
     assert evidence.records == []
     assert "未关联 WBS 任务" in traceability
+
+
+# ---------------------------------------------------------------------------
+# P1-INTEGRATION-037：劳务实际投入证据联动
+# ---------------------------------------------------------------------------
+
+
+def _labor_company(client: TestClient, project_id: str, name: str) -> dict[str, Any]:
+    body = {
+        "name": name,
+        "credit_code": f"91000000{abs(hash((project_id, name))) % 10**10:010d}",
+        "legal_representative": "法定代表人",
+        "contact": "联系人",
+        "phone": "13800000000",
+        "qualification_level": "劳务分包一级",
+    }
+    created = client.post(f"/api/v1/projects/{project_id}/labor/companies", json=body)
+    return dict(_data(created, 201))
+
+
+def _labor_team(
+    client: TestClient, project_id: str, name: str, company_id: str | None = None, **overrides: Any
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "name": name,
+        "leader": "班组长",
+        "trade": "钢筋工",
+        "work_area": "A区",
+        "planned_count": 20,
+    }
+    if company_id:
+        body["company_id"] = company_id
+    body.update(overrides)
+    return dict(_data(client.post(f"/api/v1/projects/{project_id}/labor/teams", json=body), 201))
+
+
+def _labor_records(
+    client: TestClient, project_id: str, log_id: str, items: list[dict[str, Any]]
+) -> dict[str, Any]:
+    return _data(
+        client.put(f"/api/v1/site-logs/{project_id}/logs/{log_id}/labor-records", json=items)
+    )
+
+
+def _labor_evidence(
+    client: TestClient, project_id: str, plan_id: str, task_id: str
+) -> dict[str, Any]:
+    return _data(_evidence(client, project_id, plan_id, task_id))
+
+
+def _labor_item(
+    *,
+    company: dict[str, Any] | None = None,
+    team: dict[str, Any] | None = None,
+    wbs_task_id: str | None = None,
+    attendance: int = 12,
+    working: int = 10,
+    absence: int = 2,
+    **overrides: Any,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "labor_company": company["name"] if company else "某劳务公司",
+        "team": team["name"] if isinstance(team, dict) else (team or "钢筋一班"),
+        "trade": "钢筋工",
+        "attendance_count": attendance,
+        "working_count": working,
+        "absence_count": absence,
+        "work_content": "三层梁板钢筋绑扎",
+        "remark": "现场记录",
+    }
+    if company:
+        item["company_id"] = company["id"]
+    if isinstance(team, dict):
+        item["team_id"] = team["id"]
+    if wbs_task_id:
+        item["wbs_task_id"] = wbs_task_id
+    item.update(overrides)
+    return item
+
+
+def test_execution_evidence_labor_explicit_link(client: TestClient, project_id: str) -> None:
+    """显式 WBS 关联的劳务投入记录通过执行证据 API 返回真实字段。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-LB-A")
+    task = _task(client, project_id, plan_id, "LB-A", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "LB-A 施工日志", "2026-05-03")
+    company = _labor_company(client, project_id, "宏建劳务")
+    team = _labor_team(client, project_id, "钢筋一班", company["id"])
+    _labor_records(
+        client,
+        project_id,
+        log["id"],
+        [_labor_item(company=company, team=team, wbs_task_id=wbs["id"])],
+    )
+    payload = _labor_evidence(client, project_id, plan_id, task["id"])
+    assert payload["labor_log_count"] == 1
+    assert payload["labor_record_count"] == 1
+    assert payload["labor_company_count"] == 1
+    assert payload["labor_team_count"] == 1
+    assert payload["labor_trade_count"] == 1
+    row = payload["labor_records"][0]
+    assert row["site_log_id"] == log["id"]
+    assert row["log_no"] == log["log_no"]
+    assert row["log_date"] == "2026-05-03"
+    assert row["log_title"] == "LB-A 施工日志"
+    assert row["company_id"] == company["id"]
+    assert row["labor_company"] == "宏建劳务"
+    assert row["team_id"] == team["id"]
+    assert row["team"] == "钢筋一班"
+    assert row["trade"] == "钢筋工"
+    assert row["attendance_count"] == 12
+    assert row["working_count"] == 10
+    assert row["absence_count"] == 2
+    assert row["work_content"] == "三层梁板钢筋绑扎"
+    assert row["remark"] == "现场记录"
+    assert row["company_profile_status"] == "linked"
+    assert row["company_profile"]["company_id"] == company["id"]
+    assert row["company_profile"]["code"] == company["code"]
+    assert row["company_profile"]["name"] == "宏建劳务"
+    assert row["team_profile_status"] == "linked"
+    assert row["team_profile"]["team_id"] == team["id"]
+    assert row["team_profile"]["code"] == team["code"]
+    assert row["team_profile"]["leader"] == "班组长"
+    assert "不等同于正式考勤" in payload["labor_traceability"]
+
+
+def test_execution_evidence_labor_multi_teams_same_log(
+    client: TestClient, project_id: str
+) -> None:
+    """同一施工日志多班组、多工种记录逐条保留。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-LB-B")
+    task = _task(client, project_id, plan_id, "LB-B", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "LB-B 施工日志", "2026-05-04")
+    company = _labor_company(client, project_id, "宏建劳务")
+    first = _labor_team(client, project_id, "钢筋一班", company["id"])
+    second = _labor_team(client, project_id, "木工一班", company["id"], trade="木工")
+    _labor_records(
+        client,
+        project_id,
+        log["id"],
+        [
+            _labor_item(company=company, team=first, wbs_task_id=wbs["id"]),
+            _labor_item(
+                company=company,
+                team=second,
+                wbs_task_id=wbs["id"],
+                trade="木工",
+                attendance=8,
+                working=7,
+                absence=1,
+            ),
+        ],
+    )
+    payload = _labor_evidence(client, project_id, plan_id, task["id"])
+    assert payload["labor_log_count"] == 1
+    assert payload["labor_record_count"] == 2
+    assert payload["labor_team_count"] == 2
+    assert payload["labor_trade_count"] == 2
+    assert payload["labor_total_attendance_count"] == 20
+    assert payload["labor_total_working_count"] == 17
+    assert payload["labor_total_absence_count"] == 3
+    assert {row["team"] for row in payload["labor_records"]} == {"钢筋一班", "木工一班"}
+
+
+def test_execution_evidence_labor_multi_logs_same_team(
+    client: TestClient, project_id: str
+) -> None:
+    """同一班组在多条日志的多条投入记录均保留。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-LB-C")
+    task = _task(client, project_id, plan_id, "LB-C", wbs["id"], start=0, end=10)
+    company = _labor_company(client, project_id, "宏建劳务")
+    team = _labor_team(client, project_id, "钢筋一班", company["id"])
+    first = _site_log(client, project_id, "LB-C 日志一", "2026-05-05")
+    second = _site_log(client, project_id, "LB-C 日志二", "2026-05-06")
+    _labor_records(
+        client,
+        project_id,
+        first["id"],
+        [_labor_item(company=company, team=team, wbs_task_id=wbs["id"])],
+    )
+    _labor_records(
+        client,
+        project_id,
+        second["id"],
+        [
+            _labor_item(
+                company=company,
+                team=team,
+                wbs_task_id=wbs["id"],
+                attendance=15,
+                working=14,
+                absence=1,
+            )
+        ],
+    )
+    payload = _labor_evidence(client, project_id, plan_id, task["id"])
+    assert payload["labor_log_count"] == 2
+    assert payload["labor_record_count"] == 2
+    assert payload["labor_team_count"] == 1
+    assert payload["labor_total_attendance_count"] == 27
+
+
+def test_execution_evidence_labor_wbs_isolation(client: TestClient, project_id: str) -> None:
+    """同一班组参与多个 WBS 任务时只展示当前任务显式关联记录。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs_a = _wbs(client, project_id, "WBS-LB-D1")
+    wbs_b = _wbs(client, project_id, "WBS-LB-D2")
+    task_a = _task(client, project_id, plan_id, "LB-D1", wbs_a["id"], start=0, end=10)
+    task_b = _task(client, project_id, plan_id, "LB-D2", wbs_b["id"], start=0, end=10)
+    company = _labor_company(client, project_id, "宏建劳务")
+    team = _labor_team(client, project_id, "钢筋一班", company["id"])
+    log_a = _site_log(client, project_id, "LB-D 日志一", "2026-05-07")
+    log_b = _site_log(client, project_id, "LB-D 日志二", "2026-05-08")
+    _labor_records(
+        client,
+        project_id,
+        log_a["id"],
+        [_labor_item(company=company, team=team, wbs_task_id=wbs_a["id"])],
+    )
+    _labor_records(
+        client,
+        project_id,
+        log_b["id"],
+        [_labor_item(company=company, team=team, wbs_task_id=wbs_b["id"])],
+    )
+    payload_a = _labor_evidence(client, project_id, plan_id, task_a["id"])
+    payload_b = _labor_evidence(client, project_id, plan_id, task_b["id"])
+    assert payload_a["labor_record_count"] == 1
+    assert payload_a["labor_records"][0]["site_log_id"] == log_a["id"]
+    assert payload_b["labor_record_count"] == 1
+    assert payload_b["labor_records"][0]["site_log_id"] == log_b["id"]
+
+
+def test_execution_evidence_labor_project_isolation(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    """不同项目的劳务投入记录隔离。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-LB-E")
+    task = _task(client, project_id, plan_id, "LB-E", wbs["id"], start=0, end=10)
+    other_wbs = _wbs(client, other_project_id, "WBS-LB-E2")
+    other_log = _site_log(client, other_project_id, "其他项目劳务日志", "2026-05-09")
+    _labor_records(
+        client, other_project_id, other_log["id"], [_labor_item(wbs_task_id=other_wbs["id"])]
+    )
+    payload = _labor_evidence(client, project_id, plan_id, task["id"])
+    assert payload["labor_record_count"] == 0
+    assert payload["labor_records"] == []
+
+
+def test_labor_records_reject_missing_wbs(client: TestClient, project_id: str) -> None:
+    """不存在的 WBS 任务拒绝关联，且不留下部分记录。"""
+    log = _site_log(client, project_id, "LB-F 施工日志", "2026-05-10")
+    response = client.put(
+        f"/api/v1/site-logs/{project_id}/logs/{log['id']}/labor-records",
+        json=[
+            _labor_item(),
+            _labor_item(wbs_task_id="wbs-not-exist-037", team="木工一班"),
+        ],
+    )
+    assert response.status_code == 422
+    assert "WBS 任务不存在" in response.text
+    detail = _data(client.get(f"/api/v1/site-logs/{project_id}/logs/{log['id']}"))
+    assert detail["labor_records"] == []
+
+
+def test_labor_records_reject_cross_project_wbs(
+    client: TestClient, project_id: str, other_project_id: str
+) -> None:
+    """跨项目 WBS 任务拒绝关联。"""
+    other_wbs = _wbs(client, other_project_id, "WBS-LB-G2")
+    log = _site_log(client, project_id, "LB-G 施工日志", "2026-05-11")
+    response = client.put(
+        f"/api/v1/site-logs/{project_id}/logs/{log['id']}/labor-records",
+        json=[_labor_item(wbs_task_id=other_wbs["id"])],
+    )
+    assert response.status_code == 422
+    assert "不属于当前项目" in response.text
+
+
+def test_labor_records_legacy_without_wbs(client: TestClient, project_id: str) -> None:
+    """旧请求未填写 WBS 时兼容，且不归入任何计划任务。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-LB-H")
+    task = _task(client, project_id, plan_id, "LB-H", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "LB-H 施工日志", "2026-05-12")
+    detail = _labor_records(client, project_id, log["id"], [_labor_item()])
+    assert detail["labor_records"][0]["wbs_task_id"] is None
+    payload = _labor_evidence(client, project_id, plan_id, task["id"])
+    assert payload["labor_record_count"] == 0
+
+
+def test_labor_records_unlinked_not_attributed(client: TestClient, project_id: str) -> None:
+    """未关联 WBS 的劳务投入不按班组、工种、人数或地点错误归属。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-LB-I")
+    task = _task(client, project_id, plan_id, "LB-I", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "LB-I 施工日志", "2026-05-13")
+    company = _labor_company(client, project_id, "宏建劳务")
+    team = _labor_team(client, project_id, "钢筋一班", company["id"])
+    _labor_records(
+        client,
+        project_id,
+        log["id"],
+        [_labor_item(company=company, team=team, attendance=12)],
+    )
+    payload = _labor_evidence(client, project_id, plan_id, task["id"])
+    assert payload["labor_record_count"] == 0
+    assert "未找到关联 WBS 任务" in payload["labor_traceability"]
+
+
+def test_execution_evidence_labor_company_missing(client: TestClient, project_id: str) -> None:
+    """劳务公司档案缺失时明确标记，班组仍可正常展示。
+
+    写入层会拒绝不存在的公司关联，因此此处直接以只读快照模拟历史记录中的失效公司引用。
+    """
+    from app.modules.schedule import (
+        LaborEvidence,
+        LaborEvidenceRecord,
+        LaborEvidenceTeam,
+    )
+
+    log = _site_log(client, project_id, "LB-J 施工日志", "2026-05-14")
+    team_snapshot = LaborEvidenceTeam(
+        team_id="team-j",
+        code="TEAM-J",
+        name="钢筋一班",
+        leader="班组长",
+        trade="钢筋工",
+        status="active",
+    )
+    record = LaborEvidenceRecord(
+        usage_record_id="lb-j",
+        site_log_id=log["id"],
+        log_no=log["log_no"],
+        log_date=date(2026, 5, 14),
+        log_title="LB-J 施工日志",
+        company_id="company-not-exist-037",
+        labor_company="历史劳务公司",
+        team_id="team-j",
+        team="钢筋一班",
+        attendance_count=12,
+        working_count=10,
+        absence_count=2,
+        company_profile_status="unlinked",
+        company_unavailable_reason="劳务公司档案不存在或不属于当前项目",
+        team_profile_status="linked",
+        team_profile=team_snapshot,
+    )
+    evidence = LaborEvidence(
+        log_count=1,
+        record_count=1,
+        company_count=1,
+        team_count=1,
+        trade_count=0,
+        total_attendance_count=12,
+        total_working_count=10,
+        total_absence_count=2,
+        linked_company_count=0,
+        unlinked_company_count=1,
+        unavailable_company_count=0,
+        linked_team_count=1,
+        unlinked_team_count=0,
+        unavailable_team_count=0,
+        records=[record],
+    )
+    repo, plan_id, task_id = _testing_repo(
+        project_id, labor_lookup=lambda project, wbs_task_id: evidence
+    )
+    payload = repo.execution_evidence(project_id, plan_id, task_id)
+    row = payload.labor_records[0]
+    assert row.company_profile_status == "unlinked"
+    assert row.company_profile is None
+    assert "劳务公司档案不存在" in row.company_unavailable_reason
+    assert row.labor_company == "历史劳务公司"
+    assert row.team_profile_status == "linked"
+    assert payload.labor_unlinked_company_count == 1
+    assert payload.labor_linked_team_count == 1
+
+
+def test_execution_evidence_labor_team_missing(client: TestClient, project_id: str) -> None:
+    """班组档案缺失时明确标记，不伪装为未关联。
+
+    写入层会拒绝不存在的班组关联，因此以只读快照模拟历史记录中的失效班组引用。
+    """
+    from app.modules.schedule import LaborEvidence, LaborEvidenceRecord
+
+    company = _labor_company(client, project_id, "宏建劳务")
+    record = LaborEvidenceRecord(
+        usage_record_id="lb-k",
+        site_log_id="log-k",
+        log_no="LOG-K",
+        log_date=date(2026, 5, 15),
+        log_title="LB-K 施工日志",
+        company_id=company["id"],
+        labor_company="宏建劳务",
+        team_id="team-not-exist-037",
+        team="历史班组",
+        attendance_count=6,
+        working_count=6,
+        absence_count=0,
+        company_profile_status="linked",
+        team_profile_status="unlinked",
+        team_unavailable_reason="劳务班组档案不存在或不属于当前项目",
+    )
+    evidence = LaborEvidence(
+        log_count=1,
+        record_count=1,
+        company_count=1,
+        team_count=1,
+        trade_count=0,
+        total_attendance_count=6,
+        total_working_count=6,
+        total_absence_count=0,
+        linked_company_count=1,
+        unlinked_company_count=0,
+        unavailable_company_count=0,
+        linked_team_count=0,
+        unlinked_team_count=1,
+        unavailable_team_count=0,
+        records=[record],
+    )
+    repo, plan_id, task_id = _testing_repo(
+        project_id, labor_lookup=lambda project, wbs_task_id: evidence
+    )
+    payload = repo.execution_evidence(project_id, plan_id, task_id)
+    row = payload.labor_records[0]
+    assert row.team_profile_status == "unlinked"
+    assert row.team_profile is None
+    assert "劳务班组档案不存在" in row.team_unavailable_reason
+    assert row.team == "历史班组"
+    assert payload.labor_unlinked_team_count == 1
+
+
+def test_execution_evidence_labor_org_unavailable(client: TestClient, project_id: str) -> None:
+    """劳务组织查询异常标记为不可查询，不伪装为未关联或空记录。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-LB-U")
+    task = _task(client, project_id, plan_id, "LB-U", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "LB-U 施工日志", "2026-05-16")
+    company = _labor_company(client, project_id, "宏建劳务")
+    team = _labor_team(client, project_id, "钢筋一班", company["id"])
+    _labor_records(
+        client,
+        project_id,
+        log["id"],
+        [_labor_item(company=company, team=team, wbs_task_id=wbs["id"])],
+    )
+    repository = client.app.state.labor_repository
+
+    def _broken_company(project: str, company_id: str) -> Any:
+        raise RuntimeError("劳务公司仓储不可用")
+
+    def _broken_team(project: str, team_id: str) -> Any:
+        raise RuntimeError("劳务班组仓储不可用")
+
+    repository.get_company = _broken_company  # type: ignore[method-assign]
+    repository.get_team = _broken_team  # type: ignore[method-assign]
+    payload = _labor_evidence(client, project_id, plan_id, task["id"])
+    row = payload["labor_records"][0]
+    assert row["company_profile_status"] == "unavailable"
+    assert row["team_profile_status"] == "unavailable"
+    assert row["company_profile"] is None
+    assert row["team_profile"] is None
+    assert "劳务公司档案暂不可查询" in row["company_unavailable_reason"]
+    assert "劳务班组档案暂不可查询" in row["team_unavailable_reason"]
+    assert payload["labor_unavailable_company_count"] == 1
+    assert payload["labor_unavailable_team_count"] == 1
+    assert payload["labor_record_count"] == 1
+    assert "劳务组织档案暂不可查询" in payload["labor_traceability"]
+
+
+def test_execution_evidence_labor_lookup_failure_not_faked(project_id: str) -> None:
+    """劳务投入查询异常时向上抛出，不伪装为空记录。"""
+
+    def _broken(project: str, wbs_task_id: str) -> Any:
+        raise RuntimeError("劳务投入查询不可用")
+
+    repo, plan_id, task_id = _testing_repo(project_id, labor_lookup=_broken)
+    with pytest.raises(RuntimeError, match="劳务投入查询不可用"):
+        repo.execution_evidence(project_id, plan_id, task_id)
+
+
+def test_execution_evidence_labor_counts_accurate(client: TestClient, project_id: str) -> None:
+    """出勤、在岗、缺勤人数保持原始整数，不做换算。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-LB-M")
+    task = _task(client, project_id, plan_id, "LB-M", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "LB-M 施工日志", "2026-05-17")
+    _labor_records(
+        client,
+        project_id,
+        log["id"],
+        [
+            _labor_item(wbs_task_id=wbs["id"], attendance=17, working=15, absence=2),
+            _labor_item(
+                wbs_task_id=wbs["id"],
+                team="木工一班",
+                trade="木工",
+                attendance=0,
+                working=0,
+                absence=0,
+            ),
+        ],
+    )
+    payload = _labor_evidence(client, project_id, plan_id, task["id"])
+    counts = [
+        (row["attendance_count"], row["working_count"], row["absence_count"])
+        for row in payload["labor_records"]
+    ]
+    assert sorted(counts) == [(0, 0, 0), (17, 15, 2)]
+    assert payload["labor_total_attendance_count"] == 17
+    assert payload["labor_total_working_count"] == 15
+    assert payload["labor_total_absence_count"] == 2
+
+
+def test_execution_evidence_labor_read_only(client: TestClient, project_id: str) -> None:
+    """查询前后劳务组织、考勤、工资与成本记录、施工日志均不变。"""
+    plan_id = _plan(client, project_id)["id"]
+    wbs = _wbs(client, project_id, "WBS-LB-L")
+    task = _task(client, project_id, plan_id, "LB-L", wbs["id"], start=0, end=10)
+    log = _site_log(client, project_id, "LB-L 施工日志", "2026-05-18")
+    company = _labor_company(client, project_id, "宏建劳务")
+    team = _labor_team(client, project_id, "钢筋一班", company["id"])
+    _labor_records(
+        client,
+        project_id,
+        log["id"],
+        [_labor_item(company=company, team=team, wbs_task_id=wbs["id"])],
+    )
+    base = f"/api/v1/projects/{project_id}/labor"
+    companies_before = _data(client.get(f"{base}/companies"))
+    teams_before = _data(client.get(f"{base}/teams"))
+    log_before = _data(client.get(f"/api/v1/site-logs/{project_id}/logs/{log['id']}"))
+    payload = _labor_evidence(client, project_id, plan_id, task["id"])
+    assert payload["labor_record_count"] == 1
+    assert _data(client.get(f"{base}/companies")) == companies_before
+    assert _data(client.get(f"{base}/teams")) == teams_before
+    assert _data(client.get(f"/api/v1/site-logs/{project_id}/logs/{log['id']}")) == log_before
+
+
+def test_execution_evidence_labor_capability_missing(project_id: str) -> None:
+    """劳务投入证据查询能力未接入时明确说明原因。"""
+    repo, plan_id, task_id = _testing_repo(project_id)
+    evidence = repo.execution_evidence(project_id, plan_id, task_id)
+    assert evidence.labor_record_count == 0
+    assert evidence.labor_records == []
+    assert "查询能力未接入" in evidence.labor_traceability

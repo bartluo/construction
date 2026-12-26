@@ -671,6 +671,23 @@ function executionEvidence(
     equipment_records: [],
     equipment_traceability:
       "未找到关联 WBS 任务 3.1 的设备投入记录；设备投入台班与时长不作为工程量或完成率依据",
+    labor_log_count: 0,
+    labor_record_count: 0,
+    labor_company_count: 0,
+    labor_team_count: 0,
+    labor_trade_count: 0,
+    labor_total_attendance_count: 0,
+    labor_total_working_count: 0,
+    labor_total_absence_count: 0,
+    labor_linked_company_count: 0,
+    labor_unlinked_company_count: 0,
+    labor_unavailable_company_count: 0,
+    labor_linked_team_count: 0,
+    labor_unlinked_team_count: 0,
+    labor_unavailable_team_count: 0,
+    labor_records: [],
+    labor_traceability:
+      "未找到关联 WBS 任务 3.1 的劳务投入记录；施工日志人数不作为正式考勤或工资结算依据",
     ...(override ?? {}),
   };
 }
@@ -2749,6 +2766,370 @@ describe("设备实际投入证据（P1-INTEGRATION-036）", () => {
     expect(within(panel).getByText("材料实际消耗证据")).toBeInTheDocument();
     expect(within(panel).getByText("设备实际投入证据")).toBeInTheDocument();
     expect(panel.textContent ?? "").toContain("TP-036");
+  });
+});
+
+describe("劳务实际投入证据（P1-INTEGRATION-037）", () => {
+  async function openEvidence(panel: HTMLElement, code = "T-LATE") {
+    fireEvent.click(await within(panel).findByLabelText(`查看 ${code} 现场执行证据`));
+  }
+
+  function laborCompany(overrides: Record<string, unknown> = {}) {
+    return {
+      company_id: "co-1",
+      code: "LC-037",
+      name: "宏建劳务",
+      credit_code: "910000000000000001",
+      qualification_level: "劳务分包一级",
+      status: "active",
+      ...overrides,
+    };
+  }
+
+  function laborTeam(overrides: Record<string, unknown> = {}) {
+    return {
+      team_id: "tm-1",
+      code: "TM-037",
+      name: "钢筋一班",
+      company_id: "co-1",
+      leader: "班组长",
+      trade: "钢筋工",
+      work_area: "A区",
+      status: "active",
+      ...overrides,
+    };
+  }
+
+  function laborRow(overrides: Record<string, unknown> = {}) {
+    return {
+      usage_record_id: "lbr-1",
+      site_log_id: "log-1",
+      log_no: "LOG-0037",
+      log_date: "2026-05-03",
+      log_title: "主体施工日志",
+      company_id: "co-1",
+      labor_company: "宏建劳务",
+      team_id: "tm-1",
+      team: "钢筋一班",
+      trade: "钢筋工",
+      attendance_count: 12,
+      working_count: 10,
+      absence_count: 2,
+      work_content: "三层梁板钢筋绑扎",
+      remark: "现场记录",
+      company_profile_status: "linked",
+      company_unavailable_reason: "",
+      company_profile: laborCompany(),
+      team_profile_status: "linked",
+      team_unavailable_reason: "",
+      team_profile: laborTeam(),
+      ...overrides,
+    };
+  }
+
+  function laborOverrides(records: Record<string, unknown>[], extra: Record<string, unknown> = {}) {
+    return {
+      labor_log_count: new Set(records.map((row) => row.site_log_id)).size,
+      labor_record_count: records.length,
+      labor_company_count: new Set(records.map((row) => row.company_id).filter(Boolean)).size,
+      labor_team_count: new Set(records.map((row) => row.team_id).filter(Boolean)).size,
+      labor_trade_count: new Set(records.map((row) => row.trade).filter(Boolean)).size,
+      labor_total_attendance_count: records.reduce(
+        (total, row) => total + Number(row.attendance_count ?? 0),
+        0,
+      ),
+      labor_total_working_count: records.reduce(
+        (total, row) => total + Number(row.working_count ?? 0),
+        0,
+      ),
+      labor_total_absence_count: records.reduce(
+        (total, row) => total + Number(row.absence_count ?? 0),
+        0,
+      ),
+      labor_linked_company_count: records.filter((row) => row.company_profile_status === "linked")
+        .length,
+      labor_unlinked_company_count: records.filter((row) => row.company_profile_status === "unlinked")
+        .length,
+      labor_unavailable_company_count: records.filter(
+        (row) => row.company_profile_status === "unavailable",
+      ).length,
+      labor_linked_team_count: records.filter((row) => row.team_profile_status === "linked").length,
+      labor_unlinked_team_count: records.filter((row) => row.team_profile_status === "unlinked")
+        .length,
+      labor_unavailable_team_count: records.filter((row) => row.team_profile_status === "unavailable")
+        .length,
+      labor_records: records,
+      labor_traceability:
+        "劳务实际投入按施工日志人员投入记录的显式 WBS 任务关联匹配；人数仅为现场记录",
+      ...extra,
+    };
+  }
+
+  async function renderWithLabor(
+    records: Record<string, unknown>[],
+    extra: Record<string, unknown> = {},
+  ) {
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(executionEvidence("p1", "plan-1", "task-late", laborOverrides(records, extra))),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    return panel;
+  }
+
+  it("劳务投入证据正常展示日志、公司、班组与工种", async () => {
+    const panel = await renderWithLabor([laborRow()]);
+    expect(await within(panel).findByText("劳务实际投入证据")).toBeInTheDocument();
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0037"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("投入记录 lbr-1");
+    expect(text).toContain("劳务公司 宏建劳务");
+    expect(text).toContain("班组 钢筋一班");
+    expect(text).toContain("工种 钢筋工");
+    expect(text).toContain("工作内容 三层梁板钢筋绑扎");
+    expect(text).toContain("备注 现场记录");
+    expect(within(panel).getAllByText(/已关联劳务公司档案/).length).toBeGreaterThan(0);
+    expect(within(panel).getAllByText(/已关联劳务班组档案/).length).toBeGreaterThan(0);
+    expect(text).toContain("不作为正式考勤");
+  });
+
+  it("人数按原始值展示", async () => {
+    const panel = await renderWithLabor([
+      laborRow({ attendance_count: 17, working_count: 15, absence_count: 2 }),
+    ]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("出勤人数 17"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("在岗人数 15");
+    expect(text).toContain("缺勤人数 2");
+    expect(
+      within(panel).getByText(/出勤人数合计/).parentElement?.textContent,
+    ).toContain("17");
+  });
+
+  it("多班组多工种记录逐条展示", async () => {
+    const panel = await renderWithLabor([
+      laborRow(),
+      laborRow({
+        usage_record_id: "lbr-2",
+        team_id: "tm-2",
+        team: "木工一班",
+        trade: "木工",
+        attendance_count: 8,
+        working_count: 7,
+        absence_count: 1,
+        team_profile: laborTeam({ team_id: "tm-2", code: "TM-038", name: "木工一班", trade: "木工" }),
+      }),
+    ]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("投入记录 lbr-1"));
+    await waitFor(() => expect(panel.textContent ?? "").toContain("投入记录 lbr-2"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("工种 木工");
+    expect(
+      within(panel).getByText(/涉及班组数量/).parentElement?.textContent,
+    ).toContain("2");
+  });
+
+  it("多施工日志分组展示", async () => {
+    const panel = await renderWithLabor([
+      laborRow(),
+      laborRow({
+        usage_record_id: "lbr-3",
+        site_log_id: "log-2",
+        log_no: "LOG-0038",
+        log_date: "2026-05-04",
+        log_title: "二次施工日志",
+      }),
+    ]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0037"));
+    expect(panel.textContent ?? "").toContain("LOG-0038");
+    expect(
+      within(panel).getByText(/劳务投入记录数量/).parentElement?.textContent,
+    ).toContain("2");
+  });
+
+  it("未关联劳务组织时显示提示", async () => {
+    const panel = await renderWithLabor([
+      laborRow({
+        company_id: null,
+        team_id: null,
+        company_profile_status: "unlinked",
+        company_profile: null,
+        company_unavailable_reason: "投入记录未关联劳务公司档案",
+        team_profile_status: "unlinked",
+        team_profile: null,
+        team_unavailable_reason: "投入记录未关联劳务班组档案",
+      }),
+    ]);
+    expect(
+      await within(panel).findByText(/未关联劳务公司档案：投入记录未关联劳务公司档案/),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByText(/未关联劳务班组档案：投入记录未关联劳务班组档案/),
+    ).toBeInTheDocument();
+  });
+
+  it("组织档案缺失时显示不存在原因", async () => {
+    const panel = await renderWithLabor([
+      laborRow({
+        company_profile_status: "unlinked",
+        company_profile: null,
+        company_unavailable_reason: "劳务公司档案不存在或不属于当前项目",
+        team_profile_status: "unlinked",
+        team_profile: null,
+        team_unavailable_reason: "劳务班组档案不存在或不属于当前项目",
+      }),
+    ]);
+    expect(
+      await within(panel).findByText(/未关联劳务公司档案：劳务公司档案不存在或不属于当前项目/),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByText(/未关联劳务班组档案：劳务班组档案不存在或不属于当前项目/),
+    ).toBeInTheDocument();
+  });
+
+  it("组织查询异常时显示暂不可查询", async () => {
+    const panel = await renderWithLabor([
+      laborRow({
+        company_profile_status: "unavailable",
+        company_profile: null,
+        company_unavailable_reason: "劳务公司档案暂不可查询：劳务公司仓储不可用",
+        team_profile_status: "unavailable",
+        team_profile: null,
+        team_unavailable_reason: "劳务班组档案暂不可查询：劳务班组仓储不可用",
+      }),
+    ]);
+    expect(
+      await within(panel).findByText(/劳务公司档案暂不可查询：劳务公司仓储不可用/),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByText(/劳务班组档案暂不可查询：劳务班组仓储不可用/),
+    ).toBeInTheDocument();
+    expect(panel.textContent ?? "").toContain("投入记录 lbr-1");
+  });
+
+  it("无劳务证据时显示空状态", async () => {
+    const panel = await renderWithLabor([], {
+      labor_traceability:
+        "未找到关联 WBS 任务 3.1 的劳务投入记录；施工日志人数不作为正式考勤或工资结算依据",
+    });
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无劳务实际投入证据"),
+    ).toBeInTheDocument();
+  });
+
+  it("劳务证据查询失败时提供重试", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockRejectedValueOnce(
+      new Error("劳务投入查询失败"),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText(/劳务投入查询失败/)).toBeInTheDocument();
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(executionEvidence("p1", "plan-1", "task-late", laborOverrides([laborRow()]))),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "重试查询现场执行证据" }));
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0037"));
+  });
+
+  it("项目切换时清空旧劳务证据", async () => {
+    const panel = await renderWithLabor([laborRow()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0037"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    fireEvent.change(screen.getByLabelText("选择计划项目"), { target: { value: "p2" } });
+    const next = openTab("执行偏差分析");
+    expect(await within(next).findByText(/第二项目偏差任务/)).toBeInTheDocument();
+    expect(within(next).queryByText(/LOG-0037/)).not.toBeInTheDocument();
+  });
+
+  it("任务切换时清空旧劳务证据", async () => {
+    const panel = await renderWithLabor([laborRow()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0037"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    await openEvidence(panel, "T-LACK");
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无劳务实际投入证据"),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByText(/LOG-0037/)).not.toBeInTheDocument();
+  });
+
+  it("计划切换时清空旧劳务证据", async () => {
+    const extraPlan = { ...plan1, id: "plan-3", code: "PLAN-3", name: "第三计划" };
+    apiMocks.listSchedulePlans.mockResolvedValue(listed([plan1, extraPlan]));
+    const panel = await renderWithLabor([laborRow()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("LOG-0037"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    fireEvent.change(screen.getByLabelText("选择施工计划"), { target: { value: "plan-3" } });
+    await waitFor(() => expect(within(panel).queryByText(/LOG-0037/)).not.toBeInTheDocument());
+  });
+
+  it("迟到劳务证据响应不覆盖当前任务", async () => {
+    let releaseFirst: (() => void) | undefined;
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirst = () =>
+            resolve(
+              envelope(
+                executionEvidence("p1", "plan-1", "task-late", laborOverrides([laborRow()])),
+              ),
+            );
+        }),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    await openEvidence(panel, "T-LACK");
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无劳务实际投入证据"),
+    ).toBeInTheDocument();
+    releaseFirst?.();
+    await waitFor(() => expect(within(panel).queryByText(/LOG-0037/)).not.toBeInTheDocument());
+  });
+
+  it("032—036 既有分区无回归", async () => {
+    const panel = await renderWithLabor([laborRow()], {
+      equipment_records: [
+        {
+          usage_record_id: "eqr-1",
+          site_log_id: "log-1",
+          log_no: "LOG-0036",
+          log_date: "2026-04-01",
+          log_title: "设备施工日志",
+          equipment_id: "eq-1",
+          equipment_name: "塔吊 1 号",
+          equipment_no: "EQ-036-1",
+          usage_location: "A区",
+          machine_shift: "1.50",
+          usage_hours: "12.00",
+          work_status: "正常作业",
+          fault_status: "无故障",
+          remark: "",
+          profile_status: "linked",
+          profile_unavailable_reason: "",
+          profile: null,
+        },
+      ],
+      equipment_record_count: 1,
+      equipment_log_count: 1,
+    });
+    expect(await within(panel).findByText("施工日志证据")).toBeInTheDocument();
+    expect(within(panel).getByText("WBS 进度填报历史")).toBeInTheDocument();
+    expect(within(panel).getByText("工程试验检测证据")).toBeInTheDocument();
+    expect(within(panel).getByText("材料实际消耗证据")).toBeInTheDocument();
+    expect(within(panel).getByText("设备实际投入证据")).toBeInTheDocument();
+    expect(within(panel).getByText("劳务实际投入证据")).toBeInTheDocument();
+    expect(panel.textContent ?? "").toContain("EQ-036-1");
   });
 });
 

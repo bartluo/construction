@@ -966,6 +966,81 @@ EquipmentEvidenceLookup = Callable[[str, str], EquipmentEvidence]
 """按项目与 WBS 任务读取设备实际投入证据只读快照。"""
 
 
+class LaborEvidenceCompany(BaseModel):
+    """劳务公司只读摘要：仅用于证据展示，不改变劳务公司档案。"""
+
+    company_id: str
+    code: str = ""
+    name: str = ""
+    credit_code: str = ""
+    qualification_level: str = ""
+    status: str = ""
+
+
+class LaborEvidenceTeam(BaseModel):
+    """劳务班组只读摘要：仅用于证据展示，不改变班组档案。"""
+
+    team_id: str
+    code: str = ""
+    name: str = ""
+    company_id: str | None = None
+    leader: str = ""
+    trade: str = ""
+    work_area: str = ""
+    status: str = ""
+
+
+class LaborEvidenceRecord(BaseModel):
+    """一条施工日志人员投入记录只读快照。"""
+
+    usage_record_id: str
+    site_log_id: str
+    log_no: str
+    log_date: date
+    log_title: str
+    company_id: str | None = None
+    labor_company: str = ""
+    team_id: str | None = None
+    team: str = ""
+    trade: str = ""
+    attendance_count: int = 0
+    working_count: int = 0
+    absence_count: int = 0
+    work_content: str = ""
+    remark: str = ""
+    company_profile_status: str
+    company_unavailable_reason: str = ""
+    company_profile: LaborEvidenceCompany | None = None
+    team_profile_status: str
+    team_unavailable_reason: str = ""
+    team_profile: LaborEvidenceTeam | None = None
+
+
+class LaborEvidence(BaseModel):
+    """WBS 任务的劳务实际投入证据只读快照。"""
+
+    log_count: int
+    record_count: int
+    company_count: int
+    team_count: int
+    trade_count: int
+    total_attendance_count: int
+    total_working_count: int
+    total_absence_count: int
+    linked_company_count: int
+    unlinked_company_count: int
+    unavailable_company_count: int
+    linked_team_count: int
+    unlinked_team_count: int
+    unavailable_team_count: int
+    records: list[LaborEvidenceRecord]
+    traceability: str = ""
+
+
+LaborEvidenceLookup = Callable[[str, str], LaborEvidence]
+"""按项目与 WBS 任务读取劳务实际投入证据只读快照。"""
+
+
 class ExecutionEvidence(BaseModel):
     """计划任务的现场执行证据：施工日志、WBS 进度历史与工程试验检测，仅作追溯展示。"""
 
@@ -1019,6 +1094,22 @@ class ExecutionEvidence(BaseModel):
     equipment_total_usage_hours: Decimal
     equipment_records: list[EquipmentEvidenceRecord]
     equipment_traceability: str
+    labor_log_count: int
+    labor_record_count: int
+    labor_company_count: int
+    labor_team_count: int
+    labor_trade_count: int
+    labor_total_attendance_count: int
+    labor_total_working_count: int
+    labor_total_absence_count: int
+    labor_linked_company_count: int
+    labor_unlinked_company_count: int
+    labor_unavailable_company_count: int
+    labor_linked_team_count: int
+    labor_unlinked_team_count: int
+    labor_unavailable_team_count: int
+    labor_records: list[LaborEvidenceRecord]
+    labor_traceability: str
     traceability: str
     detail_rule: str
 
@@ -1349,6 +1440,7 @@ class InMemoryScheduleRepository:
         testing_lookup: TestingEvidenceLookup | None = None,
         material_lookup: MaterialEvidenceLookup | None = None,
         equipment_lookup: EquipmentEvidenceLookup | None = None,
+        labor_lookup: LaborEvidenceLookup | None = None,
     ) -> None:
         self._wbs_lookup = wbs_lookup
         self._site_log_lookup = site_log_lookup
@@ -1356,6 +1448,7 @@ class InMemoryScheduleRepository:
         self._testing_lookup = testing_lookup
         self._material_lookup = material_lookup
         self._equipment_lookup = equipment_lookup
+        self._labor_lookup = labor_lookup
         self._plans: dict[str, dict[str, SchedulePlan]] = {}
         self._tasks: dict[str, dict[str, dict[str, ScheduleTask]]] = {}
         self._relations: dict[str, dict[str, dict[str, Dependency]]] = {}
@@ -2824,6 +2917,7 @@ class InMemoryScheduleRepository:
         testing, testing_traceability = self._testing_evidence(project_id, snapshot)
         material, material_traceability = self._material_evidence(project_id, snapshot)
         equipment, equipment_traceability = self._equipment_evidence(project_id, snapshot)
+        labor, labor_traceability = self._labor_evidence(project_id, snapshot)
         return ExecutionEvidence(
             project_id=project_id,
             plan_id=plan_id,
@@ -2890,6 +2984,22 @@ class InMemoryScheduleRepository:
             equipment_total_usage_hours=equipment.total_usage_hours,
             equipment_records=equipment.records,
             equipment_traceability=equipment_traceability,
+            labor_log_count=labor.log_count,
+            labor_record_count=labor.record_count,
+            labor_company_count=labor.company_count,
+            labor_team_count=labor.team_count,
+            labor_trade_count=labor.trade_count,
+            labor_total_attendance_count=labor.total_attendance_count,
+            labor_total_working_count=labor.total_working_count,
+            labor_total_absence_count=labor.total_absence_count,
+            labor_linked_company_count=labor.linked_company_count,
+            labor_unlinked_company_count=labor.unlinked_company_count,
+            labor_unavailable_company_count=labor.unavailable_company_count,
+            labor_linked_team_count=labor.linked_team_count,
+            labor_unlinked_team_count=labor.unlinked_team_count,
+            labor_unavailable_team_count=labor.unavailable_team_count,
+            labor_records=labor.records,
+            labor_traceability=labor_traceability,
             traceability=traceability,
             detail_rule=EXECUTION_EVIDENCE_RULE,
         )
@@ -3123,6 +3233,49 @@ class InMemoryScheduleRepository:
             traceability += "；存在未关联设备档案的投入记录"
         if evidence.unavailable_profile_count:
             traceability += "；存在设备档案暂不可查询的投入记录"
+        return evidence, traceability
+
+    def _labor_evidence(self, project_id: str, task: ScheduleTask) -> tuple[LaborEvidence, str]:
+        """按 WBS 任务读取劳务实际投入证据；在计划锁之外调用。
+
+        关联仅使用施工日志人员投入记录的显式 wbs_task_id 与当前任务精确匹配，
+        不按班组名称、工种、人数或地点推断归属；查询异常直接向上抛出。
+        """
+        empty = LaborEvidence(
+            log_count=0,
+            record_count=0,
+            company_count=0,
+            team_count=0,
+            trade_count=0,
+            total_attendance_count=0,
+            total_working_count=0,
+            total_absence_count=0,
+            linked_company_count=0,
+            unlinked_company_count=0,
+            unavailable_company_count=0,
+            linked_team_count=0,
+            unlinked_team_count=0,
+            unavailable_team_count=0,
+            records=[],
+        )
+        if self._labor_lookup is None:
+            return empty, "劳务投入证据查询能力未接入，无法追溯劳务实际投入"
+        if not task.wbs_task_id:
+            return empty, "计划任务未关联 WBS 任务，无法追溯劳务实际投入证据"
+        evidence = self._labor_lookup(project_id, task.wbs_task_id)
+        if not evidence.record_count:
+            return evidence, (
+                f"未找到关联 WBS 任务 {task.wbs_task_code} 的劳务投入记录；"
+                "施工日志人数不作为正式考勤或工资结算依据"
+            )
+        traceability = (
+            "劳务实际投入按施工日志人员投入记录的显式 WBS 任务关联匹配；"
+            "出勤、在岗与缺勤人数仅为现场记录，不等同于正式考勤、工资结算人数或人工费"
+        )
+        if evidence.unlinked_company_count or evidence.unlinked_team_count:
+            traceability += "；存在未关联劳务组织档案的投入记录"
+        if evidence.unavailable_company_count or evidence.unavailable_team_count:
+            traceability += "；存在劳务组织档案暂不可查询的投入记录"
         return evidence, traceability
 
     def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]:

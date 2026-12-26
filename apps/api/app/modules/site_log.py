@@ -157,6 +157,8 @@ class LaborInput(_NormalizedInput):
     working_count: int = Field(default=0, ge=0)
     absence_count: int = Field(default=0, ge=0)
     work_content: str = Field(default="", max_length=1000)
+    # 该人员投入记录关联的 WBS 施工任务（证据追溯，不修改任务进度/考勤/工资）
+    wbs_task_id: str | None = Field(default=None, max_length=64)
     remark: str = Field(default="", max_length=1000)
 
 
@@ -314,6 +316,7 @@ class LaborRecord(BaseModel):
     working_count: int = 0
     absence_count: int = 0
     work_content: str = ""
+    wbs_task_id: str | None = None
     remark: str = ""
 
 
@@ -1173,6 +1176,9 @@ class InMemorySiteLogRepository:
             self._require_project(project_id)
             self._writable(self._require_log(project_id, log_id))
         resolved = [self._resolve_labor_org(project_id, item) for item in items]
+        # 每条人员投入记录可关联一个 WBS 任务，未填写时保持为空；校验在锁外完成
+        for item in items:
+            self._check_wbs(project_id, item.wbs_task_id)
         with self._lock:
             self._require_project(project_id)
             log = self._require_log(project_id, log_id)

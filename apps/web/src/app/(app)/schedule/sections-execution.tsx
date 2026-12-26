@@ -7,6 +7,7 @@ import type {
   ScheduleExecutionDeviation,
   ScheduleExecutionEvidence,
   ScheduleExecutionEvidenceEquipmentRecord,
+  ScheduleExecutionEvidenceLaborRecord,
   ScheduleExecutionEvidenceMaterialAllocation,
   ScheduleExecutionEvidenceProgress,
 } from "@/lib/api-client";
@@ -298,6 +299,107 @@ function equipmentProfileStatusLabel(row: ScheduleExecutionEvidenceEquipmentReco
   if (row.profile_status === "linked") return "已关联设备档案";
   if (row.profile_status === "unavailable") return "设备档案暂不可查询";
   return "未关联设备档案";
+}
+
+function laborOrgStatusLabel(status: string, kind: "company" | "team"): string {
+  const name = kind === "company" ? "劳务公司" : "劳务班组";
+  if (status === "linked") return `已关联${name}档案`;
+  if (status === "unavailable") return `${name}档案暂不可查询`;
+  return `未关联${name}档案`;
+}
+
+function LaborEvidenceSection({ result }: { result: ScheduleExecutionEvidence }) {
+  const records = result.labor_records ?? [];
+  const groups: { log: ScheduleExecutionEvidenceLaborRecord; items: ScheduleExecutionEvidenceLaborRecord[] }[] = [];
+  for (const record of records) {
+    const group = groups.find((item) => item.log.site_log_id === record.site_log_id);
+    if (group) {
+      group.items.push(record);
+    } else {
+      groups.push({ log: record, items: [record] });
+    }
+  }
+  return (
+    <>
+      <h4 className="text-sm font-medium text-slate-700">劳务实际投入证据</h4>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="关联施工日志数量" value={result.labor_log_count} />
+        <Metric label="劳务投入记录数量" value={result.labor_record_count} />
+        <Metric label="涉及劳务公司数量" value={result.labor_company_count} />
+        <Metric label="涉及班组数量" value={result.labor_team_count} />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="涉及工种数量" value={result.labor_trade_count} />
+        <Metric label="出勤人数合计" value={result.labor_total_attendance_count} />
+        <Metric label="在岗人数合计" value={result.labor_total_working_count} />
+        <Metric label="缺勤人数合计" value={result.labor_total_absence_count} />
+      </div>
+      <p className="text-xs text-slate-500">{result.labor_traceability}</p>
+      {records.length ? (
+        <div className="space-y-3">
+          {groups.map((group) => (
+            <div key={group.log.site_log_id} className="rounded-md border border-slate-200 p-3">
+              <div className="text-sm text-slate-700">
+                <span className="font-medium">{group.log.log_no}</span>
+                <span className="ml-2 text-xs text-slate-500">
+                  {dateValue(group.log.log_date)}｜{display(group.log.log_title)}
+                </span>
+              </div>
+              {group.items.map((row) => (
+                <div key={row.usage_record_id} className="mt-2 pl-2 text-xs text-slate-600">
+                  <div>
+                    投入记录 {row.usage_record_id}｜劳务公司 {display(row.labor_company)}｜班组{" "}
+                    {display(row.team)}｜工种 {display(row.trade)}
+                  </div>
+                  <div className="mt-1">
+                    出勤人数 {row.attendance_count}｜在岗人数 {row.working_count}｜缺勤人数{" "}
+                    {row.absence_count}｜工作内容 {display(row.work_content)}｜备注{" "}
+                    {display(row.remark)}
+                  </div>
+                  <div className="mt-1">
+                    {row.company_profile_status === "linked" && row.company_profile ? (
+                      <span className="text-emerald-600">
+                        {laborOrgStatusLabel(row.company_profile_status, "company")}｜档案{" "}
+                        {display(row.company_profile.code)}｜{display(row.company_profile.name)}｜
+                        资质 {display(row.company_profile.qualification_level)}｜状态{" "}
+                        {display(row.company_profile.status)}
+                      </span>
+                    ) : (
+                      <span className="text-amber-600">
+                        {laborOrgStatusLabel(row.company_profile_status, "company")}：
+                        {display(row.company_unavailable_reason)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1">
+                    {row.team_profile_status === "linked" && row.team_profile ? (
+                      <span className="text-emerald-600">
+                        {laborOrgStatusLabel(row.team_profile_status, "team")}｜档案{" "}
+                        {display(row.team_profile.code)}｜{display(row.team_profile.name)}｜班组长{" "}
+                        {display(row.team_profile.leader)}｜作业区域{" "}
+                        {display(row.team_profile.work_area)}｜状态{" "}
+                        {display(row.team_profile.status)}
+                      </span>
+                    ) : (
+                      <span className="text-amber-600">
+                        {laborOrgStatusLabel(row.team_profile_status, "team")}：
+                        {display(row.team_unavailable_reason)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ))}
+          <p className="text-xs text-slate-500">
+            施工日志人数仅为现场记录，不作为正式考勤、工资结算人数或人工费依据
+          </p>
+        </div>
+      ) : (
+        <Empty text="关联 WBS 任务暂无劳务实际投入证据" />
+      )}
+    </>
+  );
 }
 
 function EquipmentEvidenceSection({ result }: { result: ScheduleExecutionEvidence }) {
@@ -949,6 +1051,7 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
                 <TestingEvidenceSection result={evidence.result} />
                 <MaterialEvidenceSection result={evidence.result} />
                 <EquipmentEvidenceSection result={evidence.result} />
+                <LaborEvidenceSection result={evidence.result} />
               </div>
             )}
           </SectionCard>
