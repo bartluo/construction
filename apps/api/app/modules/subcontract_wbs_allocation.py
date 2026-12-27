@@ -10,8 +10,10 @@
 * 归属来源：WBS 任务必须由用户显式提交（支出 ID + WBS 任务 ID + 项目上下文），任务必须
   存在于当前项目；不存在的任务 404，其他项目的任务 422（跨项目归集拒绝）。
 * 不推断：不按合同名称、分包单位、付款说明、成本科目或金额推断 WBS 任务，不自动分摊。
-* 幂等：同一 ``request_id`` 重放返回原记录；同 ``request_id`` 参数不同则拒绝；不同
-  ``request_id`` 对同一支出同一任务重复提交视为幂等重放，不新增记录。
+* 幂等：请求映射 ``request_id → (参数指纹, 归集记录 ID)`` 与归集历史分开保存。同一 ``request_id``
+  重放返回其当初接受的记录；同 ``request_id`` 参数不同则拒绝；不同 ``request_id`` 对同一支出
+  同一任务重复提交时绑定到同一有效记录并视为幂等重放，不新增历史；更换归属后旧 ``request_id``
+  重放只返回原历史记录，不会把旧归属重新激活。
 * 更换归属：必须通过显式更正（提交新的 WBS 任务）完成，原记录标记为已被取代并保留完整
   历史，可追溯；同一支出最多只有一条有效归集记录。
 * 生命周期：归集记录只表达归属，不改变成本支出状态；draft 支出可归集但不计入实际成本，
@@ -183,7 +185,8 @@ class InMemorySubcontractWbsAllocationRepository:
         self._costs = costs
         self._wbs = wbs
         self._records: dict[str, list[SubcontractWbsAllocationRecord]] = {}
-        self._request_fingerprints: dict[str, dict[str, tuple[str, str, str]]] = {}
+        # 请求幂等映射：project_id → request_id → (参数指纹, 归集记录 ID)
+        self._request_fingerprints: dict[str, dict[str, tuple[tuple[str, str, str], str]]] = {}
         self._lock = RLock()
 
     def _bucket(self, project_id: str) -> list[SubcontractWbsAllocationRecord]:
@@ -206,10 +209,9 @@ class InMemorySubcontractWbsAllocationRepository:
             task = self._task_or_reject(project_id, data.wbs_task_id)
             active = self._active(project_id, expense.id)
             if active is not None and active.wbs_task_id == task.id:
-                # 同一支出同一任务重复提交：视为幂等重放，不新增记录
-                self._request_fingerprints.setdefault(project_id, {})[data.request_id] = (
-                    self._fingerprint(data)
-                )
+                # 同一支出同一任务重复提交：视为幂等重放，不新增记录；
+                # 新 request_id 也绑定到这条有效记录，保证其后续重放可稳定返回
+                self._bind_request(project_id, data, active.id)
                 return SubcontractWbsAllocationResult(
                     record=active.model_copy(deep=True), idempotent_replay=True
                 )
@@ -243,9 +245,7 @@ class InMemorySubcontractWbsAllocationRepository:
                     update={"superseded": True, "superseded_by_record_id": record.id}
                 )
             bucket.append(record)
-            self._request_fingerprints.setdefault(project_id, {})[data.request_id] = (
-                self._fingerprint(data)
-            )
+            self._bind_request(project_id, data, record.id)
             return SubcontractWbsAllocationResult(record=record.model_copy(deep=True))
 
     def list_records(
@@ -272,18 +272,26 @@ class InMemorySubcontractWbsAllocationRepository:
 
     # -- 内部 --------------------------------------------------------------
 
+    def _bind_request(
+        self, project_id: str, data: SubcontractWbsAllocationInput, record_id: str
+    ) -> None:
+        """登记请求幂等映射：request_id → (参数指纹, 归集记录 ID)。"""
+        self._request_fingerprints.setdefault(project_id, {})[data.request_id] = (
+            self._fingerprint(data),
+            record_id,
+        )
+
     def _replay_if_matching(
         self, project_id: str, data: SubcontractWbsAllocationInput
     ) -> SubcontractWbsAllocationResult | None:
+        """按请求映射重放：返回该 request_id 当初接受的归集记录（可能是已被取代的历史记录）。"""
         known = self._request_fingerprints.setdefault(project_id, {}).get(data.request_id)
         if known is None:
             return None
-        if known != self._fingerprint(data):
+        fingerprint, record_id = known
+        if fingerprint != self._fingerprint(data):
             raise BusinessRuleError("request_id 已存在但请求参数不同，不能作为幂等重试")
-        existing = next(
-            (item for item in self._bucket(project_id) if item.request_id == data.request_id),
-            None,
-        )
+        existing = next((item for item in self._bucket(project_id) if item.id == record_id), None)
         if existing is None:
             raise BusinessRuleError("request_id 对应的归集记录不可用")
         return SubcontractWbsAllocationResult(

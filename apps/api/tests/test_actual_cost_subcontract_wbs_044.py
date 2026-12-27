@@ -717,3 +717,142 @@ def test_alerts_updated_after_allocation(client: TestClient) -> None:
     _allocate(client, project, ctx["expense_id"], task["id"])
     kinds = {item["kind"] for item in _alerts(client, project)["alerts"]}
     assert "unallocated_subcontract_cost" not in kinds
+
+
+# ==================== FIX-01：同任务重复归集的幂等重放 ====================
+
+
+def _replay(
+    client: TestClient, project_id: str, expense_id: str, task_id: str, request_id: str
+) -> dict[str, Any]:
+    return _allocate(client, project_id, expense_id, task_id, request_id=request_id)
+
+
+def test_fix01_same_task_new_request_ids_replay(client: TestClient) -> None:
+    """1-3：首次归集 A；不同 request_id 重复提交返回原记录且不新增历史，且可继续重放。"""
+    project = _new_project(client)
+    task = _task(client, project, "1", "主体结构")
+    ctx = _draft_subcontract(client, project, amount="800.00")
+    _confirm(client, project, ctx["expense_id"])
+
+    first_request = uuid4().hex
+    first = _replay(client, project, ctx["expense_id"], task["id"], first_request)
+    assert first["idempotent_replay"] is False
+    record_id = first["record"]["id"]
+
+    # 2. 不同 request_id 再次归集同一支出同一任务：返回原记录，不新增历史
+    second_request = uuid4().hex
+    second = _replay(client, project, ctx["expense_id"], task["id"], second_request)
+    assert second["idempotent_replay"] is True
+    assert second["record"]["id"] == record_id
+    history = _data(client.get(_alloc_url(project, f"/records?expense_id={ctx['expense_id']}")))
+    assert len(history) == 1
+
+    # 3. 第二个 request_id 重放仍成功返回原记录
+    replay = _replay(client, project, ctx["expense_id"], task["id"], second_request)
+    assert replay["idempotent_replay"] is True
+    assert replay["record"]["id"] == record_id
+
+    # 4. 相同 request_id 相同参数重放成功
+    same = _replay(client, project, ctx["expense_id"], task["id"], first_request)
+    assert same["idempotent_replay"] is True
+    assert same["record"]["id"] == record_id
+
+    # 5. 相同 request_id 不同参数拒绝
+    _error(
+        client.post(
+            _alloc_url(project, "/records"),
+            json={
+                "expense_id": ctx["expense_id"],
+                "wbs_task_id": "another-task",
+                "request_id": first_request,
+            },
+        ),
+        422,
+    )
+    node = _node(_tree(client, project), task["id"])
+    assert _money(node["direct_subcontract_cost"]) == Decimal("800.00")
+    assert node["direct_subcontract_count"] == 1
+
+
+def test_fix01_old_request_id_not_reactivated_after_reallocate(client: TestClient) -> None:
+    """6-7：更换归属后旧 request_id 只返回原历史记录，不恢复任务 A；新 request_id 返回任务 B。"""
+    project = _new_project(client)
+    first_task = _task(client, project, "1", "主体结构")
+    second_task = _task(client, project, "2", "装饰装修")
+    ctx = _draft_subcontract(client, project, amount="3000.00")
+    _confirm(client, project, ctx["expense_id"])
+
+    request_a = uuid4().hex
+    original = _replay(client, project, ctx["expense_id"], first_task["id"], request_a)["record"]
+
+    request_b = uuid4().hex
+    changed = _replay(client, project, ctx["expense_id"], second_task["id"], request_b)["record"]
+    assert changed["operation"] == "reallocate"
+    assert changed["previous_record_id"] == original["id"]
+
+    # 6. 旧 request_id 重放只返回原历史记录，不重新激活任务 A
+    old_replay = _replay(client, project, ctx["expense_id"], first_task["id"], request_a)
+    assert old_replay["idempotent_replay"] is True
+    assert old_replay["record"]["id"] == original["id"]
+    assert old_replay["record"]["superseded"] is True
+    assert old_replay["record"]["superseded_by_record_id"] == changed["id"]
+    tree = _tree(client, project)
+    assert _money(_node(tree, first_task["id"])["total_subcontract_cost"]) == Decimal("0.00")
+    assert _money(_node(tree, second_task["id"])["total_subcontract_cost"]) == Decimal("3000.00")
+    _assert_conserved(tree)
+
+    # 7. 新归集 request_id 重放返回任务 B 的当前记录
+    new_replay = _replay(client, project, ctx["expense_id"], second_task["id"], request_b)
+    assert new_replay["idempotent_replay"] is True
+    assert new_replay["record"]["id"] == changed["id"]
+    assert new_replay["record"]["wbs_task_id"] == second_task["id"]
+    assert new_replay["record"]["superseded"] is False
+
+    history = _data(client.get(_alloc_url(project, f"/records?expense_id={ctx['expense_id']}")))
+    assert len(history) == 2
+    assert _rows(client, project)[ctx["expense_id"]]["history_count"] == 2
+
+
+def test_fix01_concurrent_requests_all_replayable(client: TestClient) -> None:
+    """8：并发重复请求后，所有已接受的 request_id 均可重放，且只有一条有效归集记录。"""
+    project = _new_project(client)
+    task = _task(client, project, "1", "主体结构")
+    ctx = _draft_subcontract(client, project, amount="5000.00")
+    _confirm(client, project, ctx["expense_id"])
+    request_ids = [f"fix01-{index}-{uuid4().hex}" for index in range(10)]
+
+    def submit(request_id: str) -> tuple[int, str, str]:
+        response = client.post(
+            _alloc_url(project, "/records"),
+            json={
+                "expense_id": ctx["expense_id"],
+                "wbs_task_id": task["id"],
+                "request_id": request_id,
+            },
+        )
+        record_id = ""
+        if response.status_code == 201:
+            record_id = response.json()["data"]["record"]["id"]
+        return response.status_code, record_id, request_id
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(pool.map(submit, request_ids))
+    assert all(code == 201 for code, _rid, _req in results), results
+    record_ids = {record_id for _code, record_id, _req in results}
+    assert len(record_ids) == 1
+    record_id = record_ids.pop()
+
+    history = _data(client.get(_alloc_url(project, f"/records?expense_id={ctx['expense_id']}")))
+    assert len(history) == 1
+    active = [item for item in history if not item["superseded"]]
+    assert len(active) == 1
+
+    for request_id in request_ids:
+        replay = _replay(client, project, ctx["expense_id"], task["id"], request_id)
+        assert replay["idempotent_replay"] is True
+        assert replay["record"]["id"] == record_id
+
+    node = _node(_tree(client, project), task["id"])
+    assert _money(node["direct_subcontract_cost"]) == Decimal("5000.00")
+    assert node["direct_subcontract_count"] == 1
