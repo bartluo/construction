@@ -110,7 +110,7 @@ except Exception:
 
 ## 9. 来源变更检测
 
-查询转换记录时重新读取当前付款、合同、分包单位并重算指纹；不一致则：
+查询转换记录时重新通过分包仓储的**一致快照**（FIX-02）读取当前付款、合同、分包单位并重算指纹；不一致则：
 
 - 预览行 `status = "source_changed"`、`source_changed = true`、`reason` 明确提示「请通过成本更正流程处理差异」；
 - **不修改**已生成成本支出、**不删除**历史转换记录、**不允许**再次转换同一付款（409）；
@@ -173,7 +173,98 @@ FIX-01 的每项来源变更测试都断言同一组不变量：预览与转换�
 有 8 项失败（单元层指纹测试在旧签名下也失败），恢复修复后全部通过——
 证明这些测试确实覆盖了本次缺陷，而非在旧实现上自然通过。
 
-### 12.2 前端专项 `apps/web/tests/components/subcontract-workspace.test.tsx`（真实 React 组件交互）
+### 12.2 FIX-02 一致快照读取
+
+#### 快照锁的归属
+
+来源快照由**分包仓储自己**提供，并在**分包仓储自己的数据锁内**完成读取：
+
+```python
+# apps/api/app/modules/subcontract.py
+class InMemorySubcontractRepository:
+    def payment_source_snapshot(self, project_id: str, payment_id: str) -> PaymentSourceSnapshot:
+        with self._lock:                      # 分包仓储自己的锁
+            pd = self._pd(project_id)
+            payment = pd.payments.get(payment_id)          # 指定付款
+            if payment is None:
+                raise NotFoundError("付款申请不存在")
+            contract = pd.contracts.get(payment.contract_id)  # 付款对应合同
+            party = pd.parties.get(contract.party_id) if contract is not None else None
+            return PaymentSourceSnapshot(
+                payment=payment.model_copy(deep=True),
+                contract=None if contract is None else contract.model_copy(deep=True),
+                party=None if party is None else party.model_copy(deep=True),
+            )
+```
+
+- 付款、合同、分包单位**三份数据在同一次持锁内读完**，返回的都是深拷贝；
+- 分包单位、合同、付款的所有写操作（含经 HTTP 接口的 PATCH/删除）都走同一把 `_lock`，
+  因此快照读取与上游写入互斥，不会出现「付款来自旧时点、合同来自新时点」的混合快照；
+- `SubcontractRepository` 协议同步声明该方法，转换模块只依赖协议；
+- 转换模块**不再**用 `list_payments` / `list_contracts` / `list_parties` 逐条读取拼装来源
+  （FIX-02 前 `_current_fingerprint`、`_payment_or_404`、`_links` 已删除）。
+
+#### 转换与查询如何使用这组快照
+
+- `convert`：一次 `payment_source_snapshot` 后，**准入检查**（状态、`paid_at`、净额、
+  合同/分包单位缺失、科目）、**成本草稿字段**（`payee`、支出名称、金额、`spent_on`、描述）
+  与 **`source_fingerprint`** 全部取自同一组 `payment/contract/party`，不再二次读取；
+- `_view`（预览行与转换记录查询）：同样通过该快照重算指纹判断 `source_changed`；
+  快照抛 `NotFoundError`（付款已删除）时直接标记 `source_changed=true`。
+
+#### 锁顺序（无反转）
+
+```
+项目仓储.get(project_id)
+  → 转换仓储 _lock（幂等重放、唯一性判断、记录追加）
+      → 分包仓储 _lock（取来源快照，立即释放）
+      → 成本仓储 _lock（create_expense / 补偿 delete_expense，立即释放）
+```
+
+分包仓储与成本仓储**不会反向回调**转换仓储，转换仓储内的两把上游锁是顺序获取、
+各自在调用返回时即释放，因此不存在锁环。转换仓储的锁**不承担**上游数据一致性的责任：
+一致性完全由分包仓储快照方法自身的持锁保证（不是「转换仓储持锁 ⇒ 上游一致」）。
+
+#### 并发测试方法（真正控制线程顺序）
+
+`apps/api/tests/test_subcontract_cost_snapshot_041.py`（9 项）不重复跑普通并发，而是：
+
+1. `GatedLock` 包装真实 `RLock`（持锁与可重入语义不变），替换被观察仓储的 `_lock`；
+2. 读者线程**一进入临界区**即置位 `reader_inside` 并在锁内挂起（`Event.wait`）；
+3. 写线程等待 `reader_inside` 后置位 `writer_ready`，随后**尝试在同一把真实锁上写入**——
+   必然阻塞，测试在主线程断言「写入尚未落地」后再放行读者；
+4. 读者完成后写线程才拿到锁完成写入，`wrote_first=False` 证明写入无法插入快照读取期间。
+
+| 用例 | 验证点 |
+| --- | --- |
+| `test_snapshot_blocks_contract_write_during_read` | 快照读取期间合同写入被真实锁阻塞，快照仍为读取时点 |
+| `test_contract_changed_after_payment_read_keeps_consistent_snapshot` | 付款读取后、合同读取前改合同：快照不混合，写入事后正常落地 |
+| `test_party_changed_after_contract_read_keeps_consistent_snapshot` | 合同读取后、分包单位读取前改分包单位：同样不混合 |
+| `test_naive_sequential_reads_produce_mixed_snapshot` | 对照：旧的逐条读取在同一交错下**确实**产生混合快照（证明门控非空转） |
+| `test_conversion_record_comes_from_single_snapshot` | 转换记录的付款/合同/分包单位字段与指纹等于同一快照；转换后改合同仍 `source_changed=true` |
+| `test_convert_completes_with_same_snapshot_while_writes_pending` | 转换在上游写入待命时完成，记录字段与指纹来自同一时点，事后查询 `source_changed=true` |
+| `test_reconversion_uses_snapshot_fingerprint_for_conflict` | 来源变更后重复转换 409；付款删除后快照抛 404、查询转 `source_changed` |
+| `test_snapshot_is_deep_copy` | 快照为深拷贝，外部篡改不影响仓储数据 |
+| `test_snapshot_models_are_typed` | 快照字段类型与仓储记录一致，可直接用于指纹计算 |
+
+**结果：9 passed**（每项均断言 `wrote_first=False`，即上游写入未在快照读取期间生效）。
+
+#### 保持不变的行为
+
+API 路径与请求体、金额口径（净额、按分、ROUND_HALF_UP）、`spent_on = paid_at` 日期、
+科目选择、幂等重放、补偿回滚，以及错误语义（准入失败 422、合同/分包单位/付款缺失 404、
+重复转换与来源变更后重转 409）全部不变；FIX-01 的 9 项来源变化测试与原有并发、`request_id`
+幂等、失败补偿回滚测试继续通过。
+
+#### 限制
+
+- 快照一致性只在**单进程内**成立：`InMemory` 仓储的锁是进程内 `RLock`，多进程 / 多实例
+  （多个 worker 或服务重启后重新加载数据）之间的并发**不在本修复范围内**，需要持久化层
+  的真实事务与行锁解决；
+- 快照只在读取瞬间一致；读取完成后再发生的上游修改会通过 `source_changed` 暴露，
+  不会自动更正已生成的成本草稿。
+
+### 12.3 前端专项 `apps/web/tests/components/subcontract-workspace.test.tsx`（真实 React 组件交互）
 
 1. 只有 convertible 付款显示「转为成本草稿」按钮；
 2. 不可转换原因正确显示；
@@ -189,15 +280,16 @@ FIX-01 的每项来源变更测试都断言同一组不变量：预览与转换�
 
 **结果：该文件 43 passed（原有 33 项 + 041 新增 10 项；FIX-01 无前端改动）**
 
-### 12.3 真实执行汇总
+### 12.4 真实执行汇总
 
 | 检查 | 命令 | 结果 |
 | --- | --- | --- |
 | 后端 041 专项 | `pytest tests/test_subcontract_cost_integration_041.py` | 45 passed |
+| FIX-02 快照专项 | `pytest tests/test_subcontract_cost_snapshot_041.py` | 9 passed |
 | 分包模块回归 | `pytest tests/test_subcontract.py tests/test_subcontract_payment_evidence_040.py` | passed |
 | 劳务转成本回归 | `pytest tests/test_labor_cost_integration.py` | passed |
-| 成本模块回归 | `pytest tests/test_cost.py` | passed（上述回归合计 110 passed） |
-| 后端全量 | `pytest tests --ignore=test_b1_database --ignore=test_infra_connections --deselect test_health::test_readiness_checks_real_dependencies` | 1453 passed, 1 deselected |
+| 成本模块回归 | `pytest tests/test_cost.py` | passed（上述回归 + 041 两项专项合计 164 passed） |
+| 后端全量 | `pytest tests --ignore=test_b1_database --ignore=test_infra_connections --deselect test_health::test_readiness_checks_real_dependencies` | 1462 passed, 1 deselected |
 | Ruff | `ruff check app tests` | All checks passed |
 | Mypy | `mypy app` | no issues found in 74 source files |
 | 前端专项 | `vitest run tests/components/subcontract-workspace.test.tsx` | 43 passed |
@@ -212,6 +304,7 @@ FIX-01 的每项来源变更测试都断言同一组不变量：预览与转换�
 | --- | --- |
 | 功能提交 `feat(subcontract): convert paid payments to cost drafts` | `65c0d37cabd08b95d6470ac3726a546d63c38aac` |
 | FIX-01 功能修复 `fix(subcontract): detect contract and party source changes` | `95d74f80ad13ccf68c2732355fb6ee9742df2123` |
+| FIX-02 功能修复 `fix(subcontract): read conversion sources from consistent snapshot` | `110a73d931e3f95552344b7c616717621abab2ae` |
 | 基线 | `c5a3c847dfc304147879fc8d3a50d88812455a6e` |
 
 ## 14. CI
@@ -223,14 +316,18 @@ FIX-01 的每项来源变更测试都断言同一组不变量：预览与转换�
 | backend-ci | 52079623046 | `95d74f8` | api-test | success |
 | backend-ci | 52079623046 | `95d74f8` | worker-test | success |
 | backend-ci | 52079623046 | `95d74f8` | compose-validate | success |
+| backend-ci | 52085528763 | `110a73d` | api-test | success |
+| backend-ci | 52085528763 | `110a73d` | worker-test | success |
+| backend-ci | 52085528763 | `110a73d` | compose-validate | success |
 
-FIX-01 未改动前端，`frontend.yml` 仅以 `apps/web/**`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`
-与自身工作流为触发路径，因此 `95d74f8` 不触发 frontend-ci 属于预期；最近一次前端 CI
+FIX-01、FIX-02 均未改动前端，`frontend.yml` 仅以 `apps/web/**`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`
+与自身工作流为触发路径，因此 `95d74f8`、`110a73d` 不触发 frontend-ci 属于预期；最近一次前端 CI
 （`52075284776`，`65c0d37`）的 web-check 为 success，前端代码自那以后无改动。
 
 ## 15. 内存数据限制与治理边界
 
 - 仅使用现有 `InMemorySubcontractCostConversionRepository`，数据保存在进程内存，**服务重启即丢失**；
+- FIX-02 未新增表结构、ORM 或事务，来源快照读取仅依赖分包仓储现有的进程内锁；
 - 未连接业务 PostgreSQL，未新增 ORM、Alembic migration、数据库表、索引、触发器、RLS，
   未执行 DDL/DML/upgrade/downgrade；
 - 未改变 B1/B2/B3 授权状态；未改变分包付款状态机；未修改劳务工资转成本模块；
@@ -243,5 +340,6 @@ FIX-01 未改动前端，`frontend.yml` 仅以 `apps/web/**`、`pnpm-lock.yaml`�
 1. 转换关联记录与成本支出跨两个仓储，回滚为补偿删除而非数据库事务；若补偿本身失败（如进程崩溃）
    仍可能残留草稿支出，需要后续持久化层用真实事务解决。
 2. 内存仓储无法验证多进程/多实例并发，本轮并发证明仅覆盖单进程多线程。
+   FIX-02 的一致快照锁同样是进程内 `RLock`，**不宣称解决多实例并发**。
 3. 来源变更只做**检测与提示**，不做自动更正；差异须由用户通过成本模块既有更正流程处理。
 4. 预览按付款台账全量计算后排序，未做服务端分页（当前项目付款量级下可接受）。
