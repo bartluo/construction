@@ -166,3 +166,63 @@
 - 未连接未经授权的业务数据库；CI 数据库为临时实例，不作为生产验证结论。
 - 未改变现有治理状态或历史数据库处置决定。
 - 未自动生成付款申请、未自动付款、未自动确认结算、未把计量金额记入实际成本。
+
+---
+
+## 附录 A：FIX-01 打通付款申请与已确认计量的前端关联
+
+### A.1 验收发现的问题
+
+后端已具备 `PaymentInput.measurement_ids`、`SubcontractPayment.measurement_ids`、`create_payment()` 的同合同+已确认校验及 `GET /payments/{payment_id}/evidence` 只读追溯接口，但前端：
+
+- `paymentFields` 没有计量依据选择字段；
+- `PaymentLedgerSection` 的 `createSubcontractPayment()` 请求未传 `measurement_ids`。
+
+导致页面新建的付款申请无法建立计量关联，追溯面板只能显示「来源未关联」。
+
+### A.2 修复内容
+
+| 文件 | 变更 |
+| --- | --- |
+| `apps/web/src/app/(app)/subcontracts/resource-section.tsx` | `ResourceSectionProps` 新增可选 `renderFields?: (values) => ReactNode`，在通用表单字段下方追加自定义内容；未配置时不渲染，其他 ResourceSection 行为不变 |
+| `apps/web/src/app/(app)/subcontracts/sections.tsx` | `PaymentLedgerSection` 新增已选计量状态与 `confirmedMeasurements()`；`renderFields` 渲染「计量依据（本合同已确认计量）」多选；`create` 传入 `measurement_ids`；项目切换时清空已选 |
+| `apps/web/tests/components/subcontract-workspace.test.tsx` | 夹具新增一条 `confirmed` 计量 `measure-2 / SUB-M-002`；新增专项测试 6 项 |
+
+行为规则：
+
+1. 仅展示**当前付款合同下 `status === "confirmed"`** 的计量记录，非 confirmed 记录不渲染复选框。
+2. 支持多选；提交时再次按合同与 confirmed 过滤，避免残留跨合同 ID。
+3. 合同切换后不属于新合同的已选计量不再显示，提交时被过滤为空。
+4. 创建请求始终传 `measurement_ids` 数组（未选择时为 `[]`）。
+5. 未选择时表单显示 `role="note"` 提示「该付款申请将不会登记计量来源，追溯面板会显示“来源未关联”」，不伪装为已追溯。
+6. 后端 `create_payment()` 的同合同 + 已确认校验保持为最终防线，未新增或放宽任何后端规则。
+7. 创建成功后清空已选，追溯面板可通过选择该付款读取所选记录。
+
+### A.3 测试结果
+
+| 检查 | 结果 |
+| --- | --- |
+| 分包前端专项 `subcontract-workspace.test.tsx` | **31 passed**（040 原有 25 + FIX-01 新增 6） |
+| 前端全量 `vitest run` | **43 files / 752 tests passed**（040 基线 746，新增 6） |
+| ESLint `.` | 通过（exit 0） |
+| TypeScript `tsc --noEmit` | 通过（exit 0） |
+| Next.js Build | 通过 |
+| 后端回归 `test_subcontract.py` + `test_subcontract_payment_evidence_040.py` + `test_subcontract_measurement_evidence_039.py` | **72 passed** |
+
+FIX-01 前端专项覆盖：只展示当前合同已确认计量；非 confirmed 不可选；多选并传递 `measurement_ids`；合同切换清空不匹配已选；未选择时兼容并提示来源未关联；创建成功后追溯面板展示所选记录；项目切换后表单已选清空。
+
+### A.4 Git 与 CI
+
+| 项 | 值 |
+| --- | --- |
+| FIX-01 提交 | `5b9f7dd` — `fix(subcontract): connect payment form to measurement evidence` |
+| FIX-01 报告提交 | 见本轮报告提交 |
+| frontend-ci Run ID | `52063358781`（conclusion: success，web-check: success） |
+| backend-ci | 本轮仅修改前端文件，未触发 backend-ci；后端回归以本机专项与 040 基线 CI（`52061146447`）为准 |
+
+### A.5 FIX-01 遗留限制
+
+1. 前端多选仅作为便捷入口，最终校验仍由后端 `create_payment()` 决定；后端未新增任何规则。
+2. 多选控件为付款分区专用（通过 `renderFields` 插槽），未扩展通用表单为多选字段。
+3. 已创建付款不支持在页面补录计量来源，本轮不提供该编辑能力。
+
