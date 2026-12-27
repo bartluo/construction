@@ -226,3 +226,68 @@ FIX-01 前端专项覆盖：只展示当前合同已确认计量；非 confirmed
 2. 多选控件为付款分区专用（通过 `renderFields` 插槽），未扩展通用表单为多选字段。
 3. 已创建付款不支持在页面补录计量来源，本轮不提供该编辑能力。
 
+---
+
+## 附录 B：FIX-02 合同切换时彻底清理付款计量选择
+
+### B.1 问题
+
+FIX-01 只在渲染与提交时按当前合同过滤 `selectedMeasurementIds`，未真正清理状态：从合同 A 切到合同 B 再切回 A 时，A 的旧选择会重新出现为已选状态（隐藏残留）。
+
+### B.2 修复内容
+
+| 文件 | 变更 |
+| --- | --- |
+| `apps/web/src/app/(app)/subcontracts/resource-section.tsx` | `ResourceSectionProps` 新增可选 `onFieldChange?: (name, value) => void`；通用表单字段 `onChange` 中先更新表单值、清空错误，再调用该回调。未配置时不产生任何额外行为 |
+| `apps/web/src/app/(app)/subcontracts/sections.tsx` | `PaymentLedgerSection` 用 `useRef` 记录表单当前合同 `formContractId`；`onFieldChange` 在 `contract_id` 实际变化时立即 `setSelectedMeasurementIds([])`；合同由 `fixed` 固定时 `formContractId` 恒为固定合同，无切换入口，行为不变 |
+| `apps/web/tests/components/subcontract-workspace.test.tsx` | 新增 FIX-02 专项测试 2 项（合同切换立即清空 + 切回不恢复；合同 B 重新选择只提交 B 的计量） |
+
+行为规则：
+
+1. 付款合同变化时**立即清空**全部已选计量，不保留隐藏的旧合同 ID。
+2. 切回原合同后原选择**不再恢复**，需重新选择。
+3. 新合同只能选择该合同下 `status === "confirmed"` 的计量。
+4. 合同由 `fixed` 固定时不存在切换入口，`onFieldChange` 不会被触发。
+5. 创建时仍按当前合同与 `confirmed` 二次过滤 `measurement_ids`，后端 `create_payment()` 校验保持最终防线。
+6. 项目切换继续清空选择状态。
+7. 未修改后端校验、付款状态机、金额计算与证据追溯接口。
+
+### B.3 测试覆盖
+
+| 要求 | 测试用例 |
+| --- | --- |
+| A 选择后切 B 立即清空 | `合同切换后立即清空原合同选择，切回不恢复` |
+| 从 B 切回 A 不恢复 | 同上（切回后断言 `not.toBeChecked` 且出现「不会登记计量来源」） |
+| 合同 B 重新选择只提交 B 的 ID | `合同 B 重新选择后提交只包含 B 的计量 ID` |
+| 切换后非当前合同计量不可提交 | `合同切换后清空不属于新合同的已选计量`（FIX-01）+ 上述两项 |
+| 项目切换清空全部已选 | `项目切换后清空付款表单已选计量依据` |
+| 未选择时传 `measurement_ids: []` 兼容 | `未选择计量时仍可创建，并提示来源未关联` |
+| 其他 ResourceSection 不受影响 | 同文件 9 处其他分区（计量申报、分包商、变更等）的新增/编辑交互用例全部通过 |
+
+### B.4 执行结果
+
+| 检查 | 结果 |
+| --- | --- |
+| 分包前端专项 `subcontract-workspace.test.tsx` | **33 passed**（FIX-01 基线 31 + FIX-02 新增 2） |
+| 前端全量 `vitest run` | **43 files / 754 tests passed**（FIX-01 基线 752） |
+| ESLint `.` | 通过（exit 0） |
+| TypeScript `tsc --noEmit` | 通过（exit 0） |
+| Next.js production build | 通过（exit 0） |
+| 后端回归 `test_subcontract.py` + `test_subcontract_payment_evidence_040.py` + `test_subcontract_measurement_evidence_039.py` | **72 passed** |
+
+### B.5 Git 与 CI
+
+| 项 | 值 |
+| --- | --- |
+| FIX-02 功能提交 | `18492cb` — `fix(subcontract): clear measurement selection on contract change` |
+| FIX-02 报告提交 | 见本轮报告提交 |
+| frontend-ci Run ID | `52064571693`（attempt 1，conclusion: success） |
+| frontend-ci Jobs | web-check: success |
+| backend-ci | 本轮仅修改前端文件，未触发 backend-ci；后端回归以本机 72 项专项为准 |
+
+### B.6 FIX-02 遗留限制
+
+1. `onFieldChange` 为通用表单的最小通知能力，仅在字段实际编辑时触发；以编程方式批量重置表单（`startEdit` / 提交后重置）不触发该回调。
+2. 编辑既有付款申请时不存在合同切换，计量依据多选仅作用于新增表单。
+
+
