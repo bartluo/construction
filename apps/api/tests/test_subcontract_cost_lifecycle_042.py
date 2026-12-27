@@ -615,10 +615,12 @@ def test_other_sources_unaffected(client: TestClient, project_id: str) -> None:
         )
     )
     tree_after = _actual_tree(client, project_id)
-    # 人工分摊仍为 300，分包已确认支出不会进入人工 / 材料口径
+    # 人工分摊仍为 300，分包已确认支出不会进入人工 / 材料口径；
+    # P1-INTEGRATION-043 起已确认专业分包费单独计入综合实际成本
     assert _money(tree_after["project_labor_cost"]) == Decimal("300.00")
     assert _money(tree_after["project_material_cost"]) == Decimal("0.00")
-    assert _money(tree_after["project_actual_cost"]) == Decimal("300.00")
+    assert _money(tree_after["project_subcontract_cost"]) == Decimal("1000.00")
+    assert _money(tree_after["project_actual_cost"]) == Decimal("1300.00")
     assert _money(_cost_summary(client, project_id)["confirmed_expense_total"]) == Decimal(
         "1300.00"
     )

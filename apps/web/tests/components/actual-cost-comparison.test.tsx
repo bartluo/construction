@@ -24,12 +24,15 @@ function monthItem(
     month,
     material_cost: material,
     labor_cost: labor,
+    subcontract_cost: "0.00",
     actual_cost: actual,
     cumulative_material_cost: material,
     cumulative_labor_cost: labor,
+    cumulative_subcontract_cost: "0.00",
     cumulative_actual_cost: actual,
     material_record_count: Number(material) > 0 ? 1 : 0,
     labor_record_count: Number(labor) > 0 ? 1 : 0,
+    subcontract_expense_count: 0,
     material_reversal_amount: "0.00",
     month_increase: false,
     previous_active_month: null,
@@ -55,6 +58,7 @@ function trend(
     monthly_items: items,
     material_total: "0.00",
     labor_total: "0.00",
+    subcontract_total: "0.00",
     actual_cost_total: total,
     cumulative_total: total,
     peak_month: null,
@@ -64,9 +68,14 @@ function trend(
     growth_threshold_percent: "30.00",
     material_record_count: 0,
     labor_record_count: 0,
+    subcontract_expense_count: 0,
     material_reversal_amount: "300.00",
     excluded_source_changed_labor_count: 2,
     excluded_source_changed_labor_amount: "700.00",
+    excluded_draft_subcontract_count: 0,
+    excluded_draft_subcontract_amount: "0.00",
+    excluded_cancelled_subcontract_count: 0,
+    excluded_cancelled_subcontract_amount: "0.00",
     date_issues: [
       { cost_type: "material", reason: "材料归集记录缺少有效业务日期（log_date）", count: 1, amount: "88.00" },
     ],
@@ -74,6 +83,7 @@ function trend(
     date_issue_amount: "88.00",
     outside_range_material_cost: "120.00",
     outside_range_labor_cost: "80.00",
+    outside_range_subcontract_cost: "0.00",
     trend_rule: "按业务日期归入自然月；材料取 log_date，人工费取来源成本支出 spent_on。",
     date_semantics: "材料 log_date；人工费 spent_on。",
     boundary: "只读接口，金额以服务进程内存数据为准。",
@@ -88,25 +98,31 @@ function details(month: string, overrides: Partial<api.ActualCostMonthlyDetails>
     currency: "CNY",
     material_total: "0.00",
     labor_total: "0.00",
+    subcontract_total: "0.00",
     actual_cost_total: "0.00",
     material_record_count: 0,
     labor_record_count: 0,
+    subcontract_expense_count: 0,
     material_original_total: "0.00",
     material_reversal_total: "0.00",
     material_reversal_count: 0,
     unallocated_material_total: "0.00",
     unallocated_labor_total: "0.00",
+    unallocated_subcontract_total: "0.00",
     source_changed_labor_count: 0,
     source_changed_labor_amount: "0.00",
     material_details: [],
     labor_details: [],
+    subcontract_details: [],
     source_changed_labor_details: [],
+    excluded_subcontract_details: [],
     date_issues: [],
     date_issue_count: 0,
     date_issue_amount: "0.00",
     trend_consistent: true,
     trend_material_cost: "0.00",
     trend_labor_cost: "0.00",
+    trend_subcontract_cost: "0.00",
     trend_actual_cost: "0.00",
     detail_rule: "与 026 趋势口径一致。",
     boundary: "只读。",
@@ -625,7 +641,7 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
       render(<ActualCostComparisonPanel projectId="p1" />);
       await generate();
       await expand();
-      expect(screen.getByLabelText("月度明细空状态-2026-01")).toHaveTextContent("未返回任何材料、人工费或异常记录");
+      expect(screen.getByLabelText("月度明细空状态-2026-01")).toHaveTextContent("未返回任何材料、人工费、专业分包费或异常记录");
     });
 
     it("请求失败显示错误并只重试当前月份", async () => {
@@ -684,6 +700,81 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
       expect(screen.queryByLabelText("月度明细-2026-01")).toBeNull();
     });
 
+    it("专业分包费明细展示已确认支出、WBS 未分配与未计入的草稿支出（043）", async () => {
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => ({
+        data: details(month, {
+          subcontract_total: "900.00",
+          subcontract_expense_count: 1,
+          unallocated_subcontract_total: "900.00",
+          actual_cost_total: "900.00",
+          subcontract_details: [
+            {
+              expense_id: "e-sub",
+              expense_code: "EXP-SUB-001",
+              expense_name: "专业分包费-土方",
+              subject_id: "s2",
+              subject_code: "04",
+              subject_name: "专业分包费",
+              contract_id: "c1",
+              amount: "900.00",
+              spent_on: "2026-01-20",
+              payee: "华建分包",
+              confirmed_at: "2026-01-21T09:00:00",
+              corrected: true,
+              correction_count: 1,
+              wbs_task_id: null,
+              wbs_task_code: "",
+              wbs_task_name: "",
+              wbs_allocated: false,
+              counted: true,
+              created_at: "2026-01-20T10:00:00",
+            },
+          ],
+          excluded_subcontract_details: [
+            {
+              expense_id: "e-draft",
+              expense_code: "EXP-SUB-002",
+              expense_name: "专业分包费-草稿",
+              subject_id: "s2",
+              subject_code: "04",
+              subject_name: "专业分包费",
+              contract_id: null,
+              amount: "300.00",
+              spent_on: "2026-01-21",
+              payee: "",
+              confirmed_at: "",
+              corrected: false,
+              correction_count: 0,
+              wbs_task_id: null,
+              wbs_task_code: "",
+              wbs_task_name: "",
+              wbs_allocated: false,
+              counted: false,
+              created_at: "2026-01-21T10:00:00",
+            },
+          ],
+        }),
+      }));
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expand();
+      const table = screen.getByLabelText("专业分包费明细-2026-01");
+      expect(table).toHaveTextContent("EXP-SUB-001");
+      expect(table).toHaveTextContent("专业分包费-土方");
+      expect(table).toHaveTextContent("900.00");
+      expect(table).toHaveTextContent("已更正 1 次");
+      expect(table).toHaveTextContent("未分配 WBS");
+      expect(screen.getByLabelText("未计入分包支出-e-draft")).toHaveTextContent(
+        "草稿或已取消支出，不计入综合实际成本",
+      );
+      expect(screen.getByLabelText("明细汇总-2026-01")).toHaveTextContent(
+        "已确认专业分包费 1 笔 · 合计 900.00",
+      );
+      expect(screen.getByLabelText("未分配WBS-2026-01")).toHaveTextContent(
+        "专业分包费 900.00",
+      );
+    });
+
     it("汇总核对披露趋势口径且不自行调整金额", async () => {
       vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => ({
         data: richDetails(month),
@@ -692,7 +783,9 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
       await generate();
       await expand();
       const check = screen.getByLabelText("明细汇总核对-2026-01");
-      expect(check).toHaveTextContent("材料净额 800.00 + 有效人工费 500.00 = 1,300.00");
+      expect(check).toHaveTextContent(
+        "材料净额 800.00 + 有效人工费 500.00 + 已确认专业分包费 0.00 = 1,300.00",
+      );
       expect(check).toHaveTextContent("一致");
       expect(screen.getByLabelText("明细汇总-2026-01")).toHaveTextContent("不计入有效人工费");
     });

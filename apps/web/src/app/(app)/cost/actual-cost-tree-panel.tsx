@@ -30,11 +30,12 @@ interface ActualCostTreePanelProps {
 }
 
 /**
- * WBS 项目实际成本综合树（P1-INTEGRATION-023）。
+ * WBS 项目实际成本综合树（P1-INTEGRATION-023 / 043）。
  *
- * 把材料实际消耗成本净额（018/019 归集与冲正）与有效人工费实际成本（021 分摊）按同一
- * 项目的 WBS 层级统一展示。金额全部使用后端返回值，不在前端重新计算；项目总额来自后端
- * 记录净额，不是各节点合计之和。本面板只读。
+ * 把材料实际消耗成本净额（018/019 归集与冲正）、有效人工费实际成本（021 分摊）与已确认
+ * 专业分包费（043，成本模块专业分包费科目且已确认的支出）按同一项目的 WBS 层级统一展示。
+ * 金额全部使用后端返回值，不在前端重新计算；项目总额来自后端记录净额，不是各节点合计之和。
+ * 成本支出没有 WBS 关联字段，专业分包费全部显示为项目级未分配金额。本面板只读。
  */
 export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
   const [state, setState] = useState<LoadState<ActualCostTree>>({ phase: "idle" });
@@ -118,7 +119,7 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
   return (
     <section aria-label="WBS 项目实际成本综合树" className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
-        <h2 className="text-lg font-semibold">WBS 项目实际成本综合树（材料 + 人工费）</h2>
+        <h2 className="text-lg font-semibold">WBS 项目实际成本综合树（材料 + 人工费 + 专业分包费）</h2>
         <Button type="button" variant="outline" onClick={() => setReloadToken((v) => v + 1)}>
           刷新
         </Button>
@@ -129,12 +130,12 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
       <p aria-label="综合成本口径说明" className="text-xs text-muted-foreground">
         {data
           ? data.total_rule
-          : "项目实际成本总额 = 材料实际成本净额 + 有效人工费实际成本；直接成本、后代成本、含下级合计是三种口径，不能相加。"}
+          : "项目综合实际成本总额 = 材料实际成本净额 + 有效人工费实际成本 + 已确认专业分包费；直接成本、后代成本、含下级合计是三种口径，不能相加。"}
       </p>
       {data ? (
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <div className="rounded-lg border p-3">
-            <div className="text-xs text-muted-foreground">项目实际成本总额</div>
+            <div className="text-xs text-muted-foreground">项目综合实际成本总额</div>
             <div className="text-xl font-semibold">{money(data.project_actual_cost)}</div>
           </div>
           <div className="rounded-lg border p-3">
@@ -146,11 +147,35 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
             <div className="text-xl font-semibold">{money(data.project_labor_cost)}</div>
           </div>
           <div className="rounded-lg border p-3">
+            <div className="text-xs text-muted-foreground">专业分包费（已确认支出）</div>
+            <div className="text-xl font-semibold">{money(data.project_subcontract_cost)}</div>
+            <div className="text-xs text-muted-foreground">
+              {data.confirmed_subcontract_expense_count} 笔已确认支出
+            </div>
+          </div>
+          <div className="rounded-lg border p-3">
             <div className="text-xs text-muted-foreground">WBS 已分配材料成本</div>
             <div className="text-xl font-semibold">
               {money(data.wbs_allocated_material_cost)}
             </div>
           </div>
+        </div>
+      ) : null}
+      {data ? (
+        <div
+          aria-label="WBS 未分配专业分包费提示"
+          className="rounded-lg border border-dashed p-3 text-sm"
+        >
+          <div className="font-medium">
+            WBS 未分配专业分包费 {money(data.wbs_unallocated_subcontract_cost)}（
+            {data.wbs_unallocated_subcontract_count} 笔已确认支出）
+          </div>
+          <p className="mt-1 text-xs text-muted-foreground">{data.subcontract_rule}</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            成本支出没有 WBS 关联字段，系统不按合同名称、付款描述或分包单位名称猜测归属，
+            也不自动分摊；该金额已计入项目综合实际成本总额，WBS 已分配{" "}
+            {money(data.wbs_allocated_subcontract_cost)}。
+          </p>
         </div>
       ) : null}
       {data ? (

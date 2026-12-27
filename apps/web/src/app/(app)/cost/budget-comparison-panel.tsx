@@ -126,7 +126,8 @@ export function BudgetComparisonPanel({ projectId }: { projectId: string }) {
               <div className="text-xs text-muted-foreground">综合实际成本</div>
               <div className="text-xl font-semibold">{money(data.actual_cost_total)}</div>
               <div className="text-xs text-muted-foreground">
-                材料 {money(data.material_actual_cost)} · 人工费 {money(data.labor_actual_cost)}
+                材料 {money(data.material_actual_cost)} · 人工费 {money(data.labor_actual_cost)} ·
+                专业分包费 {money(data.subcontract_actual_cost)}
               </div>
             </div>
             <div className="rounded-lg border p-3">
@@ -149,7 +150,7 @@ export function BudgetComparisonPanel({ projectId }: { projectId: string }) {
           </div>
           {data.budget_status === "over_budget" ? (
             <p aria-label="超预算提示" className="rounded-lg border border-destructive p-3 text-sm">
-              已超预算 {money(data.over_budget_amount)}，请复核材料实际消耗与人工费分摊。
+              已超预算 {money(data.over_budget_amount)}，请复核材料实际消耗、人工费分摊与已确认专业分包费支出。
             </p>
           ) : null}
           {data.budget_currency_mismatch ? (

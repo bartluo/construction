@@ -145,6 +145,8 @@ export function ActualCostMonthDetail({
     data !== null &&
     (data.material_details.length > 0 ||
       data.labor_details.length > 0 ||
+      data.subcontract_details.length > 0 ||
+      data.excluded_subcontract_details.length > 0 ||
       data.source_changed_labor_details.length > 0 ||
       data.date_issues.length > 0);
 
@@ -179,7 +181,7 @@ export function ActualCostMonthDetail({
       ) : null}
       {data && !hasRecords ? (
         <p aria-label={`月度明细空状态-${month}`} className="text-sm text-muted-foreground">
-          {month} 明细接口未返回任何材料、人工费或异常记录。
+          {month} 明细接口未返回任何材料、人工费、专业分包费或异常记录。
         </p>
       ) : null}
       {data && hasRecords ? (
@@ -194,11 +196,16 @@ export function ActualCostMonthDetail({
               有效人工费记录 {data.labor_record_count} 条 · 合计 {money(data.labor_total)}
             </span>
             <span>
+              已确认专业分包费 {data.subcontract_expense_count} 笔 · 合计{" "}
+              {money(data.subcontract_total)}
+            </span>
+            <span>
               综合实际成本 {money(data.actual_cost_total)}（{data.currency}）
             </span>
             <span>
               未分配 WBS：材料 {money(data.unallocated_material_total)} / 人工费{" "}
-              {money(data.unallocated_labor_total)}（已计入项目实际成本）
+              {money(data.unallocated_labor_total)} / 专业分包费{" "}
+              {money(data.unallocated_subcontract_total)}（已计入项目实际成本）
             </span>
             <span>
               来源已变更人工费 {data.source_changed_labor_count} 条（
@@ -211,7 +218,8 @@ export function ActualCostMonthDetail({
           <div aria-label={`明细汇总核对-${month}`} className="space-y-1 rounded border border-dashed p-2 text-xs">
             <div className="font-medium">汇总核对</div>
             <div>
-              接口明细口径：材料净额 {money(data.material_total)} + 有效人工费 {money(data.labor_total)} ={" "}
+              接口明细口径：材料净额 {money(data.material_total)} + 有效人工费 {money(data.labor_total)} +
+              已确认专业分包费 {money(data.subcontract_total)} ={" "}
               {money(data.actual_cost_total)}；明细合计口径与趋势当月金额
               {data.trend_consistent ? "一致" : "不一致，请以接口口径说明为准，不在此自行调整金额"}。
             </div>
@@ -219,6 +227,8 @@ export function ActualCostMonthDetail({
               趋势当月金额（026）：材料{" "}
               {data.trend_material_cost === null ? "现有接口未提供" : money(data.trend_material_cost)} ·
               人工费 {data.trend_labor_cost === null ? "现有接口未提供" : money(data.trend_labor_cost)} ·
+              专业分包费{" "}
+              {data.trend_subcontract_cost === null ? "现有接口未提供" : money(data.trend_subcontract_cost)} ·
               综合 {data.trend_actual_cost === null ? "现有接口未提供" : money(data.trend_actual_cost)}
             </div>
             <div>{data.detail_rule}</div>
@@ -338,20 +348,87 @@ export function ActualCostMonthDetail({
             </div>
           ) : null}
 
+          {data.subcontract_details.length > 0 ? (
+            <div aria-label={`专业分包费明细-${month}`} className="space-y-1">
+              <div className="font-medium text-sm">专业分包费明细（已确认成本支出）</div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b text-left">
+                      <th scope="col">支出编号</th>
+                      <th scope="col">支出名称</th>
+                      <th scope="col">业务日期</th>
+                      <th scope="col" className="text-right">金额</th>
+                      <th scope="col">科目</th>
+                      <th scope="col">收款方</th>
+                      <th scope="col">WBS</th>
+                      <th scope="col">更正</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.subcontract_details.map((row) => (
+                      <tr
+                        key={row.expense_id}
+                        role="row"
+                        aria-label={`专业分包费明细-${row.expense_id}`}
+                        className="border-b align-top"
+                      >
+                        <td>{text(row.expense_code)}</td>
+                        <td>{text(row.expense_name)}</td>
+                        <td>{text(row.spent_on)}</td>
+                        <td className="text-right font-medium">{money(row.amount)}</td>
+                        <td>{`${row.subject_code} ${row.subject_name}`.trim() || "—"}</td>
+                        <td>{text(row.payee)}</td>
+                        <td>{wbsLabel(row.wbs_task_code, row.wbs_task_name, row.wbs_allocated)}</td>
+                        <td>
+                          {row.corrected
+                            ? `已更正 ${row.correction_count} 次，金额为更正后有效金额`
+                            : "未更正"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                只统计科目类型为专业分包费且已确认的成本支出最终有效金额；成本支出没有 WBS
+                关联字段，不按合同名称、付款描述或分包单位名称推断归属。
+              </p>
+            </div>
+          ) : null}
+
+          {data.excluded_subcontract_details.length > 0 ? (
+            <div aria-label={`未计入专业分包费-${month}`} className="space-y-1">
+              <div className="font-medium text-sm">未计入综合实际成本的专业分包费支出</div>
+              <ul className="space-y-1 text-xs">
+                {data.excluded_subcontract_details.map((row) => (
+                  <li key={row.expense_id} aria-label={`未计入分包支出-${row.expense_id}`}>
+                    {text(row.expense_code)} {text(row.expense_name)} · {money(row.amount)} ·{" "}
+                    {text(row.spent_on)} · 草稿或已取消支出，不计入综合实际成本
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
           <div aria-label={`明细异常披露-${month}`} className="space-y-2">
             <div className="font-medium text-sm">未归属与异常记录</div>
             {data.source_changed_labor_details.length === 0 &&
             data.date_issues.length === 0 &&
             data.unallocated_material_total === "0.00" &&
-            data.unallocated_labor_total === "0.00" ? (
+            data.unallocated_labor_total === "0.00" &&
+            data.unallocated_subcontract_total === "0.00" ? (
               <p className="text-xs text-muted-foreground">
                 本月没有来源已变更、日期异常或未分配 WBS 的记录。
               </p>
             ) : null}
-            {data.unallocated_material_total !== "0.00" || data.unallocated_labor_total !== "0.00" ? (
+            {data.unallocated_material_total !== "0.00" ||
+            data.unallocated_labor_total !== "0.00" ||
+            data.unallocated_subcontract_total !== "0.00" ? (
               <div aria-label={`未分配WBS-${month}`} className="text-xs">
                 未分配 WBS 有效成本：材料 {money(data.unallocated_material_total)} / 人工费{" "}
-                {money(data.unallocated_labor_total)}，仍计入项目实际成本，不属于异常删除项。
+                {money(data.unallocated_labor_total)} / 专业分包费{" "}
+                {money(data.unallocated_subcontract_total)}，仍计入项目实际成本，不属于异常删除项。
               </div>
             ) : null}
             {data.source_changed_labor_details.length > 0 ? (

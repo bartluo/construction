@@ -133,7 +133,8 @@ export function ActualCostAlertPanel({ projectId }: { projectId: string }) {
               综合实际成本（{data.currency}）：{money(data.actual_cost_total)}
             </span>
             <span>
-              材料 {money(data.material_actual_cost)} · 人工费 {money(data.labor_actual_cost)}
+              材料 {money(data.material_actual_cost)} · 人工费 {money(data.labor_actual_cost)} ·
+              专业分包费 {money(data.subcontract_actual_cost)}
             </span>
             <span>预算总额：{money(data.budget_total)}</span>
             <span>预算执行率：{percent(data.execution_rate)}</span>

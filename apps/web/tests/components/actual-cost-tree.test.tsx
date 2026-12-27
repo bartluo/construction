@@ -106,7 +106,12 @@ function tree(overrides: Partial<api.ActualCostTree> = {}): api.ActualCostTree {
     project_id: "p1",
     project_material_cost: "1300.00",
     project_labor_cost: "1000.00",
+    project_subcontract_cost: "0.00",
     project_actual_cost: "2300.00",
+    wbs_allocated_subcontract_cost: "0.00",
+    wbs_unallocated_subcontract_cost: "0.00",
+    wbs_unallocated_subcontract_count: 0,
+    confirmed_subcontract_expense_count: 0,
     wbs_allocated_material_cost: "1000.00",
     wbs_unallocated_material_cost: "300.00",
     wbs_unallocated_material_count: 1,
@@ -184,9 +189,10 @@ function tree(overrides: Partial<api.ActualCostTree> = {}): api.ActualCostTree {
       }),
     ],
     total_rule:
-      "项目实际成本总额 = 材料实际成本净额 + 有效人工费实际成本，不对树中各节点合计求和；直接成本、后代成本、含下级合计不可相加。",
+      "项目综合实际成本总额 = 材料实际成本净额 + 有效人工费实际成本 + 已确认专业分包费；直接成本、后代成本、含下级合计是三种口径，不能相加。",
     material_rule: "材料实际成本按归集金额减冲正金额计算净额",
     labor_rule: "人工费实际成本按有效分摊记录金额合计",
+    subcontract_rule: "专业分包费取已确认的成本支出有效金额，不推断 WBS 归属",
     unallocated_rule:
       "材料归集记录没有 WBS 任务 ID 时，按项目级实际成本保留在项目材料总额中，单列为「WBS 未分配材料成本」。",
     boundary: "本查询只读",
@@ -227,7 +233,7 @@ describe("ActualCostTreePanel 综合成本树", () => {
     ] as const) {
       expect(rowAmounts(code)).toEqual([...expected]);
     }
-    expect(screen.getByText("项目实际成本总额").parentElement).toHaveTextContent("2,300.00");
+    expect(screen.getByText("项目综合实际成本总额").parentElement).toHaveTextContent("2,300.00");
     expect(screen.getByText("材料实际成本（净额）").parentElement).toHaveTextContent("1,300.00");
     expect(screen.getByText("人工费实际成本（有效分摊）").parentElement).toHaveTextContent(
       "1,000.00",
@@ -240,7 +246,7 @@ describe("ActualCostTreePanel 综合成本树", () => {
     // 各节点含下级合计求和为 5,000.00，项目总额必须是 API 返回的 2,300.00
     expect(screen.queryByText("5,000.00")).not.toBeInTheDocument();
     expect(screen.getByLabelText("综合成本口径说明")).toHaveTextContent(
-      /不对树中各节点合计求和|不可相加/,
+      /三种口径，不能相加/,
     );
   });
 
@@ -354,7 +360,7 @@ describe("ActualCostTreePanel 综合成本树", () => {
       "0.00",
       "0.00",
     ]);
-    expect(screen.getByText("项目实际成本总额").parentElement).toHaveTextContent("2,300.00");
+    expect(screen.getByText("项目综合实际成本总额").parentElement).toHaveTextContent("2,300.00");
   });
 
   it("项目级未分配人工费提示正确且包含在项目人工费总额中", async () => {
@@ -446,7 +452,7 @@ describe("ActualCostTreePanel 综合成本树", () => {
     expect(screen.queryByLabelText("任务综合成本明细")).not.toBeInTheDocument();
     expect(screen.queryByText("1 主体工程")).not.toBeInTheDocument();
     expect(await screen.findByText("2 P2 任务")).toBeInTheDocument();
-    expect(screen.getByText("项目实际成本总额").parentElement).toHaveTextContent("77.00");
+    expect(screen.getByText("项目综合实际成本总额").parentElement).toHaveTextContent("77.00");
     await waitFor(() => expect(api.getActualCostTree).toHaveBeenLastCalledWith("p2"));
   });
 
@@ -471,7 +477,7 @@ describe("ActualCostTreePanel 综合成本树", () => {
     fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     await waitFor(() => expect(api.getActualCostTree).toHaveBeenCalledTimes(2));
     await waitFor(() =>
-      expect(screen.getByText("项目实际成本总额").parentElement).toHaveTextContent("2,500.00"),
+      expect(screen.getByText("项目综合实际成本总额").parentElement).toHaveTextContent("2,500.00"),
     );
 
     act(() => {

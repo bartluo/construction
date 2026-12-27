@@ -1143,7 +1143,12 @@ export interface ActualCostTree {
   project_id: string;
   project_material_cost: string;
   project_labor_cost: string;
+  project_subcontract_cost: string;
   project_actual_cost: string;
+  wbs_allocated_subcontract_cost: string;
+  wbs_unallocated_subcontract_cost: string;
+  wbs_unallocated_subcontract_count: number;
+  confirmed_subcontract_expense_count: number;
   wbs_allocated_material_cost: string;
   wbs_unallocated_material_cost: string;
   wbs_unallocated_material_count: number;
@@ -1160,6 +1165,7 @@ export interface ActualCostTree {
   total_rule: string;
   material_rule: string;
   labor_rule: string;
+  subcontract_rule: string;
   unallocated_rule: string;
   boundary: string;
 }
@@ -1186,6 +1192,7 @@ export interface BudgetComparison {
   actual_cost_total: string;
   material_actual_cost: string;
   labor_actual_cost: string;
+  subcontract_actual_cost: string;
   remaining_budget: string | null;
   over_budget_amount: string | null;
   execution_rate: string | null;
@@ -1193,6 +1200,7 @@ export interface BudgetComparison {
   budget_currencies: string[];
   wbs_unallocated_material_cost: string;
   wbs_unallocated_labor_cost: string;
+  wbs_unallocated_subcontract_cost: string;
   source_changed_labor_amount: string;
   comparison_rule: string;
   boundary: string;
@@ -1210,6 +1218,7 @@ export type ActualCostAlertKind =
   | "actual_cost_over_budget"
   | "unallocated_material_cost"
   | "unallocated_labor_cost"
+  | "unallocated_subcontract_cost"
   | "source_changed_labor"
   | "budget_not_comparable";
 
@@ -1243,6 +1252,7 @@ export interface ActualCostAlertReport {
   actual_cost_total: string;
   material_actual_cost: string;
   labor_actual_cost: string;
+  subcontract_actual_cost: string;
   near_limit_percent: string;
   over_limit_percent: string;
   budget_status_breakdown: BudgetStatusBreakdown[];
@@ -1264,12 +1274,15 @@ export interface TrendMonthItem {
   month: string;
   material_cost: string;
   labor_cost: string;
+  subcontract_cost: string;
   actual_cost: string;
   cumulative_material_cost: string;
   cumulative_labor_cost: string;
+  cumulative_subcontract_cost: string;
   cumulative_actual_cost: string;
   material_record_count: number;
   labor_record_count: number;
+  subcontract_expense_count: number;
   material_reversal_amount: string;
   month_increase: boolean;
   previous_active_month: string | null;
@@ -1280,7 +1293,7 @@ export interface TrendMonthItem {
 }
 
 export interface TrendDateIssue {
-  cost_type: "material" | "labor";
+  cost_type: "material" | "labor" | "subcontract";
   reason: string;
   count: number;
   amount: string;
@@ -1295,6 +1308,7 @@ export interface ActualCostTrend {
   monthly_items: TrendMonthItem[];
   material_total: string;
   labor_total: string;
+  subcontract_total: string;
   actual_cost_total: string;
   cumulative_total: string;
   peak_month: string | null;
@@ -1304,14 +1318,20 @@ export interface ActualCostTrend {
   growth_threshold_percent: string;
   material_record_count: number;
   labor_record_count: number;
+  subcontract_expense_count: number;
   material_reversal_amount: string;
   excluded_source_changed_labor_count: number;
   excluded_source_changed_labor_amount: string;
+  excluded_draft_subcontract_count: number;
+  excluded_draft_subcontract_amount: string;
+  excluded_cancelled_subcontract_count: number;
+  excluded_cancelled_subcontract_amount: string;
   date_issues: TrendDateIssue[];
   date_issue_count: number;
   date_issue_amount: string;
   outside_range_material_cost: string;
   outside_range_labor_cost: string;
+  outside_range_subcontract_cost: string;
   trend_rule: string;
   date_semantics: string;
   boundary: string;
@@ -1381,8 +1401,30 @@ export interface MonthlyLaborDetail {
   created_at: string;
 }
 
+export interface MonthlySubcontractDetail {
+  expense_id: string;
+  expense_code: string;
+  expense_name: string;
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  contract_id: string | null;
+  amount: string;
+  spent_on: string;
+  payee: string;
+  confirmed_at: string;
+  corrected: boolean;
+  correction_count: number;
+  wbs_task_id: string | null;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  wbs_allocated: boolean;
+  counted: boolean;
+  created_at: string;
+}
+
 export interface MonthlyDetailIssue {
-  cost_type: "material" | "labor";
+  cost_type: "material" | "labor" | "subcontract";
   reason: string;
   record_id: string;
   amount: string;
@@ -1396,25 +1438,31 @@ export interface ActualCostMonthlyDetails {
   currency: string;
   material_total: string;
   labor_total: string;
+  subcontract_total: string;
   actual_cost_total: string;
   material_record_count: number;
   labor_record_count: number;
+  subcontract_expense_count: number;
   material_original_total: string;
   material_reversal_total: string;
   material_reversal_count: number;
   unallocated_material_total: string;
   unallocated_labor_total: string;
+  unallocated_subcontract_total: string;
   source_changed_labor_count: number;
   source_changed_labor_amount: string;
   material_details: MonthlyMaterialDetail[];
   labor_details: MonthlyLaborDetail[];
+  subcontract_details: MonthlySubcontractDetail[];
   source_changed_labor_details: MonthlyLaborDetail[];
+  excluded_subcontract_details: MonthlySubcontractDetail[];
   date_issues: MonthlyDetailIssue[];
   date_issue_count: number;
   date_issue_amount: string;
   trend_consistent: boolean;
   trend_material_cost: string | null;
   trend_labor_cost: string | null;
+  trend_subcontract_cost: string | null;
   trend_actual_cost: string | null;
   detail_rule: string;
   boundary: string;

@@ -217,6 +217,7 @@ export function ActualCostTrendPanel({ projectId }: { projectId: string }) {
             </span>
             <span>区间材料合计：{money(data.material_total)}</span>
             <span>区间人工费合计：{money(data.labor_total)}</span>
+            <span>区间专业分包费合计：{money(data.subcontract_total)}</span>
             <span>
               区间综合实际成本：{money(data.actual_cost_total)}（{data.currency}）
             </span>
@@ -236,7 +237,7 @@ export function ActualCostTrendPanel({ projectId }: { projectId: string }) {
           ) : (
             <>
               <div aria-label="月度成本趋势" className="space-y-2">
-                <div className="text-sm font-medium">月度综合实际成本（材料 / 人工费）</div>
+                <div className="text-sm font-medium">月度综合实际成本（材料 / 人工费 / 专业分包费）</div>
                 {items.map((item) => (
                   <div
                     key={item.month}
@@ -247,11 +248,13 @@ export function ActualCostTrendPanel({ projectId }: { projectId: string }) {
                       <span className="w-16 font-medium text-foreground">{item.month}</span>
                       <span>材料 {money(item.material_cost)}</span>
                       <span>人工费 {money(item.labor_cost)}</span>
+                      <span>专业分包费 {money(item.subcontract_cost)}</span>
                       <span className="font-medium text-foreground">
                         合计 {money(item.actual_cost)}
                       </span>
                       <span>
-                        记录 材料 {item.material_record_count} / 人工费 {item.labor_record_count}
+                        记录 材料 {item.material_record_count} / 人工费 {item.labor_record_count} /
+                        分包支出 {item.subcontract_expense_count}
                       </span>
                       {item.material_reversal_amount !== "0.00" ? (
                         <span>当月冲正 -{money(item.material_reversal_amount)}</span>
@@ -278,6 +281,11 @@ export function ActualCostTrendPanel({ projectId }: { projectId: string }) {
                         className="bg-amber-500"
                         style={{ width: width(item.labor_cost, maxMonthly) }}
                         title={`人工费 ${money(item.labor_cost)}`}
+                      />
+                      <div
+                        className="bg-sky-600"
+                        style={{ width: width(item.subcontract_cost, maxMonthly) }}
+                        title={`专业分包费 ${money(item.subcontract_cost)}`}
                       />
                     </div>
                   </div>
@@ -308,9 +316,11 @@ export function ActualCostTrendPanel({ projectId }: { projectId: string }) {
                   <span className="text-xs text-muted-foreground">
                     综合实际成本 {money(detail.data.actual_cost_total)}（
                     {detail.data.currency}）· 材料 {money(detail.data.material_total)} · 人工费{" "}
-                    {money(detail.data.labor_total)} · 冲正{" "}
+                    {money(detail.data.labor_total)} · 专业分包费{" "}
+                    {money(detail.data.subcontract_total)} · 冲正{" "}
                     {money(detail.data.material_reversal_total)} · 记录 材料{" "}
-                    {detail.data.material_record_count} / 人工费 {detail.data.labor_record_count}
+                    {detail.data.material_record_count} / 人工费 {detail.data.labor_record_count} /
+                    分包支出 {detail.data.subcontract_expense_count}
                   </span>
                 ) : null}
                 <Button type="button" variant="outline" onClick={() => setDetailMonth(null)}>

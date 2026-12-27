@@ -1,10 +1,17 @@
-"""WBS 项目实际成本综合树（P1-INTEGRATION-023）。
+"""WBS 项目实际成本综合树（P1-INTEGRATION-023 / 043）。
 
-把已经建立的两类**实际**成本按同一项目的 WBS 任务层级统一呈现：
+把已经建立的三类**实际**成本按同一项目的 WBS 任务层级统一呈现：
 
 * 材料实际消耗成本：P1-INTEGRATION-018 归集记录（含 P1-INTEGRATION-019 冲正）后的净额，
   即 ``Σ 归集记录金额 − Σ 冲正记录金额``；
-* 人工费实际成本：P1-INTEGRATION-021 有效分摊记录（``source_changed=false``）金额合计。
+* 人工费实际成本：P1-INTEGRATION-021 有效分摊记录（``source_changed=false``）金额合计；
+* 专业分包费实际成本（P1-INTEGRATION-043）：成本模块中专业分包费科目（``subject_type
+  == "subcontract"``）且 ``status == "confirmed"`` 的成本支出最终有效金额（``amount``，
+  更正后即更正后金额），按 ``spent_on`` 归月；draft、cancelled 与其他科目一律不计入。
+
+综合实际成本 = 材料实际成本 + 人工实际成本 + 已确认专业分包费。成本支出与 WBS 任务之间
+没有任何字段关联（``Expense`` 无 WBS 字段），因此专业分包费不猜测、不推断、不自动分摊到
+WBS 任务，全部保留为项目级「WBS 未分配专业分包费」。
 
 业务口径（与代码一致）：
 
@@ -15,8 +22,10 @@
 * ``source_changed=true`` 的人工费分摊记录不计入有效成本，只保留在明细中。
 * 材料归集记录没有 WBS 任务 ID 时，不猜测、不分配到根任务、不丢弃，单列为
   「WBS 未分配材料成本」，不计入任何任务节点。
-* 项目总额直接由两类记录的净额得出，**不**对各节点合计求和，避免父子重复累计。
-* 不把材料预算、合同金额、采购金额或成本支出金额计入实际成本。
+* 项目总额直接由三类记录的净额得出，**不**对各节点合计求和，避免父子重复累计。
+* 不把材料预算、合同金额、采购金额计入实际成本；成本支出只有专业分包费科目且已确认的金额
+  计入专业分包费，其他科目（人工费成本支出、材料费成本支出等）仍不按支出金额计入，避免与
+  材料归集、人工费分摊重复累计。
 
 边界：只读查询，不写任何上游仓储；数据仅保存在进程内存，不连接数据库，不含 ORM
 或迁移；不生成付款、发票、结算申请或支付记录。
@@ -52,10 +61,13 @@ ZERO = Decimal("0.00")
 CENT = Decimal("0.01")
 
 RecordStatus = Literal["valid", "source_changed"]
+# 专业分包费科目类型（成本模块 SubjectType.subcontract），不按科目名称推断
+SUBCONTRACT_SUBJECT_TYPE = "subcontract"
 
 TOTAL_RULE = (
-    "项目实际成本总额 = 材料实际成本净额 + 有效人工费实际成本，二者互不重叠，"
-    "均直接来自业务记录，不对树中各节点合计求和。节点口径：直接成本 = 直接归属该任务的"
+    "项目综合实际成本总额 = 材料实际成本净额 + 有效人工费实际成本 + 已确认专业分包费，"
+    "三者互不重叠，均直接来自业务记录，不对树中各节点合计求和。"
+    "节点口径：直接成本 = 直接归属该任务的"
     "记录净额；后代成本 = 全部后代任务净额合计（不含本任务直接成本）；含下级合计 = 直接成本"
     " + 后代成本。三者不可相加；叶子任务后代成本为 0，无成本任务返回 0.00。"
 )
@@ -70,13 +82,23 @@ LABOR_RULE = (
     "来源已变更的记录保留在节点明细中但不计入成本。工资台账金额与人工费成本支出金额分属不同"
     "口径，不能与本口径相加。"
 )
+SUBCONTRACT_RULE = (
+    "专业分包费实际成本取成本模块中科目类型为专业分包费（subject_type=subcontract）且状态为已确认"
+    "（confirmed）的成本支出最终有效金额（Expense.amount；更正后即更正后金额，只统计一次），"
+    "按成本支出业务日期 spent_on 归属月份；草稿（draft）、已取消（cancelled）、其他成本科目与"
+    "其他项目的支出一律不计入。不另建分包成本确认、更正或取消状态机，完全复用成本模块既有流程。"
+    "成本支出没有 WBS 字段，专业分包费不按合同名称、付款描述、分包单位名称或成本科目推断 WBS 任务。"
+)
 UNALLOCATED_RULE = (
     "材料归集记录没有 WBS 任务 ID 时，按项目级实际成本保留在项目材料总额中，单列为"
     "「WBS 未分配材料成本」，不猜测所属任务、不自动分配到根任务，也不计入任何 WBS 节点。"
+    "专业分包费成本支出没有 WBS 关联字段，全部按项目级实际成本保留，单列为"
+    "「WBS 未分配专业分包费」，同样不猜测归属、不自动分摊，也不从项目综合实际成本中丢弃。"
 )
 BOUNDARY = (
     "本查询只读，不创建、修改或删除任何材料归集记录、冲正记录、人工费分摊记录、"
-    "成本支出或 WBS 计划数据，不生成付款、发票或结算记录。数据仅保存在服务进程内存，"
+    "成本支出或 WBS 计划数据，不生成付款、发票或结算记录，不修改成本支出状态，"
+    "不生成 WBS 分摊，不修改 WBS 任务进度。数据仅保存在服务进程内存，"
     "重启后丢失；不连接数据库，不含 ORM 或迁移。"
 )
 
@@ -198,7 +220,12 @@ class ActualCostTree(BaseModel):
     project_id: str
     project_material_cost: Decimal = ZERO
     project_labor_cost: Decimal = ZERO
+    project_subcontract_cost: Decimal = ZERO
     project_actual_cost: Decimal = ZERO
+    wbs_allocated_subcontract_cost: Decimal = ZERO
+    wbs_unallocated_subcontract_cost: Decimal = ZERO
+    wbs_unallocated_subcontract_count: int = 0
+    confirmed_subcontract_expense_count: int = 0
     wbs_allocated_material_cost: Decimal = ZERO
     wbs_unallocated_material_cost: Decimal = ZERO
     wbs_unallocated_material_count: int = 0
@@ -215,6 +242,7 @@ class ActualCostTree(BaseModel):
     total_rule: str = TOTAL_RULE
     material_rule: str = MATERIAL_RULE
     labor_rule: str = LABOR_RULE
+    subcontract_rule: str = SUBCONTRACT_RULE
     unallocated_rule: str = UNALLOCATED_RULE
     boundary: str = BOUNDARY
 
@@ -228,11 +256,12 @@ BudgetStatus = Literal["no_budget", "zero_budget", "under_budget", "on_budget", 
 COMPARISON_RULE = (
     "预算总额取现有成本模块项目汇总口径（CostRepository.summary().budget_total：同一项目全部已登记"
     "预算按同一币种合计，与成本工作台预算总额一致，含草稿状态预算）；综合实际成本取 "
-    "P1-INTEGRATION-023 综合实际成本树的项目实际成本总额（材料净额 + 有效人工费），"
-    "不对 WBS 节点合计求和。"
+    "P1-INTEGRATION-023 综合实际成本树的项目综合实际成本总额（材料净额 + 有效人工费 + 已确认"
+    "专业分包费，P1-INTEGRATION-043），不对 WBS 节点合计求和。"
     "预算剩余 = 预算总额 - 综合实际成本；超预算金额 = max(综合实际成本 - 预算总额, 0)；"
     "执行率 = 综合实际成本 / 预算总额 × 100%，Decimal 计算，两位小数 ROUND_HALF_UP。"
-    "预算为零或未编制时执行率返回 null，不伪造 0%。合同金额、采购金额、成本支出金额均不等于预算。"
+    "预算为零或未编制时执行率返回 null，不伪造 0%。合同金额、采购金额不等于预算；成本支出只有"
+    "已确认专业分包费计入综合实际成本，草稿与已取消支出不计入。"
 )
 BUDGET_BOUNDARY = (
     "本查询只读，不创建、修改或删除预算、成本支出、材料归集或人工费分摊记录，"
@@ -252,6 +281,7 @@ class BudgetComparison(BaseModel):
     actual_cost_total: Decimal = ZERO
     material_actual_cost: Decimal = ZERO
     labor_actual_cost: Decimal = ZERO
+    subcontract_actual_cost: Decimal = ZERO
     remaining_budget: Decimal | None = None
     over_budget_amount: Decimal | None = None
     execution_rate: Decimal | None = None
@@ -259,6 +289,7 @@ class BudgetComparison(BaseModel):
     budget_currencies: list[str] = Field(default_factory=list)
     wbs_unallocated_material_cost: Decimal = ZERO
     wbs_unallocated_labor_cost: Decimal = ZERO
+    wbs_unallocated_subcontract_cost: Decimal = ZERO
     source_changed_labor_amount: Decimal = ZERO
     comparison_rule: str = COMPARISON_RULE
     boundary: str = BUDGET_BOUNDARY
@@ -268,6 +299,8 @@ class BudgetSource(Protocol):
     def list_budgets(self, project_id: str, status: str | None = None) -> list[Budget]: ...
     def summary(self, project_id: str) -> CostSummary: ...
     def get_expense(self, project_id: str, expense_id: str) -> Any: ...
+    def list_expenses(self, project_id: str, *, status: str | None = None) -> list[Any]: ...
+    def list_subjects(self, project_id: str, include_inactive: bool = True) -> list[Any]: ...
 
 
 # ---------------------------------------------------------------------------
@@ -279,21 +312,24 @@ ActualAlertKind = Literal[
     "actual_cost_over_budget",
     "unallocated_material_cost",
     "unallocated_labor_cost",
+    "unallocated_subcontract_cost",
     "source_changed_labor",
     "budget_not_comparable",
 ]
 
 ALERT_RULE = (
-    f"综合实际成本 = 材料实际成本净额 + 有效人工费实际成本"
+    f"综合实际成本 = 材料实际成本净额 + 有效人工费实际成本 + 已确认专业分包费"
     "（与 P1-INTEGRATION-024 预算执行对比一致）。"
     f"预算执行率达到 {NEAR_LIMIT_PERCENT}% 且不超过 {OVER_PERCENT}% 提示接近预算上限（warning），"
     f"超过 {OVER_PERCENT}% 标记超预算（danger）；预算未编制、金额为零或币种不一致时不计算执行率，"
-    "只给出不可计算说明，不产生接近预算或超预算预警。WBS 未分配材料 / 人工费与来源已变更人工费"
-    "分别单独提示，不重复累计，也不改变实际成本金额。"
+    "只给出不可计算说明，不产生接近预算或超预算预警。WBS 未分配材料 / 人工费 / 专业分包费与"
+    "来源已变更人工费分别单独提示，不重复累计，也不改变实际成本金额。专业分包费只统计已确认"
+    "支出，草稿与已取消支出不触发任何综合实际成本预警。"
 )
 ALERT_BOUNDARY = (
     "综合实际成本预警与传统成本预警（已确认成本支出与预算、科目预算、合同口径比较）是两套独立指标，"
-    "不可互相替代或相加；合同金额、采购金额、工资台账金额与成本支出金额不重复计入综合实际成本。"
+    "不可互相替代或相加；合同金额、采购金额与工资台账金额不重复计入综合实际成本，成本支出只有"
+    "已确认专业分包费计入综合实际成本。"
     "本查询只读，不创建、修改或删除任何预算、成本支出、材料归集、冲正或人工费分摊记录，"
     "不自动分配未归属 WBS 的成本。数据仅保存在服务进程内存，重启后丢失。"
 )
@@ -331,6 +367,7 @@ class ActualCostAlertReport(BaseModel):
     actual_cost_total: Decimal = ZERO
     material_actual_cost: Decimal = ZERO
     labor_actual_cost: Decimal = ZERO
+    subcontract_actual_cost: Decimal = ZERO
     near_limit_percent: Decimal = NEAR_LIMIT_PERCENT
     over_limit_percent: Decimal = OVER_PERCENT
     budget_status_breakdown: list[BudgetStatusBreakdown] = Field(default_factory=list)
@@ -360,8 +397,10 @@ TREND_GROWTH_PERCENT = Decimal("30")
 TREND_RULE = (
     "按自然月升序统计综合实际成本，月度材料成本 = 当月施工日志业务日期（log_date）归集金额"
     " − 该归集记录对应的冲正金额（冲正按其原归集记录的 log_date 归月，避免跨月重复扣减）；"
-    "月度人工费 = 当月来源成本支出业务日期（spent_on）上 source_changed=false 的有效分摊金额。"
-    "冲正与来源已变更记录都不产生独立月份。累计金额从查询开始月份起逐月累加（查询区间累计，"
+    "月度人工费 = 当月来源成本支出业务日期（spent_on）上 source_changed=false 的有效分摊金额；"
+    "月度专业分包费 = 成本支出 spent_on 落在当月、科目类型为专业分包费且状态为已确认的支出金额"
+    "（P1-INTEGRATION-043）。月度综合实际成本 = 材料 + 人工费 + 专业分包费。"
+    "冲正与来源已变更记录都不产生独立月份，草稿与已取消的分包支出不进入任何月份。累计金额从查询开始月份起逐月累加（查询区间累计，"
     "不是项目历史全生命周期累计）。查询区间内无成本的月份返回 0.00。"
     f"与上一个有实际成本的月份相比，本月综合实际成本增幅达到 {TREND_GROWTH_PERCENT}% 且增加金额"
     "大于零时标记 month_increase，仅表示成本增加、建议核查，不代表异常或违规结论。"
@@ -371,13 +410,14 @@ TREND_DATE_SEMANTICS = (
     "冲正记录没有独立业务日期，按其原归集记录的 log_date 归月。"
     "人工费日期字段：人工费 WBS 分摊记录本身只有 created_at（分摊登记时间），本阶段不使用它冒充"
     "业务发生日期；改为追溯其来源成本支出的业务日期 spent_on 归月，语义为「来源成本支出发生日期」。"
+    "专业分包费日期字段：成本支出业务日期 spent_on，不使用确认时间或查询时间。"
     "日期缺失或无法解析的记录不计入任何月份，单独在 date_issue_* 字段中统计数量与金额，不编造月份。"
 )
 TREND_BOUNDARY = (
     "本查询只读，不创建、修改或删除任何预算、成本支出、材料归集、冲正或人工费分摊记录，"
-    "不新增成本登记、分摊、预算或付款业务。项目总额直接由两类业务记录得出，不对 WBS 节点求和后"
-    "再累计，WBS 未分配的有效成本仍进入月度趋势。合同金额、采购金额、工资台账金额与传统成本支出"
-    "金额不重复计入综合实际成本。查询区间累计不等于项目历史全生命周期累计。数据仅保存在服务进程"
+    "不新增成本登记、分摊、预算或付款业务。项目总额直接由三类业务记录得出，不对 WBS 节点求和后"
+    "再累计，WBS 未分配的有效成本仍进入月度趋势。合同金额、采购金额与工资台账金额不重复计入"
+    "综合实际成本，成本支出只有已确认专业分包费计入。查询区间累计不等于项目历史全生命周期累计。数据仅保存在服务进程"
     "内存，重启后丢失。"
 )
 
@@ -386,12 +426,15 @@ class TrendMonthItem(BaseModel):
     month: str
     material_cost: Decimal = ZERO
     labor_cost: Decimal = ZERO
+    subcontract_cost: Decimal = ZERO
     actual_cost: Decimal = ZERO
     cumulative_material_cost: Decimal = ZERO
     cumulative_labor_cost: Decimal = ZERO
+    cumulative_subcontract_cost: Decimal = ZERO
     cumulative_actual_cost: Decimal = ZERO
     material_record_count: int = 0
     labor_record_count: int = 0
+    subcontract_expense_count: int = 0
     material_reversal_amount: Decimal = ZERO
     month_increase: bool = False
     previous_active_month: str | None = None
@@ -402,7 +445,7 @@ class TrendMonthItem(BaseModel):
 
 
 class TrendDateIssue(BaseModel):
-    cost_type: Literal["material", "labor"]
+    cost_type: Literal["material", "labor", "subcontract"]
     reason: str
     count: int = 0
     amount: Decimal = ZERO
@@ -417,6 +460,7 @@ class ActualCostTrend(BaseModel):
     monthly_items: list[TrendMonthItem] = Field(default_factory=list)
     material_total: Decimal = ZERO
     labor_total: Decimal = ZERO
+    subcontract_total: Decimal = ZERO
     actual_cost_total: Decimal = ZERO
     cumulative_total: Decimal = ZERO
     peak_month: str | None = None
@@ -426,14 +470,20 @@ class ActualCostTrend(BaseModel):
     growth_threshold_percent: Decimal = TREND_GROWTH_PERCENT
     material_record_count: int = 0
     labor_record_count: int = 0
+    subcontract_expense_count: int = 0
     material_reversal_amount: Decimal = ZERO
     excluded_source_changed_labor_count: int = 0
     excluded_source_changed_labor_amount: Decimal = ZERO
+    excluded_draft_subcontract_count: int = 0
+    excluded_draft_subcontract_amount: Decimal = ZERO
+    excluded_cancelled_subcontract_count: int = 0
+    excluded_cancelled_subcontract_amount: Decimal = ZERO
     date_issues: list[TrendDateIssue] = Field(default_factory=list)
     date_issue_count: int = 0
     date_issue_amount: Decimal = ZERO
     outside_range_material_cost: Decimal = ZERO
     outside_range_labor_cost: Decimal = ZERO
+    outside_range_subcontract_cost: Decimal = ZERO
     trend_rule: str = TREND_RULE
     date_semantics: str = TREND_DATE_SEMANTICS
     boundary: str = TREND_BOUNDARY
@@ -474,10 +524,11 @@ def _shift_month(month: str, delta: int) -> str:
 DETAIL_RULE = (
     "月度明细与 P1-INTEGRATION-026 趋势使用完全一致的业务日期口径：材料归集记录按 log_date 归月，"
     "冲正金额按其原归集记录的 log_date 归月（不重复扣减），"
-    "有效人工费按其来源成本支出的 spent_on 归月。"
+    "有效人工费按其来源成本支出的 spent_on 归月，已确认专业分包费成本支出按 spent_on 归月。"
     "材料净额 = 原归集金额 − 该记录的冲正金额；source_changed=true 的人工费分摊只在异常明细中展示，"
-    "不计入有效人工费。WBS 未分配但有效的材料与人工费仍计入月度综合实际成本。"
-    "不对 WBS 父子节点金额求和，不把合同金额、采购金额、工资台账金额或传统成本支出金额重复计入。"
+    "不计入有效人工费。WBS 未分配但有效的材料、人工费与专业分包费仍计入月度综合实际成本。"
+    "草稿、已取消专业分包费支出单独披露，不计入月度金额。"
+    "不对 WBS 父子节点金额求和，不把合同金额、采购金额或工资台账金额重复计入。"
 )
 DETAIL_BOUNDARY = (
     "本查询只读，不创建、修改或删除任何施工日志、材料归集、冲正、成本支出或人工费分摊记录，"
@@ -521,8 +572,32 @@ class MonthlyLaborDetail(BaseModel):
     created_at: str
 
 
+class MonthlySubcontractDetail(BaseModel):
+    """月度专业分包费逐笔明细：来源成本支出凭据，无 WBS 关联时按项目级未分配展示。"""
+
+    expense_id: str
+    expense_code: str
+    expense_name: str
+    subject_id: str
+    subject_code: str
+    subject_name: str
+    contract_id: str | None = None
+    amount: Decimal
+    spent_on: str = ""
+    payee: str = ""
+    confirmed_at: str = ""
+    corrected: bool = False
+    correction_count: int = 0
+    wbs_task_id: str | None = None
+    wbs_task_code: str = ""
+    wbs_task_name: str = ""
+    wbs_allocated: bool = False
+    counted: bool = True
+    created_at: str
+
+
 class MonthlyDetailIssue(BaseModel):
-    cost_type: Literal["material", "labor"]
+    cost_type: Literal["material", "labor", "subcontract"]
     reason: str
     record_id: str
     amount: Decimal = ZERO
@@ -536,25 +611,31 @@ class ActualCostMonthlyDetails(BaseModel):
     currency: str
     material_total: Decimal = ZERO
     labor_total: Decimal = ZERO
+    subcontract_total: Decimal = ZERO
     actual_cost_total: Decimal = ZERO
     material_record_count: int = 0
     labor_record_count: int = 0
+    subcontract_expense_count: int = 0
     material_original_total: Decimal = ZERO
     material_reversal_total: Decimal = ZERO
     material_reversal_count: int = 0
     unallocated_material_total: Decimal = ZERO
     unallocated_labor_total: Decimal = ZERO
+    unallocated_subcontract_total: Decimal = ZERO
     source_changed_labor_count: int = 0
     source_changed_labor_amount: Decimal = ZERO
     material_details: list[MonthlyMaterialDetail] = Field(default_factory=list)
     labor_details: list[MonthlyLaborDetail] = Field(default_factory=list)
+    subcontract_details: list[MonthlySubcontractDetail] = Field(default_factory=list)
     source_changed_labor_details: list[MonthlyLaborDetail] = Field(default_factory=list)
+    excluded_subcontract_details: list[MonthlySubcontractDetail] = Field(default_factory=list)
     date_issues: list[MonthlyDetailIssue] = Field(default_factory=list)
     date_issue_count: int = 0
     date_issue_amount: Decimal = ZERO
     trend_consistent: bool = True
     trend_material_cost: Decimal | None = None
     trend_labor_cost: Decimal | None = None
+    trend_subcontract_cost: Decimal | None = None
     trend_actual_cost: Decimal | None = None
     detail_rule: str = DETAIL_RULE
     boundary: str = DETAIL_BOUNDARY
@@ -562,6 +643,7 @@ class ActualCostMonthlyDetails(BaseModel):
 
 class ActualCostService:
     """项目实际成本综合查询：只读组合现有材料归集与人工费分摊记录，不重算成本。"""
+
     def __init__(
         self,
         *,
@@ -623,6 +705,7 @@ class ActualCostService:
             actual_cost_total=actual,
             material_actual_cost=_money(tree.project_material_cost),
             labor_actual_cost=_money(tree.project_labor_cost),
+            subcontract_actual_cost=_money(tree.project_subcontract_cost),
             remaining_budget=remaining,
             over_budget_amount=over,
             execution_rate=rate,
@@ -630,6 +713,7 @@ class ActualCostService:
             budget_currencies=currencies,
             wbs_unallocated_material_cost=_money(tree.wbs_unallocated_material_cost),
             wbs_unallocated_labor_cost=_money(tree.wbs_unallocated_labor_cost),
+            wbs_unallocated_subcontract_cost=_money(tree.wbs_unallocated_subcontract_cost),
             source_changed_labor_amount=_money(tree.source_changed_labor_amount),
         )
 
@@ -742,6 +826,25 @@ class ActualCostService:
                     source="人工费 WBS 分摊记录",
                 )
             )
+        unallocated_subcontract = _money(tree.wbs_unallocated_subcontract_cost)
+        if unallocated_subcontract > ZERO:
+            alerts.append(
+                ActualCostAlert(
+                    kind="unallocated_subcontract_cost",
+                    level="warning",
+                    scope="unallocated",
+                    title="存在未归属 WBS 的专业分包费实际成本",
+                    message=(
+                        f"已确认专业分包费 {unallocated_subcontract} 未归属本项目 WBS 任务"
+                        f"（{tree.wbs_unallocated_subcontract_count} 笔成本支出），"
+                        "该金额已计入项目综合实际成本总额；成本支出没有 WBS 关联字段，"
+                        "系统没有按合同名称、付款描述或分包单位名称猜测归属，也未自动分摊。"
+                    ),
+                    amount=unallocated_subcontract,
+                    count=tree.wbs_unallocated_subcontract_count,
+                    source="成本模块已确认专业分包费成本支出",
+                )
+            )
         changed_amount = _money(tree.source_changed_labor_amount)
         if tree.source_changed_labor_count > 0 or changed_amount > ZERO:
             alerts.append(
@@ -777,6 +880,7 @@ class ActualCostService:
             actual_cost_total=base.actual_cost_total,
             material_actual_cost=base.material_actual_cost,
             labor_actual_cost=base.labor_actual_cost,
+            subcontract_actual_cost=base.subcontract_actual_cost,
             budget_status_breakdown=breakdown,
             alerts=alerts,
             alert_count=len(alerts),
@@ -902,8 +1006,32 @@ class ActualCostService:
             else:
                 labor_details.append(detail)
 
+        subcontract_details: list[MonthlySubcontractDetail] = []
+        excluded_subcontract: list[MonthlySubcontractDetail] = []
+        for expense, subject in self._subcontract_expenses(project_id):
+            if _month_of(expense.spent_on) is None:
+                issues.append(
+                    MonthlyDetailIssue(
+                        cost_type="subcontract",
+                        reason="专业分包费成本支出缺少有效业务日期（spent_on），未计入任何月份",
+                        record_id=expense.id,
+                        amount=expense.amount,
+                        source_id=expense.subject_id,
+                    )
+                )
+                continue
+            if _month_of(expense.spent_on) != month:
+                continue
+            subcontract_line = self._subcontract_detail(expense, subject)
+            if expense.status == "confirmed":
+                subcontract_details.append(subcontract_line)
+            else:
+                subcontract_line.counted = False
+                excluded_subcontract.append(subcontract_line)
+
         material_total = _money(sum((item.net_amount for item in material_details), ZERO))
         labor_total = _money(sum((item.amount for item in labor_details), ZERO))
+        subcontract_total = _money(sum((item.amount for item in subcontract_details), ZERO))
         trend = self.trend(project_id, month, month)
         trend_item = trend.monthly_items[0]
         return ActualCostMonthlyDetails(
@@ -912,21 +1040,27 @@ class ActualCostService:
             currency=trend.currency,
             material_total=material_total,
             labor_total=labor_total,
-            actual_cost_total=_money(material_total + labor_total),
+            subcontract_total=subcontract_total,
+            actual_cost_total=_money(material_total + labor_total + subcontract_total),
             material_record_count=len(material_details),
             labor_record_count=len(labor_details),
+            subcontract_expense_count=len(subcontract_details),
             material_original_total=_money(sum((item.amount for item in material_details), ZERO)),
             material_reversal_total=_money(
                 sum((item.reversed_amount for item in material_details), ZERO)
             ),
-            material_reversal_count=sum(
-                len(item.reversal_ids) for item in material_details
-            ),
+            material_reversal_count=sum(len(item.reversal_ids) for item in material_details),
             unallocated_material_total=_money(
                 sum((item.net_amount for item in material_details if not item.wbs_allocated), ZERO)
             ),
             unallocated_labor_total=_money(
                 sum((item.amount for item in labor_details if not item.wbs_allocated), ZERO)
+            ),
+            unallocated_subcontract_total=_money(
+                sum(
+                    (item.amount for item in subcontract_details if not item.wbs_allocated),
+                    ZERO,
+                )
             ),
             source_changed_labor_count=len(changed_details),
             source_changed_labor_amount=_money(
@@ -934,16 +1068,20 @@ class ActualCostService:
             ),
             material_details=material_details,
             labor_details=labor_details,
+            subcontract_details=subcontract_details,
             source_changed_labor_details=changed_details,
+            excluded_subcontract_details=excluded_subcontract,
             date_issues=issues,
             date_issue_count=len(issues),
             date_issue_amount=_money(sum((item.amount for item in issues), ZERO)),
             trend_consistent=(
                 material_total == trend_item.material_cost
                 and labor_total == trend_item.labor_cost
+                and subcontract_total == trend_item.subcontract_cost
             ),
             trend_material_cost=trend_item.material_cost,
             trend_labor_cost=trend_item.labor_cost,
+            trend_subcontract_cost=trend_item.subcontract_cost,
             trend_actual_cost=trend_item.actual_cost,
         )
 
@@ -1009,6 +1147,31 @@ class ActualCostService:
             labor_amount[month] = _money(labor_amount.get(month, ZERO) + record.amount)
             labor_count[month] = labor_count.get(month, 0) + 1
 
+        subcontract_amount: dict[str, Decimal] = {}
+        subcontract_count: dict[str, int] = {}
+        subcontract_issues: dict[str, list[Decimal]] = {}
+        draft_count = 0
+        draft_amount = ZERO
+        cancelled_count = 0
+        cancelled_amount = ZERO
+        for expense, _subject in self._subcontract_expenses(project_id):
+            if expense.status != "confirmed":
+                if expense.status == "draft":
+                    draft_count += 1
+                    draft_amount = _money(draft_amount + expense.amount)
+                else:
+                    cancelled_count += 1
+                    cancelled_amount = _money(cancelled_amount + expense.amount)
+                continue
+            month = _month_of(expense.spent_on)
+            if month is None:
+                subcontract_issues.setdefault(
+                    "专业分包费成本支出缺少有效业务日期（spent_on）", []
+                ).append(expense.amount)
+                continue
+            subcontract_amount[month] = _money(subcontract_amount.get(month, ZERO) + expense.amount)
+            subcontract_count[month] = subcontract_count.get(month, 0) + 1
+
         issues: list[TrendDateIssue] = []
         for reason, problem_items in material_issues.items():
             issues.append(
@@ -1023,6 +1186,15 @@ class ActualCostService:
             issues.append(
                 TrendDateIssue(
                     cost_type="labor",
+                    reason=reason,
+                    count=len(problem_items),
+                    amount=_money(sum(problem_items, ZERO)),
+                )
+            )
+        for reason, problem_items in subcontract_issues.items():
+            issues.append(
+                TrendDateIssue(
+                    cost_type="subcontract",
                     reason=reason,
                     count=len(problem_items),
                     amount=_money(sum(problem_items, ZERO)),
@@ -1046,29 +1218,47 @@ class ActualCostService:
                 ZERO,
             )
         )
+        outside_subcontract = _money(
+            sum(
+                (
+                    subcontract_amount[month]
+                    for month in subcontract_amount
+                    if month < start or month > end
+                ),
+                ZERO,
+            )
+        )
 
         items: list[TrendMonthItem] = []
         cumulative_material = ZERO
         cumulative_labor = ZERO
+        cumulative_subcontract = ZERO
         previous: TrendMonthItem | None = None
         for month in _month_range(start, end):
             gross = material_amount.get(month, ZERO)
             reversed_in_month = material_reversal.get(month, ZERO)
             material = _money(gross - reversed_in_month)
             labor = labor_amount.get(month, ZERO)
-            actual = _money(material + labor)
+            subcontract = subcontract_amount.get(month, ZERO)
+            actual = _money(material + labor + subcontract)
             cumulative_material = _money(cumulative_material + material)
             cumulative_labor = _money(cumulative_labor + labor)
+            cumulative_subcontract = _money(cumulative_subcontract + subcontract)
             item = TrendMonthItem(
                 month=month,
                 material_cost=material,
                 labor_cost=labor,
+                subcontract_cost=subcontract,
                 actual_cost=actual,
                 cumulative_material_cost=cumulative_material,
                 cumulative_labor_cost=cumulative_labor,
-                cumulative_actual_cost=_money(cumulative_material + cumulative_labor),
+                cumulative_subcontract_cost=cumulative_subcontract,
+                cumulative_actual_cost=_money(
+                    cumulative_material + cumulative_labor + cumulative_subcontract
+                ),
                 material_record_count=material_count.get(month, 0),
                 labor_record_count=labor_count.get(month, 0),
+                subcontract_expense_count=subcontract_count.get(month, 0),
                 material_reversal_amount=reversed_in_month,
             )
             if actual > ZERO and previous is not None:
@@ -1092,8 +1282,8 @@ class ActualCostService:
                         )
                         item.increase_note = (
                             f"{month} 综合实际成本 {actual} 较上一个有成本的月份 "
-                            f"{previous.month}（{base}），成本增加，建议核查当月材料归集"
-                            "与人工费分摊记录。"
+                            f"{previous.month}（{base}），成本增加，建议核查当月材料归集、"
+                            "人工费分摊与已确认专业分包费支出。"
                         )
             if actual > ZERO:
                 previous = item
@@ -1103,6 +1293,7 @@ class ActualCostService:
         peak = max(active, key=lambda item: item.actual_cost) if active else None
         material_total = _money(sum((item.material_cost for item in items), ZERO))
         labor_total = _money(sum((item.labor_cost for item in items), ZERO))
+        subcontract_total = _money(sum((item.subcontract_cost for item in items), ZERO))
         return ActualCostTrend(
             project_id=project_id,
             currency=self._costs.summary(project_id).currency,
@@ -1112,7 +1303,8 @@ class ActualCostService:
             monthly_items=items,
             material_total=material_total,
             labor_total=labor_total,
-            actual_cost_total=_money(material_total + labor_total),
+            subcontract_total=subcontract_total,
+            actual_cost_total=_money(material_total + labor_total + subcontract_total),
             cumulative_total=items[-1].cumulative_actual_cost if items else ZERO,
             peak_month=peak.month if peak else None,
             peak_month_amount=peak.actual_cost if peak else None,
@@ -1120,16 +1312,22 @@ class ActualCostService:
             increase_months=[item.month for item in items if item.month_increase],
             material_record_count=sum(item.material_record_count for item in items),
             labor_record_count=sum(item.labor_record_count for item in items),
+            subcontract_expense_count=sum(item.subcontract_expense_count for item in items),
             material_reversal_amount=_money(
                 sum((item.material_reversal_amount for item in items), ZERO)
             ),
             excluded_source_changed_labor_count=changed_count,
             excluded_source_changed_labor_amount=changed_amount,
+            excluded_draft_subcontract_count=draft_count,
+            excluded_draft_subcontract_amount=draft_amount,
+            excluded_cancelled_subcontract_count=cancelled_count,
+            excluded_cancelled_subcontract_amount=cancelled_amount,
             date_issues=issues,
             date_issue_count=sum(item.count for item in issues),
             date_issue_amount=_money(sum((item.amount for item in issues), ZERO)),
             outside_range_material_cost=outside_material,
             outside_range_labor_cost=outside_labor,
+            outside_range_subcontract_cost=outside_subcontract,
         )
 
     def wbs_tree(self, project_id: str) -> ActualCostTree:
@@ -1139,6 +1337,7 @@ class ActualCostService:
 
         material_by_task, material_summary = self._material_net(project_id, known)
         labor_by_task, labor_summary = self._labor_valid(project_id, known)
+        subcontract_summary = self._subcontract_confirmed(project_id)
 
         nodes: list[ActualCostNode] = []
 
@@ -1173,11 +1372,17 @@ class ActualCostService:
 
         project_material = _money(material_summary["allocated"])
         project_labor = _money(labor_summary["allocated"])
+        project_subcontract = _money(subcontract_summary["allocated"])
         return ActualCostTree(
             project_id=project_id,
             project_material_cost=project_material,
             project_labor_cost=project_labor,
-            project_actual_cost=_money(project_material + project_labor),
+            project_subcontract_cost=project_subcontract,
+            project_actual_cost=_money(project_material + project_labor + project_subcontract),
+            wbs_allocated_subcontract_cost=_money(subcontract_summary["wbs_allocated"]),
+            wbs_unallocated_subcontract_cost=_money(subcontract_summary["unallocated"]),
+            wbs_unallocated_subcontract_count=subcontract_summary["unallocated_count"],
+            confirmed_subcontract_expense_count=subcontract_summary["valid_count"],
             wbs_allocated_material_cost=_money(material_summary["wbs_allocated"]),
             wbs_unallocated_material_cost=_money(material_summary["unallocated"]),
             wbs_unallocated_material_count=material_summary["unallocated_count"],
@@ -1326,6 +1531,72 @@ class ActualCostService:
             counted=not changed,
             source_changed_reason=record.source_changed_reason if changed else "",
             created_at=record.created_at.isoformat(),
+        )
+
+    # -- 已确认专业分包费（P1-INTEGRATION-043） ----------------------------
+
+    def _subcontract_expenses(self, project_id: str) -> list[tuple[Any, Any]]:
+        """读取本项目专业分包费科目的成本支出（含 draft / cancelled），供统计端自行筛选。
+
+        分类条件完全来自成本模块数据：科目 ``subject_type == "subcontract"``；
+        统计时再按 ``status == "confirmed"`` 过滤，金额直接取 ``Expense.amount``
+        （更正后即为更正后金额，``corrections`` 历史只作凭据，不重复相加）。
+        """
+        subjects = {
+            subject.id: subject
+            for subject in self._costs.list_subjects(project_id, include_inactive=True)
+            if subject.subject_type == SUBCONTRACT_SUBJECT_TYPE
+        }
+        return [
+            (expense, subjects[expense.subject_id])
+            for expense in self._costs.list_expenses(project_id)
+            if expense.subject_id in subjects
+        ]
+
+    def _subcontract_confirmed(self, project_id: str) -> dict[str, Any]:
+        """已确认专业分包费项目级合计。
+
+        成本支出没有任何 WBS 关联字段，因此不按合同名称、付款描述、分包单位名称或成本科目
+        推断 WBS 任务，也不自动分摊：全部金额保留为项目级「WBS 未分配专业分包费」。
+        """
+        confirmed = [
+            expense
+            for expense, _subject in self._subcontract_expenses(project_id)
+            if expense.status == "confirmed"
+        ]
+        total = _money(sum((expense.amount for expense in confirmed), ZERO))
+        return {
+            "allocated": total,
+            "wbs_allocated": ZERO,
+            "unallocated": total,
+            "unallocated_count": len(confirmed),
+            "valid_count": len(confirmed),
+        }
+
+    def _subcontract_detail(
+        self, expense: Any, subject: Any, wbs_task: WbsTask | None = None
+    ) -> MonthlySubcontractDetail:
+        return MonthlySubcontractDetail(
+            expense_id=expense.id,
+            expense_code=expense.code,
+            expense_name=expense.name,
+            subject_id=expense.subject_id,
+            subject_code=subject.code,
+            subject_name=subject.name,
+            contract_id=expense.contract_id,
+            amount=expense.amount,
+            spent_on=expense.spent_on.isoformat(),
+            payee=expense.payee,
+            confirmed_at=(
+                expense.confirmed_at.isoformat() if expense.confirmed_at is not None else ""
+            ),
+            corrected=expense.corrected_at is not None,
+            correction_count=len(expense.corrections),
+            wbs_task_id=wbs_task.id if wbs_task is not None else None,
+            wbs_task_code=wbs_task.code if wbs_task is not None else "",
+            wbs_task_name=wbs_task.name if wbs_task is not None else "",
+            wbs_allocated=wbs_task is not None,
+            created_at=expense.created_at.isoformat(),
         )
 
     # -- 节点 --------------------------------------------------------------

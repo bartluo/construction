@@ -41,6 +41,7 @@ function report(
     actual_cost_total: "850.00",
     material_actual_cost: "600.00",
     labor_actual_cost: "250.00",
+    subcontract_actual_cost: "0.00",
     near_limit_percent: "80",
     over_limit_percent: "100",
     budget_status_breakdown: [
