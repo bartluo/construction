@@ -1208,6 +1208,10 @@ export interface WbsCostBreakdownLine {
   category: WbsCostCategory;
   category_label: string;
   business_date: string;
+  /** 业务日期是否可用：ok=正常，empty=来源未提供，invalid=不可解析 */
+  business_date_status: "ok" | "empty" | "invalid";
+  /** 分摊登记时间（人工费分摊记录 created_at），与业务日期分开 */
+  allocation_created_at: string | null;
   source_code: string;
   source_name: string;
   amount: string;

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, Protocol
 
@@ -114,6 +115,24 @@ BOUNDARY = (
 
 def _money(value: Decimal) -> Decimal:
     return value.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def _resolve_business_date(
+    raw: Any,
+) -> tuple[str, Literal["ok", "empty", "invalid"], str]:
+    """解析业务日期（来源支出 ``spent_on`` 的 ISO 文本）。
+
+    返回 ``(business_date, status, note)``。来源缺失或日期不可解析时业务日期留空，
+    不用当前日期或分摊登记日期补值，并给出可读原因。
+    """
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return "", "empty", "来源支出日期缺失，业务日期不可用"
+    text = str(raw).strip()
+    try:
+        parsed = date.fromisoformat(text[:10])
+    except ValueError:
+        return "", "invalid", f"来源支出日期不可解析（{text}），业务日期不可用"
+    return parsed.isoformat(), "ok", ""
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +305,10 @@ class WbsCostBreakdownLine(BaseModel):
     category: CostCategory
     category_label: str
     business_date: str = ""
+    # 业务日期是否可用于排序/核对：ok=正常，empty=来源未提供，invalid=不可解析
+    business_date_status: Literal["ok", "empty", "invalid"] = "ok"
+    # 分摊登记时间（人工费为人工费分摊记录 created_at；其他来源与业务日期一致时为登记时间）
+    allocation_created_at: str | None = None
     source_code: str = ""
     source_name: str = ""
     amount: Decimal = ZERO
@@ -1642,8 +1665,21 @@ class ActualCostService:
                 reasons.append(f"{CATEGORY_LABELS[category]}来源不可用：{type(exc).__name__}")
         return "；".join(reasons) or "成本来源不可用：无法确定具体来源"
 
+    def _labor_source_expenses(self, project_id: str, target: ActualCostNode) -> dict[str, Any]:
+        """本次请求内建立 ``expense_id → Expense`` 映射，供人工费明细取来源支出业务日期。
+
+        一次性读取本项目成本支出（不逐条查询、不引入全局缓存），仅保留该节点人工费明细
+        引用到的支出；已删除或不存在的支出不在映射中，由行构造阶段标记日期不可用。
+        """
+        expense_ids = {line.expense_id for line in target.labor_lines}
+        if not expense_ids:
+            return {}
+        # 读取失败时不吞异常：由调用方按“人工费来源不可用”处理，避免误判为来源支出不存在
+        expenses = self._costs.list_expenses(project_id)
+        return {expense.id: expense for expense in expenses if expense.id in expense_ids}
+
     def _breakdown_lines(
-        self, target: ActualCostNode
+        self, project_id: str, target: ActualCostNode
     ) -> tuple[list[WbsCostBreakdownLine], list[WbsCostSourceStatus]]:
         """按来源分别构造穿透明细行；单一来源失败时标记不可用，其余来源照常返回。"""
         lines: list[WbsCostBreakdownLine] = []
@@ -1651,12 +1687,11 @@ class ActualCostService:
 
         def collect(
             category: CostCategory,
-            build: Callable[[Any], WbsCostBreakdownLine],
-            rows: list[Any],
+            build_all: Callable[[], list[WbsCostBreakdownLine]],
         ) -> None:
             label = CATEGORY_LABELS[category]
             try:
-                built = [build(row) for row in rows]
+                built = build_all()
             except Exception as exc:  # 单一来源明细不可用时，其余来源照常展示
                 sources.append(
                     WbsCostSourceStatus(
@@ -1677,9 +1712,21 @@ class ActualCostService:
                 )
             )
 
-        collect("material", self._material_breakdown_line, list(target.material_lines))
-        collect("labor", self._labor_breakdown_line, list(target.labor_lines))
-        collect("subcontract", self._subcontract_breakdown_line, list(target.subcontract_lines))
+        collect(
+            "material",
+            lambda: [self._material_breakdown_line(row) for row in target.material_lines],
+        )
+
+        def build_labor() -> list[WbsCostBreakdownLine]:
+            # 人工费：本请求内一次性建立来源支出映射，不逐条查询、不引入全局缓存
+            expenses = self._labor_source_expenses(project_id, target)
+            return [self._labor_breakdown_line(row, expenses) for row in target.labor_lines]
+
+        collect("labor", build_labor)
+        collect(
+            "subcontract",
+            lambda: [self._subcontract_breakdown_line(row) for row in target.subcontract_lines],
+        )
         return lines, sources
 
     def node_breakdown(self, project_id: str, task_id: str) -> WbsCostBreakdown:
@@ -1700,7 +1747,7 @@ class ActualCostService:
         if target is None:
             raise NotFoundError("WBS 任务不存在或不属于当前项目")
 
-        lines, sources = self._breakdown_lines(target)
+        lines, sources = self._breakdown_lines(project_id, target)
 
         descendant_ids = {
             node.wbs_task_id
@@ -1795,11 +1842,28 @@ class ActualCostService:
         )
 
     @staticmethod
-    def _labor_breakdown_line(line: WbsLaborCostLineOut) -> WbsCostBreakdownLine:
+    def _labor_breakdown_line(
+        line: WbsLaborCostLineOut,
+        expenses: dict[str, Any] | None = None,
+    ) -> WbsCostBreakdownLine:
+        """人工费穿透明细：业务日期取来源成本支出的 ``spent_on``，分摊登记时间保留 ``created_at``。
+
+        来源支出不存在、日期缺失或不可解析时，业务日期留空并标记不可用，绝不用当前日期或
+        分摊登记日期补值；金额、有效性与 WBS 归属口径不变。
+        """
+        expense = (expenses or {}).get(line.expense_id)
+        spent_on = getattr(expense, "spent_on", None)
+        raw_date = spent_on.isoformat() if spent_on is not None else ""
+        business_date, date_status, date_note = _resolve_business_date(raw_date)
+        note = line.source_changed_reason or line.note
+        if date_note:
+            note = f"{note}；{date_note}" if note else date_note
         return WbsCostBreakdownLine(
             category="labor",
             category_label=CATEGORY_LABELS["labor"],
-            business_date=line.created_at[:10],
+            business_date=business_date,
+            business_date_status=date_status,
+            allocation_created_at=line.created_at,
             source_code=line.expense_code,
             source_name=line.expense_name,
             amount=line.amount,
@@ -1812,7 +1876,7 @@ class ActualCostService:
             labor_allocation_id=line.allocation_id,
             labor_wage_id=line.wage_id,
             labor_conversion_id=line.labor_conversion_id,
-            note=line.source_changed_reason or line.note,
+            note=note,
         )
 
     @staticmethod

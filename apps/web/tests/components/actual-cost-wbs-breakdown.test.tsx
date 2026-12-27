@@ -53,6 +53,8 @@ function line(
     category,
     category_label: category === "material" ? "材料费" : category === "labor" ? "人工费" : "专业分包费",
     business_date: "2026-02-10",
+    business_date_status: "ok",
+    allocation_created_at: "2026-12-27T10:00:00+00:00",
     source_code: "SRC-1",
     source_name: "来源名称",
     amount: "100.00",
@@ -218,12 +220,82 @@ describe("WbsCostBreakdownPanel 节点综合成本穿透", () => {
     await screen.findByLabelText("节点综合成本明细穿透");
     await waitFor(() => expect(tableRows()).toHaveLength(3));
 
-    const firstDate = () => within(tableRows()[0]).getByText(/^2026-/).textContent;
+    const firstDate = () => within(tableRows()[0]).getAllByRole("cell")[1].textContent;
     expect(firstDate()).toBe("2026-01-15");
 
     fireEvent.click(screen.getByLabelText("按业务日期切换排序"));
     await waitFor(() => expect(firstDate()).toBe("2026-03-31"));
     expect(screen.getByLabelText("按业务日期切换排序")).toHaveTextContent("业务日期降序");
+  });
+
+  it("人工费业务日期展示来源支出日期，并同时展示分摊登记时间", async () => {
+    renderPanel();
+    await screen.findByLabelText("节点综合成本明细穿透");
+    await waitFor(() => expect(tableRows()).toHaveLength(3));
+
+    const laborRow = tableRows().find(
+      (row) => within(row).getAllByRole("cell")[0].textContent === "人工费",
+    );
+    expect(laborRow).toBeDefined();
+    const cells = within(laborRow as HTMLElement).getAllByRole("cell");
+    // 业务日期 = 来源支出 spent_on（2026-03-31），不是分摊登记时间
+    expect(cells[1].textContent).toBe("2026-03-31");
+    // 分摊登记时间单独展示
+    expect(cells[2].textContent).toBe("2026-12-27T10:00:00+00:00");
+  });
+
+  it("业务日期不可用时显示明确说明而不是空白", async () => {
+    vi.mocked(api.getWbsCostBreakdown).mockResolvedValue({
+      data: breakdown({
+        lines: [
+          line("material", { source_code: "LOG-0001", source_name: "钢筋 HRB400" }),
+          line("labor", {
+            source_code: "EXP-0002",
+            source_name: "人工费",
+            business_date: "",
+            business_date_status: "empty",
+            allocation_created_at: "2026-12-27T10:00:00+00:00",
+            note: "来源支出日期缺失，业务日期不可用",
+          }),
+        ],
+      }),
+    });
+    renderPanel();
+    await screen.findByLabelText("节点综合成本明细穿透");
+    await waitFor(() => expect(tableRows()).toHaveLength(2));
+
+    const unavailableRow = tableRows().find(
+      (row) => within(row).getAllByRole("cell")[0].textContent === "人工费",
+    );
+    expect(within(unavailableRow as HTMLElement).getByText("业务日期不可用")).toBeInTheDocument();
+    expect(within(unavailableRow as HTMLElement).getByText(/来源支出日期缺失/)).toBeInTheDocument();
+    // 分摊登记时间仍展示
+    expect(within(unavailableRow as HTMLElement).getAllByRole("cell")[2].textContent).toBe(
+      "2026-12-27T10:00:00+00:00",
+    );
+  });
+
+  it("日期不可用的行在排序时排在末尾", async () => {
+    vi.mocked(api.getWbsCostBreakdown).mockResolvedValue({
+      data: breakdown({
+        lines: [
+          line("material", { source_code: "LOG-0001", business_date: "2026-02-10" }),
+          line("labor", {
+            source_code: "EXP-0002",
+            business_date: "",
+            business_date_status: "invalid",
+            allocation_created_at: "2026-12-27T10:00:00+00:00",
+            note: "来源支出日期不可解析",
+          }),
+          line("subcontract", { source_code: "EXP-0003", business_date: "2026-01-15" }),
+        ],
+      }),
+    });
+    renderPanel();
+    await screen.findByLabelText("节点综合成本明细穿透");
+    await waitFor(() => expect(tableRows()).toHaveLength(3));
+    const labels = tableRows().map((row) => within(row).getAllByRole("cell")[0].textContent);
+    expect(labels[labels.length - 1]).toBe("人工费");
   });
 
   it("部分来源不可用时说明原因且其余明细照常展示", async () => {

@@ -98,7 +98,11 @@ export function WbsCostBreakdownPanel({
     const visible = filter === "all" ? source : source.filter((line) => line.category === filter);
     const direction = sortOrder === "asc" ? 1 : -1;
     return [...visible].sort((left, right) => {
-      if (left.business_date !== right.business_date) {
+      // 业务日期不可用的行固定排在末尾，不伪装为正常日期参与排序
+      const leftMissing = left.business_date_status !== "ok" || !left.business_date;
+      const rightMissing = right.business_date_status !== "ok" || !right.business_date;
+      if (leftMissing !== rightMissing) return leftMissing ? 1 : -1;
+      if (!leftMissing && left.business_date !== right.business_date) {
         return left.business_date < right.business_date ? -direction : direction;
       }
       return left.source_code.localeCompare(right.source_code) * direction;
@@ -240,7 +244,27 @@ export function WbsCostBreakdownPanel({
             emptyDescription="本节点没有直接归属的材料、人工费或专业分包费记录"
             columns={[
               { key: "category", header: "成本类型", render: (line) => line.category_label },
-              { key: "business_date", header: "业务日期", render: (line) => line.business_date || "—" },
+              {
+                key: "business_date",
+                header: "业务日期",
+                render: (line: WbsCostBreakdownLine) => {
+                  if (line.business_date_status === "ok" && line.business_date) {
+                    return line.business_date;
+                  }
+                  return (
+                    <StatusBadge
+                      label={line.business_date_status === "invalid" ? "业务日期不可解析" : "业务日期不可用"}
+                      tone="danger"
+                    />
+                  );
+                },
+              },
+              {
+                key: "allocation_created_at",
+                header: "分摊登记时间",
+                render: (line: WbsCostBreakdownLine) =>
+                  line.allocation_created_at ? line.allocation_created_at : "—",
+              },
               {
                 key: "source",
                 header: "来源编号 / 名称",
