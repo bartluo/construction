@@ -393,22 +393,36 @@ class InMemorySubcontractCostConversionRepository:
     def convert(
         self, project_id: str, data: SubcontractCostConversionInput
     ) -> SubcontractCostConversionResult:
-        """唯一性判断、成本支出创建与关联追加在同一锁内完成。"""
+        """唯一性判断、成本支出创建与关联追加在同一锁内完成。
+
+        锁顺序：项目仓储 → 本仓储 ``_lock`` → 分包仓储 ``_lock``（取快照）→ 成本仓储
+        ``_lock``（建支出 / 补偿删除）。分包与成本仓储的锁在本仓储锁内顺序获取、
+        各自立即释放，且它们不会反向回调本仓储，因此不存在锁反转。
+        """
         self._projects.get(project_id)
         with self._lock:
             replay = self._replay_if_matching(project_id, data)
             if replay is not None:
                 return replay
-            payment = self._payment_or_404(project_id, data.payment_id)
+            # 付款、合同、分包单位在同一把分包仓储锁内一次读取，后续准入、指纹与草稿
+            # 字段全部取自这组快照，不再二次读取合同或分包单位
+            snapshot = self._subcontracts.payment_source_snapshot(project_id, data.payment_id)
+            payment, contract, party = snapshot.payment, snapshot.contract, snapshot.party
             existing = self._find_by_payment(project_id, payment.id)
             if existing is not None:
-                if self._current_fingerprint(project_id, payment) != existing.source_fingerprint:
+                if (
+                    source_fingerprint(payment, contract, party)
+                    != existing.source_fingerprint
+                ):
                     raise ConflictError(REASON_ALREADY_CONVERTED_AFTER_CHANGE)
                 raise ConflictError(REASON_ALREADY_CONVERTED)
-            contract, party = self._links(project_id, payment)
             reason = _rejection_reason(payment, contract, party)
             if reason:
+                # 合同 / 分包单位缺失沿用既有 404 语义，其余准入失败为 422
+                if reason in (REASON_CONTRACT_MISSING, REASON_PARTY_MISSING):
+                    raise NotFoundError(reason)
                 raise BusinessRuleError(reason)
+            assert contract is not None and party is not None
             # 科目缺失或停用时由 _subcontract_subject 抛出明确原因，不新建也不改用其他科目
             subject = self._subcontract_subject(project_id)
             assert payment.paid_at is not None
@@ -498,77 +512,23 @@ class InMemorySubcontractCostConversionRepository:
     def _view(
         self, project_id: str, record: SubcontractCostConversionRecord
     ) -> SubcontractCostConversionRecord:
-        """当前快照 + 来源变更标记；不修改历史快照，也不修改成本支出。"""
-        current = next(
-            (
-                item
-                for item in self._subcontracts.list_payments(project_id)
-                if item.id == record.payment_id
-            ),
-            None,
-        )
-        changed = (
-            current is None
-            or self._current_fingerprint(project_id, current) != record.source_fingerprint
-        )
-        return record.model_copy(update={"source_changed": changed}, deep=True)
+        """当前快照 + 来源变更标记；不修改历史快照，也不修改成本支出。
 
-    def _current_fingerprint(
-        self, project_id: str, payment: SubcontractPayment
-    ) -> str:
-        """重新读取当前合同与分包单位后重算指纹；合同/分包单位缺失时对应分组为 null。"""
-        contracts = {item.id: item for item in self._subcontracts.list_contracts(project_id)}
-        contract = contracts.get(payment.contract_id)
-        party = None
-        if contract is not None:
-            party = next(
-                (
-                    item
-                    for item in self._subcontracts.list_parties(project_id)
-                    if item.id == contract.party_id
-                ),
-                None,
+        重新通过分包仓储的一致快照读取付款、合同、分包单位后重算指纹；
+        付款、合同或分包单位任一缺失都会导致指纹不同，从而标记来源变更。
+        """
+        try:
+            snapshot = self._subcontracts.payment_source_snapshot(
+                project_id, record.payment_id
             )
-        return source_fingerprint(payment, contract, party)
-
-    def _payment_or_404(self, project_id: str, payment_id: str) -> SubcontractPayment:
-        payment = next(
-            (
-                item
-                for item in self._subcontracts.list_payments(project_id)
-                if item.id == payment_id
-            ),
-            None,
+        except NotFoundError:
+            return record.model_copy(update={"source_changed": True}, deep=True)
+        current = source_fingerprint(
+            snapshot.payment, snapshot.contract, snapshot.party
         )
-        if payment is None:
-            raise NotFoundError("付款申请不存在")
-        return payment
-
-    def _links(
-        self, project_id: str, payment: SubcontractPayment
-    ) -> tuple[SubcontractContract, SubcontractParty]:
-        """付款对应的合同与分包单位：必须存在且同属当前项目。"""
-        contract = next(
-            (
-                item
-                for item in self._subcontracts.list_contracts(project_id)
-                if item.id == payment.contract_id
-            ),
-            None,
+        return record.model_copy(
+            update={"source_changed": current != record.source_fingerprint}, deep=True
         )
-        if contract is None:
-            raise NotFoundError(REASON_CONTRACT_MISSING)
-        party = next(
-            (
-                item
-                for item in self._subcontracts.list_parties(project_id)
-                if item.id == contract.party_id
-            ),
-            None,
-        )
-        if party is None:
-            raise NotFoundError(REASON_PARTY_MISSING)
-        return contract, party
 
     def _subcontract_subject(self, project_id: str) -> CostSubject:
         """只取项目现有启用的专业分包费科目；不存在或停用时明确失败。"""

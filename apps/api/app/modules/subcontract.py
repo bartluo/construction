@@ -1545,6 +1545,9 @@ class SubcontractRepository(Protocol):
     def list_payments(
         self, project_id: str, *, contract_id: str | None = None, status: str | None = None
     ) -> list[SubcontractPayment]: ...
+    def payment_source_snapshot(
+        self, project_id: str, payment_id: str
+    ) -> PaymentSourceSnapshot: ...
     def create_payment(self, project_id: str, data: PaymentInput) -> SubcontractPayment: ...
     def review_payment(
         self, project_id: str, payment_id: str, data: PaymentReviewInput
@@ -1608,6 +1611,19 @@ class ProjectSubcontractData:
         self.events: list[StatusEvent] = []
         self.sequences: dict[str, int] = {}
         self.idempotency: dict[str, tuple[str, Any]] = {}
+
+
+class PaymentSourceSnapshot(BaseModel):
+    """付款及其合同、分包单位的一致性只读快照（P1-INTEGRATION-041 FIX-02）。
+
+    三个对象在同一把分包仓储 ``RLock`` 内一次性读取并深拷贝，因此必然来自同一时点，
+    不会出现“付款读完后合同被改、再读到新合同”的混合快照。合同或分包单位不存在时
+    对应字段为 ``None``，由调用方决定拒绝或标记来源变更。
+    """
+
+    payment: SubcontractPayment
+    contract: SubcontractContract | None = None
+    party: SubcontractParty | None = None
 
 
 class InMemorySubcontractRepository:
@@ -2908,6 +2924,27 @@ class InMemorySubcontractRepository:
         if status:
             items = [i for i in items if i.status == status]
         return [self._copy(i) for i in sorted(items, key=lambda x: x.code)]
+
+    def payment_source_snapshot(
+        self, project_id: str, payment_id: str
+    ) -> PaymentSourceSnapshot:
+        """一次读取付款、合同、分包单位的一致性快照。
+
+        全程在本仓储 ``_lock`` 内完成，与付款/合同/分包单位写操作互斥；返回深拷贝，
+        调用方后续读取不会看到写入交错造成的混合时点数据。付款不存在抛 404。
+        """
+        with self._lock:
+            pd = self._pd(project_id)
+            payment = pd.payments.get(payment_id)
+            if payment is None:
+                raise NotFoundError("付款申请不存在")
+            contract = pd.contracts.get(payment.contract_id)
+            party = pd.parties.get(contract.party_id) if contract is not None else None
+            return PaymentSourceSnapshot(
+                payment=payment.model_copy(deep=True),
+                contract=None if contract is None else contract.model_copy(deep=True),
+                party=None if party is None else party.model_copy(deep=True),
+            )
 
     def create_payment(self, project_id: str, data: PaymentInput) -> SubcontractPayment:
         with self._lock:
