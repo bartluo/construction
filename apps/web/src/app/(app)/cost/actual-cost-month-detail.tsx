@@ -362,6 +362,7 @@ export function ActualCostMonthDetail({
                       <th scope="col">科目</th>
                       <th scope="col">收款方</th>
                       <th scope="col">WBS</th>
+                      <th scope="col">归集状态</th>
                       <th scope="col">更正</th>
                     </tr>
                   </thead>
@@ -381,6 +382,13 @@ export function ActualCostMonthDetail({
                         <td>{text(row.payee)}</td>
                         <td>{wbsLabel(row.wbs_task_code, row.wbs_task_name, row.wbs_allocated)}</td>
                         <td>
+                          {row.wbs_allocated ? (
+                            <StatusBadge label="已归集 WBS" tone="success" />
+                          ) : (
+                            <StatusBadge label="待归集WBS" tone="warning" />
+                          )}
+                        </td>
+                        <td>
                           {row.corrected
                             ? `已更正 ${row.correction_count} 次，金额为更正后有效金额`
                             : "未更正"}
@@ -390,9 +398,15 @@ export function ActualCostMonthDetail({
                   </tbody>
                 </table>
               </div>
+              <p aria-label={`分包归集汇总-${month}`} className="text-xs">
+                本月已确认专业分包费 {money(data.subcontract_total)} = 已归集 WBS{" "}
+                {money(data.allocated_subcontract_total)} + 待归集 WBS{" "}
+                {money(data.unallocated_subcontract_total)}（{data.pending_allocation_subcontract_count}{" "}
+                笔）。
+              </p>
               <p className="text-xs text-muted-foreground">
-                只统计科目类型为专业分包费且已确认的成本支出最终有效金额；成本支出没有 WBS
-                关联字段，不按合同名称、付款描述或分包单位名称推断归属。
+                只统计科目类型为专业分包费且已确认的成本支出最终有效金额；WBS 归属只来自用户显式
+                提交的归集记录，不按合同名称、付款描述或分包单位名称推断归属。
               </p>
             </div>
           ) : null}

@@ -9,9 +9,10 @@
   == "subcontract"``）且 ``status == "confirmed"`` 的成本支出最终有效金额（``amount``，
   更正后即更正后金额），按 ``spent_on`` 归月；draft、cancelled 与其他科目一律不计入。
 
-综合实际成本 = 材料实际成本 + 人工实际成本 + 已确认专业分包费。成本支出与 WBS 任务之间
-没有任何字段关联（``Expense`` 无 WBS 字段），因此专业分包费不猜测、不推断、不自动分摊到
-WBS 任务，全部保留为项目级「WBS 未分配专业分包费」。
+综合实际成本 = 材料实际成本 + 人工实际成本 + 已确认专业分包费。成本支出本身没有 WBS 字段，
+专业分包费的 WBS 归属只来自用户在 P1-INTEGRATION-044 显式提交的归集记录
+（``app.modules.subcontract_wbs_allocation``）：有效归集记录指向本项目 WBS 任务时计入该任务
+节点，没有有效归集记录时保留为项目级「WBS 未分配专业分包费」。不猜测、不推断、不自动分摊。
 
 业务口径（与代码一致）：
 
@@ -54,6 +55,7 @@ from app.modules.material_cost_allocation import (
     MaterialCostReversalRecord,
 )
 from app.modules.projects import ProjectRepository
+from app.modules.subcontract_wbs_allocation import STATUS_LABELS as ALLOCATION_STATUS_LABELS
 from app.modules.wbs import TaskRepository, WbsTask
 from app.modules.wbs_tree import wbs_hierarchy
 
@@ -87,13 +89,15 @@ SUBCONTRACT_RULE = (
     "（confirmed）的成本支出最终有效金额（Expense.amount；更正后即更正后金额，只统计一次），"
     "按成本支出业务日期 spent_on 归属月份；草稿（draft）、已取消（cancelled）、其他成本科目与"
     "其他项目的支出一律不计入。不另建分包成本确认、更正或取消状态机，完全复用成本模块既有流程。"
-    "成本支出没有 WBS 字段，专业分包费不按合同名称、付款描述、分包单位名称或成本科目推断 WBS 任务。"
+    "WBS 归属只来自用户显式提交且经项目归属校验的归集记录，不按合同名称、付款描述、分包单位名称"
+    "或成本科目推断。"
 )
 UNALLOCATED_RULE = (
     "材料归集记录没有 WBS 任务 ID 时，按项目级实际成本保留在项目材料总额中，单列为"
     "「WBS 未分配材料成本」，不猜测所属任务、不自动分配到根任务，也不计入任何 WBS 节点。"
-    "专业分包费成本支出没有 WBS 关联字段，全部按项目级实际成本保留，单列为"
-    "「WBS 未分配专业分包费」，同样不猜测归属、不自动分摊，也不从项目综合实际成本中丢弃。"
+    "专业分包费只有存在有效显式归集记录时才计入对应 WBS 任务，否则按项目级实际成本保留，"
+    "单列为「WBS 未分配专业分包费」，不猜测归属、不自动分摊，也不从项目综合实际成本中丢弃。"
+    "WBS 已归集 + WBS 未归集始终等于项目已确认专业分包费总额。"
 )
 BOUNDARY = (
     "本查询只读，不创建、修改或删除任何材料归集记录、冲正记录、人工费分摊记录、"
@@ -121,6 +125,12 @@ class LaborCostSource(Protocol):
     def list_records(
         self, project_id: str, *, expense_id: str | None = None, wbs_task_id: str | None = None
     ) -> list[LaborCostAllocationRecord]: ...
+
+
+class SubcontractWbsSource(Protocol):
+    """专业分包费显式 WBS 归集记录来源（P1-INTEGRATION-044），只读消费。"""
+
+    def active_records(self, project_id: str) -> list[Any]: ...
 
 
 # ---------------------------------------------------------------------------
@@ -180,8 +190,26 @@ class WbsLaborCostLineOut(BaseModel):
     created_at: str
 
 
+class WbsSubcontractCostLineOut(BaseModel):
+    """节点直接专业分包费明细：支出凭据 + 显式归集记录（044）。"""
+
+    allocation_id: str
+    expense_id: str
+    expense_code: str
+    expense_name: str
+    subject_code: str
+    subject_name: str
+    amount: Decimal
+    spent_on: str = ""
+    payee: str = ""
+    corrected: bool = False
+    allocation_record_id: str
+    allocation_operation: Literal["allocate", "reallocate"] = "allocate"
+    created_at: str
+
+
 class ActualCostNode(BaseModel):
-    """一个 WBS 任务的综合实际成本节点（材料 + 人工费）。"""
+    """一个 WBS 任务的综合实际成本节点（材料 + 人工费 + 专业分包费）。"""
 
     wbs_task_id: str
     wbs_task_code: str
@@ -202,6 +230,13 @@ class ActualCostNode(BaseModel):
     direct_labor_count: int = 0
     descendant_labor_count: int = 0
     total_labor_count: int = 0
+    # 专业分包费（P1-INTEGRATION-044：仅计入显式 WBS 归集的有效已确认支出）
+    direct_subcontract_cost: Decimal = ZERO
+    descendant_subcontract_cost: Decimal = ZERO
+    total_subcontract_cost: Decimal = ZERO
+    direct_subcontract_count: int = 0
+    descendant_subcontract_count: int = 0
+    total_subcontract_count: int = 0
     # 综合
     direct_actual_cost: Decimal = ZERO
     descendant_actual_cost: Decimal = ZERO
@@ -212,6 +247,7 @@ class ActualCostNode(BaseModel):
     # 直接明细（仅本任务，不含后代）
     material_lines: list[WbsMaterialCostLine] = Field(default_factory=list)
     labor_lines: list[WbsLaborCostLineOut] = Field(default_factory=list)
+    subcontract_lines: list[WbsSubcontractCostLineOut] = Field(default_factory=list)
 
 
 class ActualCostTree(BaseModel):
@@ -225,7 +261,9 @@ class ActualCostTree(BaseModel):
     wbs_allocated_subcontract_cost: Decimal = ZERO
     wbs_unallocated_subcontract_cost: Decimal = ZERO
     wbs_unallocated_subcontract_count: int = 0
+    wbs_allocated_subcontract_expense_count: int = 0
     confirmed_subcontract_expense_count: int = 0
+    subcontract_conserved: bool = True
     wbs_allocated_material_cost: Decimal = ZERO
     wbs_unallocated_material_cost: Decimal = ZERO
     wbs_unallocated_material_count: int = 0
@@ -592,6 +630,12 @@ class MonthlySubcontractDetail(BaseModel):
     wbs_task_code: str = ""
     wbs_task_name: str = ""
     wbs_allocated: bool = False
+    allocation_status: Literal[
+        "unallocated", "allocated_draft", "allocated", "allocated_cancelled"
+    ] = "unallocated"
+    allocation_status_label: str = "待归集 WBS"
+    allocation_record_id: str | None = None
+    allocation_count: int = 0
     counted: bool = True
     created_at: str
 
@@ -622,6 +666,9 @@ class ActualCostMonthlyDetails(BaseModel):
     unallocated_material_total: Decimal = ZERO
     unallocated_labor_total: Decimal = ZERO
     unallocated_subcontract_total: Decimal = ZERO
+    allocated_subcontract_total: Decimal = ZERO
+    pending_allocation_subcontract_total: Decimal = ZERO
+    pending_allocation_subcontract_count: int = 0
     source_changed_labor_count: int = 0
     source_changed_labor_amount: Decimal = ZERO
     material_details: list[MonthlyMaterialDetail] = Field(default_factory=list)
@@ -652,12 +699,14 @@ class ActualCostService:
         materials: MaterialCostSource,
         labor: LaborCostSource,
         costs: BudgetSource,
+        subcontract_wbs: SubcontractWbsSource | None = None,
     ) -> None:
         self._projects = projects
         self._wbs = wbs
         self._materials = materials
         self._labor = labor
         self._costs = costs
+        self._subcontract_wbs = subcontract_wbs
 
     def budget_comparison(self, project_id: str) -> BudgetComparison:
         """预算与综合实际成本对比：预算口径复用成本模块汇总，实际成本复用 023 综合树。"""
@@ -837,8 +886,9 @@ class ActualCostService:
                     message=(
                         f"已确认专业分包费 {unallocated_subcontract} 未归属本项目 WBS 任务"
                         f"（{tree.wbs_unallocated_subcontract_count} 笔成本支出），"
-                        "该金额已计入项目综合实际成本总额；成本支出没有 WBS 关联字段，"
-                        "系统没有按合同名称、付款描述或分包单位名称猜测归属，也未自动分摊。"
+                        "该金额已计入项目综合实际成本总额；系统没有按合同名称、付款描述或"
+                        "分包单位名称猜测归属，也未自动分摊；如需计入任务成本请在专业分包费"
+                        "WBS 归集中显式选择任务。"
                     ),
                     amount=unallocated_subcontract,
                     count=tree.wbs_unallocated_subcontract_count,
@@ -1008,6 +1058,7 @@ class ActualCostService:
 
         subcontract_details: list[MonthlySubcontractDetail] = []
         excluded_subcontract: list[MonthlySubcontractDetail] = []
+        wbs_index = self._subcontract_wbs_index(project_id, set(task_index))
         for expense, subject in self._subcontract_expenses(project_id):
             if _month_of(expense.spent_on) is None:
                 issues.append(
@@ -1022,7 +1073,13 @@ class ActualCostService:
                 continue
             if _month_of(expense.spent_on) != month:
                 continue
-            subcontract_line = self._subcontract_detail(expense, subject)
+            entry = wbs_index.get(expense.id)
+            subcontract_line = self._subcontract_detail(
+                expense,
+                subject,
+                task=entry[1] if entry is not None else None,
+                record=entry[0] if entry is not None else None,
+            )
             if expense.status == "confirmed":
                 subcontract_details.append(subcontract_line)
             else:
@@ -1061,6 +1118,22 @@ class ActualCostService:
                     (item.amount for item in subcontract_details if not item.wbs_allocated),
                     ZERO,
                 )
+            ),
+            allocated_subcontract_total=_money(
+                sum((item.amount for item in subcontract_details if item.wbs_allocated), ZERO)
+            ),
+            pending_allocation_subcontract_total=_money(
+                sum(
+                    (
+                        item.amount
+                        for item in subcontract_details
+                        if item.allocation_status == "unallocated"
+                    ),
+                    ZERO,
+                )
+            ),
+            pending_allocation_subcontract_count=len(
+                [item for item in subcontract_details if item.allocation_status == "unallocated"]
             ),
             source_changed_labor_count=len(changed_details),
             source_changed_labor_amount=_money(
@@ -1337,14 +1410,43 @@ class ActualCostService:
 
         material_by_task, material_summary = self._material_net(project_id, known)
         labor_by_task, labor_summary = self._labor_valid(project_id, known)
-        subcontract_summary = self._subcontract_confirmed(project_id)
+        subcontract_summary = self._subcontract_confirmed(project_id, known)
+        subcontract_index = self._subcontract_wbs_index(project_id, known)
+        subcontract_by_task: dict[str, list[WbsSubcontractCostLineOut]] = {}
+        for expense, subject in self._subcontract_expenses(project_id):
+            if expense.status != "confirmed":
+                continue
+            entry = subcontract_index.get(expense.id)
+            if entry is None or entry[1] is None:
+                continue
+            record, task = entry
+            subcontract_by_task.setdefault(task.id, []).append(
+                WbsSubcontractCostLineOut(
+                    allocation_id=record.id,
+                    expense_id=expense.id,
+                    expense_code=expense.code,
+                    expense_name=expense.name,
+                    subject_code=subject.code,
+                    subject_name=subject.name,
+                    amount=_money(expense.amount),
+                    spent_on=expense.spent_on.isoformat(),
+                    payee=expense.payee,
+                    corrected=expense.corrected_at is not None,
+                    allocation_record_id=record.id,
+                    allocation_operation=record.operation,
+                    created_at=record.created_at.isoformat(),
+                )
+            )
 
         nodes: list[ActualCostNode] = []
 
         def walk(task: WbsTask) -> ActualCostNode:
             children = [walk(child) for child in by_parent.get(task.id, [])]
             node = self._node(
-                task, material_by_task.get(task.id, []), labor_by_task.get(task.id, [])
+                task,
+                material_by_task.get(task.id, []),
+                labor_by_task.get(task.id, []),
+                subcontract_by_task.get(task.id, []),
             )
             node.descendant_material_cost = _money(
                 sum((child.total_material_cost for child in children), ZERO)
@@ -1354,12 +1456,24 @@ class ActualCostService:
                 sum((child.total_labor_cost for child in children), ZERO)
             )
             node.descendant_labor_count = sum(child.total_labor_count for child in children)
+            node.descendant_subcontract_cost = _money(
+                sum((child.total_subcontract_cost for child in children), ZERO)
+            )
+            node.descendant_subcontract_count = sum(
+                child.total_subcontract_count for child in children
+            )
             node.total_material_cost = _money(
                 node.direct_material_cost + node.descendant_material_cost
             )
             node.total_material_count = node.direct_material_count + node.descendant_material_count
             node.total_labor_cost = _money(node.direct_labor_cost + node.descendant_labor_cost)
             node.total_labor_count = node.direct_labor_count + node.descendant_labor_count
+            node.total_subcontract_cost = _money(
+                node.direct_subcontract_cost + node.descendant_subcontract_cost
+            )
+            node.total_subcontract_count = (
+                node.direct_subcontract_count + node.descendant_subcontract_count
+            )
             node.descendant_actual_cost = _money(
                 sum((child.total_actual_cost for child in children), ZERO)
             )
@@ -1382,7 +1496,9 @@ class ActualCostService:
             wbs_allocated_subcontract_cost=_money(subcontract_summary["wbs_allocated"]),
             wbs_unallocated_subcontract_cost=_money(subcontract_summary["unallocated"]),
             wbs_unallocated_subcontract_count=subcontract_summary["unallocated_count"],
+            wbs_allocated_subcontract_expense_count=subcontract_summary["allocated_count"],
             confirmed_subcontract_expense_count=subcontract_summary["valid_count"],
+            subcontract_conserved=subcontract_summary["conserved"],
             wbs_allocated_material_cost=_money(material_summary["wbs_allocated"]),
             wbs_unallocated_material_cost=_money(material_summary["unallocated"]),
             wbs_unallocated_material_count=material_summary["unallocated_count"],
@@ -1553,29 +1669,77 @@ class ActualCostService:
             if expense.subject_id in subjects
         ]
 
-    def _subcontract_confirmed(self, project_id: str) -> dict[str, Any]:
-        """已确认专业分包费项目级合计。
+    def _subcontract_wbs_index(self, project_id: str, known: set[str]) -> dict[str, Any]:
+        """有效归集记录索引：expense_id → (归集记录, 本项目任务或 None)。
 
-        成本支出没有任何 WBS 关联字段，因此不按合同名称、付款描述、分包单位名称或成本科目
-        推断 WBS 任务，也不自动分摊：全部金额保留为项目级「WBS 未分配专业分包费」。
+        只读取 044 的**有效**归集记录（被更正取代的历史记录不参与）；指向本项目不存在任务的
+        记录不猜测归属，按未分配处理。
         """
+        if self._subcontract_wbs is None:
+            return {}
+        tasks = {task.id: task for task in self._wbs.list_tasks(project_id)}
+        index: dict[str, Any] = {}
+        for record in self._subcontract_wbs.active_records(project_id):
+            task = tasks.get(record.wbs_task_id)
+            if task is None or task.id not in known:
+                task = None
+            index[record.expense_id] = (record, task)
+        return index
+
+    def _subcontract_confirmed(
+        self, project_id: str, known: set[str] | None = None
+    ) -> dict[str, Any]:
+        """已确认专业分包费：项目级合计 + 显式归集拆分。
+
+        项目总额始终等于全部有效已确认支出金额之和，与是否归集无关；
+        WBS 已归集 + WBS 未归集 = 项目总额（守恒）。
+        """
+        index = self._subcontract_wbs_index(project_id, known or set())
         confirmed = [
             expense
             for expense, _subject in self._subcontract_expenses(project_id)
             if expense.status == "confirmed"
         ]
         total = _money(sum((expense.amount for expense in confirmed), ZERO))
+        allocated = ZERO
+        unallocated = ZERO
+        allocated_count = 0
+        unallocated_count = 0
+        for expense in confirmed:
+            entry = index.get(expense.id)
+            task = entry[1] if entry is not None else None
+            if task is not None:
+                allocated = _money(allocated + expense.amount)
+                allocated_count += 1
+            else:
+                unallocated = _money(unallocated + expense.amount)
+                unallocated_count += 1
         return {
             "allocated": total,
-            "wbs_allocated": ZERO,
-            "unallocated": total,
-            "unallocated_count": len(confirmed),
+            "wbs_allocated": allocated,
+            "unallocated": unallocated,
+            "unallocated_count": unallocated_count,
+            "allocated_count": allocated_count,
             "valid_count": len(confirmed),
+            "conserved": _money(allocated + unallocated) == total,
         }
 
     def _subcontract_detail(
-        self, expense: Any, subject: Any, wbs_task: WbsTask | None = None
+        self,
+        expense: Any,
+        subject: Any,
+        task: WbsTask | None = None,
+        record: Any | None = None,
     ) -> MonthlySubcontractDetail:
+        status: Literal["unallocated", "allocated_draft", "allocated", "allocated_cancelled"]
+        if record is None:
+            status = "unallocated"
+        elif expense.status == "cancelled":
+            status = "allocated_cancelled"
+        elif expense.status == "confirmed":
+            status = "allocated"
+        else:
+            status = "allocated_draft"
         return MonthlySubcontractDetail(
             expense_id=expense.id,
             expense_code=expense.code,
@@ -1592,10 +1756,14 @@ class ActualCostService:
             ),
             corrected=expense.corrected_at is not None,
             correction_count=len(expense.corrections),
-            wbs_task_id=wbs_task.id if wbs_task is not None else None,
-            wbs_task_code=wbs_task.code if wbs_task is not None else "",
-            wbs_task_name=wbs_task.name if wbs_task is not None else "",
-            wbs_allocated=wbs_task is not None,
+            wbs_task_id=task.id if task is not None else None,
+            wbs_task_code=task.code if task is not None else "",
+            wbs_task_name=task.name if task is not None else "",
+            wbs_allocated=task is not None,
+            allocation_status=status,
+            allocation_status_label=ALLOCATION_STATUS_LABELS[status],
+            allocation_record_id=record.id if record is not None else None,
+            allocation_count=1 if record is not None else 0,
             created_at=expense.created_at.isoformat(),
         )
 
@@ -1606,14 +1774,20 @@ class ActualCostService:
         task: WbsTask,
         material_lines: list[WbsMaterialCostLine],
         labor_lines: list[WbsLaborCostLineOut],
+        subcontract_lines: list[WbsSubcontractCostLineOut] | None = None,
     ) -> ActualCostNode:
         material_lines = sorted(material_lines, key=lambda line: line.created_at, reverse=True)
         labor_lines = sorted(labor_lines, key=lambda line: line.created_at, reverse=True)
+        subcontract_lines = sorted(
+            subcontract_lines or [], key=lambda line: line.created_at, reverse=True
+        )
         direct_material = _money(sum((line.net_amount for line in material_lines), ZERO))
         direct_labor = _money(sum((line.amount for line in labor_lines if line.counted), ZERO))
+        direct_subcontract = _money(sum((line.amount for line in subcontract_lines), ZERO))
         changed_lines = [line for line in labor_lines if not line.counted]
         changed_count = len(changed_lines)
         changed_amount = _money(sum((line.amount for line in changed_lines), ZERO))
+        direct_total = _money(direct_material + direct_labor + direct_subcontract)
         return ActualCostNode(
             wbs_task_id=task.id,
             wbs_task_code=task.code,
@@ -1628,10 +1802,15 @@ class ActualCostService:
             total_labor_cost=direct_labor,
             direct_labor_count=len([line for line in labor_lines if line.counted]),
             total_labor_count=len([line for line in labor_lines if line.counted]),
-            direct_actual_cost=_money(direct_material + direct_labor),
-            total_actual_cost=_money(direct_material + direct_labor),
+            direct_subcontract_cost=direct_subcontract,
+            total_subcontract_cost=direct_subcontract,
+            direct_subcontract_count=len(subcontract_lines),
+            total_subcontract_count=len(subcontract_lines),
+            direct_actual_cost=direct_total,
+            total_actual_cost=direct_total,
             source_changed_labor_count=changed_count,
             source_changed_labor_amount=changed_amount,
             material_lines=material_lines,
             labor_lines=labor_lines,
+            subcontract_lines=subcontract_lines,
         )

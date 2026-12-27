@@ -38,6 +38,7 @@ from app.api.site_log import router as site_log_router
 from app.api.site_material_trace import router as site_material_trace_router
 from app.api.subcontract import router as subcontract_router
 from app.api.subcontract_cost import router as subcontract_cost_router
+from app.api.subcontract_wbs_allocation import router as subcontract_wbs_allocation_router
 from app.api.testing import router as testing_router
 from app.api.wbs import router as wbs_router
 from app.core.config import Settings, get_settings
@@ -163,6 +164,10 @@ from app.modules.subcontract import InMemorySubcontractRepository, SiteLogLookup
 from app.modules.subcontract_cost import (
     InMemorySubcontractCostConversionRepository,
     SubcontractCostService,
+)
+from app.modules.subcontract_wbs_allocation import (
+    InMemorySubcontractWbsAllocationRepository,
+    SubcontractWbsAllocationService,
 )
 from app.modules.testing import InMemoryTestingRepository, TestingService
 from app.modules.wbs import InMemoryTaskRepository, MaterialUsageBrief
@@ -1886,6 +1891,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         conversions=app.state.subcontract_cost_conversion_repository,
     )
 
+    # 专业分包费成本支出显式 WBS 归集（P1-INTEGRATION-044）：只记录用户显式提交的归属，
+    # 不推断、不自动分摊、不确认成本、不修改 WBS 进度与施工日志
+    app.state.subcontract_wbs_allocation_repository = (
+        InMemorySubcontractWbsAllocationRepository(
+            projects=app.state.project_repository,
+            costs=app.state.cost_repository,
+            wbs=app.state.task_repository,
+        )
+    )
+    app.state.subcontract_wbs_allocation_service = SubcontractWbsAllocationService(
+        projects=app.state.project_repository,
+        costs=app.state.cost_repository,
+        wbs=app.state.task_repository,
+        allocations=app.state.subcontract_wbs_allocation_repository,
+    )
+
     # WBS 项目实际成本综合树（P1-INTEGRATION-023）：只读组合材料成本净额与有效人工费成本，
     # 复用既有归集/冲正/分摊记录，不重算成本、不写任何仓储
     app.state.actual_cost_service = ActualCostService(
@@ -1894,6 +1915,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         materials=app.state.material_cost_allocation_repository,
         labor=app.state.labor_cost_allocation_repository,
         costs=app.state.cost_repository,
+        subcontract_wbs=app.state.subcontract_wbs_allocation_repository,
     )
 
     # 试验与检测：关联上游数据仅只读校验项目归属，不修改任何上游台账；
@@ -1958,6 +1980,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(schedule_router, prefix="/api/v1")
     app.include_router(subcontract_router, prefix="/api/v1")
     app.include_router(subcontract_cost_router, prefix="/api/v1")
+    app.include_router(subcontract_wbs_allocation_router, prefix="/api/v1")
     app.include_router(document_router, prefix="/api/v1")
     app.include_router(change_router, prefix="/api/v1")
     app.include_router(settlement_router, prefix="/api/v1")

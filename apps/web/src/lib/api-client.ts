@@ -1112,6 +1112,22 @@ export interface ActualCostLaborLine {
   created_at: string;
 }
 
+export interface ActualCostSubcontractLine {
+  allocation_id: string;
+  expense_id: string;
+  expense_code: string;
+  expense_name: string;
+  subject_code: string;
+  subject_name: string;
+  amount: string;
+  spent_on: string;
+  payee: string;
+  corrected: boolean;
+  allocation_record_id: string;
+  allocation_operation: "allocate" | "reallocate";
+  created_at: string;
+}
+
 export interface ActualCostNode {
   wbs_task_id: string;
   wbs_task_code: string;
@@ -1130,6 +1146,12 @@ export interface ActualCostNode {
   direct_labor_count: number;
   descendant_labor_count: number;
   total_labor_count: number;
+  direct_subcontract_cost: string;
+  descendant_subcontract_cost: string;
+  total_subcontract_cost: string;
+  direct_subcontract_count: number;
+  descendant_subcontract_count: number;
+  total_subcontract_count: number;
   direct_actual_cost: string;
   descendant_actual_cost: string;
   total_actual_cost: string;
@@ -1137,6 +1159,7 @@ export interface ActualCostNode {
   source_changed_labor_amount: string;
   material_lines: ActualCostMaterialLine[];
   labor_lines: ActualCostLaborLine[];
+  subcontract_lines: ActualCostSubcontractLine[];
 }
 
 export interface ActualCostTree {
@@ -1148,7 +1171,9 @@ export interface ActualCostTree {
   wbs_allocated_subcontract_cost: string;
   wbs_unallocated_subcontract_cost: string;
   wbs_unallocated_subcontract_count: number;
+  wbs_allocated_subcontract_expense_count: number;
   confirmed_subcontract_expense_count: number;
+  subcontract_conserved: boolean;
   wbs_allocated_material_cost: string;
   wbs_unallocated_material_cost: string;
   wbs_unallocated_material_count: number;
@@ -1401,6 +1426,12 @@ export interface MonthlyLaborDetail {
   created_at: string;
 }
 
+export type SubcontractAllocationStatus =
+  | "unallocated"
+  | "allocated_draft"
+  | "allocated"
+  | "allocated_cancelled";
+
 export interface MonthlySubcontractDetail {
   expense_id: string;
   expense_code: string;
@@ -1419,6 +1450,10 @@ export interface MonthlySubcontractDetail {
   wbs_task_code: string;
   wbs_task_name: string;
   wbs_allocated: boolean;
+  allocation_status: SubcontractAllocationStatus;
+  allocation_status_label: string;
+  allocation_record_id: string | null;
+  allocation_count: number;
   counted: boolean;
   created_at: string;
 }
@@ -1449,6 +1484,9 @@ export interface ActualCostMonthlyDetails {
   unallocated_material_total: string;
   unallocated_labor_total: string;
   unallocated_subcontract_total: string;
+  allocated_subcontract_total: string;
+  pending_allocation_subcontract_total: string;
+  pending_allocation_subcontract_count: number;
   source_changed_labor_count: number;
   source_changed_labor_amount: string;
   material_details: MonthlyMaterialDetail[];
@@ -1472,6 +1510,88 @@ export function getActualCostMonthlyDetails(projectId: string, month: string) {
   const params = new URLSearchParams({ month });
   return apiGetEnvelope<ActualCostMonthlyDetails>(
     `${projectPath(projectId)}/actual-costs/monthly-details?${params.toString()}`,
+  );
+}
+
+/** 专业分包费成本支出显式 WBS 归集（P1-INTEGRATION-044）：归属只由用户显式提交。 */
+export interface SubcontractAllocationRecord {
+  id: string;
+  project_id: string;
+  request_id: string;
+  expense_id: string;
+  expense_code: string;
+  expense_name: string;
+  expense_status: string;
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  previous_wbs_task_id: string | null;
+  previous_wbs_task_code: string;
+  previous_wbs_task_name: string;
+  previous_record_id: string | null;
+  operation: "allocate" | "reallocate";
+  superseded: boolean;
+  superseded_by_record_id: string | null;
+  note: string;
+  created_at: string;
+}
+
+export interface SubcontractAllocationRow {
+  expense_id: string;
+  expense_code: string;
+  expense_name: string;
+  expense_status: string;
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  amount: string;
+  spent_on: string;
+  payee: string;
+  status: SubcontractAllocationStatus;
+  status_label: string;
+  wbs_allocated: boolean;
+  wbs_task_id: string | null;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  counted: boolean;
+  record_id: string | null;
+  allocation_count: number;
+  history_count: number;
+}
+
+export interface SubcontractAllocationResult {
+  record: SubcontractAllocationRecord;
+  idempotent_replay: boolean;
+}
+
+export interface SubcontractAllocationInput {
+  expense_id: string;
+  wbs_task_id: string;
+  request_id: string;
+  note?: string;
+}
+
+function subcontractAllocationPath(projectId: string): string {
+  return `${projectPath(projectId)}/subcontract-wbs-allocations`;
+}
+
+export function listSubcontractAllocatableExpenses(projectId: string) {
+  return apiGetEnvelope<SubcontractAllocationRow[]>(
+    `${subcontractAllocationPath(projectId)}/expenses`,
+  );
+}
+
+export function allocateSubcontractExpense(
+  projectId: string,
+  body: SubcontractAllocationInput,
+  options: ApiRequestOptions = {},
+) {
+  return apiRequest<ApiEnvelope<SubcontractAllocationResult>>(
+    `${subcontractAllocationPath(projectId)}/records`,
+    { ...options, method: "POST", body },
   );
 }
 

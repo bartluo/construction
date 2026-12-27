@@ -109,6 +109,9 @@ function details(month: string, overrides: Partial<api.ActualCostMonthlyDetails>
     unallocated_material_total: "0.00",
     unallocated_labor_total: "0.00",
     unallocated_subcontract_total: "0.00",
+    allocated_subcontract_total: "0.00",
+    pending_allocation_subcontract_total: "0.00",
+    pending_allocation_subcontract_count: 0,
     source_changed_labor_count: 0,
     source_changed_labor_amount: "0.00",
     material_details: [],
@@ -706,6 +709,8 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
           subcontract_total: "900.00",
           subcontract_expense_count: 1,
           unallocated_subcontract_total: "900.00",
+          pending_allocation_subcontract_total: "900.00",
+          pending_allocation_subcontract_count: 1,
           actual_cost_total: "900.00",
           subcontract_details: [
             {
@@ -726,6 +731,10 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
               wbs_task_code: "",
               wbs_task_name: "",
               wbs_allocated: false,
+              allocation_status: "unallocated",
+              allocation_status_label: "待归集 WBS",
+              allocation_record_id: null,
+              allocation_count: 0,
               counted: true,
               created_at: "2026-01-20T10:00:00",
             },
@@ -749,6 +758,10 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
               wbs_task_code: "",
               wbs_task_name: "",
               wbs_allocated: false,
+              allocation_status: "unallocated",
+              allocation_status_label: "待归集 WBS",
+              allocation_record_id: null,
+              allocation_count: 0,
               counted: false,
               created_at: "2026-01-21T10:00:00",
             },
@@ -773,6 +786,80 @@ describe("ActualCostComparisonPanel 月度成本对比分析", () => {
       expect(screen.getByLabelText("未分配WBS-2026-01")).toHaveTextContent(
         "专业分包费 900.00",
       );
+    });
+
+    it("专业分包费明细展示归集状态、WBS 与已归集/待归集汇总（044）", async () => {
+      const base = {
+        subject_id: "s2",
+        subject_code: "04",
+        subject_name: "专业分包费",
+        contract_id: null,
+        spent_on: "2026-01-20",
+        payee: "华建分包",
+        confirmed_at: "2026-01-21T09:00:00",
+        corrected: false,
+        correction_count: 0,
+        counted: true,
+        created_at: "2026-01-20T10:00:00",
+      };
+      vi.mocked(api.getActualCostMonthlyDetails).mockImplementation(async (_p, month) => ({
+        data: details(month, {
+          subcontract_total: "1600.00",
+          subcontract_expense_count: 2,
+          actual_cost_total: "1600.00",
+          allocated_subcontract_total: "600.00",
+          unallocated_subcontract_total: "1000.00",
+          pending_allocation_subcontract_total: "1000.00",
+          pending_allocation_subcontract_count: 1,
+          subcontract_details: [
+            {
+              ...base,
+              expense_id: "e-alloc",
+              expense_code: "EXP-SUB-001",
+              expense_name: "专业分包费-土方",
+              amount: "600.00",
+              wbs_task_id: "t1",
+              wbs_task_code: "3.1",
+              wbs_task_name: "主体结构",
+              wbs_allocated: true,
+              allocation_status: "allocated",
+              allocation_status_label: "已归集",
+              allocation_record_id: "rec-1",
+              allocation_count: 1,
+            },
+            {
+              ...base,
+              expense_id: "e-pending",
+              expense_code: "EXP-SUB-002",
+              expense_name: "专业分包费-装饰",
+              amount: "1000.00",
+              wbs_task_id: null,
+              wbs_task_code: "",
+              wbs_task_name: "",
+              wbs_allocated: false,
+              allocation_status: "unallocated",
+              allocation_status_label: "待归集 WBS",
+              allocation_record_id: null,
+              allocation_count: 0,
+            },
+          ],
+        }),
+      }));
+      render(<ActualCostComparisonPanel projectId="p1" />);
+      await generate();
+      await expand();
+      const allocatedRow = screen.getByLabelText("专业分包费明细-e-alloc");
+      expect(allocatedRow).toHaveTextContent("EXP-SUB-001");
+      expect(allocatedRow).toHaveTextContent("600.00");
+      expect(allocatedRow).toHaveTextContent("3.1 主体结构");
+      expect(allocatedRow).toHaveTextContent("已归集 WBS");
+      const pendingRow = screen.getByLabelText("专业分包费明细-e-pending");
+      expect(pendingRow).toHaveTextContent("EXP-SUB-002");
+      expect(pendingRow).toHaveTextContent("1,000.00");
+      expect(pendingRow).toHaveTextContent("待归集WBS");
+      const summary = screen.getByLabelText("分包归集汇总-2026-01");
+      expect(summary).toHaveTextContent("本月已确认专业分包费 1,600.00 = 已归集 WBS 600.00");
+      expect(summary).toHaveTextContent("待归集 WBS 1,000.00（1 笔）");
     });
 
     it("汇总核对披露趋势口径且不自行调整金额", async () => {

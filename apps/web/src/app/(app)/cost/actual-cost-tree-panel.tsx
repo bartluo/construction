@@ -11,6 +11,7 @@ import {
   type ActualCostNode,
   type ActualCostTree,
 } from "@/lib/api-client";
+import { SubcontractWbsAllocationPanel } from "./subcontract-wbs-allocation-panel";
 
 function money(value: string | null | undefined): string {
   if (value === null || value === undefined || value === "") return "—";
@@ -35,7 +36,8 @@ interface ActualCostTreePanelProps {
  * 把材料实际消耗成本净额（018/019 归集与冲正）、有效人工费实际成本（021 分摊）与已确认
  * 专业分包费（043，成本模块专业分包费科目且已确认的支出）按同一项目的 WBS 层级统一展示。
  * 金额全部使用后端返回值，不在前端重新计算；项目总额来自后端记录净额，不是各节点合计之和。
- * 成本支出没有 WBS 关联字段，专业分包费全部显示为项目级未分配金额。本面板只读。
+ * 专业分包费的 WBS 归属只来自用户在「专业分包费 WBS 归集」中显式提交的归集记录（044），
+ * 没有归集记录的部分保留为项目级未分配金额。
  */
 export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
   const [state, setState] = useState<LoadState<ActualCostTree>>({ phase: "idle" });
@@ -73,6 +75,7 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
     const events = [
       "labor-cost-allocations-updated",
       "material-cost-allocations-updated",
+      "subcontract-wbs-allocations-updated",
     ];
     for (const name of events) window.addEventListener(name, onCostChanged);
     return () => {
@@ -172,9 +175,13 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
           </div>
           <p className="mt-1 text-xs text-muted-foreground">{data.subcontract_rule}</p>
           <p className="mt-1 text-xs text-muted-foreground">
-            成本支出没有 WBS 关联字段，系统不按合同名称、付款描述或分包单位名称猜测归属，
-            也不自动分摊；该金额已计入项目综合实际成本总额，WBS 已分配{" "}
-            {money(data.wbs_allocated_subcontract_cost)}。
+            项目专业分包费总额 {money(data.project_subcontract_cost)} = WBS 已归集{" "}
+            {money(data.wbs_allocated_subcontract_cost)}（
+            {data.wbs_allocated_subcontract_expense_count} 笔）+ WBS 未分配{" "}
+            {money(data.wbs_unallocated_subcontract_cost)}；归集不改变项目综合实际成本总额。
+            {data.subcontract_conserved ? null : (
+              <StatusBadge label="归集金额未守恒，请核对" tone="danger" />
+            )}
           </p>
         </div>
       ) : null}
@@ -282,6 +289,24 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
             render: (row) => money(row.total_labor_cost),
           },
           {
+            key: "subcontract",
+            header: "直接专业分包费",
+            align: "right",
+            render: (row) => money(row.direct_subcontract_cost),
+          },
+          {
+            key: "subcontract_descendant",
+            header: "子任务专业分包费",
+            align: "right",
+            render: (row) => money(row.descendant_subcontract_cost),
+          },
+          {
+            key: "subcontract_total",
+            header: "专业分包费合计",
+            align: "right",
+            render: (row) => money(row.total_subcontract_cost),
+          },
+          {
             key: "actual_total",
             header: "含下级实际成本合计",
             align: "right",
@@ -305,7 +330,10 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
             {money(selected.total_material_cost)}；直接人工费{" "}
             {money(selected.direct_labor_cost)}，子任务人工费{" "}
             {money(selected.descendant_labor_cost)}，人工费合计{" "}
-            {money(selected.total_labor_cost)}。明细只列出直接归属本任务的记录，不含子任务。
+            {money(selected.total_labor_cost)}；直接专业分包费{" "}
+            {money(selected.direct_subcontract_cost)}，子任务专业分包费{" "}
+            {money(selected.descendant_subcontract_cost)}，专业分包费合计{" "}
+            {money(selected.total_subcontract_cost)}。明细只列出直接归属本任务的记录，不含子任务。
           </p>
           <h4 className="mt-3 text-sm font-medium">直接材料成本明细</h4>
           <DataTable
@@ -390,8 +418,43 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
               },
             ]}
           />
+          <h4 className="mt-3 text-sm font-medium">直接专业分包费明细</h4>
+          <DataTable
+            rows={selected.subcontract_lines}
+            rowKey={(line) => line.allocation_id}
+            isLoading={false}
+            emptyTitle="该任务暂无直接专业分包费"
+            emptyDescription="本任务没有专业分包费归集记录，专业分包费合计来自子任务"
+            columns={[
+              {
+                key: "expense",
+                header: "成本支出",
+                render: (line) => `${line.expense_code} ${line.expense_name}`,
+              },
+              {
+                key: "amount",
+                header: "归集金额",
+                align: "right",
+                render: (line) => money(line.amount),
+              },
+              {
+                key: "source",
+                header: "来源",
+                render: (line) => (
+                  <span className="flex flex-col gap-1 text-xs">
+                    <span>
+                      {line.spent_on} · {line.payee || "未填写收款方"}
+                    </span>
+                    <span>{line.allocation_operation === "reallocate" ? "归集更正" : "首次归集"}</span>
+                    {line.corrected ? <StatusBadge label="支出已更正，按更正后金额" tone="warning" /> : null}
+                  </span>
+                ),
+              },
+            ]}
+          />
         </div>
       ) : null}
+      <SubcontractWbsAllocationPanel projectId={projectId} nodes={data?.nodes ?? []} />
     </section>
   );
 }

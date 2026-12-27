@@ -9,6 +9,8 @@ vi.mock("@/lib/api-client", async (importOriginal) => {
   return {
     ...original,
     getActualCostTree: vi.fn(),
+    listSubcontractAllocatableExpenses: vi.fn(),
+    allocateSubcontractExpense: vi.fn(),
   };
 });
 
@@ -36,6 +38,12 @@ function node(
     direct_labor_count: 0,
     descendant_labor_count: 0,
     total_labor_count: 0,
+    direct_subcontract_cost: "0.00",
+    descendant_subcontract_cost: "0.00",
+    total_subcontract_cost: "0.00",
+    direct_subcontract_count: 0,
+    descendant_subcontract_count: 0,
+    total_subcontract_count: 0,
     direct_actual_cost: "0.00",
     descendant_actual_cost: "0.00",
     total_actual_cost: "0.00",
@@ -43,6 +51,7 @@ function node(
     source_changed_labor_amount: "0.00",
     material_lines: [],
     labor_lines: [],
+    subcontract_lines: [],
     ...overrides,
   };
 }
@@ -111,7 +120,9 @@ function tree(overrides: Partial<api.ActualCostTree> = {}): api.ActualCostTree {
     wbs_allocated_subcontract_cost: "0.00",
     wbs_unallocated_subcontract_cost: "0.00",
     wbs_unallocated_subcontract_count: 0,
+    wbs_allocated_subcontract_expense_count: 0,
     confirmed_subcontract_expense_count: 0,
+    subcontract_conserved: true,
     wbs_allocated_material_cost: "1000.00",
     wbs_unallocated_material_cost: "300.00",
     wbs_unallocated_material_count: 1,
@@ -205,16 +216,69 @@ function taskRow(code: string): HTMLElement {
   return button.closest("tr") as HTMLElement;
 }
 
-/** 行内金额按列位置读取：[直接材料, 子任务材料, 材料合计, 直接人工费, 子任务人工费, 人工费合计, 含下级合计]。 */
+/** 行内金额按列位置读取：[直接材料, 子任务材料, 材料合计, 直接人工费, 子任务人工费, 人工费合计,
+ * 直接专业分包费, 子任务专业分包费, 专业分包费合计, 含下级合计]。 */
 function rowAmounts(code: string): string[] {
   const cells = within(taskRow(code)).getAllByRole("cell");
   return cells.slice(1).map((cell) => (cell.textContent ?? "").trim());
+}
+
+function subcontractLine(
+  overrides: Partial<api.ActualCostSubcontractLine> = {},
+): api.ActualCostSubcontractLine {
+  return {
+    allocation_id: "rec-1",
+    expense_id: "e-sub",
+    expense_code: "EXP-SUB-001",
+    expense_name: "专业分包费-土方",
+    subject_code: "04",
+    subject_name: "专业分包费",
+    amount: "600.00",
+    spent_on: "2026-02-20",
+    payee: "华建分包",
+    corrected: false,
+    allocation_record_id: "rec-1",
+    allocation_operation: "allocate",
+    created_at: "2026-02-21T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function allocationRow(
+  overrides: Partial<api.SubcontractAllocationRow> = {},
+): api.SubcontractAllocationRow {
+  return {
+    expense_id: "e-sub",
+    expense_code: "EXP-SUB-001",
+    expense_name: "专业分包费-土方",
+    expense_status: "confirmed",
+    subject_id: "s2",
+    subject_code: "04",
+    subject_name: "专业分包费",
+    amount: "600.00",
+    spent_on: "2026-02-20",
+    payee: "华建分包",
+    status: "unallocated",
+    status_label: "待归集 WBS",
+    wbs_allocated: false,
+    wbs_task_id: null,
+    wbs_task_code: "",
+    wbs_task_name: "",
+    counted: false,
+    record_id: null,
+    allocation_count: 0,
+    history_count: 0,
+    ...overrides,
+  };
 }
 
 describe("ActualCostTreePanel 综合成本树", () => {
   beforeEach(() => {
     vi.mocked(api.getActualCostTree).mockReset();
     vi.mocked(api.getActualCostTree).mockResolvedValue({ data: tree() });
+    vi.mocked(api.listSubcontractAllocatableExpenses).mockReset();
+    vi.mocked(api.listSubcontractAllocatableExpenses).mockResolvedValue({ data: [] });
+    vi.mocked(api.allocateSubcontractExpense).mockReset();
   });
 
   afterEach(() => {
@@ -226,10 +290,10 @@ describe("ActualCostTreePanel 综合成本树", () => {
     render(<ActualCostTreePanel projectId="p1" />);
     await screen.findByRole("button", { name: "查看综合成本明细 1" });
     for (const [code, expected] of [
-      ["1", ["0.00", "1,000.00", "1,000.00", "100.00", "900.00", "1,000.00", "2,000.00"]],
-      ["1.1", ["1,000.00", "0.00", "1,000.00", "200.00", "700.00", "900.00", "1,900.00"]],
-      ["1.1.1", ["0.00", "0.00", "0.00", "300.00", "400.00", "700.00", "700.00"]],
-      ["1.1.1.1", ["0.00", "0.00", "0.00", "400.00", "0.00", "400.00", "400.00"]],
+      ["1", ["0.00", "1,000.00", "1,000.00", "100.00", "900.00", "1,000.00", "0.00", "0.00", "0.00", "2,000.00"]],
+      ["1.1", ["1,000.00", "0.00", "1,000.00", "200.00", "700.00", "900.00", "0.00", "0.00", "0.00", "1,900.00"]],
+      ["1.1.1", ["0.00", "0.00", "0.00", "300.00", "400.00", "700.00", "0.00", "0.00", "0.00", "700.00"]],
+      ["1.1.1.1", ["0.00", "0.00", "0.00", "400.00", "0.00", "400.00", "0.00", "0.00", "0.00", "400.00"]],
     ] as const) {
       expect(rowAmounts(code)).toEqual([...expected]);
     }
@@ -264,6 +328,9 @@ describe("ActualCostTreePanel 综合成本树", () => {
       "100.00",
       "900.00",
       "1,000.00",
+      "0.00",
+      "0.00",
+      "0.00",
       "2,000.00",
     ]);
   });
@@ -352,6 +419,9 @@ describe("ActualCostTreePanel 综合成本树", () => {
     expect(await within(panel).findByText("来源已变更，不计入有效成本")).toBeInTheDocument();
     expect(within(panel).getByText(/EXP-0001/)).toBeInTheDocument();
     expect(rowAmounts("1")).toEqual([
+      "0.00",
+      "0.00",
+      "0.00",
       "0.00",
       "0.00",
       "0.00",

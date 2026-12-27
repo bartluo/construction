@@ -413,6 +413,29 @@ export function ActualCostTrendPanel({ projectId }: { projectId: string }) {
                       </ul>
                     </div>
                   ) : null}
+                  {detail.data.subcontract_details.length > 0 ? (
+                    <div aria-label="专业分包费明细" className="space-y-1 text-sm">
+                      <div className="font-medium">专业分包费明细</div>
+                      <ul className="divide-y">
+                        {detail.data.subcontract_details.map((row) => (
+                          <li
+                            key={row.expense_id}
+                            aria-label={`分包明细-${row.expense_id}`}
+                            className="py-1 text-xs"
+                          >
+                            <div className="flex flex-wrap gap-x-3">
+                              <span className="font-medium">{row.expense_code} {row.expense_name}</span>
+                              <span>业务日期 {row.spent_on || "—"}</span>
+                              <span className="font-medium">金额 {money(row.amount)}</span>
+                              <span>{wbsLabel(row.wbs_task_code, row.wbs_task_name, row.wbs_allocated)}</span>
+                              <span>{row.wbs_allocated ? "已归集" : "待归集WBS"}</span>
+                              <span>{row.corrected ? "支出已更正，按更正后金额" : "未更正"}</span>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
                   {detail.data.source_changed_labor_details.length > 0 ||
                   detail.data.unallocated_material_total !== "0.00" ||
                   detail.data.unallocated_labor_total !== "0.00" ||
