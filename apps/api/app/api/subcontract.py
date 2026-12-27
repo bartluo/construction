@@ -535,6 +535,15 @@ def review_payment(
     return result(repo.review_payment(project_id, payment_id, data))
 
 
+@router.get("/payments/{payment_id}/evidence", description=NOTICE)
+def get_payment_evidence(
+    project_id: str, payment_id: str, request: Request, repo: RepositoryDep
+) -> dict[str, Any]:
+    """付款申请 → 关联计量 → 合同 / 清单 / WBS / 期间 只读证据追溯。"""
+    _ensure_project(request, project_id)
+    return result(repo.payment_evidence(project_id, payment_id))
+
+
 # ---------------- 跨模块只读关联 ----------------
 
 

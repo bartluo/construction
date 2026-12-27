@@ -966,6 +966,82 @@ class SubcontractPayment(BaseModel):
         return str(value)
 
 
+# ---------------- 付款证据追溯（只读） ----------------
+
+
+class PaymentEvidenceMeasurement(BaseModel):
+    """付款申请关联的一条分包计量记录只读快照。
+
+    只有 `confirmed` 状态的计量才是有效结算依据；其余状态保留真实状态，
+    不得冒充已确认计量；更正记录保留 `correction_of` 关联，不重复累计。
+    """
+
+    measurement_id: str
+    measurement_code: str
+    contract_id: str
+    item_id: str
+    item_code: str = ""
+    item_name: str = ""
+    unit: str = ""
+    wbs_task_id: str | None = None
+    period: str = ""
+    declared_date: date | None = None
+    declared_quantity: Decimal = Decimal("0")
+    reviewed_quantity: Decimal = Decimal("0")
+    confirmed_quantity: Decimal = Decimal("0")
+    confirmed_amount: Decimal = Decimal("0")
+    status: str
+    is_confirmed_basis: bool = False
+    correction_of: str | None = None
+    correction_of_code: str = ""
+    is_correction: bool = False
+    resolved: bool = True
+    note: str = ""
+
+    @field_serializer(
+        "declared_quantity",
+        "reviewed_quantity",
+        "confirmed_quantity",
+        "confirmed_amount",
+        when_used="json",
+    )
+    def _ser(self, value: Decimal) -> str:
+        return str(value)
+
+
+class PaymentEvidence(BaseModel):
+    """付款申请的证据追溯只读视图：付款 → 计量 → 合同 / 清单 / WBS / 期间。
+
+    本视图不修改任何分包业务记录，不自动确认结算、不自动付款，
+    也不以合同、金额或日期推测缺失的关联。
+    """
+
+    payment_id: str
+    payment_code: str
+    project_id: str
+    contract_id: str
+    contract_code: str = ""
+    contract_name: str = ""
+    party_name: str = ""
+    term_name: str = ""
+    amount: Decimal = Decimal("0")
+    net_amount: Decimal = Decimal("0")
+    status: str
+    apply_date: date
+    measurement_count: int = 0
+    confirmed_basis_count: int = 0
+    unresolved_count: int = 0
+    correction_count: int = 0
+    has_confirmed_basis: bool = False
+    source_linked: bool = False
+    measurements: list[PaymentEvidenceMeasurement] = Field(default_factory=list)
+    traceability: str = ""
+
+    @field_serializer("amount", "net_amount", when_used="json")
+    def _ser(self, value: Decimal) -> str:
+        return str(value)
+
+
 # ---------------- 履约关联 / 进度 / 问题 ----------------
 
 
@@ -1473,6 +1549,7 @@ class SubcontractRepository(Protocol):
     def review_payment(
         self, project_id: str, payment_id: str, data: PaymentReviewInput
     ) -> SubcontractPayment: ...
+    def payment_evidence(self, project_id: str, payment_id: str) -> PaymentEvidence: ...
 
     def list_relations(
         self, project_id: str, *, contract_id: str | None = None
@@ -2960,6 +3037,131 @@ class InMemorySubcontractRepository:
                 pd, f"payment:review:{payment_id}:{data.action}", data.idempotency_key, record
             )
             return self._copy(record)
+
+    def payment_evidence(self, project_id: str, payment_id: str) -> PaymentEvidence:
+        """付款申请 → 关联计量 → 合同 / 清单 / WBS / 期间 的只读证据追溯。
+
+        仅按付款记录中已登记的 `measurement_ids` 精确追溯，不按合同、金额或日期
+        推测缺失的关联；缺失或不存在的计量标记为来源未关联 / 无法核实。
+        只有 `confirmed` 计量才是有效结算依据；更正记录保留原记录关联，不重复累计。
+        本方法只读，不修改付款、计量、合同、清单或 WBS 记录。
+        """
+        with self._lock:
+            pd = self._pd(project_id)
+            payment = pd.payments.get(payment_id)
+            if payment is None:
+                raise NotFoundError("付款申请不存在")
+            contract = pd.contracts.get(payment.contract_id)
+            contract_code = contract.code if contract is not None else ""
+            contract_name = contract.name if contract is not None else ""
+            party_name = contract.party_name if contract is not None else ""
+            rows: list[PaymentEvidenceMeasurement] = []
+            codes: dict[str, str] = {}
+            for measurement_id in payment.measurement_ids:
+                measurement = pd.measurements.get(measurement_id)
+                if measurement is not None:
+                    codes[measurement.id] = measurement.code
+            for measurement_id in payment.measurement_ids:
+                measurement = pd.measurements.get(measurement_id)
+                if measurement is None:
+                    rows.append(
+                        PaymentEvidenceMeasurement(
+                            measurement_id=measurement_id,
+                            measurement_code="",
+                            contract_id=payment.contract_id,
+                            item_id="",
+                            status="unresolved",
+                            resolved=False,
+                            note="来源计量记录不存在，无法核实",
+                        )
+                    )
+                    continue
+                if (
+                    measurement.project_id != project_id
+                    or measurement.contract_id != payment.contract_id
+                ):
+                    rows.append(
+                        PaymentEvidenceMeasurement(
+                            measurement_id=measurement_id,
+                            measurement_code=measurement.code,
+                            contract_id=measurement.contract_id,
+                            item_id=measurement.item_id,
+                            status=measurement.status,
+                            resolved=False,
+                            note="来源计量记录与当前付款合同不一致，无法核实",
+                        )
+                    )
+                    continue
+                is_confirmed = measurement.status == "confirmed"
+                rows.append(
+                    PaymentEvidenceMeasurement(
+                        measurement_id=measurement.id,
+                        measurement_code=measurement.code,
+                        contract_id=measurement.contract_id,
+                        item_id=measurement.item_id,
+                        item_code=measurement.item_code,
+                        item_name=measurement.item_name,
+                        unit=measurement.unit,
+                        wbs_task_id=measurement.wbs_task_id,
+                        period=measurement.period,
+                        declared_date=measurement.declared_date,
+                        declared_quantity=measurement.declared_quantity,
+                        reviewed_quantity=measurement.reviewed_quantity,
+                        confirmed_quantity=measurement.confirmed_quantity,
+                        confirmed_amount=measurement.confirmed_amount,
+                        status=measurement.status,
+                        is_confirmed_basis=is_confirmed,
+                        correction_of=measurement.correction_of,
+                        correction_of_code=codes.get(measurement.correction_of or "", ""),
+                        is_correction=measurement.correction_of is not None,
+                        note=measurement.note,
+                    )
+                )
+        confirmed_count = sum(1 for row in rows if row.is_confirmed_basis)
+        unresolved = sum(1 for row in rows if not row.resolved)
+        corrections = sum(1 for row in rows if row.is_correction)
+        if not payment.measurement_ids:
+            traceability = (
+                "付款申请未登记来源计量记录，来源未关联；缺少关联不代表付款没有计量依据，"
+                "不得以合同、金额或日期推测"
+            )
+        elif confirmed_count == 0:
+            traceability = (
+                "付款申请已登记来源计量记录，但其中没有已确认计量，"
+                "不存在可核实的已确认计量依据"
+            )
+        else:
+            traceability = (
+                f"付款申请关联 {len(rows)} 条计量记录，其中 {confirmed_count} 条为已确认计量依据；"
+                "未确认、退回、拒绝、作废记录保留真实状态，不作为已确认依据，"
+                "更正记录不重复累计"
+            )
+        if unresolved:
+            traceability += f"；存在 {unresolved} 条无法核实来源"
+        if corrections:
+            traceability += f"；存在 {corrections} 条更正计量记录，需结合原记录核对"
+        return PaymentEvidence(
+            payment_id=payment.id,
+            payment_code=payment.code,
+            project_id=payment.project_id,
+            contract_id=payment.contract_id,
+            contract_code=contract_code,
+            contract_name=contract_name,
+            party_name=party_name,
+            term_name=payment.term_name,
+            amount=payment.amount,
+            net_amount=payment.net_amount,
+            status=payment.status,
+            apply_date=payment.apply_date,
+            measurement_count=len(rows),
+            confirmed_basis_count=confirmed_count,
+            unresolved_count=unresolved,
+            correction_count=corrections,
+            has_confirmed_basis=confirmed_count > 0,
+            source_linked=bool(payment.measurement_ids),
+            measurements=rows,
+            traceability=traceability,
+        )
 
     # ---- 跨模块只读关联 ----
 

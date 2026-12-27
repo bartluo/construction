@@ -28,6 +28,7 @@ import {
   describeApiError,
   disableSubcontractParty,
   getSubcontractArchive,
+  getSubcontractPaymentEvidence,
   reviewSubcontractChange,
   reviewSubcontractMeasurement,
   reviewSubcontractPayment,
@@ -61,6 +62,10 @@ import {
   type SubcontractData,
 } from "./types";
 import type { SubcontractRelation } from "@/lib/api-client";
+import type {
+  SubcontractPayment,
+  SubcontractPaymentEvidence,
+} from "@/lib/api-client";
 
 function str(value: ResourceFieldValue | undefined): string {
   return value === undefined || value === null ? "" : String(value);
@@ -1211,6 +1216,17 @@ const paymentFields: FieldConfig[] = [
 
 export function SubcontractPaymentSection(props: DataSectionProps) {
   const contract = contractControl(props.data);
+  return (
+    <>
+      <PaymentLedgerSection {...props} contract={contract} />
+      <PaymentEvidencePanel projectId={props.projectId} payments={props.data.payments} />
+    </>
+  );
+}
+
+function PaymentLedgerSection(
+  props: DataSectionProps & { contract: ReturnType<typeof contractControl> },
+) {
   const columns: ResourceColumn<(typeof props.data.payments)[number]>[] = [
     { key: "code", header: "申请编号" },
     {
@@ -1233,8 +1249,8 @@ export function SubcontractPaymentSection(props: DataSectionProps) {
       notice={`当前项目应付金额：${moneyOrZero(props.data.overview?.payable_amount)}；台账仅用于内部记录，不执行真实支付。`}
       records={props.data.payments}
       columns={columns}
-      fields={[...contract.fields, ...paymentFields]}
-      fixed={contract.fixed}
+      fields={[...props.contract.fields, ...paymentFields]}
+      fixed={props.contract.fixed}
       loading={props.loading}
       saving={props.saving}
       error={props.error}
@@ -1283,6 +1299,181 @@ export function SubcontractPaymentSection(props: DataSectionProps) {
         )
       }
     />
+  );
+}
+
+/**
+ * 付款申请 → 关联计量 → 合同 / 清单 / WBS / 期间 只读证据追溯。
+ *
+ * 仅按付款记录中已登记的来源计量精确追溯，不按合同、金额或日期推测关联；
+ * 只有已确认计量标记为有效结算依据；项目或付款切换时丢弃旧请求与迟到响应。
+ */
+function PaymentEvidencePanel({
+  projectId,
+  payments,
+}: {
+  projectId: string;
+  payments: readonly SubcontractPayment[];
+}) {
+  const [paymentId, setPaymentId] = useState("");
+  const [evidence, setEvidence] = useState<SubcontractPaymentEvidence | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+
+  useEffect(() => {
+    // 项目切换时重置选择与旧证据，避免串项目数据
+    setPaymentId("");
+    setEvidence(null);
+    setError(null);
+    setLoading(false);
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!paymentId) return;
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    getSubcontractPaymentEvidence(projectId, paymentId)
+      .then((result) => {
+        if (cancelled) return;
+        setEvidence(result.data);
+        setLoading(false);
+      })
+      .catch((failure: unknown) => {
+        if (cancelled) return;
+        setEvidence(null);
+        setError(failure);
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, paymentId, reloadToken]);
+
+  const rows = evidence?.measurements ?? [];
+  return (
+    <section
+      role="region"
+      aria-label="付款计量依据追溯"
+      className="space-y-3 rounded-lg border p-4"
+    >
+      <div>
+        <h2 className="text-lg font-semibold">付款计量依据追溯</h2>
+        <p className="text-sm text-muted-foreground">
+          按付款申请登记的来源计量记录追溯合同、清单、WBS 任务与计量期间；本区只读，不确认结算、不执行付款。
+        </p>
+      </div>
+      <label className="flex flex-col gap-1 text-sm">
+        <span className="text-muted-foreground">选择付款申请</span>
+        <select
+          aria-label="选择付款申请"
+          className="rounded border bg-background px-2 py-1 text-sm"
+          value={paymentId}
+          onChange={(event) => setPaymentId(event.target.value)}
+        >
+          <option value="">请选择付款申请</option>
+          {payments.map((payment) => (
+            <option key={payment.id} value={payment.id}>
+              {payment.code}（{labelOf(payment.status)}）
+            </option>
+          ))}
+        </select>
+      </label>
+
+      {!paymentId ? (
+        <p className="text-sm text-muted-foreground">请选择付款申请查看计量依据追溯。</p>
+      ) : null}
+
+      {loading ? <p role="status">正在加载付款计量依据…</p> : null}
+
+      {!loading && error !== null && error !== undefined ? (
+        <p role="alert" className="text-destructive">
+          付款计量依据加载失败：{describeApiError(error).description}{" "}
+          <Button type="button" size="sm" onClick={() => setReloadToken((token) => token + 1)}>
+            重试查询付款计量依据
+          </Button>
+        </p>
+      ) : null}
+
+      {!loading && !error && evidence ? (
+        <>
+          <div className="grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
+            <p>付款编号：{evidence.payment_code}</p>
+            <p>合同：{evidence.contract_code || "—"}｜{evidence.contract_name || "—"}</p>
+            <p>分包单位：{evidence.party_name || "—"}</p>
+            <p>付款状态：{labelOf(evidence.status)}</p>
+            <p>申请金额：{moneyOrZero(evidence.amount)}</p>
+            <p>应付净额：{moneyOrZero(evidence.net_amount)}</p>
+            <p>计量依据数量：{evidence.measurement_count}</p>
+            <p>
+              已确认计量依据：<span className={evidence.has_confirmed_basis ? "text-emerald-600" : "text-amber-600"}>
+                {evidence.confirmed_basis_count}
+              </span>
+            </p>
+          </div>
+          <p className="text-sm text-muted-foreground">{evidence.traceability}</p>
+          {!evidence.source_linked ? (
+            <p role="note" className="rounded border border-amber-500 bg-amber-50 p-2 text-sm text-amber-950">
+              来源未关联：该付款申请未登记来源计量记录，缺少关联不代表付款没有计量依据。
+            </p>
+          ) : null}
+          {rows.length ? (
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-sm">
+                <thead>
+                  <tr className="border-b text-left">
+                    <th className="p-2 font-medium">计量编号</th>
+                    <th className="p-2 font-medium">清单</th>
+                    <th className="p-2 font-medium">WBS 任务</th>
+                    <th className="p-2 font-medium">期间</th>
+                    <th className="p-2 font-medium">确认工程量</th>
+                    <th className="p-2 font-medium">确认金额</th>
+                    <th className="p-2 font-medium">状态</th>
+                    <th className="p-2 font-medium">更正来源</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row) => (
+                    <tr key={row.measurement_id} className="border-b">
+                      <td className="p-2 align-top">{row.measurement_code || row.measurement_id}</td>
+                      <td className="p-2 align-top">
+                        {row.item_code || "—"}｜{row.item_name || "—"}
+                      </td>
+                      <td className="p-2 align-top">{row.wbs_task_id || "—"}</td>
+                      <td className="p-2 align-top">{row.period || "—"}</td>
+                      <td className="p-2 align-top">
+                        {row.is_confirmed_basis ? row.confirmed_quantity : "未确认"}
+                      </td>
+                      <td className="p-2 align-top">
+                        {row.is_confirmed_basis ? moneyOrZero(row.confirmed_amount) : "未确认"}
+                      </td>
+                      <td className="p-2 align-top">
+                        <span className={row.is_confirmed_basis ? "text-emerald-600" : "text-amber-600"}>
+                          {labelOf(row.status)}
+                          {row.is_confirmed_basis ? "（已确认计量依据）" : "（非已确认依据）"}
+                        </span>
+                        {row.resolved ? null : <span className="ml-1">｜无法核实：{row.note}</span>}
+                      </td>
+                      <td className="p-2 align-top">
+                        {row.is_correction
+                          ? `更正｜来源 ${row.correction_of_code || row.correction_of}`
+                          : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+          {rows.length && evidence.confirmed_basis_count === 0 ? (
+            <p role="note" className="text-sm text-amber-600">
+              该付款申请关联的计量记录中尚无已确认计量，不存在可核实的已确认计量依据。
+            </p>
+          ) : null}
+        </>
+      ) : null}
+    </section>
   );
 }
 

@@ -27,6 +27,7 @@ const apiMocks = vi.hoisted(() => ({
   disableSubcontractParty: vi.fn(),
   getSubcontractArchive: vi.fn(),
   getSubcontractContractTotals: vi.fn(),
+  getSubcontractPaymentEvidence: vi.fn(),
   getSubcontractOverview: vi.fn(),
   getSubcontractStatistics: vi.fn(),
   listProjects: vi.fn(),
@@ -86,6 +87,60 @@ const SECTION_NAMES = [
 
 function envelope<T>(data: T) {
   return { data };
+}
+
+/** 付款计量依据追溯默认夹具：一条已确认计量作为依据。 */
+function paymentEvidence(
+  paymentId: string,
+  override: Record<string, unknown> = {},
+) {
+  return {
+    payment_id: paymentId,
+    payment_code: "SUB-PAY-001",
+    project_id: "p1",
+    contract_id: "contract-1",
+    contract_code: "SUB-C-001",
+    contract_name: "主体施工分包合同",
+    party_name: "华建分包",
+    term_name: "进度款",
+    amount: "50000.00",
+    net_amount: "48000.00",
+    status: "draft",
+    apply_date: "2026-12-01",
+    measurement_count: 1,
+    confirmed_basis_count: 1,
+    unresolved_count: 0,
+    correction_count: 0,
+    has_confirmed_basis: true,
+    source_linked: true,
+    measurements: [
+      {
+        measurement_id: "measurement-1",
+        measurement_code: "SUB-M-001",
+        contract_id: "contract-1",
+        item_id: "item-1",
+        item_code: "BOQ-001",
+        item_name: "土方开挖",
+        unit: "m3",
+        wbs_task_id: "wbs-1",
+        period: "2026-11",
+        declared_date: "2026-11-30",
+        declared_quantity: "100.000",
+        reviewed_quantity: "100.000",
+        confirmed_quantity: "100.000",
+        confirmed_amount: "50000.00",
+        status: "confirmed",
+        is_confirmed_basis: true,
+        correction_of: null,
+        correction_of_code: "",
+        is_correction: false,
+        resolved: true,
+        note: "",
+      },
+    ],
+    traceability: "付款申请关联 1 条计量记录，其中 1 条为已确认计量依据",
+    ...override,
+  };
 }
 
 function createdEntity() {
@@ -532,6 +587,7 @@ function setDefaults() {
     ]),
   );
   setProjectReadData("p1");
+  apiMocks.getSubcontractPaymentEvidence.mockResolvedValue(envelope(paymentEvidence("payment-1")));
 
   const writeMocks = [
     apiMocks.actionSubcontractEntry,
@@ -1220,5 +1276,242 @@ describe("SubcontractWorkspace", () => {
     expect(apiMocks.createSubcontractParty).toHaveBeenCalledTimes(1);
     expect(submitButton).toBeDisabled();
     expect(submitButton.textContent).toContain("提交中…");
+  });
+
+  it("选择付款申请后展示计量依据追溯（合同、清单、WBS、期间、已确认）", async () => {
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const select = within(panel).getByLabelText("选择付款申请");
+    fireEvent.change(select, { target: { value: "payment-1" } });
+
+    const region = within(panel).getByRole("region", { name: "付款计量依据追溯" });
+    await waitFor(() =>
+      expect(region.textContent ?? "").toContain("SUB-M-001"),
+    );
+    const text = region.textContent ?? "";
+    expect(text).toContain("SUB-C-001");
+    expect(text).toContain("主体施工分包合同");
+    expect(text).toContain("华建分包");
+    expect(text).toContain("BOQ-001");
+    expect(text).toContain("土方开挖");
+    expect(text).toContain("wbs-1");
+    expect(text).toContain("2026-11");
+    expect(text).toContain("50000.00");
+    expect(text).toContain("已确认计量依据");
+    expect(apiMocks.getSubcontractPaymentEvidence).toHaveBeenCalledWith("p1", "payment-1");
+  });
+
+  it("付款计量依据追溯只读，不提供编辑或审批入口", async () => {
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    fireEvent.change(within(panel).getByLabelText("选择付款申请"), {
+      target: { value: "payment-1" },
+    });
+    const region = within(panel).getByRole("region", { name: "付款计量依据追溯" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("SUB-M-001"));
+    expect(within(region).queryByRole("button", { name: /批准|驳回|确认支付/ })).toBeNull();
+    expect(within(region).queryByRole("form")).toBeNull();
+  });
+
+  it("未关联来源时展示“来源未关联”", async () => {
+    apiMocks.getSubcontractPaymentEvidence.mockResolvedValue(
+      envelope(
+        paymentEvidence("payment-1", {
+          measurement_count: 0,
+          confirmed_basis_count: 0,
+          has_confirmed_basis: false,
+          source_linked: false,
+          measurements: [],
+          traceability: "付款申请未登记来源计量记录，来源未关联",
+        }),
+      ),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    fireEvent.change(within(panel).getByLabelText("选择付款申请"), {
+      target: { value: "payment-1" },
+    });
+    const region = within(panel).getByRole("region", { name: "付款计量依据追溯" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("来源未关联"));
+  });
+
+  it("计量未确认时展示为非已确认依据", async () => {
+    apiMocks.getSubcontractPaymentEvidence.mockResolvedValue(
+      envelope(
+        paymentEvidence("payment-1", {
+          confirmed_basis_count: 0,
+          has_confirmed_basis: false,
+          traceability: "付款申请已登记来源计量记录，但其中没有已确认计量",
+          measurements: [
+            {
+              ...paymentEvidence("payment-1").measurements[0],
+              status: "submitted",
+              is_confirmed_basis: false,
+              confirmed_quantity: "0.000",
+              confirmed_amount: "0.00",
+            },
+          ],
+        }),
+      ),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    fireEvent.change(within(panel).getByLabelText("选择付款申请"), {
+      target: { value: "payment-1" },
+    });
+    const region = within(panel).getByRole("region", { name: "付款计量依据追溯" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("SUB-M-001"));
+    const text = region.textContent ?? "";
+    expect(text).toContain("非已确认依据");
+    expect(text).toContain("未确认");
+    expect(text).toContain("尚无已确认计量");
+  });
+
+  it("更正计量展示来源关联", async () => {
+    apiMocks.getSubcontractPaymentEvidence.mockResolvedValue(
+      envelope(
+        paymentEvidence("payment-1", {
+          measurement_count: 2,
+          correction_count: 1,
+          traceability: "存在 1 条更正计量记录，需结合原记录核对",
+          measurements: [
+            ...paymentEvidence("payment-1").measurements,
+            {
+              ...paymentEvidence("payment-1").measurements[0],
+              measurement_id: "measurement-2",
+              measurement_code: "SUB-M-002",
+              is_correction: true,
+              correction_of: "measurement-1",
+              correction_of_code: "SUB-M-001",
+            },
+          ],
+        }),
+      ),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    fireEvent.change(within(panel).getByLabelText("选择付款申请"), {
+      target: { value: "payment-1" },
+    });
+    const region = within(panel).getByRole("region", { name: "付款计量依据追溯" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("SUB-M-002"));
+    expect(region.textContent ?? "").toContain("更正｜来源 SUB-M-001");
+  });
+
+  it("无法核实来源时明确标记", async () => {
+    apiMocks.getSubcontractPaymentEvidence.mockResolvedValue(
+      envelope(
+        paymentEvidence("payment-1", {
+          unresolved_count: 1,
+          measurements: [
+            {
+              ...paymentEvidence("payment-1").measurements[0],
+              measurement_id: "sms_missing",
+              measurement_code: "",
+              status: "unresolved",
+              is_confirmed_basis: false,
+              resolved: false,
+              note: "来源计量记录不存在，无法核实",
+            },
+          ],
+        }),
+      ),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    fireEvent.change(within(panel).getByLabelText("选择付款申请"), {
+      target: { value: "payment-1" },
+    });
+    const region = within(panel).getByRole("region", { name: "付款计量依据追溯" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("无法核实"));
+    expect(region.textContent ?? "").toContain("来源计量记录不存在");
+  });
+
+  it("未选择付款申请时提示选择", async () => {
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const region = within(panel).getByRole("region", { name: "付款计量依据追溯" });
+    expect(region.textContent ?? "").toContain("请选择付款申请查看计量依据追溯");
+  });
+
+  it("查询失败时展示错误与重试，重试后成功", async () => {
+    apiMocks.getSubcontractPaymentEvidence.mockRejectedValueOnce(new Error("追溯查询失败"));
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    fireEvent.change(within(panel).getByLabelText("选择付款申请"), {
+      target: { value: "payment-1" },
+    });
+    const region = within(panel).getByRole("region", { name: "付款计量依据追溯" });
+    expect(await within(region).findByText(/追溯查询失败/)).toBeInTheDocument();
+
+    apiMocks.getSubcontractPaymentEvidence.mockResolvedValue(
+      envelope(paymentEvidence("payment-1")),
+    );
+    fireEvent.click(within(region).getByRole("button", { name: "重试查询付款计量依据" }));
+    await waitFor(() => expect(region.textContent ?? "").toContain("SUB-M-001"));
+  });
+
+  it("付款切换时迟到响应不覆盖当前选择", async () => {
+    // 第一次查询挂起，第二次立即返回；释放第一次后不应覆盖第二次结果
+    const data = setProjectReadData("p1");
+    apiMocks.listSubcontractPayments.mockResolvedValue(
+      envelope([
+        ...data.payments,
+        {
+          ...data.payments[0],
+          id: "payment-2",
+          code: "SUB-PAY-002",
+        },
+      ]),
+    );
+    let releaseFirst: (() => void) | undefined;
+    apiMocks.getSubcontractPaymentEvidence
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseFirst = () =>
+              resolve(envelope(paymentEvidence("payment-1")));
+          }),
+      )
+      .mockResolvedValueOnce(
+        envelope(
+          paymentEvidence("payment-2", {
+            payment_id: "payment-2",
+            measurement_count: 0,
+            confirmed_basis_count: 0,
+            has_confirmed_basis: false,
+            source_linked: false,
+            measurements: [],
+            traceability: "付款申请未登记来源计量记录，来源未关联",
+          }),
+        ),
+      );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const select = within(panel).getByLabelText("选择付款申请");
+    fireEvent.change(select, { target: { value: "payment-1" } });
+    fireEvent.change(select, { target: { value: "payment-2" } });
+    const region = within(panel).getByRole("region", { name: "付款计量依据追溯" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("来源未关联"));
+    releaseFirst?.();
+    await waitFor(() => expect(region.textContent ?? "").not.toContain("SUB-M-001"));
+  });
+
+  it("项目切换时清空付款计量依据选择", async () => {
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    fireEvent.change(within(panel).getByLabelText("选择付款申请"), {
+      target: { value: "payment-1" },
+    });
+    const region = within(panel).getByRole("region", { name: "付款计量依据追溯" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("SUB-M-001"));
+
+    setProjectReadData("p2");
+    fireEvent.change(screen.getByLabelText("选择项目"), { target: { value: "p2" } });
+    await waitFor(() => expect(apiMocks.getSubcontractOverview).toHaveBeenCalledWith("p2"));
+    const nextPanel = openTab("付款申请与应付台账");
+    const next = within(nextPanel).getByRole("region", { name: "付款计量依据追溯" });
+    expect(next.textContent ?? "").not.toContain("SUB-M-001");
+    expect(next.textContent ?? "").toContain("请选择付款申请查看计量依据追溯");
   });
 });

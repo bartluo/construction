@@ -11284,6 +11284,53 @@ export type SubcontractPayment = {
   updated_at: string;
 };
 
+export type SubcontractPaymentEvidenceMeasurement = {
+  measurement_id: string;
+  measurement_code: string;
+  contract_id: string;
+  item_id: string;
+  item_code: string;
+  item_name: string;
+  unit: string;
+  wbs_task_id: string | null;
+  period: string;
+  declared_date: string | null;
+  declared_quantity: string;
+  reviewed_quantity: string;
+  confirmed_quantity: string;
+  confirmed_amount: string;
+  status: string;
+  is_confirmed_basis: boolean;
+  correction_of: string | null;
+  correction_of_code: string;
+  is_correction: boolean;
+  resolved: boolean;
+  note: string;
+};
+
+export type SubcontractPaymentEvidence = {
+  payment_id: string;
+  payment_code: string;
+  project_id: string;
+  contract_id: string;
+  contract_code: string;
+  contract_name: string;
+  party_name: string;
+  term_name: string;
+  amount: string;
+  net_amount: string;
+  status: string;
+  apply_date: string;
+  measurement_count: number;
+  confirmed_basis_count: number;
+  unresolved_count: number;
+  correction_count: number;
+  has_confirmed_basis: boolean;
+  source_linked: boolean;
+  measurements: SubcontractPaymentEvidenceMeasurement[];
+  traceability: string;
+};
+
 export type SubcontractRelation = {
   id: string;
   project_id: string;
@@ -11992,6 +12039,12 @@ export function reviewSubcontractPayment(
     `${subcontractPath(projectId)}/payments/${encodeURIComponent(paymentId)}/review`,
     "POST",
     input,
+  );
+}
+
+export function getSubcontractPaymentEvidence(projectId: string, paymentId: string) {
+  return apiGetEnvelope<SubcontractPaymentEvidence>(
+    `${subcontractPath(projectId)}/payments/${encodeURIComponent(paymentId)}/evidence`,
   );
 }
 
