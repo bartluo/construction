@@ -1227,6 +1227,35 @@ export function SubcontractPaymentSection(props: DataSectionProps) {
 function PaymentLedgerSection(
   props: DataSectionProps & { contract: ReturnType<typeof contractControl> },
 ) {
+  // 已选计量依据：仅允许选择当前付款合同下已确认的计量记录
+  const [selectedMeasurementIds, setSelectedMeasurementIds] = useState<string[]>([]);
+  const fixedContractId = props.contract.fixed?.contract_id;
+  const fixedContract = fixedContractId === undefined ? "" : String(fixedContractId);
+  const resolveContractId = (value: unknown) => fixedContract || String(value ?? "");
+
+  useEffect(() => {
+    // 项目切换时清空已选计量依据，避免跨项目残留
+    setSelectedMeasurementIds([]);
+  }, [props.projectId]);
+
+  function confirmedMeasurements(contractId: string) {
+    if (!contractId) return [];
+    return props.data.measurements.filter(
+      (item) => item.contract_id === contractId && item.status === "confirmed",
+    );
+  }
+
+  function toggleMeasurement(contractId: string, measurementId: string, checked: boolean) {
+    const allowed = new Set(
+      confirmedMeasurements(contractId).map((item) => item.id),
+    );
+    if (!allowed.has(measurementId)) return;
+    setSelectedMeasurementIds((current) => {
+      if (checked) return current.includes(measurementId) ? current : [...current, measurementId];
+      return current.filter((id) => id !== measurementId);
+    });
+  }
+
   const columns: ResourceColumn<(typeof props.data.payments)[number]>[] = [
     { key: "code", header: "申请编号" },
     {
@@ -1256,8 +1285,51 @@ function PaymentLedgerSection(
       error={props.error}
       onRetry={props.onRetry}
       createLabel="新增付款申请"
-      create={(values) =>
-        props.run(
+      renderFields={(values) => {
+        const contractId = resolveContractId(values.contract_id);
+        const available = confirmedMeasurements(contractId);
+        // 合同切换后清除不属于当前合同的已选计量，禁止跨合同残留
+        const availableIds = new Set(available.map((item) => item.id));
+        const checkedIds = selectedMeasurementIds.filter((id) => availableIds.has(id));
+        return (
+          <fieldset className="space-y-1 rounded border p-2 text-sm">
+            <legend className="px-1 text-muted-foreground">计量依据（本合同已确认计量）</legend>
+            {available.length ? (
+              available.map((item) => (
+                <label key={item.id} className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    aria-label={`计量依据-${item.code}`}
+                    checked={checkedIds.includes(item.id)}
+                    disabled={props.saving}
+                    onChange={(event) =>
+                      toggleMeasurement(contractId, item.id, event.target.checked)
+                    }
+                  />
+                  <span>
+                    {item.code}｜{item.item_code}｜{item.period}｜确认金额{" "}
+                    {moneyOrZero(item.confirmed_amount)}
+                  </span>
+                </label>
+              ))
+            ) : (
+              <p className="text-muted-foreground">当前合同暂无已确认计量记录</p>
+            )}
+            {checkedIds.length === 0 ? (
+              <p role="note" className="text-amber-600">
+                未选择计量依据：该付款申请将不会登记计量来源，追溯面板会显示“来源未关联”。
+              </p>
+            ) : null}
+          </fieldset>
+        );
+      }}
+      create={(values) => {
+        const contractId = resolveContractId(values.contract_id);
+        const availableIds = new Set(
+          confirmedMeasurements(contractId).map((item) => item.id),
+        );
+        const measurementIds = selectedMeasurementIds.filter((id) => availableIds.has(id));
+        return props.run(
           () =>
             createSubcontractPayment(props.projectId, {
               contract_id: str(values.contract_id),
@@ -1265,15 +1337,19 @@ function PaymentLedgerSection(
               amount: str(values.amount),
               apply_date: str(values.apply_date),
               applicant: str(values.applicant),
+              measurement_ids: measurementIds,
               retention_deduction: str(values.retention_deduction),
               bond_deduction: str(values.bond_deduction),
               advance_deduction: str(values.advance_deduction),
               other_deduction: str(values.other_deduction),
               note: str(values.note),
+            }).then((result) => {
+              setSelectedMeasurementIds([]);
+              return result;
             }),
           "付款申请已创建",
-        )
-      }
+        );
+      }}
       actions={[
         { key: "submit", label: "提交", confirmText: "确认提交付款申请？" },
         { key: "approve", label: "批准", confirmText: "确认批准付款申请？" },

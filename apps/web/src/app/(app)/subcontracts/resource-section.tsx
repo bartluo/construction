@@ -66,6 +66,11 @@ export interface ResourceSectionProps<T extends object> {
   saving?: boolean;
   error?: unknown;
   onRetry?: () => void;
+  /**
+   * 可选：在通用表单字段下方追加自定义内容（如付款计量依据多选）。
+   * 未配置时不渲染任何额外内容，不影响其他 ResourceSection。
+   */
+  renderFields?: (values: ResourceFieldValues) => ReactNode;
 }
 
 interface PendingAction<T extends object> {
@@ -233,6 +238,7 @@ export function ResourceSection<T extends object>({
   saving = false,
   error = null,
   onRetry,
+  renderFields,
 }: ResourceSectionProps<T>) {
   const [formValues, setFormValues] = useState<ResourceFieldValues>(() =>
     initialValues(fields, fixed),
@@ -328,6 +334,7 @@ export function ResourceSection<T extends object>({
               setFormError("");
             }}
           />
+          {renderFields ? renderFields(formValues) : null}
           {formError ? (
             <p role="alert" className="text-sm text-destructive">
               {formError}
