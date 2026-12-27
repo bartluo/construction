@@ -27,7 +27,7 @@ from app.core.config import get_settings
 from app.core.exceptions import BusinessRuleError
 from app.main import create_app
 from app.modules.cost import Expense
-from app.modules.subcontract import SubcontractPayment
+from app.modules.subcontract import SubcontractContract, SubcontractParty, SubcontractPayment
 from app.modules.subcontract_cost import (
     REASON_INACTIVE_SUBJECT,
     REASON_NO_SUBCONTRACT_SUBJECT,
@@ -942,6 +942,211 @@ def test_fingerprint_ignores_unrelated_fields() -> None:
 
     assert source_fingerprint(payment) == source_fingerprint(same)
     assert source_fingerprint(payment) != source_fingerprint(changed)
+
+
+# ---------------- 5. 合同与分包单位来源变更（FIX-01） ----------------
+
+
+def _setup_converted(
+    client: TestClient, project_id: str
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """建立并转换一条付款，返回 (合同, 付款, 转换记录)。"""
+    _seed_subjects(client, project_id)
+    contract, _ = _setup_contract(client, project_id)
+    payment = _paid_payment(client, project_id, contract["id"])
+    record = _data(_convert(client, project_id, payment["id"]), 201)["record"]
+    return contract, payment, record
+
+
+def _contract_state(app: Any, project_id: str, contract_id: str) -> Any:
+    return app.state.subcontract_repository._pd(project_id).contracts[contract_id]
+
+
+def _party_state(app: Any, project_id: str, party_id: str) -> Any:
+    return app.state.subcontract_repository._pd(project_id).parties[party_id]
+
+
+def _assert_source_changed(
+    app: Any, client: TestClient, project_id: str, payment_id: str, record: dict[str, Any]
+) -> None:
+    """来源变更后：预览与转换记录均标记，成本支出与历史快照均不被改写，重转返回 409。"""
+    before_expense = _data(
+        client.get(_cost_module_url(project_id, f"/expenses/{record['expense_id']}"))
+    )
+
+    row = _row(_preview(client, project_id), payment_id)
+    assert row["status"] == "source_changed"
+    assert row["source_changed"] is True
+    assert row["converted"] is True
+
+    conversions = _data(client.get(_cost_url(project_id, "/conversions")))
+    assert conversions[0]["source_changed"] is True
+
+    # 不修改已生成成本支出
+    after_expense = _data(
+        client.get(_cost_module_url(project_id, f"/expenses/{record['expense_id']}"))
+    )
+    assert after_expense == before_expense
+    assert after_expense["amount"] == record["net_amount"]
+    assert after_expense["status"] == "draft"
+
+    # 不修改历史转换快照
+    assert conversions[0] == {**record, "source_changed": True}
+
+    # 来源变更后不能再次转换
+    message = _error(_convert(client, project_id, payment_id, request_id="req-again"), 409)
+    assert "来源已变更" in message
+    assert len(_expenses(client, project_id)) == 1
+
+
+def test_contract_name_change_marks_source_changed(
+    app: Any, client: TestClient, project_id: str
+) -> None:
+    contract, payment, record = _setup_converted(client, project_id)
+    assert record["source_changed"] is False
+
+    with app.state.subcontract_repository._lock:
+        _contract_state(app, project_id, contract["id"]).name = "主体施工分包合同（修订）"
+
+    _assert_source_changed(app, client, project_id, payment["id"], record)
+
+
+def test_contract_code_change_marks_source_changed(
+    app: Any, client: TestClient, project_id: str
+) -> None:
+    contract, payment, record = _setup_converted(client, project_id)
+
+    with app.state.subcontract_repository._lock:
+        _contract_state(app, project_id, contract["id"]).code = "SCT-REVISED"
+
+    _assert_source_changed(app, client, project_id, payment["id"], record)
+
+
+def test_contract_party_change_marks_source_changed(
+    app: Any, client: TestClient, project_id: str
+) -> None:
+    contract, payment, record = _setup_converted(client, project_id)
+    other_party = _data(
+        client.post(
+            _sub_url(project_id, "/parties"),
+            json={"name": "另一分包单位", "credit_code": "91310115MA1K000099"},
+        ),
+        201,
+    )
+
+    with app.state.subcontract_repository._lock:
+        _contract_state(app, project_id, contract["id"]).party_id = other_party["id"]
+
+    _assert_source_changed(app, client, project_id, payment["id"], record)
+
+
+def test_party_name_change_marks_source_changed(
+    app: Any, client: TestClient, project_id: str
+) -> None:
+    contract, payment, record = _setup_converted(client, project_id)
+
+    # 分包单位名称可通过真实 PATCH 接口修改
+    _data(
+        client.patch(
+            _sub_url(project_id, f"/parties/{contract['party_id']}"),
+            json={"name": "华建分包（更名）"},
+        )
+    )
+
+    _assert_source_changed(app, client, project_id, payment["id"], record)
+
+
+def test_party_code_change_marks_source_changed(
+    app: Any, client: TestClient, project_id: str
+) -> None:
+    contract, payment, record = _setup_converted(client, project_id)
+
+    with app.state.subcontract_repository._lock:
+        _party_state(app, project_id, contract["party_id"]).code = "SPU-REVISED"
+
+    _assert_source_changed(app, client, project_id, payment["id"], record)
+
+
+def test_party_deleted_marks_source_changed(
+    app: Any, client: TestClient, project_id: str
+) -> None:
+    contract, payment, record = _setup_converted(client, project_id)
+
+    with app.state.subcontract_repository._lock:
+        app.state.subcontract_repository._pd(project_id).parties.pop(contract["party_id"])
+
+    _assert_source_changed(app, client, project_id, payment["id"], record)
+
+
+def test_contract_deleted_marks_source_changed(
+    app: Any, client: TestClient, project_id: str
+) -> None:
+    contract, payment, record = _setup_converted(client, project_id)
+
+    with app.state.subcontract_repository._lock:
+        app.state.subcontract_repository._pd(project_id).contracts.pop(contract["id"])
+
+    _assert_source_changed(app, client, project_id, payment["id"], record)
+
+
+def test_unrelated_field_changes_do_not_mark_source_changed(
+    app: Any, client: TestClient, project_id: str
+) -> None:
+    contract, payment, _record = _setup_converted(client, project_id)
+    now = datetime.now(UTC)
+
+    with app.state.subcontract_repository._lock:
+        _contract_state(app, project_id, contract["id"]).note = "合同备注变化"
+        _contract_state(app, project_id, contract["id"]).updated_at = now + timedelta(days=3)
+        _party_state(app, project_id, contract["party_id"]).note = "分包单位备注变化"
+        _party_state(app, project_id, contract["party_id"]).contact = "新联系人"
+        _party_state(app, project_id, contract["party_id"]).updated_at = now + timedelta(days=3)
+        repo_pd = app.state.subcontract_repository._pd(project_id)
+        repo_pd.payments[payment["id"]].note = "付款备注变化"
+        repo_pd.payments[payment["id"]].updated_at = now + timedelta(days=3)
+
+    row = _row(_preview(client, project_id), payment["id"])
+    assert row["status"] == "already_converted"
+    assert row["source_changed"] is False
+    assert _data(client.get(_cost_url(project_id, "/conversions")))[0]["source_changed"] is False
+
+
+def test_fingerprint_covers_contract_and_party() -> None:
+    """单元层：合同与分包单位关键字段变化都改变指纹，备注不改变指纹。"""
+    now = datetime.now(UTC)
+    contract = SubcontractContract.model_construct(
+        id="sct_1", code="SCT-001", name="合同", party_id="spu_1", note="", updated_at=now
+    )
+    party = SubcontractParty.model_construct(id="spu_1", code="SPU-001", name="分包", note="")
+    payment = SubcontractPayment(
+        id="spy_1",
+        project_id="p1",
+        contract_id="sct_1",
+        code="SPY-0001",
+        amount=Decimal("100.00"),
+        apply_date=now.date(),
+        net_amount=Decimal("100.00"),
+        status="paid",
+        paid_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    base = source_fingerprint(payment, contract, party)
+
+    assert source_fingerprint(payment, contract.model_copy(update={"note": "x"}), party) == base
+    assert (
+        source_fingerprint(payment, contract, party.model_copy(update={"note": "x"})) == base
+    )
+    assert source_fingerprint(payment, contract.model_copy(update={"name": "改"}), party) != base
+    assert source_fingerprint(payment, contract.model_copy(update={"code": "改"}), party) != base
+    assert (
+        source_fingerprint(payment, contract.model_copy(update={"party_id": "改"}), party) != base
+    )
+    assert source_fingerprint(payment, contract, party.model_copy(update={"name": "改"})) != base
+    assert source_fingerprint(payment, contract, party.model_copy(update={"code": "改"})) != base
+    assert source_fingerprint(payment, None, None) != base
+    assert source_fingerprint(payment, contract, None) != base
+    assert source_fingerprint(payment, None, party) != base
 
 
 def test_delete_expense_guard_rejects_confirmed(

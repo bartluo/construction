@@ -139,17 +139,46 @@ def _parse_paid_on(paid_at: datetime) -> date:
     return paid_at.date()
 
 
-def source_fingerprint(payment: SubcontractPayment) -> str:
-    """付款来源指纹：只覆盖影响成本事实的关键字段，金额按分规范化。"""
-    payload: dict[str, object] = {}
-    for name in _FINGERPRINT_FIELDS:
-        value = getattr(payment, name)
-        if isinstance(value, Decimal):
-            payload[name] = str(_money(value))
-        elif isinstance(value, datetime):
-            payload[name] = value.isoformat()
-        else:
-            payload[name] = value
+# 参与来源指纹的合同 / 分包单位字段：只覆盖影响成本事实归属与展示的关键项，
+# 备注、更新时间等无关字段不纳入，避免无意义的来源变更告警。
+_CONTRACT_FINGERPRINT_FIELDS: tuple[str, ...] = ("id", "code", "name", "party_id")
+_PARTY_FINGERPRINT_FIELDS: tuple[str, ...] = ("id", "code", "name")
+
+
+def _normalize(value: object) -> object:
+    if isinstance(value, Decimal):
+        return str(_money(value))
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def source_fingerprint(
+    payment: SubcontractPayment,
+    contract: SubcontractContract | None = None,
+    party: SubcontractParty | None = None,
+) -> str:
+    """来源指纹：覆盖付款、合同、分包单位三处影响成本事实的关键字段。
+
+    付款、合同、分包单位必须在同一时点读取后一起传入；任一对象不存在时对应分组为
+    ``null``，因此“来源被删除”同样会改变指纹。金额按分规范化。
+    """
+    payload: dict[str, object] = {
+        "payment": {name: _normalize(getattr(payment, name)) for name in _FINGERPRINT_FIELDS},
+        "contract": (
+            None
+            if contract is None
+            else {
+                name: _normalize(getattr(contract, name))
+                for name in _CONTRACT_FINGERPRINT_FIELDS
+            }
+        ),
+        "party": (
+            None
+            if party is None
+            else {name: _normalize(getattr(party, name)) for name in _PARTY_FINGERPRINT_FIELDS}
+        ),
+    }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -373,7 +402,7 @@ class InMemorySubcontractCostConversionRepository:
             payment = self._payment_or_404(project_id, data.payment_id)
             existing = self._find_by_payment(project_id, payment.id)
             if existing is not None:
-                if source_fingerprint(payment) != existing.source_fingerprint:
+                if self._current_fingerprint(project_id, payment) != existing.source_fingerprint:
                     raise ConflictError(REASON_ALREADY_CONVERTED_AFTER_CHANGE)
                 raise ConflictError(REASON_ALREADY_CONVERTED)
             contract, party = self._links(project_id, payment)
@@ -384,7 +413,7 @@ class InMemorySubcontractCostConversionRepository:
             subject = self._subcontract_subject(project_id)
             assert payment.paid_at is not None
             spent_on = _parse_paid_on(payment.paid_at)
-            fingerprint = source_fingerprint(payment)
+            fingerprint = source_fingerprint(payment, contract, party)
             expense = self._costs.create_expense(
                 project_id,
                 ExpenseInput(
@@ -478,8 +507,29 @@ class InMemorySubcontractCostConversionRepository:
             ),
             None,
         )
-        changed = current is None or source_fingerprint(current) != record.source_fingerprint
+        changed = (
+            current is None
+            or self._current_fingerprint(project_id, current) != record.source_fingerprint
+        )
         return record.model_copy(update={"source_changed": changed}, deep=True)
+
+    def _current_fingerprint(
+        self, project_id: str, payment: SubcontractPayment
+    ) -> str:
+        """重新读取当前合同与分包单位后重算指纹；合同/分包单位缺失时对应分组为 null。"""
+        contracts = {item.id: item for item in self._subcontracts.list_contracts(project_id)}
+        contract = contracts.get(payment.contract_id)
+        party = None
+        if contract is not None:
+            party = next(
+                (
+                    item
+                    for item in self._subcontracts.list_parties(project_id)
+                    if item.id == contract.party_id
+                ),
+                None,
+            )
+        return source_fingerprint(payment, contract, party)
 
     def _payment_or_404(self, project_id: str, payment_id: str) -> SubcontractPayment:
         payment = next(
