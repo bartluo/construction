@@ -46,19 +46,29 @@
 
 固定 `status = "draft"`；不自动确认。专项测试断言 `status == "draft"`、`confirmed_at is None`。
 
-## 5. 来源指纹字段
+## 5. 来源指纹字段（FIX-01 扩展为付款 + 合同 + 分包单位）
 
 `source_fingerprint = sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")))`，
-参与字段仅覆盖影响成本事实的关键项：
+payload 分三组，只覆盖影响成本事实的关键项：
 
 ```
-contract_id, term_name, amount,
-retention_deduction, bond_deduction, advance_deduction, other_deduction,
-net_amount, status, paid_at, payment_reference, measurement_ids
+payment:  contract_id, term_name, amount,
+          retention_deduction, bond_deduction, advance_deduction, other_deduction,
+          net_amount, status, paid_at, payment_reference, measurement_ids
+contract: id, code, name, party_id
+party:    id, code, name
 ```
 
-金额按分规范化为字符串、`datetime` 用 `isoformat()`，避免浮点与序列化差异。
-备注、更新时间等不影响成本事实的字段**不参与**指纹（专项测试断言备注变化不改指纹）。
+- 金额按分规范化为字符串、`datetime` 用 `isoformat()`，避免浮点与序列化差异。
+- 合同 / 分包单位不存在时对应分组为 `null`，因此**来源被删除同样改变指纹**。
+- 转换时付款、合同、分包单位在同一把 `RLock` 临界区内连续读取，用同一时点数据生成指纹；
+  查询转换记录时重新读取当前三份记录并重算指纹。
+- 备注、联系人、更新时间等不影响成本事实的字段**不参与**指纹，避免无意义的来源变更告警。
+
+任一情况均返回 `source_changed = true`：付款不存在 / 合同不存在 / 分包单位不存在 /
+付款关联合同变化 / 合同关键字段变化 / 分包单位关键字段变化 / 付款原有指纹字段变化。
+该标记仍然只是**派生显示**：不修改历史快照、不修改已生成成本支出、不修改付款记录，
+已转换付款再次转换仍返回 409。
 
 ## 6. 转换记录保存的完整来源快照
 
@@ -68,7 +78,7 @@ advance_deduction, other_deduction, net_amount, paid_at, payment_reference, meas
 spent_on, expense_id, expense_code, expense_status, subject_id, subject_code, subject_name,
 source_fingerprint, source_changed, note, created_at`
 
-快照不可变：查询转换记录时重新读取当前付款并重算指纹，只把 `source_changed` 作为**派生视图**
+快照不可变：查询转换记录时重新读取当前付款、合同、分包单位并重算指纹，只把 `source_changed` 作为**派生视图**
 返回，不写回历史快照。
 
 ## 7. 幂等和并发实现
@@ -100,7 +110,7 @@ except Exception:
 
 ## 9. 来源变更检测
 
-查询转换记录时重算指纹；不一致（含付款被删除）则：
+查询转换记录时重新读取当前付款、合同、分包单位并重算指纹；不一致则：
 
 - 预览行 `status = "source_changed"`、`source_changed = true`、`reason` 明确提示「请通过成本更正流程处理差异」；
 - **不修改**已生成成本支出、**不删除**历史转换记录、**不允许**再次转换同一付款（409）；
@@ -151,9 +161,17 @@ except Exception:
 | 金额与日期 | `test_uses_net_amount_not_amount`；`test_deductions_kept_as_snapshot_without_double_counting`；`test_spent_on_equals_paid_at_date`；`test_missing_paid_at_never_falls_back_to_apply_date`；`test_decimal_precision_and_round_half_up`；`test_payment_source_not_modified` |
 | 幂等并发 | `test_duplicate_conversion_rejected`；`test_same_request_id_replay_returns_original`；`test_same_request_id_different_payload_rejected`；`test_concurrent_same_request_id_creates_once`；`test_concurrent_different_request_ids_create_once`；`test_failure_appending_record_rolls_back_expense`（故障注入） |
 | 来源与隔离 | `test_source_change_marks_source_changed`；`test_source_change_does_not_touch_expense`；`test_source_change_blocks_reconversion`；`test_cross_project_payment_rejected`；`test_project_isolation`；`test_conversion_keeps_full_source_snapshot` |
+| FIX-01 合同/分包单位来源变更 | `test_contract_name_change_marks_source_changed`；`test_contract_code_change_marks_source_changed`；`test_contract_party_change_marks_source_changed`；`test_party_name_change_marks_source_changed`（经真实 PATCH 接口）；`test_party_code_change_marks_source_changed`；`test_party_deleted_marks_source_changed`；`test_contract_deleted_marks_source_changed`；`test_unrelated_field_changes_do_not_mark_source_changed`（备注/联系人/更新时间不触发）；`test_fingerprint_covers_contract_and_party`（单元层字段覆盖） |
 | 其他 | `test_expense_is_draft_and_not_confirmed`；`test_request_body_rejects_extra_fields`；`test_preview_filter_by_contract`；`test_unknown_project_returns_404`；`test_fingerprint_ignores_unrelated_fields`；`test_delete_expense_guard_rejects_confirmed` |
 
-**结果：36 passed**
+**结果：45 passed**（FIX-01 新增 9 项）
+
+FIX-01 的每项来源变更测试都断言同一组不变量：预览与转换记录 `source_changed=true`、
+已生成成本支出不变、历史转换快照不被改写、再次转换返回 409 且不产生第二条支出。
+
+**修复有效性验证**：临时回退 `subcontract_cost.py` 到修复前版本后，上述 9 项中
+有 8 项失败（单元层指纹测试在旧签名下也失败），恢复修复后全部通过——
+证明这些测试确实覆盖了本次缺陷，而非在旧实现上自然通过。
 
 ### 12.2 前端专项 `apps/web/tests/components/subcontract-workspace.test.tsx`（真实 React 组件交互）
 
@@ -169,16 +187,17 @@ except Exception:
 10. 空状态；
 11. 项目切换清空旧数据、迟到响应不污染新项目。
 
-**结果：该文件 43 passed（原有 33 项 + 本轮新增 10 项）**
+**结果：该文件 43 passed（原有 33 项 + 041 新增 10 项；FIX-01 无前端改动）**
+
 ### 12.3 真实执行汇总
 
 | 检查 | 命令 | 结果 |
 | --- | --- | --- |
-| 后端 041 专项 | `pytest tests/test_subcontract_cost_integration_041.py` | 36 passed |
+| 后端 041 专项 | `pytest tests/test_subcontract_cost_integration_041.py` | 45 passed |
 | 分包模块回归 | `pytest tests/test_subcontract.py tests/test_subcontract_payment_evidence_040.py` | passed |
 | 劳务转成本回归 | `pytest tests/test_labor_cost_integration.py` | passed |
 | 成本模块回归 | `pytest tests/test_cost.py` | passed（上述回归合计 110 passed） |
-| 后端全量 | `pytest tests --ignore=test_b1_database --ignore=test_infra_connections --deselect test_health::test_readiness_checks_real_dependencies` | 1444 passed, 1 deselected |
+| 后端全量 | `pytest tests --ignore=test_b1_database --ignore=test_infra_connections --deselect test_health::test_readiness_checks_real_dependencies` | 1453 passed, 1 deselected |
 | Ruff | `ruff check app tests` | All checks passed |
 | Mypy | `mypy app` | no issues found in 74 source files |
 | 前端专项 | `vitest run tests/components/subcontract-workspace.test.tsx` | 43 passed |
@@ -192,18 +211,22 @@ except Exception:
 | 用途 | SHA |
 | --- | --- |
 | 功能提交 `feat(subcontract): convert paid payments to cost drafts` | `65c0d37cabd08b95d6470ac3726a546d63c38aac` |
+| FIX-01 功能修复 `fix(subcontract): detect contract and party source changes` | `95d74f80ad13ccf68c2732355fb6ee9742df2123` |
 | 基线 | `c5a3c847dfc304147879fc8d3a50d88812455a6e` |
 
 ## 14. CI
 
-| 流水线 | Run ID | Job | 结果 |
-| --- | --- | --- | --- |
-| backend-ci | 52075284740 | api-test | success |
-| backend-ci | 52075284740 | worker-test | success |
-| backend-ci | 52075284740 | compose-validate | success |
-| frontend-ci | 52075284776 | web-check | success |
+| 流水线 | Run ID | headSha | Job | 结果 |
+| --- | --- | --- | --- | --- |
+| backend-ci | 52075284740 | `65c0d37` | api-test / worker-test / compose-validate | success |
+| frontend-ci | 52075284776 | `65c0d37` | web-check | success |
+| backend-ci | 52079623046 | `95d74f8` | api-test | success |
+| backend-ci | 52079623046 | `95d74f8` | worker-test | success |
+| backend-ci | 52079623046 | `95d74f8` | compose-validate | success |
 
-两个流水线整体结论均为 `success`（headSha `65c0d37cabd08b95d6470ac3726a546d63c38aac`）。
+FIX-01 未改动前端，`frontend.yml` 仅以 `apps/web/**`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`
+与自身工作流为触发路径，因此 `95d74f8` 不触发 frontend-ci 属于预期；最近一次前端 CI
+（`52075284776`，`65c0d37`）的 web-check 为 success，前端代码自那以后无改动。
 
 ## 15. 内存数据限制与治理边界
 
