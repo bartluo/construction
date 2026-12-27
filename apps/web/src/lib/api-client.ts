@@ -10818,6 +10818,33 @@ export interface ScheduleExecutionEvidenceSafetyIssue {
   reviews: ScheduleExecutionEvidenceSafetyReview[];
 }
 
+export interface ScheduleExecutionEvidenceSubcontractMeasurement {
+  measurement_id: string;
+  measurement_code: string;
+  contract_id: string;
+  contract_code: string;
+  contract_name: string;
+  party_id: string;
+  party_name: string;
+  item_id: string;
+  item_code: string;
+  item_name: string;
+  unit: string;
+  wbs_task_id: string;
+  period: string;
+  declared_date: string;
+  declared_quantity: string;
+  reviewed_quantity: string;
+  confirmed_quantity: string;
+  confirmed_amount: string;
+  status: string;
+  is_confirmed: boolean;
+  correction_of: string | null;
+  correction_of_code: string;
+  is_correction: boolean;
+  created_at: string;
+}
+
 export interface ScheduleExecutionEvidence {
   project_id: string;
   plan_id: string;
@@ -10898,6 +10925,15 @@ export interface ScheduleExecutionEvidence {
   safety_inspections: ScheduleExecutionEvidenceSafetyInspection[];
   safety_issues: ScheduleExecutionEvidenceSafetyIssue[];
   safety_traceability: string;
+  subcontract_measurement_count: number;
+  subcontract_confirmed_measurement_count: number;
+  subcontract_pending_measurement_count: number;
+  subcontract_returned_measurement_count: number;
+  subcontract_rejected_measurement_count: number;
+  subcontract_voided_measurement_count: number;
+  subcontract_correction_count: number;
+  subcontract_measurements: ScheduleExecutionEvidenceSubcontractMeasurement[];
+  subcontract_traceability: string;
   traceability: string;
   detail_rule: string;
 }

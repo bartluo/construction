@@ -125,6 +125,8 @@ from app.modules.schedule import (
     SafetyEvidenceRectification,
     SafetyEvidenceReview,
     SiteLogEvidence,
+    SubcontractMeasurementEvidence,
+    SubcontractMeasurementEvidenceRecord,
     TestingEvidenceOrder,
     TestingEvidenceParameter,
     TestingEvidencePlan,
@@ -1503,6 +1505,83 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             issues=issue_rows,
         )
 
+    def _subcontract_measurement_evidence(
+        project_id: str, wbs_task_id: str
+    ) -> SubcontractMeasurementEvidence:
+        """按 WBS 任务读取分包工程量申报与计量记录只读快照。
+
+        严格按 measurement.project_id 与显式 measurement.wbs_task_id 精确匹配，
+        不按合同、清单、名称、部位或日期推断归属；只读取原始计量记录，不确认、
+        不更正、不改变任何计量或计划任务数据。
+        """
+        repository = getattr(app.state, "subcontract_repository", None)
+        records: list[SubcontractMeasurementEvidenceRecord] = []
+        codes: dict[str, str] = {}
+        if repository is not None:
+            measurements = [
+                item
+                for item in repository.list_measurements(project_id)
+                if item.project_id == project_id and item.wbs_task_id == wbs_task_id
+            ]
+            codes = {item.id: item.code for item in measurements}
+            contracts = {
+                item.id: item for item in repository.list_contracts(project_id)
+            }
+            parties = {
+                item.id: item for item in repository.list_parties(project_id, status=None)
+            }
+            for item in measurements:
+                contract = contracts.get(item.contract_id)
+                party_id = contract.party_id if contract is not None else ""
+                party = parties.get(party_id)
+                if party is not None:
+                    party_name = party.name
+                else:
+                    party_name = contract.party_name if contract is not None else ""
+                status = item.status
+                records.append(
+                    SubcontractMeasurementEvidenceRecord(
+                        measurement_id=item.id,
+                        measurement_code=item.code,
+                        contract_id=item.contract_id,
+                        contract_code=contract.code if contract is not None else "",
+                        contract_name=contract.name if contract is not None else "",
+                        party_id=party_id,
+                        party_name=party_name,
+                        item_id=item.item_id,
+                        item_code=item.item_code,
+                        item_name=item.item_name,
+                        unit=item.unit,
+                        wbs_task_id=item.wbs_task_id or "",
+                        period=item.period,
+                        declared_date=item.declared_date,
+                        declared_quantity=item.declared_quantity,
+                        reviewed_quantity=item.reviewed_quantity,
+                        confirmed_quantity=item.confirmed_quantity,
+                        confirmed_amount=item.confirmed_amount,
+                        status=status,
+                        is_confirmed=status == "confirmed",
+                        correction_of=item.correction_of,
+                        correction_of_code=codes.get(item.correction_of or "", ""),
+                        is_correction=item.correction_of is not None,
+                        created_at=item.created_at,
+                    )
+                )
+        records.sort(key=lambda row: (row.created_at, row.measurement_code), reverse=True)
+        statuses = [row.status for row in records]
+        return SubcontractMeasurementEvidence(
+            measurement_count=len(records),
+            confirmed_count=sum(1 for status in statuses if status == "confirmed"),
+            pending_count=sum(
+                1 for status in statuses if status in ("submitted", "reviewed", "approved")
+            ),
+            returned_count=sum(1 for status in statuses if status == "returned"),
+            rejected_count=sum(1 for status in statuses if status == "rejected"),
+            voided_count=sum(1 for status in statuses if status == "voided"),
+            correction_count=sum(1 for row in records if row.is_correction),
+            records=records,
+        )
+
     app.state.schedule_repository = InMemoryScheduleRepository(
         wbs_lookup=lambda project_id, task_id: app.state.task_repository.get(project_id, task_id),
         site_log_lookup=_site_log_evidence,
@@ -1512,6 +1591,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         equipment_lookup=_equipment_evidence,
         labor_lookup=_labor_evidence,
         safety_lookup=_safety_evidence,
+        subcontract_lookup=_subcontract_measurement_evidence,
     )
 
     # 分包模块只通过只读查询关联 WBS、施工计划、质量、安全、劳务数据，不修改其它模块存储

@@ -17,7 +17,7 @@ from threading import RLock
 from typing import Any, Literal, Protocol
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_serializer, model_validator
 
 from app.core.exceptions import BusinessRuleError, ConflictError, NotFoundError
 from app.modules.wbs import WbsTask
@@ -1141,6 +1141,68 @@ SafetyEvidenceLookup = Callable[[str, str], SafetyEvidence]
 """按项目与 WBS 任务读取安全检查与隐患整改证据只读快照。"""
 
 
+class SubcontractMeasurementEvidenceRecord(BaseModel):
+    """一条分包工程量申报与计量记录只读快照。
+
+    仅作现场计量履约证据展示：只有 `confirmed` 状态记录的确认工程量与确认金额
+    才标记为已确认数据；`submitted`、`reviewed`、`approved` 不是已确认计量，
+    `returned`、`rejected`、`voided` 保留真实状态且不作为有效确认量。
+    """
+
+    measurement_id: str
+    measurement_code: str
+    contract_id: str
+    contract_code: str
+    contract_name: str
+    party_id: str = ""
+    party_name: str = ""
+    item_id: str
+    item_code: str
+    item_name: str
+    unit: str
+    wbs_task_id: str
+    period: str
+    declared_date: date
+    declared_quantity: Decimal
+    reviewed_quantity: Decimal
+    confirmed_quantity: Decimal
+    confirmed_amount: Decimal
+    status: str
+    is_confirmed: bool
+    correction_of: str | None = None
+    correction_of_code: str = ""
+    is_correction: bool = False
+    created_at: datetime
+
+    @field_serializer(
+        "declared_quantity",
+        "reviewed_quantity",
+        "confirmed_quantity",
+        "confirmed_amount",
+        when_used="json",
+    )
+    def _ser(self, value: Decimal) -> str:
+        return str(value)
+
+
+class SubcontractMeasurementEvidence(BaseModel):
+    """WBS 任务的分包工程量申报与计量证据只读快照。"""
+
+    measurement_count: int
+    confirmed_count: int
+    pending_count: int
+    returned_count: int
+    rejected_count: int
+    voided_count: int
+    correction_count: int
+    records: list[SubcontractMeasurementEvidenceRecord]
+    traceability: str = ""
+
+
+SubcontractMeasurementEvidenceLookup = Callable[[str, str], SubcontractMeasurementEvidence]
+"""按项目与 WBS 任务读取分包计量证据只读快照。"""
+
+
 class ExecutionEvidence(BaseModel):
     """计划任务的现场执行证据：施工日志、WBS 进度历史与工程试验检测，仅作追溯展示。"""
 
@@ -1223,6 +1285,15 @@ class ExecutionEvidence(BaseModel):
     safety_inspections: list[SafetyEvidenceInspection]
     safety_issues: list[SafetyEvidenceIssue]
     safety_traceability: str
+    subcontract_measurement_count: int
+    subcontract_confirmed_measurement_count: int
+    subcontract_pending_measurement_count: int
+    subcontract_returned_measurement_count: int
+    subcontract_rejected_measurement_count: int
+    subcontract_voided_measurement_count: int
+    subcontract_correction_count: int
+    subcontract_measurements: list[SubcontractMeasurementEvidenceRecord]
+    subcontract_traceability: str
     traceability: str
     detail_rule: str
 
@@ -1555,6 +1626,7 @@ class InMemoryScheduleRepository:
         equipment_lookup: EquipmentEvidenceLookup | None = None,
         labor_lookup: LaborEvidenceLookup | None = None,
         safety_lookup: SafetyEvidenceLookup | None = None,
+        subcontract_lookup: SubcontractMeasurementEvidenceLookup | None = None,
     ) -> None:
         self._wbs_lookup = wbs_lookup
         self._site_log_lookup = site_log_lookup
@@ -1564,6 +1636,7 @@ class InMemoryScheduleRepository:
         self._equipment_lookup = equipment_lookup
         self._labor_lookup = labor_lookup
         self._safety_lookup = safety_lookup
+        self._subcontract_lookup = subcontract_lookup
         self._plans: dict[str, dict[str, SchedulePlan]] = {}
         self._tasks: dict[str, dict[str, dict[str, ScheduleTask]]] = {}
         self._relations: dict[str, dict[str, dict[str, Dependency]]] = {}
@@ -3034,6 +3107,9 @@ class InMemoryScheduleRepository:
         equipment, equipment_traceability = self._equipment_evidence(project_id, snapshot)
         labor, labor_traceability = self._labor_evidence(project_id, snapshot)
         safety, safety_traceability = self._safety_evidence(project_id, snapshot)
+        subcontract, subcontract_traceability = self._subcontract_measurements_evidence(
+            project_id, snapshot
+        )
         return ExecutionEvidence(
             project_id=project_id,
             plan_id=plan_id,
@@ -3129,6 +3205,15 @@ class InMemoryScheduleRepository:
             safety_inspections=safety.inspections,
             safety_issues=safety.issues,
             safety_traceability=safety_traceability,
+            subcontract_measurement_count=subcontract.measurement_count,
+            subcontract_confirmed_measurement_count=subcontract.confirmed_count,
+            subcontract_pending_measurement_count=subcontract.pending_count,
+            subcontract_returned_measurement_count=subcontract.returned_count,
+            subcontract_rejected_measurement_count=subcontract.rejected_count,
+            subcontract_voided_measurement_count=subcontract.voided_count,
+            subcontract_correction_count=subcontract.correction_count,
+            subcontract_measurements=subcontract.records,
+            subcontract_traceability=subcontract_traceability,
             traceability=traceability,
             detail_rule=EXECUTION_EVIDENCE_RULE,
         )
@@ -3446,6 +3531,48 @@ class InMemoryScheduleRepository:
             traceability += f"；存在 {evidence.open_issue_count} 条未闭环隐患"
         if evidence.unqualified_inspection_count:
             traceability += f"；存在 {evidence.unqualified_inspection_count} 条不合格安全检查记录"
+        return evidence, traceability
+
+    def _subcontract_measurements_evidence(
+        self, project_id: str, task: ScheduleTask
+    ) -> tuple[SubcontractMeasurementEvidence, str]:
+        """按 WBS 任务读取分包工程量申报与计量证据；在计划锁之外调用。
+
+        关联仅使用计量记录的显式 wbs_task_id 与当前任务精确匹配，不按合同、清单、
+        名称、部位或描述推断归属；查询异常直接向上抛出，不伪装为空记录。
+        计量记录只作证据展示，不回写任务实际进度或实际起止日期。
+        """
+        empty = SubcontractMeasurementEvidence(
+            measurement_count=0,
+            confirmed_count=0,
+            pending_count=0,
+            returned_count=0,
+            rejected_count=0,
+            voided_count=0,
+            correction_count=0,
+            records=[],
+        )
+        if self._subcontract_lookup is None:
+            return empty, "分包计量记录查询能力未接入，无法追溯分包计量履约证据"
+        if not task.wbs_task_id:
+            return empty, "计划任务未关联 WBS 任务，无法追溯分包计量记录"
+        evidence = self._subcontract_lookup(project_id, task.wbs_task_id)
+        if not evidence.measurement_count:
+            return evidence, (
+                f"未找到关联 WBS 任务 {task.wbs_task_code} 的分包计量记录；"
+                "缺少计量记录不代表该任务没有分包履约"
+            )
+        traceability = (
+            "分包计量记录按显式 WBS 任务关联匹配；只有已确认计量的确认工程量与确认金额"
+            "视为已确认数据，申报、审核、批准不是已确认计量，更正记录不重复累计，"
+            "计量数量不转换为计划任务实际完成量或实际进度"
+        )
+        if evidence.pending_count:
+            traceability += f"；存在 {evidence.pending_count} 条处理中计量记录"
+        if evidence.returned_count or evidence.rejected_count or evidence.voided_count:
+            traceability += "；存在已退回、已拒绝或已作废计量记录"
+        if evidence.correction_count:
+            traceability += f"；存在 {evidence.correction_count} 条更正记录，需结合原记录核对"
         return evidence, traceability
 
     def warnings(self, project_id: str, plan_id: str) -> list[ScheduleWarning]:

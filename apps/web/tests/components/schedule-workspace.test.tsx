@@ -702,6 +702,16 @@ function executionEvidence(
     safety_issues: [],
     safety_traceability:
       "未找到关联 WBS 任务 3.1 的安全检查与安全隐患记录；缺少记录不代表该任务安全合格",
+    subcontract_measurement_count: 0,
+    subcontract_confirmed_measurement_count: 0,
+    subcontract_pending_measurement_count: 0,
+    subcontract_returned_measurement_count: 0,
+    subcontract_rejected_measurement_count: 0,
+    subcontract_voided_measurement_count: 0,
+    subcontract_correction_count: 0,
+    subcontract_measurements: [],
+    subcontract_traceability:
+      "未找到关联 WBS 任务 3.1 的分包计量记录；缺少计量记录不代表该任务没有分包履约",
     ...(override ?? {}),
   };
 }
@@ -3679,5 +3689,316 @@ describe("安全检查与隐患整改证据（P1-INTEGRATION-038）", () => {
     expect(text).toContain("劳务实际投入证据");
     expect(text).toContain("LOG-0036");
     expect(text).toContain("LOG-0037");
+  });
+});
+
+describe("分包计量记录证据（P1-INTEGRATION-039）", () => {
+  async function openEvidence(panel: HTMLElement, code = "T-LATE") {
+    fireEvent.click(await within(panel).findByLabelText(`查看 ${code} 现场执行证据`));
+  }
+
+  function measurement(overrides: Record<string, unknown> = {}) {
+    const status = (overrides.status as string | undefined) ?? "confirmed";
+    return {
+      measurement_id: "sms-1",
+      measurement_code: "SM-0001",
+      contract_id: "c-1",
+      contract_code: "SC-0001",
+      contract_name: "主体施工分包合同",
+      party_id: "sp-1",
+      party_name: "华建分包",
+      item_id: "it-1",
+      item_code: "BOQ-001",
+      item_name: "土方开挖",
+      unit: "m3",
+      wbs_task_id: "wbs-1",
+      period: "2026-05",
+      declared_date: "2026-05-06",
+      declared_quantity: "120.000",
+      reviewed_quantity: "115.000",
+      confirmed_quantity: "115.000",
+      confirmed_amount: "5750.00",
+      status,
+      is_confirmed: status === "confirmed",
+      correction_of: null,
+      correction_of_code: "",
+      is_correction: false,
+      created_at: "2026-05-06T08:00:00+00:00",
+      ...overrides,
+    };
+  }
+
+  function measurementOverrides(
+    rows: Record<string, unknown>[],
+    extra: Record<string, unknown> = {},
+  ) {
+    const statuses = rows.map((row) => row.status as string);
+    return {
+      subcontract_measurement_count: rows.length,
+      subcontract_confirmed_measurement_count: statuses.filter((s) => s === "confirmed").length,
+      subcontract_pending_measurement_count: statuses.filter((s) =>
+        ["submitted", "reviewed", "approved"].includes(s),
+      ).length,
+      subcontract_returned_measurement_count: statuses.filter((s) => s === "returned").length,
+      subcontract_rejected_measurement_count: statuses.filter((s) => s === "rejected").length,
+      subcontract_voided_measurement_count: statuses.filter((s) => s === "voided").length,
+      subcontract_correction_count: rows.filter((row) => row.is_correction).length,
+      subcontract_measurements: rows,
+      subcontract_traceability:
+        "分包计量记录按显式 WBS 任务关联匹配；只有已确认计量的确认工程量与确认金额视为已确认数据",
+      ...extra,
+    };
+  }
+
+  async function renderWithMeasurements(
+    rows: Record<string, unknown>[],
+    extra: Record<string, unknown> = {},
+  ) {
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(executionEvidence("p1", "plan-1", "task-late", measurementOverrides(rows, extra))),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    return panel;
+  }
+
+  it("分包计量记录正常展示", async () => {
+    const panel = await renderWithMeasurements([measurement()]);
+    expect(await within(panel).findByText("分包计量记录")).toBeInTheDocument();
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SM-0001"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("SC-0001");
+    expect(text).toContain("主体施工分包合同");
+    expect(text).toContain("华建分包");
+    expect(text).toContain("清单 BOQ-001");
+    expect(text).toContain("土方开挖");
+    expect(text).toContain("计量单位 m3");
+    expect(text).toContain("申报期间 2026-05");
+    expect(text).toContain("申报日期 2026-05-06");
+    expect(text).toContain("申报工程量 120.000");
+    expect(text).toContain("审核工程量 115.000");
+    expect(text).toContain("确认工程量 115.000");
+    expect(text).toContain("确认金额 5750.00");
+    expect(text).toContain("WBS 任务 wbs-1");
+    expect(text).toContain("来源计量记录 sms-1");
+    expect(text).toContain("已确认计量");
+  });
+
+  it("多条计量记录分别展示", async () => {
+    const panel = await renderWithMeasurements([
+      measurement(),
+      measurement({
+        measurement_id: "sms-2",
+        measurement_code: "SM-0002",
+        item_code: "BOQ-002",
+        item_name: "混凝土浇筑",
+        confirmed_quantity: "30.000",
+        confirmed_amount: "9000.00",
+      }),
+    ]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SM-0002"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("SM-0001");
+    expect(text).toContain("混凝土浇筑");
+    expect(within(panel).getByText(/分包计量记录数量/).parentElement?.textContent).toContain("2");
+    expect(
+      within(panel).getByText(/已确认计量数量/).parentElement?.textContent,
+    ).toContain("2");
+  });
+
+  it("处理中状态不显示为已确认计量", async () => {
+    const panel = await renderWithMeasurements([
+      measurement({ status: "submitted", is_confirmed: false, confirmed_quantity: "0", confirmed_amount: "0.00" }),
+      measurement({ measurement_id: "sms-2", measurement_code: "SM-0002", status: "reviewed", is_confirmed: false }),
+      measurement({ measurement_id: "sms-3", measurement_code: "SM-0003", status: "approved", is_confirmed: false }),
+    ]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SM-0003"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("已申报（处理中）");
+    expect(text).toContain("已审核（处理中）");
+    expect(text).toContain("已批准（处理中）");
+    expect(text).toContain("非已确认计量");
+    expect(text).toContain("确认工程量 未确认");
+    expect(text).toContain("确认金额 未确认");
+    expect(text).not.toContain("已确认计量｜已确认计量");
+    expect(
+      within(panel).getByText(/已确认计量数量/).parentElement?.textContent,
+    ).toContain("0");
+  });
+
+  it("已退回、已拒绝、已作废保留真实状态", async () => {
+    const panel = await renderWithMeasurements([
+      measurement({ status: "returned", is_confirmed: false, confirmed_quantity: "0" }),
+      measurement({ measurement_id: "sms-2", measurement_code: "SM-0002", status: "rejected", is_confirmed: false }),
+      measurement({ measurement_id: "sms-3", measurement_code: "SM-0003", status: "voided", is_confirmed: false }),
+    ]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SM-0003"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("已退回");
+    expect(text).toContain("已拒绝");
+    expect(text).toContain("已作废");
+    expect(text).not.toContain("已确认计量｜已确认计量");
+    expect(
+      within(panel).getByText(/已退回计量数量/).parentElement?.textContent,
+    ).toContain("1");
+    expect(
+      within(panel).getByText(/已作废计量数量/).parentElement?.textContent,
+    ).toContain("1");
+  });
+
+  it("更正记录展示与原记录的关联", async () => {
+    const panel = await renderWithMeasurements([
+      measurement(),
+      measurement({
+        measurement_id: "sms-9",
+        measurement_code: "SM-0009",
+        confirmed_quantity: "-5.000",
+        confirmed_amount: "-250.00",
+        correction_of: "sms-1",
+        correction_of_code: "SM-0001",
+        is_correction: true,
+      }),
+    ]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SM-0009"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("更正记录｜更正来源 SM-0001");
+    expect(text).toContain("sms-1");
+    expect(text).toContain("-5.000");
+    expect(
+      within(panel).getByText(/更正记录数量/).parentElement?.textContent,
+    ).toContain("1");
+  });
+
+  it("空数据时显示明确空状态", async () => {
+    const panel = await renderWithMeasurements([], {
+      subcontract_traceability:
+        "未找到关联 WBS 任务 3.1 的分包计量记录；缺少计量记录不代表该任务没有分包履约",
+    });
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无分包计量记录"),
+    ).toBeInTheDocument();
+    expect(panel.textContent ?? "").toContain("缺少计量记录不代表该任务没有分包履约");
+  });
+
+  it("查询失败时显示错误与重试，不静默显示为空", async () => {
+    apiMocks.getScheduleTaskExecutionEvidence.mockRejectedValueOnce(
+      new Error("分包计量查询失败"),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    expect(await within(panel).findByText(/分包计量查询失败/)).toBeInTheDocument();
+    expect(within(panel).queryByText("关联 WBS 任务暂无分包计量记录")).not.toBeInTheDocument();
+    apiMocks.getScheduleTaskExecutionEvidence.mockResolvedValue(
+      envelope(executionEvidence("p1", "plan-1", "task-late", measurementOverrides([measurement()]))),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "重试查询现场执行证据" }));
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SM-0001"));
+  });
+
+  it("项目切换时清空旧分包计量记录", async () => {
+    const panel = await renderWithMeasurements([measurement()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SM-0001"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    fireEvent.change(screen.getByLabelText("选择计划项目"), { target: { value: "p2" } });
+    const next = openTab("执行偏差分析");
+    expect(await within(next).findByText(/第二项目偏差任务/)).toBeInTheDocument();
+    expect(within(next).queryByText(/SM-0001/)).not.toBeInTheDocument();
+  });
+
+  it("计划切换时清空旧分包计量记录", async () => {
+    const extraPlan = { ...plan1, id: "plan-3", code: "PLAN-3", name: "第三计划" };
+    apiMocks.listSchedulePlans.mockResolvedValue(listed([plan1, extraPlan]));
+    const panel = await renderWithMeasurements([measurement()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SM-0001"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    fireEvent.change(screen.getByLabelText("选择施工计划"), { target: { value: "plan-3" } });
+    await waitFor(() => expect(within(panel).queryByText(/SM-0001/)).not.toBeInTheDocument());
+  });
+
+  it("任务切换时清空旧分包计量记录", async () => {
+    const panel = await renderWithMeasurements([measurement()]);
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SM-0001"));
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementation(
+      async (projectId: string, planId: string, taskId: string) =>
+        envelope(executionEvidence(projectId, planId, taskId, {})),
+    );
+    await openEvidence(panel, "T-LACK");
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无分包计量记录"),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByText(/SM-0001/)).not.toBeInTheDocument();
+  });
+
+  it("迟到分包计量响应不覆盖当前任务", async () => {
+    let releaseFirst: (() => void) | undefined;
+    apiMocks.getScheduleTaskExecutionEvidence.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirst = () =>
+            resolve(
+              envelope(
+                executionEvidence(
+                  "p1",
+                  "plan-1",
+                  "task-late",
+                  measurementOverrides([measurement()]),
+                ),
+              ),
+            );
+        }),
+    );
+    await renderWorkspace();
+    const panel = openTab("执行偏差分析");
+    await openEvidence(panel);
+    await openEvidence(panel, "T-LACK");
+    expect(
+      await within(panel).findByText("关联 WBS 任务暂无分包计量记录"),
+    ).toBeInTheDocument();
+    releaseFirst?.();
+    await waitFor(() => expect(within(panel).queryByText(/SM-0001/)).not.toBeInTheDocument());
+  });
+
+  it("既有 032—038 证据分区无回归", async () => {
+    const panel = await renderWithMeasurements([measurement()], {
+      safety_inspection_count: 1,
+      safety_inspections: [
+        {
+          inspection_id: "ins-1",
+          inspection_code: "SIN-038-0001",
+          title: "综合检查",
+          inspection_type: "comprehensive",
+          area: "A区",
+          location: "三层",
+          inspector: "安全员",
+          inspected_at: "2026-06-01T09:00:00+00:00",
+          content: "临边防护",
+          item_count: 1,
+          unqualified_item_count: 0,
+          result: "qualified",
+          issue_count: 0,
+          site_log_id: null,
+          hazard_id: null,
+        },
+      ],
+    });
+    await waitFor(() => expect(panel.textContent ?? "").toContain("SM-0001"));
+    const text = panel.textContent ?? "";
+    expect(text).toContain("施工日志证据");
+    expect(text).toContain("WBS 进度填报历史");
+    expect(text).toContain("工程试验检测证据");
+    expect(text).toContain("材料实际消耗证据");
+    expect(text).toContain("设备实际投入证据");
+    expect(text).toContain("劳务实际投入证据");
+    expect(text).toContain("安全检查与隐患整改证据");
+    expect(text).toContain("SIN-038-0001");
+    expect(text).toContain("分包计量记录");
   });
 });

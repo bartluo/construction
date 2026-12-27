@@ -775,6 +775,8 @@ class MeasurementInput(_MoneyModel):
 
     contract_id: str = Field(min_length=1)
     item_id: str = Field(min_length=1)
+    # 可选显式 WBS 任务关联：不传时保持历史行为，不按名称、部位或日期推断归属。
+    wbs_task_id: str | None = Field(default=None, min_length=1, max_length=64)
     period: str = Field(min_length=7, max_length=7)
     declared_date: date | None = None
     declared_quantity: Decimal = Field(gt=0)
@@ -836,6 +838,7 @@ class SubcontractMeasurement(BaseModel):
     item_name: str = ""
     unit: str = ""
     unit_price: Decimal = Decimal("0")
+    wbs_task_id: str | None = None
     code: str
     period: str
     declared_date: date
@@ -2600,7 +2603,25 @@ class InMemorySubcontractRepository:
             items = [i for i in items if i.period == period]
         return [self._copy(i) for i in sorted(items, key=lambda x: x.code)]
 
+    def _resolve_measurement_wbs(self, project_id: str, wbs_task_id: str | None) -> str | None:
+        """锁外校验计量关联的 WBS 任务归属，返回已校验的任务 ID；必须在 `_lock` 之外调用。
+
+        未传关联时返回 None，保持历史行为；Lookup 未装配时明确拒绝，不静默接受无法
+        校验的关联。只做存在性与项目归属校验，不按合同名、清单名、部位或描述推断。
+        """
+        if not wbs_task_id:
+            return None
+        if self._wbs is None:
+            raise BusinessRuleError("WBS 任务校验不可用，无法关联 WBS 任务")
+        wbs = self._lookup_ok(project_id, self._wbs, wbs_task_id)
+        wbs_project = self._attr(wbs, "project_id", default=None)
+        if wbs_project is not None and wbs_project != project_id:
+            raise BusinessRuleError("关联 WBS 任务不属于当前项目")
+        return wbs_task_id
+
     def create_measurement(self, project_id: str, data: MeasurementInput) -> SubcontractMeasurement:
+        # 先做跨仓储只读校验（不持锁），再进入临界区完成合同/清单/幂等校验与原子写入。
+        wbs_task_id = self._resolve_measurement_wbs(project_id, data.wbs_task_id)
         with self._lock:
             pd = self._pd(project_id)
             cached = self._check_idem(pd, "measurement:create", data.idempotency_key)
@@ -2637,6 +2658,7 @@ class InMemorySubcontractRepository:
                 item_name=item.name,
                 unit=item.unit,
                 unit_price=item.unit_price,
+                wbs_task_id=wbs_task_id,
                 code=self._next_code(pd, "measurement"),
                 period=data.period,
                 declared_date=declared_date,
@@ -2762,6 +2784,8 @@ class InMemorySubcontractRepository:
                 item_name=original.item_name,
                 unit=original.unit,
                 unit_price=original.unit_price,
+                # 更正记录严格继承原记录的 WBS 归属，不允许改挂到其它 WBS 任务。
+                wbs_task_id=original.wbs_task_id,
                 code=self._next_code(pd, "measurement"),
                 period=original.period,
                 declared_date=self._today(),

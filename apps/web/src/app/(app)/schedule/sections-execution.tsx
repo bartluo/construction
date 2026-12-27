@@ -12,6 +12,7 @@ import type {
   ScheduleExecutionEvidenceProgress,
   ScheduleExecutionEvidenceSafetyInspection,
   ScheduleExecutionEvidenceSafetyIssue,
+  ScheduleExecutionEvidenceSubcontractMeasurement,
 } from "@/lib/api-client";
 
 import { Empty, ErrorText, Metric, SectionCard, TextTable, dateValue, display } from "./schedule-ui";
@@ -685,6 +686,97 @@ function SafetyEvidenceSection({ result }: { result: ScheduleExecutionEvidence }
   );
 }
 
+const SUBCONTRACT_MEASUREMENT_STATUS_LABELS: Record<string, string> = {
+  submitted: "已申报（处理中）",
+  reviewed: "已审核（处理中）",
+  approved: "已批准（处理中）",
+  confirmed: "已确认计量",
+  returned: "已退回",
+  rejected: "已拒绝",
+  voided: "已作废",
+};
+
+function subcontractMeasurementStatus(row: ScheduleExecutionEvidenceSubcontractMeasurement): string {
+  return labelOf(SUBCONTRACT_MEASUREMENT_STATUS_LABELS, row.status);
+}
+
+function subcontractMeasurementConfirmedLabel(row: ScheduleExecutionEvidenceSubcontractMeasurement): string {
+  // 只有 confirmed 状态的确认工程量与确认金额才是已确认计量数据
+  return row.is_confirmed && row.status === "confirmed" ? "已确认计量" : "非已确认计量";
+}
+
+function SubcontractEvidenceSection({ result }: { result: ScheduleExecutionEvidence }) {
+  const rows = result.subcontract_measurements ?? [];
+  return (
+    <>
+      <h4 className="text-sm font-medium text-slate-700">分包计量记录</h4>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="分包计量记录数量" value={result.subcontract_measurement_count} />
+        <Metric label="已确认计量数量" value={result.subcontract_confirmed_measurement_count} />
+        <Metric label="处理中计量数量" value={result.subcontract_pending_measurement_count} />
+        <Metric label="更正记录数量" value={result.subcontract_correction_count} />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Metric label="已退回计量数量" value={result.subcontract_returned_measurement_count} />
+        <Metric label="已拒绝计量数量" value={result.subcontract_rejected_measurement_count} />
+        <Metric label="已作废计量数量" value={result.subcontract_voided_measurement_count} />
+      </div>
+      <p className="text-xs text-slate-500">{result.subcontract_traceability}</p>
+      {rows.length ? (
+        <div className="space-y-2">
+          {rows.map((row) => (
+            <div
+              key={row.measurement_id}
+              className="rounded-md border border-slate-200 p-3 text-xs text-slate-600"
+            >
+              <div className="text-sm text-slate-700">
+                <span className="font-medium">{row.measurement_code}</span>
+                <span className="ml-2 text-xs text-slate-500">
+                  {display(row.contract_code)}｜{display(row.contract_name)}｜
+                  {display(row.party_name)}
+                </span>
+                <span
+                  className={
+                    "ml-2 " + (row.is_confirmed ? "text-emerald-600" : "text-amber-600")
+                  }
+                >
+                  {subcontractMeasurementConfirmedLabel(row)}｜{subcontractMeasurementStatus(row)}
+                </span>
+              </div>
+              <div className="mt-1">
+                清单 {display(row.item_code)}｜{display(row.item_name)}｜计量单位 {display(row.unit)}｜
+                申报期间 {display(row.period)}｜申报日期 {dateValue(row.declared_date)}
+              </div>
+              <div className="mt-1">
+                申报工程量 {display(row.declared_quantity)}｜审核工程量{" "}
+                {display(row.reviewed_quantity)}｜确认工程量{" "}
+                {row.is_confirmed ? display(row.confirmed_quantity) : "未确认"}｜确认金额{" "}
+                {row.is_confirmed ? display(row.confirmed_amount) : "未确认"}
+              </div>
+              <div className="mt-1">
+                当前状态 {subcontractMeasurementStatus(row)}｜WBS 任务 {display(row.wbs_task_id)}｜
+                来源计量记录 {row.measurement_id}｜创建时间 {changedAtValue(row.created_at)}
+              </div>
+              {row.correction_of ? (
+                <div className="mt-1 text-amber-600">
+                  更正记录｜更正来源 {row.correction_of_code || row.correction_of}（
+                  {row.correction_of}）
+                </div>
+              ) : null}
+            </div>
+          ))}
+          <p className="text-xs text-slate-500">
+            分包计量记录仅作现场计量履约证据，只有已确认计量的确认工程量与确认金额视为已确认数据；
+            更正记录与原记录分别展示，不重复累计，计量数量不转换为计划任务实际进度
+          </p>
+        </div>
+      ) : (
+        <Empty text="关联 WBS 任务暂无分包计量记录" />
+      )}
+    </>
+  );
+}
+
 function TestingEvidenceSection({ result }: { result: ScheduleExecutionEvidence }) {
   const plans = result.testing_plans ?? [];
   return (
@@ -1260,6 +1352,7 @@ export function ExecutionDeviationSection({ projectId, planId, data }: SectionPr
                 <EquipmentEvidenceSection result={evidence.result} />
                 <LaborEvidenceSection result={evidence.result} />
                 <SafetyEvidenceSection result={evidence.result} />
+                <SubcontractEvidenceSection result={evidence.result} />
               </div>
             )}
           </SectionCard>
