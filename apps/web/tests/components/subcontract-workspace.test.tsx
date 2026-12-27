@@ -1632,6 +1632,88 @@ describe("SubcontractWorkspace", () => {
     );
   });
 
+  it("合同切换后立即清空原合同选择，切回不恢复", async () => {
+    const data = setProjectReadData("p1");
+    const secondContract = {
+      ...data.contracts[0],
+      id: "contract-2",
+      code: "SUB-C-002",
+      name: "机电分包合同",
+    };
+    apiMocks.listSubcontractContracts.mockResolvedValue(
+      envelope([...data.contracts, secondContract]),
+    );
+    apiMocks.listSubcontractMeasurements.mockResolvedValue(
+      envelope([
+        ...data.measurements,
+        {
+          ...data.measurements[1],
+          id: "measure-b",
+          contract_id: "contract-2",
+          code: "SUB-M-B01",
+        },
+      ]),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const form = within(panel).getByRole("form", { name: "付款申请与应付台账新增表单" });
+
+    fireEvent.click(within(form).getByLabelText("计量依据-SUB-M-002"));
+    expect(within(form).getByLabelText("计量依据-SUB-M-002")).toBeChecked();
+
+    changeField(form, "合同", "contract-2");
+    expect(within(form).queryByLabelText("计量依据-SUB-M-002")).toBeNull();
+
+    changeField(form, "合同", "contract-1");
+    expect(within(form).getByLabelText("计量依据-SUB-M-002")).not.toBeChecked();
+    expect(within(form).getByText(/不会登记计量来源/)).toBeInTheDocument();
+  });
+
+  it("合同 B 重新选择后提交只包含 B 的计量 ID", async () => {
+    const data = setProjectReadData("p1");
+    const secondContract = {
+      ...data.contracts[0],
+      id: "contract-2",
+      code: "SUB-C-002",
+      name: "机电分包合同",
+    };
+    apiMocks.listSubcontractContracts.mockResolvedValue(
+      envelope([...data.contracts, secondContract]),
+    );
+    apiMocks.listSubcontractMeasurements.mockResolvedValue(
+      envelope([
+        ...data.measurements,
+        {
+          ...data.measurements[1],
+          id: "measure-b",
+          contract_id: "contract-2",
+          code: "SUB-M-B01",
+        },
+      ]),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const form = within(panel).getByRole("form", { name: "付款申请与应付台账新增表单" });
+
+    fireEvent.click(within(form).getByLabelText("计量依据-SUB-M-002"));
+    changeField(form, "合同", "contract-2");
+    const fieldset = within(form).getByRole("group", { name: "计量依据（本合同已确认计量）" });
+    expect(within(fieldset).queryByLabelText("计量依据-SUB-M-002")).toBeNull();
+    expect(within(fieldset).getByLabelText("计量依据-SUB-M-B01")).not.toBeChecked();
+
+    fireEvent.click(within(fieldset).getByLabelText("计量依据-SUB-M-B01"));
+    changeField(form, "付款条款", "进度款");
+    changeField(form, "申请金额", "2560");
+    fireEvent.click(within(form).getByRole("button", { name: "新增付款申请" }));
+
+    await waitFor(() =>
+      expect(apiMocks.createSubcontractPayment).toHaveBeenCalledWith(
+        "p1",
+        expect.objectContaining({ contract_id: "contract-2", measurement_ids: ["measure-b"] }),
+      ),
+    );
+  });
+
   it("项目切换后清空付款表单已选计量依据", async () => {
     await renderLoaded();
     const panel = openTab("付款申请与应付台账");

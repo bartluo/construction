@@ -71,6 +71,11 @@ export interface ResourceSectionProps<T extends object> {
    * 未配置时不渲染任何额外内容，不影响其他 ResourceSection。
    */
   renderFields?: (values: ResourceFieldValues) => ReactNode;
+  /**
+   * 可选：通用表单字段变更通知（如付款合同切换后清理计量依据选择）。
+   * 未配置时不产生任何额外行为，不影响其他 ResourceSection。
+   */
+  onFieldChange?: (name: string, value: string) => void;
 }
 
 interface PendingAction<T extends object> {
@@ -239,6 +244,7 @@ export function ResourceSection<T extends object>({
   error = null,
   onRetry,
   renderFields,
+  onFieldChange,
 }: ResourceSectionProps<T>) {
   const [formValues, setFormValues] = useState<ResourceFieldValues>(() =>
     initialValues(fields, fixed),
@@ -332,6 +338,7 @@ export function ResourceSection<T extends object>({
             onChange={(name, value) => {
               setFormValues((current) => ({ ...current, [name]: value }));
               setFormError("");
+              onFieldChange?.(name, value);
             }}
           />
           {renderFields ? renderFields(formValues) : null}

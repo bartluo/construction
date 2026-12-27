@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -1232,6 +1232,8 @@ function PaymentLedgerSection(
   const fixedContractId = props.contract.fixed?.contract_id;
   const fixedContract = fixedContractId === undefined ? "" : String(fixedContractId);
   const resolveContractId = (value: unknown) => fixedContract || String(value ?? "");
+  // 记录表单当前所属合同，用于识别合同切换（合同由 fixed 固定时无切换入口）
+  const formContractId = useRef(fixedContract);
 
   useEffect(() => {
     // 项目切换时清空已选计量依据，避免跨项目残留
@@ -1285,6 +1287,13 @@ function PaymentLedgerSection(
       error={props.error}
       onRetry={props.onRetry}
       createLabel="新增付款申请"
+      onFieldChange={(name, value) => {
+        // 付款合同变化时立即清空全部已选计量，避免切回原合同时旧选择复活
+        if (name === "contract_id" && value !== formContractId.current) {
+          formContractId.current = value;
+          setSelectedMeasurementIds([]);
+        }
+      }}
       renderFields={(values) => {
         const contractId = resolveContractId(values.contract_id);
         const available = confirmedMeasurements(contractId);
