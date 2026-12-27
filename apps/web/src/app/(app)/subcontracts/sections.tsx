@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   actionSubcontractEntry,
   actionSubcontractEvaluation,
@@ -11,6 +12,7 @@ import {
   activateSubcontractContract,
   archiveSubcontractContract,
   correctSubcontractMeasurement,
+  convertSubcontractPaymentToCost,
   createSubcontractCertificate,
   createSubcontractChange,
   createSubcontractContract,
@@ -29,6 +31,8 @@ import {
   disableSubcontractParty,
   getSubcontractArchive,
   getSubcontractPaymentEvidence,
+  listSubcontractCostConversions,
+  listSubcontractCostPreview,
   reviewSubcontractChange,
   reviewSubcontractMeasurement,
   reviewSubcontractPayment,
@@ -63,6 +67,9 @@ import {
 } from "./types";
 import type { SubcontractRelation } from "@/lib/api-client";
 import type {
+  SubcontractCostConversionRecord,
+  SubcontractCostConversionSummary,
+  SubcontractCostPreviewRow,
   SubcontractPayment,
   SubcontractPaymentEvidence,
 } from "@/lib/api-client";
@@ -1220,6 +1227,7 @@ export function SubcontractPaymentSection(props: DataSectionProps) {
     <>
       <PaymentLedgerSection {...props} contract={contract} />
       <PaymentEvidencePanel projectId={props.projectId} payments={props.data.payments} />
+      <PaymentCostConversionSection projectId={props.projectId} />
     </>
   );
 }
@@ -1558,6 +1566,269 @@ function PaymentEvidencePanel({
           ) : null}
         </>
       ) : null}
+    </section>
+  );
+}
+
+function newConversionRequestId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
+  return `sc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+type ConversionLoadState =
+  | { phase: "idle" }
+  | { phase: "loading" }
+  | { phase: "ready"; summary: SubcontractCostConversionSummary; records: SubcontractCostConversionRecord[] }
+  | { phase: "error"; message: string };
+
+/**
+ * 分包付款转成本（P1-INTEGRATION-041）：把已登记支付的分包付款显式转换为专业分包费成本草稿。
+ *
+ * 只允许 convertible 行发起转换；请求只提交 payment_id / request_id / note，金额、科目与
+ * 成本日期全部由后端按来源记录计算。转换前二次确认并说明「生成草稿、不代表银行到账、
+ * 不会自动确认」；转换中禁用重复操作；失败重试复用同一 request_id；
+ * 项目切换时清空预览、转换记录与进行中的确认状态，迟到响应被丢弃。
+ */
+function PaymentCostConversionSection({ projectId }: { projectId: string }) {
+  const [state, setState] = useState<ConversionLoadState>({ phase: "idle" });
+  const [reloadToken, setReloadToken] = useState(0);
+  const [pending, setPending] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<{
+    row: SubcontractCostPreviewRow;
+    requestId: string;
+  } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    // 项目切换：清空确认弹窗与操作状态；预览与转换记录由下方取数 effect 按新项目重载
+    setPending(null);
+    setConfirming(null);
+    setActionError(null);
+    setNotice(null);
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!projectId) return;
+    let cancelled = false;
+    setState({ phase: "loading" });
+    Promise.all([
+      listSubcontractCostPreview(projectId),
+      listSubcontractCostConversions(projectId),
+    ])
+      .then(([preview, conversions]) => {
+        if (cancelled) return;
+        setState({
+          phase: "ready",
+          summary: preview.data,
+          records: conversions.data,
+        });
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return;
+        setState({ phase: "error", message: describeApiError(cause).description });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, reloadToken]);
+
+  function requestConversion(row: SubcontractCostPreviewRow) {
+    if (pending !== null || !row.convertible) return;
+    setActionError(null);
+    setNotice(null);
+    setConfirming({ row, requestId: newConversionRequestId() });
+  }
+
+  async function submit(request: { row: SubcontractCostPreviewRow; requestId: string }) {
+    if (!projectId || pending !== null) return;
+    setPending(request.requestId);
+    setActionError(null);
+    setNotice(null);
+    try {
+      const response = await convertSubcontractPaymentToCost(projectId, {
+        payment_id: request.row.payment_id,
+        request_id: request.requestId,
+      });
+      const { record, idempotent_replay: replay } = response;
+      setNotice(
+        replay
+          ? `请求 ${request.requestId} 已转换，返回既有结果（成本草稿 ${record.expense_code}，金额 ${moneyOrZero(record.net_amount)}），未重复生成。`
+          : `已将分包付款 ${record.payment_code} 转换为专业分包费成本草稿 ${record.expense_code}（金额 ${moneyOrZero(record.net_amount)}，科目 ${record.subject_name}，成本日期 ${record.spent_on}）。草稿不代表银行到账，需在成本模块确认后才计入已确认实际支出。`,
+      );
+      setConfirming(null);
+      setReloadToken((token) => token + 1);
+    } catch (cause) {
+      // 保留同一 requestId 并保持确认弹窗打开，用户重试不会生成新的操作身份
+      setActionError(describeApiError(cause).description);
+      setNotice(null);
+    } finally {
+      setPending(null);
+    }
+  }
+
+  const summary = state.phase === "ready" ? state.summary : null;
+  const records = state.phase === "ready" ? state.records : [];
+  const rows = summary?.rows ?? [];
+  const loading = state.phase === "loading";
+
+  return (
+    <section role="region" aria-label="分包付款转成本" className="space-y-3 rounded-lg border p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-lg font-semibold">分包付款转成本</h2>
+        <Button type="button" size="sm" variant="outline" onClick={() => setReloadToken((token) => token + 1)}>
+          刷新转换预览
+        </Button>
+      </div>
+      <p className="text-sm text-muted-foreground">
+        只有已登记支付（paid）的付款可以转换；成本金额取付款登记支付净额，成本日期取登记支付日期；
+        科目固定为项目现有启用的专业分包费科目；生成的是成本支出草稿，需在成本模块显式确认。
+        分包模块的 paid 只是系统内部登记状态，不代表银行实际到账。
+      </p>
+
+      {loading ? <p role="status">正在加载分包付款转换预览…</p> : null}
+
+      {state.phase === "error" ? (
+        <p role="alert" className="text-destructive">
+          转换预览加载失败：{state.message}{" "}
+          <Button type="button" size="sm" onClick={() => setReloadToken((token) => token + 1)}>
+            重试查询转换预览
+          </Button>
+        </p>
+      ) : null}
+
+      {summary ? (
+        <>
+          <div className="grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-5">
+            <p>可转换付款：{summary.convertible_count} 条</p>
+            <p>已转换付款：{summary.converted_count} 条</p>
+            <p className={summary.source_changed_count ? "text-destructive" : undefined}>
+              来源已变更：{summary.source_changed_count} 条
+            </p>
+            <p>不可转换付款：{summary.not_convertible_count} 条</p>
+            <p>可转换金额：{moneyOrZero(summary.convertible_amount)}</p>
+          </div>
+          {summary.subcontract_subject_id ? (
+            <p className="text-sm text-muted-foreground">
+              目标科目：{summary.subcontract_subject_code}｜{summary.subcontract_subject_name}；
+              {summary.amount_rule}；{summary.date_rule}
+            </p>
+          ) : (
+            <p role="alert" className="rounded border border-destructive p-2 text-sm text-destructive">
+              已阻断：{summary.subcontract_subject_missing_reason}
+            </p>
+          )}
+          <p className="text-xs text-muted-foreground">{summary.boundary}</p>
+        </>
+      ) : null}
+
+      {actionError !== null ? (
+        <p role="alert" className="text-destructive">
+          转换失败：{actionError}
+          {confirming ? "（确认弹窗仍打开，重试将使用同一请求编号）" : ""}
+        </p>
+      ) : null}
+      {notice !== null ? <p role="status">{notice}</p> : null}
+
+      {summary && rows.length === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          当前项目暂无可转换的分包付款；请先在付款台账中完成审批并登记支付。
+        </p>
+      ) : null}
+
+      {rows.length ? (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-sm">
+            <thead>
+              <tr className="border-b text-left">
+                <th className="p-2 font-medium">付款编号</th>
+                <th className="p-2 font-medium">合同 / 分包单位</th>
+                <th className="p-2 font-medium">登记支付净额</th>
+                <th className="p-2 font-medium">登记支付日期</th>
+                <th className="p-2 font-medium">转换状态</th>
+                <th className="p-2 font-medium">成本草稿</th>
+                <th className="p-2 font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.payment_id} className="border-b">
+                  <td className="p-2 align-top">{row.payment_code}</td>
+                  <td className="p-2 align-top">
+                    {row.contract_code || "—"}｜{row.contract_name || "—"}
+                    <span className="block text-muted-foreground">{row.party_name || "—"}</span>
+                  </td>
+                  <td className="p-2 align-top">{moneyOrZero(row.net_amount)}</td>
+                  <td className="p-2 align-top">{row.paid_at ? row.paid_at.slice(0, 10) : "—"}</td>
+                  <td className="p-2 align-top">
+                    {row.status_label}
+                    {row.reason ? (
+                      <span className="block text-xs text-muted-foreground">{row.reason}</span>
+                    ) : null}
+                  </td>
+                  <td className="p-2 align-top">{row.expense_code ?? "—"}</td>
+                  <td className="p-2 align-top">
+                    {row.status === "convertible" ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        aria-label={`转为成本草稿-${row.payment_id}`}
+                        disabled={pending !== null}
+                        onClick={() => requestConversion(row)}
+                      >
+                        {pending !== null && confirming?.row.payment_id === row.payment_id
+                          ? "转换中…"
+                          : "转为成本草稿"}
+                      </Button>
+                    ) : (
+                      "—"
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+
+      {records.length ? (
+        <div className="space-y-1">
+          <h3 className="text-sm font-semibold">转换记录</h3>
+          <ul className="space-y-1 text-sm">
+            {records.map((record) => (
+              <li key={record.id} className="rounded border p-2">
+                付款 {record.payment_code} → 成本草稿 {record.expense_code}（{moneyOrZero(record.net_amount)}，
+                {record.spent_on}，科目 {record.subject_name}，成本状态 {labelOf(record.expense_status)}）
+                {record.source_changed ? (
+                  <span role="note" className="ml-2 text-destructive">
+                    来源已变更：付款在转换后被修改或撤销，成本草稿不会被自动改写，请通过成本更正流程处理差异。
+                  </span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      <ConfirmDialog
+        open={confirming !== null}
+        title="确认将分包付款转换为专业分包费成本草稿"
+        description={
+          confirming
+            ? `来源付款 ${confirming.row.payment_code}（${confirming.row.party_name || "分包单位"}），登记支付净额 ${moneyOrZero(confirming.row.net_amount)} 元，目标科目 ${confirming.row.subject_name ?? "专业分包费"}，成本日期 ${confirming.row.spent_on ?? "—"}。生成结果为成本支出草稿（draft），不代表银行到账，也不会自动确认成本，需在成本模块显式确认。`
+            : undefined
+        }
+        confirmText="生成成本草稿"
+        isConfirming={pending !== null}
+        onCancel={() => {
+          if (pending !== null) return;
+          setConfirming(null);
+        }}
+        onConfirm={() => {
+          if (confirming) void submit(confirming);
+        }}
+      />
     </section>
   );
 }

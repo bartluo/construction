@@ -23,6 +23,9 @@ const apiMocks = vi.hoisted(() => ({
   createSubcontractParty: vi.fn(),
   createSubcontractPayment: vi.fn(),
   createSubcontractRelation: vi.fn(),
+  convertSubcontractPaymentToCost: vi.fn(),
+  listSubcontractCostConversions: vi.fn(),
+  listSubcontractCostPreview: vi.fn(),
   deleteSubcontractItem: vi.fn(),
   disableSubcontractParty: vi.fn(),
   getSubcontractArchive: vi.fn(),
@@ -145,6 +148,112 @@ function paymentEvidence(
 
 function createdEntity() {
   return { id: "created-1", code: "CREATED-001", status: "active", deleted: true };
+}
+
+/** 分包付款转成本预览行：默认一条可转换的已登记支付付款。 */
+function costPreviewRow(
+  paymentId: string,
+  override: Record<string, unknown> = {},
+) {
+  return {
+    payment_id: paymentId,
+    payment_code: `SUB-PAY-${paymentId}`,
+    contract_id: "contract-1",
+    contract_code: "SUB-C-001",
+    contract_name: "主体施工分包合同",
+    party_name: "华建分包",
+    term_name: "进度款",
+    payment_amount: "50000.00",
+    retention_deduction: "2000.00",
+    bond_deduction: "0.00",
+    advance_deduction: "0.00",
+    other_deduction: "0.00",
+    deduction_total: "2000.00",
+    net_amount: "48000.00",
+    payment_status: "paid",
+    payment_status_label: "已登记支付",
+    paid_at: "2026-12-10T08:00:00+00:00",
+    spent_on: "2026-12-10",
+    status: "convertible",
+    status_label: "可转换",
+    convertible: true,
+    converted: false,
+    source_changed: false,
+    reason: "",
+    expected_expense_amount: "48000.00",
+    conversion_id: null,
+    expense_id: null,
+    expense_code: null,
+    expense_status: null,
+    subject_id: "subject-subcontract",
+    subject_code: "05",
+    subject_name: "专业分包费",
+    converted_at: null,
+    ...override,
+  };
+}
+
+function costConversionSummary(
+  rows: Record<string, unknown>[],
+  override: Record<string, unknown> = {},
+) {
+  return {
+    rows,
+    convertible_count: rows.filter((row) => row.status === "convertible").length,
+    converted_count: rows.filter((row) => row.converted).length,
+    source_changed_count: rows.filter((row) => row.source_changed).length,
+    not_convertible_count: rows.filter((row) => row.status === "not_convertible").length,
+    convertible_amount: "48000.00",
+    subcontract_subject_id: "subject-subcontract",
+    subcontract_subject_code: "05",
+    subcontract_subject_name: "专业分包费",
+    subcontract_subject_missing_reason: "",
+    amount_rule: "专业分包费成本草稿金额 = 付款登记支付净额 net_amount",
+    date_rule: "成本归属日期 spent_on = paid_at.date()",
+    boundary: "paid 仅为系统内部登记支付状态，不代表银行实际到账",
+    ...override,
+  };
+}
+
+function costConversionRecord(
+  paymentId: string,
+  override: Record<string, unknown> = {},
+) {
+  return {
+    id: `conversion-${paymentId}`,
+    project_id: "p1",
+    request_id: "request-1",
+    payment_id: paymentId,
+    payment_code: `SUB-PAY-${paymentId}`,
+    payment_status: "paid",
+    contract_id: "contract-1",
+    contract_code: "SUB-C-001",
+    contract_name: "主体施工分包合同",
+    party_id: "party-1",
+    party_name: "华建分包",
+    term_name: "进度款",
+    amount: "50000.00",
+    retention_deduction: "2000.00",
+    bond_deduction: "0.00",
+    advance_deduction: "0.00",
+    other_deduction: "0.00",
+    net_amount: "48000.00",
+    paid_at: "2026-12-10T08:00:00+00:00",
+    payment_reference: "BANK-REF-001",
+    measurement_ids: ["measurement-1"],
+    spent_on: "2026-12-10",
+    expense_id: "expense-1",
+    expense_code: "EXP-20261210-0001",
+    expense_status: "draft",
+    subject_id: "subject-subcontract",
+    subject_code: "05",
+    subject_name: "专业分包费",
+    source_fingerprint: "fingerprint-1",
+    source_changed: false,
+    note: "",
+    created_at: "2026-12-10T09:00:00+00:00",
+    ...override,
+  };
 }
 
 function statusEvent(id: string) {
@@ -616,6 +725,8 @@ function setDefaults() {
   );
   setProjectReadData("p1");
   apiMocks.getSubcontractPaymentEvidence.mockResolvedValue(envelope(paymentEvidence("payment-1")));
+  apiMocks.listSubcontractCostPreview.mockResolvedValue(envelope(costConversionSummary([])));
+  apiMocks.listSubcontractCostConversions.mockResolvedValue(envelope([]));
 
   const writeMocks = [
     apiMocks.actionSubcontractEntry,
@@ -1769,5 +1880,286 @@ describe("SubcontractWorkspace", () => {
     const region = within(panel).getByRole("region", { name: "付款计量依据追溯" });
     await waitFor(() => expect(region.textContent ?? "").toContain("SUB-M-002"));
     expect(region.textContent ?? "").toContain("已确认计量依据");
+  });
+
+  it("分包付款转成本：只有 convertible 付款显示转为成本草稿按钮", async () => {
+    apiMocks.listSubcontractCostPreview.mockResolvedValue(
+      envelope(
+        costConversionSummary([
+          costPreviewRow("payment-1"),
+          costPreviewRow("payment-2", {
+            status: "not_convertible",
+            status_label: "不可转换",
+            convertible: false,
+            payment_status: "approved",
+            payment_status_label: "已批准",
+            reason: "付款状态为已批准，只有已登记支付（paid）的付款可以转换专业分包费成本",
+          }),
+        ]),
+      ),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const region = within(panel).getByRole("region", { name: "分包付款转成本" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("SUB-PAY-payment-1"));
+
+    expect(within(region).getByRole("button", { name: "转为成本草稿-payment-1" })).toBeInTheDocument();
+    expect(within(region).queryByRole("button", { name: "转为成本草稿-payment-2" })).toBeNull();
+    expect(region.textContent ?? "").toContain(
+      "只有已登记支付（paid）的付款可以转换专业分包费成本",
+    );
+    expect(region.textContent ?? "").toContain("不代表银行实际到账");
+  });
+
+  it("分包付款转成本：确认后请求只提交 payment_id、request_id、note", async () => {
+    apiMocks.listSubcontractCostPreview.mockResolvedValue(
+      envelope(costConversionSummary([costPreviewRow("payment-1")])),
+    );
+    apiMocks.convertSubcontractPaymentToCost.mockResolvedValue({
+      record: costConversionRecord("payment-1"),
+      idempotent_replay: false,
+    });
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const region = within(panel).getByRole("region", { name: "分包付款转成本" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("SUB-PAY-payment-1"));
+
+    fireEvent.click(within(region).getByRole("button", { name: "转为成本草稿-payment-1" }));
+    const dialog = screen.getByTestId("confirm-dialog");
+    const text = dialog.textContent ?? "";
+    expect(text).toContain("SUB-PAY-payment-1");
+    expect(text).toContain("48000.00");
+    expect(text).toContain("专业分包费");
+    expect(text).toContain("2026-12-10");
+    expect(text).toContain("draft");
+    expect(text).toContain("不代表银行到账");
+    expect(text).toContain("不会自动确认");
+    expect(apiMocks.convertSubcontractPaymentToCost).not.toHaveBeenCalled();
+
+    confirmDialog("生成成本草稿");
+    await waitFor(() => expect(apiMocks.convertSubcontractPaymentToCost).toHaveBeenCalledTimes(1));
+    const [projectId, payload] = apiMocks.convertSubcontractPaymentToCost.mock.calls[0] as [
+      string,
+      Record<string, unknown>,
+    ];
+    expect(projectId).toBe("p1");
+    expect(Object.keys(payload).sort()).toEqual(["payment_id", "request_id"]);
+    expect(payload.payment_id).toBe("payment-1");
+    expect(String(payload.request_id).length).toBeGreaterThan(0);
+  });
+
+  it("分包付款转成本：成功后展示成本草稿编号并刷新预览", async () => {
+    const previewCalls = callCount(apiMocks.listSubcontractCostPreview);
+    apiMocks.listSubcontractCostPreview.mockResolvedValueOnce(
+      envelope(costConversionSummary([costPreviewRow("payment-1")])),
+    );
+    apiMocks.convertSubcontractPaymentToCost.mockResolvedValue({
+      record: costConversionRecord("payment-1"),
+      idempotent_replay: false,
+    });
+    apiMocks.listSubcontractCostPreview.mockResolvedValue(
+      envelope(
+        costConversionSummary([
+          costPreviewRow("payment-1", {
+            status: "already_converted",
+            status_label: "已转换",
+            convertible: false,
+            converted: true,
+            expense_code: "EXP-20261210-0001",
+            expense_status: "draft",
+          }),
+        ]),
+      ),
+    );
+    apiMocks.listSubcontractCostConversions.mockResolvedValue(
+      envelope([costConversionRecord("payment-1")]),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const region = within(panel).getByRole("region", { name: "分包付款转成本" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("SUB-PAY-payment-1"));
+
+    fireEvent.click(within(region).getByRole("button", { name: "转为成本草稿-payment-1" }));
+    confirmDialog("生成成本草稿");
+
+    await waitFor(() =>
+      expect(callCount(apiMocks.listSubcontractCostPreview)).toBeGreaterThan(previewCalls),
+    );
+    await waitFor(() => expect(region.textContent ?? "").toContain("EXP-20261210-0001"));
+    expect(region.textContent ?? "").toContain("需在成本模块确认");
+    expect(within(region).queryByRole("button", { name: "转为成本草稿-payment-1" })).toBeNull();
+  });
+
+  it("分包付款转成本：转换提交中禁用按钮，重复点击只发送一次", async () => {
+    apiMocks.listSubcontractCostPreview.mockResolvedValue(
+      envelope(costConversionSummary([costPreviewRow("payment-1")])),
+    );
+    apiMocks.convertSubcontractPaymentToCost.mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const region = within(panel).getByRole("region", { name: "分包付款转成本" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("SUB-PAY-payment-1"));
+
+    fireEvent.click(within(region).getByRole("button", { name: "转为成本草稿-payment-1" }));
+    confirmDialog("生成成本草稿");
+    await waitFor(() => expect(apiMocks.convertSubcontractPaymentToCost).toHaveBeenCalledTimes(1));
+
+    const button = within(region).getByRole("button", { name: "转为成本草稿-payment-1" });
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(apiMocks.convertSubcontractPaymentToCost).toHaveBeenCalledTimes(1);
+    expect(within(region).getByRole("button", { name: "转为成本草稿-payment-1" })).toHaveTextContent(
+      "转换中…",
+    );
+  });
+
+  it("分包付款转成本：转换失败展示错误，重试复用同一 request_id", async () => {
+    apiMocks.listSubcontractCostPreview.mockResolvedValue(
+      envelope(costConversionSummary([costPreviewRow("payment-1")])),
+    );
+    apiMocks.convertSubcontractPaymentToCost.mockRejectedValueOnce(
+      new Error("网络中断"),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const region = within(panel).getByRole("region", { name: "分包付款转成本" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("SUB-PAY-payment-1"));
+
+    fireEvent.click(within(region).getByRole("button", { name: "转为成本草稿-payment-1" }));
+    confirmDialog("生成成本草稿");
+    await waitFor(() => expect(within(region).getByText(/转换失败/)).toBeInTheDocument());
+
+    apiMocks.convertSubcontractPaymentToCost.mockResolvedValue({
+      record: costConversionRecord("payment-1"),
+      idempotent_replay: false,
+    });
+    // 失败后确认弹窗保持打开，直接在同一弹窗上重试
+    confirmDialog("生成成本草稿");
+    await waitFor(() => expect(apiMocks.convertSubcontractPaymentToCost).toHaveBeenCalledTimes(2));
+    const first = apiMocks.convertSubcontractPaymentToCost.mock.calls[0] as [string, { request_id: string }];
+    const second = apiMocks.convertSubcontractPaymentToCost.mock.calls[1] as [string, { request_id: string }];
+    expect(second[1].request_id).toBe(first[1].request_id);
+  });
+
+  it("分包付款转成本：来源已变更展示警告且不可再次转换", async () => {
+    apiMocks.listSubcontractCostPreview.mockResolvedValue(
+      envelope(
+        costConversionSummary([
+          costPreviewRow("payment-1", {
+            status: "source_changed",
+            status_label: "来源已变更",
+            convertible: false,
+            converted: true,
+            source_changed: true,
+            reason: "付款来源在转换后已被修改或撤销，请通过成本更正流程处理差异",
+            expense_code: "EXP-20261210-0001",
+          }),
+        ]),
+      ),
+    );
+    apiMocks.listSubcontractCostConversions.mockResolvedValue(
+      envelope([costConversionRecord("payment-1", { source_changed: true })]),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const region = within(panel).getByRole("region", { name: "分包付款转成本" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("来源已变更"));
+
+    expect(region.textContent ?? "").toContain("请通过成本更正流程处理差异");
+    expect(region.textContent ?? "").toContain("来源已变更：1 条");
+    expect(within(region).queryByRole("button", { name: "转为成本草稿-payment-1" })).toBeNull();
+    expect(within(region).getByRole("note").textContent ?? "").toContain("不会被自动改写");
+  });
+
+  it("分包付款转成本：没有专业分包费科目时明确展示阻断原因", async () => {
+    apiMocks.listSubcontractCostPreview.mockResolvedValue(
+      envelope(
+        costConversionSummary(
+          [
+            costPreviewRow("payment-1", {
+              status: "not_convertible",
+              status_label: "不可转换",
+              convertible: false,
+              reason: "项目尚未配置专业分包费科目（subject_type=subcontract），无法转换",
+              subject_id: null,
+              subject_code: null,
+              subject_name: null,
+            }),
+          ],
+          {
+            subcontract_subject_id: null,
+            subcontract_subject_code: null,
+            subcontract_subject_name: null,
+            subcontract_subject_missing_reason:
+              "项目尚未配置专业分包费科目（subject_type=subcontract），无法转换",
+          },
+        ),
+      ),
+    );
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const region = within(panel).getByRole("region", { name: "分包付款转成本" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("已阻断"));
+
+    expect(within(region).getByRole("alert").textContent ?? "").toContain(
+      "项目尚未配置专业分包费科目",
+    );
+    expect(within(region).queryByRole("button", { name: "转为成本草稿-payment-1" })).toBeNull();
+  });
+
+  it("分包付款转成本：查询失败展示错误并可重试", async () => {
+    apiMocks.listSubcontractCostPreview.mockRejectedValueOnce(new Error("预览接口异常"));
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const region = within(panel).getByRole("region", { name: "分包付款转成本" });
+    await waitFor(() => expect(region.textContent ?? "").toContain("转换预览加载失败"));
+
+    apiMocks.listSubcontractCostPreview.mockResolvedValue(
+      envelope(costConversionSummary([costPreviewRow("payment-1")])),
+    );
+    fireEvent.click(within(region).getByRole("button", { name: "重试查询转换预览" }));
+    await waitFor(() => expect(region.textContent ?? "").toContain("SUB-PAY-payment-1"));
+    expect(within(region).queryByRole("alert")).toBeNull();
+  });
+
+  it("分包付款转成本：空状态提示无已登记支付付款", async () => {
+    await renderLoaded();
+    const panel = openTab("付款申请与应付台账");
+    const region = within(panel).getByRole("region", { name: "分包付款转成本" });
+    await waitFor(() =>
+      expect(region.textContent ?? "").toContain("当前项目暂无可转换的分包付款"),
+    );
+  });
+
+  it("分包付款转成本：项目切换清空旧数据，迟到响应不污染新项目", async () => {
+    let resolveOld: (value: unknown) => void = () => undefined;
+    apiMocks.listSubcontractCostPreview.mockImplementationOnce(
+      () => new Promise((resolve) => (resolveOld = resolve)),
+    );
+    await renderLoaded();
+    openTab("付款申请与应付台账");
+
+    apiMocks.listSubcontractCostPreview.mockResolvedValue(
+      envelope(
+        costConversionSummary([
+          costPreviewRow("payment-p2", { payment_code: "SUB-PAY-P2" }),
+        ]),
+      ),
+    );
+    fireEvent.change(screen.getByLabelText("选择项目"), { target: { value: "p2" } });
+    await waitFor(() => expect(apiMocks.getSubcontractOverview).toHaveBeenCalledWith("p2"));
+    const nextPanel = openTab("付款申请与应付台账");
+    const next = within(nextPanel).getByRole("region", { name: "分包付款转成本" });
+    await waitFor(() => expect(next.textContent ?? "").toContain("SUB-PAY-P2"));
+
+    // p1 的迟到响应晚于 p2 返回，不得污染当前项目
+    resolveOld(envelope(costConversionSummary([costPreviewRow("payment-p1", {
+      payment_code: "SUB-PAY-P1",
+    })])));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(next.textContent ?? "").not.toContain("SUB-PAY-P1");
+    expect(next.textContent ?? "").toContain("SUB-PAY-P2");
   });
 });

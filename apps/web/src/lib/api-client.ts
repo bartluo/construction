@@ -12048,6 +12048,128 @@ export function getSubcontractPaymentEvidence(projectId: string, paymentId: stri
   );
 }
 
+export type SubcontractCostConversionStatus =
+  | "convertible"
+  | "already_converted"
+  | "source_changed"
+  | "not_convertible";
+
+export type SubcontractCostPreviewRow = {
+  payment_id: string;
+  payment_code: string;
+  contract_id: string;
+  contract_code: string;
+  contract_name: string;
+  party_name: string;
+  term_name: string;
+  payment_amount: string;
+  retention_deduction: string;
+  bond_deduction: string;
+  advance_deduction: string;
+  other_deduction: string;
+  deduction_total: string;
+  net_amount: string;
+  payment_status: string;
+  payment_status_label: string;
+  paid_at: string | null;
+  spent_on: string | null;
+  status: SubcontractCostConversionStatus;
+  status_label: string;
+  convertible: boolean;
+  converted: boolean;
+  source_changed: boolean;
+  reason: string;
+  expected_expense_amount: string;
+  conversion_id: string | null;
+  expense_id: string | null;
+  expense_code: string | null;
+  expense_status: string | null;
+  subject_id: string | null;
+  subject_code: string | null;
+  subject_name: string | null;
+  converted_at: string | null;
+};
+
+export type SubcontractCostConversionSummary = {
+  rows: SubcontractCostPreviewRow[];
+  convertible_count: number;
+  converted_count: number;
+  source_changed_count: number;
+  not_convertible_count: number;
+  convertible_amount: string;
+  subcontract_subject_id: string | null;
+  subcontract_subject_code: string | null;
+  subcontract_subject_name: string | null;
+  subcontract_subject_missing_reason: string;
+  amount_rule: string;
+  date_rule: string;
+  boundary: string;
+};
+
+export type SubcontractCostConversionRecord = {
+  id: string;
+  project_id: string;
+  request_id: string;
+  payment_id: string;
+  payment_code: string;
+  payment_status: string;
+  contract_id: string;
+  contract_code: string;
+  contract_name: string;
+  party_id: string;
+  party_name: string;
+  term_name: string;
+  amount: string;
+  retention_deduction: string;
+  bond_deduction: string;
+  advance_deduction: string;
+  other_deduction: string;
+  net_amount: string;
+  paid_at: string;
+  payment_reference: string;
+  measurement_ids: string[];
+  spent_on: string;
+  expense_id: string;
+  expense_code: string;
+  expense_status: string;
+  subject_id: string;
+  subject_code: string;
+  subject_name: string;
+  source_fingerprint: string;
+  source_changed: boolean;
+  note: string;
+  created_at: string;
+};
+
+export type SubcontractCostConversionResult = {
+  record: SubcontractCostConversionRecord;
+  idempotent_replay: boolean;
+};
+
+export function listSubcontractCostPreview(projectId: string, contractId?: string) {
+  const query = contractId ? `?contract_id=${encodeURIComponent(contractId)}` : "";
+  return apiGetEnvelope<SubcontractCostConversionSummary>(
+    `${projectPath(projectId)}/subcontract-costs${query}`,
+  );
+}
+
+export function listSubcontractCostConversions(projectId: string) {
+  return apiGetEnvelope<SubcontractCostConversionRecord[]>(
+    `${projectPath(projectId)}/subcontract-costs/conversions`,
+  );
+}
+
+export function convertSubcontractPaymentToCost(
+  projectId: string,
+  input: { payment_id: string; request_id: string; note?: string },
+) {
+  return writeSubcontract<SubcontractCostConversionResult>(
+    `${projectPath(projectId)}/subcontract-costs/conversions`,
+    "POST",
+    input,
+  );
+}
+
 export function listSubcontractRelations(projectId: string, filters: SubcontractFilters = {}) {
   return apiGetEnvelope<SubcontractRelation[]>(
     `${subcontractPath(projectId)}/relations${subcontractQuery(filters)}`,

@@ -37,6 +37,7 @@ from app.api.settlement import router as settlement_router
 from app.api.site_log import router as site_log_router
 from app.api.site_material_trace import router as site_material_trace_router
 from app.api.subcontract import router as subcontract_router
+from app.api.subcontract_cost import router as subcontract_cost_router
 from app.api.testing import router as testing_router
 from app.api.wbs import router as wbs_router
 from app.core.config import Settings, get_settings
@@ -159,6 +160,10 @@ from app.modules.site_material_trace import (
     SiteMaterialTraceService,
 )
 from app.modules.subcontract import InMemorySubcontractRepository, SiteLogLookup
+from app.modules.subcontract_cost import (
+    InMemorySubcontractCostConversionRepository,
+    SubcontractCostService,
+)
 from app.modules.testing import InMemoryTestingRepository, TestingService
 from app.modules.wbs import InMemoryTaskRepository, MaterialUsageBrief
 
@@ -1866,6 +1871,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         conversions=app.state.labor_cost_conversion_repository,
     )
 
+    # 分包已登记支付转专业分包费成本（P1-INTEGRATION-041）：只把用户显式发起的已登记支付
+    # 付款转换为专业分包费成本草稿，复用既有 subcontract 科目；不修改付款、计量与合同台账，
+    # 不自动确认支出、不生成银行支付或到账凭证、不写 WBS 分摊
+    app.state.subcontract_cost_conversion_repository = InMemorySubcontractCostConversionRepository(
+        projects=app.state.project_repository,
+        subcontracts=app.state.subcontract_repository,
+        costs=app.state.cost_repository,
+    )
+    app.state.subcontract_cost_service = SubcontractCostService(
+        projects=app.state.project_repository,
+        subcontracts=app.state.subcontract_repository,
+        costs=app.state.cost_repository,
+        conversions=app.state.subcontract_cost_conversion_repository,
+    )
+
     # WBS 项目实际成本综合树（P1-INTEGRATION-023）：只读组合材料成本净额与有效人工费成本，
     # 复用既有归集/冲正/分摊记录，不重算成本、不写任何仓储
     app.state.actual_cost_service = ActualCostService(
@@ -1937,6 +1957,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(labor_router, prefix="/api/v1")
     app.include_router(schedule_router, prefix="/api/v1")
     app.include_router(subcontract_router, prefix="/api/v1")
+    app.include_router(subcontract_cost_router, prefix="/api/v1")
     app.include_router(document_router, prefix="/api/v1")
     app.include_router(change_router, prefix="/api/v1")
     app.include_router(settlement_router, prefix="/api/v1")
