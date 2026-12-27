@@ -234,7 +234,7 @@ measurement.wbs_task_id == schedule_task.wbs_task_id
 | 项 | 值 |
 | --- | --- |
 | 功能提交 | `611bbcc` — `feat(schedule): link subcontract measurement evidence (P1-INTEGRATION-039)` |
-| 报告提交 | 见推送后补充（`docs(reports): add P1-INTEGRATION-039 delivery report`） |
+| 报告提交 | `7d63af8` — `docs(reports): add P1-INTEGRATION-039 delivery report` |
 | backend-ci Run ID | `52033183788`（attempt 1，conclusion: success） |
 | backend-ci Jobs | api-test: success / worker-test: success / compose-validate: success |
 | frontend-ci Run ID | `52033183743`（attempt 1，conclusion: success） |
