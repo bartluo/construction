@@ -35,12 +35,17 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from app.core.exceptions import BusinessRuleError, NotFoundError
+from app.core.exceptions import (
+    BusinessRuleError,
+    DependencyUnavailableError,
+    NotFoundError,
+)
 from app.modules.cost import (
     BUDGET_STATUS_LABELS,
     NEAR_LIMIT_PERCENT,
@@ -248,6 +253,111 @@ class ActualCostNode(BaseModel):
     material_lines: list[WbsMaterialCostLine] = Field(default_factory=list)
     labor_lines: list[WbsLaborCostLineOut] = Field(default_factory=list)
     subcontract_lines: list[WbsSubcontractCostLineOut] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# WBS 节点综合实际成本明细穿透（P1-INTEGRATION-045）
+# ---------------------------------------------------------------------------
+
+BREAKDOWN_RULE = (
+    "节点穿透明细只列出**直接归属**该 WBS 任务的三类成本来源记录：材料成本归集记录净额"
+    "（归集金额 − 冲正金额）、有效人工费分摊记录（source_changed=false）金额、显式归集到该任务"
+    "的已确认专业分包费支出最终有效金额。父节点的后代成本单独展示，不并入直接明细，"
+    "避免父子重复累计。未归属任何 WBS 任务的项目级未分配成本不出现在节点明细中。"
+    "无法可靠归属的成本不做自动分摊，也不虚构记录。"
+)
+BREAKDOWN_BOUNDARY = (
+    "本查询只读，不创建、修改或删除材料归集、冲正、人工费分摊、成本支出或专业分包费归集记录，"
+    "不确认成本、不生成付款/发票/结算，不修改 WBS 进度与施工日志。数据仅保存在服务进程内存。"
+)
+
+CostCategory = Literal["material", "labor", "subcontract"]
+
+CATEGORY_LABELS: dict[str, str] = {
+    "material": "材料费",
+    "labor": "人工费",
+    "subcontract": "专业分包费",
+}
+
+
+class WbsCostBreakdownLine(BaseModel):
+    """穿透明细的统一行：保留各自业务来源标识，不把不同来源拼成虚构记录。"""
+
+    category: CostCategory
+    category_label: str
+    business_date: str = ""
+    source_code: str = ""
+    source_name: str = ""
+    amount: Decimal = ZERO
+    valid_status: str = "valid"
+    valid_status_label: str = "有效"
+    counted: bool = True
+    source_record_id: str = ""
+    # 各来源自身的业务凭据（按来源类型只填充对应字段，空值表示该来源无此凭据）
+    material_allocation_id: str | None = None
+    material_reversed_amount: Decimal | None = None
+    material_log_no: str | None = None
+    labor_allocation_id: str | None = None
+    labor_wage_id: str | None = None
+    labor_conversion_id: str | None = None
+    subcontract_allocation_record_id: str | None = None
+    subcontract_expense_id: str | None = None
+    subcontract_operation: str | None = None
+    note: str = ""
+
+
+class WbsCostBreakdownTotals(BaseModel):
+    """节点金额核对：直接合计与后代汇总分开，不混入。"""
+
+    direct_material_cost: Decimal = ZERO
+    direct_labor_cost: Decimal = ZERO
+    direct_subcontract_cost: Decimal = ZERO
+    direct_actual_cost: Decimal = ZERO
+    descendant_material_cost: Decimal = ZERO
+    descendant_labor_cost: Decimal = ZERO
+    descendant_subcontract_cost: Decimal = ZERO
+    descendant_actual_cost: Decimal = ZERO
+    total_material_cost: Decimal = ZERO
+    total_labor_cost: Decimal = ZERO
+    total_subcontract_cost: Decimal = ZERO
+    total_actual_cost: Decimal = ZERO
+    direct_line_count: int = 0
+    # 直接明细分类金额之和是否等于直接实际成本合计（不修改任何原始金额，只做核对）
+    direct_balanced: bool = True
+
+
+class WbsCostSourceStatus(BaseModel):
+    """单一成本来源的可用性；不可用时给出原因，不用 0 元冒充已核对成功。"""
+
+    category: CostCategory
+    category_label: str
+    available: bool = True
+    reason: str = ""
+    line_count: int = 0
+
+
+class WbsCostBreakdown(BaseModel):
+    """一个 WBS 节点的综合实际成本穿透明细（材料 / 人工费 / 专业分包费）。"""
+
+    project_id: str
+    wbs_task_id: str
+    wbs_task_code: str
+    wbs_task_name: str
+    parent_id: str | None = None
+    level: int = 1
+    totals: WbsCostBreakdownTotals = Field(default_factory=WbsCostBreakdownTotals)
+    lines: list[WbsCostBreakdownLine] = Field(default_factory=list)
+    sources: list[WbsCostSourceStatus] = Field(default_factory=list)
+    descendants: list[ActualCostNode] = Field(default_factory=list)
+    project_material_cost: Decimal = ZERO
+    project_labor_cost: Decimal = ZERO
+    project_subcontract_cost: Decimal = ZERO
+    project_actual_cost: Decimal = ZERO
+    project_wbs_allocated_cost: Decimal = ZERO
+    project_wbs_unallocated_cost: Decimal = ZERO
+    project_consistent: bool = True
+    rule: str = BREAKDOWN_RULE
+    boundary: str = BREAKDOWN_BOUNDARY
 
 
 class ActualCostTree(BaseModel):
@@ -1512,6 +1622,216 @@ class ActualCostService:
             source_changed_labor_count=labor_summary["changed_count"],
             source_changed_labor_amount=_money(labor_summary["changed_amount"]),
             nodes=sorted(nodes, key=lambda node: node.wbs_task_code),
+        )
+
+    # -- WBS 节点综合实际成本明细穿透（P1-INTEGRATION-045） ----------------
+
+    def _unavailable_reason(self, project_id: str) -> str:
+        """逐来源探测，定位读取失败的成本来源并给出可读原因。"""
+        known = {task.id for task in self._wbs.list_tasks(project_id)}
+        probes: tuple[tuple[str, Callable[[], object]], ...] = (
+            ("material", lambda: self._material_net(project_id, known)),
+            ("labor", lambda: self._labor_valid(project_id, known)),
+            ("subcontract", lambda: self._subcontract_confirmed(project_id, known)),
+        )
+        reasons: list[str] = []
+        for category, probe in probes:
+            try:
+                probe()
+            except Exception as exc:
+                reasons.append(f"{CATEGORY_LABELS[category]}来源不可用：{type(exc).__name__}")
+        return "；".join(reasons) or "成本来源不可用：无法确定具体来源"
+
+    def _breakdown_lines(
+        self, target: ActualCostNode
+    ) -> tuple[list[WbsCostBreakdownLine], list[WbsCostSourceStatus]]:
+        """按来源分别构造穿透明细行；单一来源失败时标记不可用，其余来源照常返回。"""
+        lines: list[WbsCostBreakdownLine] = []
+        sources: list[WbsCostSourceStatus] = []
+
+        def collect(
+            category: CostCategory,
+            build: Callable[[Any], WbsCostBreakdownLine],
+            rows: list[Any],
+        ) -> None:
+            label = CATEGORY_LABELS[category]
+            try:
+                built = [build(row) for row in rows]
+            except Exception as exc:  # 单一来源明细不可用时，其余来源照常展示
+                sources.append(
+                    WbsCostSourceStatus(
+                        category=category,
+                        category_label=label,
+                        available=False,
+                        reason=f"{label}明细不可用：{type(exc).__name__}",
+                    )
+                )
+                return
+            lines.extend(built)
+            sources.append(
+                WbsCostSourceStatus(
+                    category=category,
+                    category_label=label,
+                    available=True,
+                    line_count=len(built),
+                )
+            )
+
+        collect("material", self._material_breakdown_line, list(target.material_lines))
+        collect("labor", self._labor_breakdown_line, list(target.labor_lines))
+        collect("subcontract", self._subcontract_breakdown_line, list(target.subcontract_lines))
+        return lines, sources
+
+    def node_breakdown(self, project_id: str, task_id: str) -> WbsCostBreakdown:
+        """返回一个 WBS 任务节点的直接成本明细、后代汇总与金额核对。
+
+        直接明细只来自该任务自身的三类来源记录；后代成本单独以 ``descendants`` 与
+        ``totals.descendant_*`` 展示，不并入直接明细。项目级未分配成本不出现在明细中。
+        单一来源读取失败时标记为不可用并给出原因，其余来源照常展示。
+        """
+        self._projects.get(project_id)
+        try:
+            tree = self.wbs_tree(project_id)
+        except (NotFoundError, DependencyUnavailableError, BusinessRuleError):
+            raise
+        except Exception as exc:
+            raise DependencyUnavailableError(self._unavailable_reason(project_id)) from exc
+        target = next((node for node in tree.nodes if node.wbs_task_id == task_id), None)
+        if target is None:
+            raise NotFoundError("WBS 任务不存在或不属于当前项目")
+
+        lines, sources = self._breakdown_lines(target)
+
+        descendant_ids = {
+            node.wbs_task_id
+            for node in tree.nodes
+            if self._is_descendant(tree.nodes, task_id, node.wbs_task_id)
+        }
+        descendants = [node for node in tree.nodes if node.wbs_task_id in descendant_ids]
+        direct_total = _money(
+            target.direct_material_cost + target.direct_labor_cost + target.direct_subcontract_cost
+        )
+        line_total = _money(sum((line.amount for line in lines), ZERO))
+        all_available = all(item.available for item in sources)
+        totals = WbsCostBreakdownTotals(
+            direct_material_cost=target.direct_material_cost,
+            direct_labor_cost=target.direct_labor_cost,
+            direct_subcontract_cost=target.direct_subcontract_cost,
+            direct_actual_cost=target.direct_actual_cost,
+            descendant_material_cost=target.descendant_material_cost,
+            descendant_labor_cost=target.descendant_labor_cost,
+            descendant_subcontract_cost=target.descendant_subcontract_cost,
+            descendant_actual_cost=target.descendant_actual_cost,
+            total_material_cost=target.total_material_cost,
+            total_labor_cost=target.total_labor_cost,
+            total_subcontract_cost=target.total_subcontract_cost,
+            total_actual_cost=target.total_actual_cost,
+            direct_line_count=len(lines),
+            # 明细金额之和必须等于节点直接合计，且三类来源均可读，才算核对成立
+            direct_balanced=all_available
+            and line_total == direct_total == target.direct_actual_cost,
+        )
+        allocated = _money(
+            tree.wbs_allocated_material_cost
+            + tree.wbs_allocated_labor_cost
+            + tree.wbs_allocated_subcontract_cost
+        )
+        unallocated = _money(
+            tree.wbs_unallocated_material_cost
+            + tree.wbs_unallocated_labor_cost
+            + tree.wbs_unallocated_subcontract_cost
+        )
+        return WbsCostBreakdown(
+            project_id=project_id,
+            wbs_task_id=target.wbs_task_id,
+            wbs_task_code=target.wbs_task_code,
+            wbs_task_name=target.wbs_task_name,
+            parent_id=target.parent_id,
+            level=target.level,
+            totals=totals,
+            lines=sorted(lines, key=lambda line: (line.business_date, line.source_code)),
+            sources=sources,
+            descendants=sorted(descendants, key=lambda node: node.wbs_task_code),
+            project_material_cost=tree.project_material_cost,
+            project_labor_cost=tree.project_labor_cost,
+            project_subcontract_cost=tree.project_subcontract_cost,
+            project_actual_cost=tree.project_actual_cost,
+            project_wbs_allocated_cost=allocated,
+            project_wbs_unallocated_cost=unallocated,
+            project_consistent=_money(allocated + unallocated) == tree.project_actual_cost,
+        )
+
+    @staticmethod
+    def _is_descendant(nodes: list[ActualCostNode], ancestor_id: str, task_id: str) -> bool:
+        """沿 parent 链向上判断 ``task_id`` 是否位于 ``ancestor_id`` 之下。"""
+        parents = {node.wbs_task_id: node.parent_id for node in nodes}
+        current = parents.get(task_id)
+        while current is not None:
+            if current == ancestor_id:
+                return True
+            current = parents.get(current)
+        return False
+
+    @staticmethod
+    def _material_breakdown_line(line: WbsMaterialCostLine) -> WbsCostBreakdownLine:
+        reversed_ = line.reversed_amount > ZERO
+        return WbsCostBreakdownLine(
+            category="material",
+            category_label=CATEGORY_LABELS["material"],
+            business_date=line.log_date,
+            source_code=line.log_no,
+            source_name=f"{line.material_code} {line.material_name}".strip(),
+            amount=line.net_amount,
+            valid_status="reversed" if reversed_ else "valid",
+            valid_status_label=(
+                f"部分冲正 {line.reversed_amount}，按净额计入" if reversed_ else "有效"
+            ),
+            counted=True,
+            source_record_id=line.allocation_id,
+            material_allocation_id=line.allocation_id,
+            material_reversed_amount=line.reversed_amount,
+            material_log_no=line.log_no,
+            note=f"施工日志 {line.log_no}，来源 {line.price_source}".strip("，"),
+        )
+
+    @staticmethod
+    def _labor_breakdown_line(line: WbsLaborCostLineOut) -> WbsCostBreakdownLine:
+        return WbsCostBreakdownLine(
+            category="labor",
+            category_label=CATEGORY_LABELS["labor"],
+            business_date=line.created_at[:10],
+            source_code=line.expense_code,
+            source_name=line.expense_name,
+            amount=line.amount,
+            valid_status=line.status,
+            valid_status_label=(
+                "来源已变更，不计入" if line.status == "source_changed" else "有效"
+            ),
+            counted=line.counted,
+            source_record_id=line.allocation_id,
+            labor_allocation_id=line.allocation_id,
+            labor_wage_id=line.wage_id,
+            labor_conversion_id=line.labor_conversion_id,
+            note=line.source_changed_reason or line.note,
+        )
+
+    @staticmethod
+    def _subcontract_breakdown_line(line: WbsSubcontractCostLineOut) -> WbsCostBreakdownLine:
+        return WbsCostBreakdownLine(
+            category="subcontract",
+            category_label=CATEGORY_LABELS["subcontract"],
+            business_date=line.spent_on,
+            source_code=line.expense_code,
+            source_name=line.expense_name,
+            amount=line.amount,
+            valid_status="corrected" if line.corrected else "valid",
+            valid_status_label="支出已更正，按更正后金额" if line.corrected else "有效",
+            counted=True,
+            source_record_id=line.allocation_record_id,
+            subcontract_allocation_record_id=line.allocation_record_id,
+            subcontract_expense_id=line.expense_id,
+            subcontract_operation=line.allocation_operation,
+            note=line.payee,
         )
 
     # -- 材料净额 ----------------------------------------------------------

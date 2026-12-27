@@ -9,6 +9,7 @@ vi.mock("@/lib/api-client", async (importOriginal) => {
   return {
     ...original,
     getActualCostTree: vi.fn(),
+    getWbsCostBreakdown: vi.fn(),
     listSubcontractAllocatableExpenses: vi.fn(),
     allocateSubcontractExpense: vi.fn(),
   };
@@ -192,6 +193,8 @@ describe("专业分包费 WBS 归集（044）", () => {
       data: [row(), row({ expense_id: "e-sub2", expense_code: "EXP-SUB-002" })],
     });
     vi.mocked(api.allocateSubcontractExpense).mockReset();
+    vi.mocked(api.getWbsCostBreakdown).mockReset();
+    vi.mocked(api.getWbsCostBreakdown).mockRejectedValue(new Error("穿透明细不在本用例范围"));
     vi.mocked(api.allocateSubcontractExpense).mockResolvedValue({ data: allocationResult() });
   });
 

@@ -9,6 +9,7 @@ vi.mock("@/lib/api-client", async (importOriginal) => {
   return {
     ...original,
     getActualCostTree: vi.fn(),
+    getWbsCostBreakdown: vi.fn(),
     listSubcontractAllocatableExpenses: vi.fn(),
     allocateSubcontractExpense: vi.fn(),
   };
@@ -279,6 +280,8 @@ describe("ActualCostTreePanel 综合成本树", () => {
     vi.mocked(api.listSubcontractAllocatableExpenses).mockReset();
     vi.mocked(api.listSubcontractAllocatableExpenses).mockResolvedValue({ data: [] });
     vi.mocked(api.allocateSubcontractExpense).mockReset();
+    vi.mocked(api.getWbsCostBreakdown).mockReset();
+    vi.mocked(api.getWbsCostBreakdown).mockRejectedValue(new Error("穿透明细不在本用例范围"));
   });
 
   afterEach(() => {

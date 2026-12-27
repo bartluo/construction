@@ -30,6 +30,12 @@ def get_wbs_tree(project_id: str, svc: ServiceDep) -> dict[str, Any]:
     return result(svc.wbs_tree(project_id))
 
 
+@router.get("/wbs-tree/nodes/{task_id}/breakdown", description=NOTICE)
+def get_wbs_node_breakdown(project_id: str, task_id: str, svc: ServiceDep) -> dict[str, Any]:
+    """WBS 节点综合实际成本明细穿透：直接明细 + 后代汇总 + 金额核对（只读）。"""
+    return result(svc.node_breakdown(project_id, task_id))
+
+
 @router.get("/budget-comparison", description=NOTICE)
 def get_budget_comparison(project_id: str, svc: ServiceDep) -> dict[str, Any]:
     return result(svc.budget_comparison(project_id))

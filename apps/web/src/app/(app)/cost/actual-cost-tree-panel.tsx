@@ -12,6 +12,7 @@ import {
   type ActualCostTree,
 } from "@/lib/api-client";
 import { SubcontractWbsAllocationPanel } from "./subcontract-wbs-allocation-panel";
+import { WbsCostBreakdownPanel } from "./wbs-cost-breakdown-panel";
 
 function money(value: string | null | undefined): string {
   if (value === null || value === undefined || value === "") return "—";
@@ -451,6 +452,13 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
                 ),
               },
             ]}
+          />
+          <WbsCostBreakdownPanel
+            projectId={projectId}
+            taskId={selected.wbs_task_id}
+            taskCode={selected.wbs_task_code}
+            taskName={selected.wbs_task_name}
+            onClose={() => setSelectedId(null)}
           />
         </div>
       ) : null}

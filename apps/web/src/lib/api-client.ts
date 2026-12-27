@@ -1201,6 +1201,85 @@ export function getActualCostTree(projectId: string) {
   );
 }
 
+/** WBS 节点综合实际成本明细穿透（P1-INTEGRATION-045）：只读，三类来源分别可追溯。 */
+export type WbsCostCategory = "material" | "labor" | "subcontract";
+
+export interface WbsCostBreakdownLine {
+  category: WbsCostCategory;
+  category_label: string;
+  business_date: string;
+  source_code: string;
+  source_name: string;
+  amount: string;
+  valid_status: string;
+  valid_status_label: string;
+  counted: boolean;
+  source_record_id: string;
+  material_allocation_id: string | null;
+  material_reversed_amount: string | null;
+  material_log_no: string | null;
+  labor_allocation_id: string | null;
+  labor_wage_id: string | null;
+  labor_conversion_id: string | null;
+  subcontract_allocation_record_id: string | null;
+  subcontract_expense_id: string | null;
+  subcontract_operation: string | null;
+  note: string;
+}
+
+export interface WbsCostBreakdownTotals {
+  direct_material_cost: string;
+  direct_labor_cost: string;
+  direct_subcontract_cost: string;
+  direct_actual_cost: string;
+  descendant_material_cost: string;
+  descendant_labor_cost: string;
+  descendant_subcontract_cost: string;
+  descendant_actual_cost: string;
+  total_material_cost: string;
+  total_labor_cost: string;
+  total_subcontract_cost: string;
+  total_actual_cost: string;
+  direct_line_count: number;
+  direct_balanced: boolean;
+}
+
+export interface WbsCostSourceStatus {
+  category: WbsCostCategory;
+  category_label: string;
+  available: boolean;
+  reason: string;
+  line_count: number;
+}
+
+export interface WbsCostBreakdown {
+  project_id: string;
+  wbs_task_id: string;
+  wbs_task_code: string;
+  wbs_task_name: string;
+  parent_id: string | null;
+  level: number;
+  totals: WbsCostBreakdownTotals;
+  lines: WbsCostBreakdownLine[];
+  sources: WbsCostSourceStatus[];
+  descendants: ActualCostNode[];
+  project_material_cost: string;
+  project_labor_cost: string;
+  project_subcontract_cost: string;
+  project_actual_cost: string;
+  project_wbs_allocated_cost: string;
+  project_wbs_unallocated_cost: string;
+  project_consistent: boolean;
+  rule: string;
+  boundary: string;
+}
+
+export function getWbsCostBreakdown(projectId: string, taskId: string) {
+  return apiGetEnvelope<WbsCostBreakdown>(
+    `${projectPath(projectId)}/actual-costs/wbs-tree/nodes/${encodeURIComponent(taskId)}/breakdown`,
+  );
+}
+
 /** 项目预算与综合实际成本执行对比（P1-INTEGRATION-024）：只读，实际成本来自 023。 */
 export interface BudgetComparison {
   project_id: string;
