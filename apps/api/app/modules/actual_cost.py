@@ -117,6 +117,11 @@ def _money(value: Decimal) -> Decimal:
     return value.quantize(CENT, rounding=ROUND_HALF_UP)
 
 
+def _money_quantity(value: Decimal) -> Decimal:
+    """数量保留三位小数（与材料归集记录数量精度一致）。"""
+    return value.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+
+
 def _resolve_business_date(
     raw: Any,
 ) -> tuple[str, Literal["ok", "empty", "invalid"], str]:
@@ -381,6 +386,123 @@ class WbsCostBreakdown(BaseModel):
     project_consistent: bool = True
     rule: str = BREAKDOWN_RULE
     boundary: str = BREAKDOWN_BOUNDARY
+
+
+# ---------------------------------------------------------------------------
+# 项目级 WBS 未分配实际成本明细穿透（P1-INTEGRATION-047）
+# ---------------------------------------------------------------------------
+
+UNALLOCATED_BREAKDOWN_RULE = (
+    "项目级未分配实际成本明细只列出**没有有效 WBS 任务归属**的三类来源记录："
+    "材料成本归集净额（归集金额 − 冲正金额，按净额计入）、有效人工费分摊记录"
+    "（source_changed=false）金额、已确认专业分包费支出最终有效金额。"
+    "有有效 WBS 归集的记录不进入未分配列表；未分配成本不做自动分摊，也不虚构归属。"
+    "人工费 source_changed=true 的记录保留可追溯信息但单独披露，不计入有效未分配金额。"
+)
+UNALLOCATED_BREAKDOWN_BOUNDARY = (
+    "本查询只读，不创建、修改或删除材料归集、冲正、人工费分摊、成本支出或专业分包费归集记录，"
+    "不自动分配或补齐 WBS 归属，不确认成本、不生成付款/发票/结算。数据仅保存在服务进程内存。"
+)
+
+UnallocatedCategory = Literal["material", "labor", "subcontract"]
+UNALLOCATED_CATEGORY_LABELS: dict[str, str] = {
+    "material": "材料费",
+    "labor": "人工费",
+    "subcontract": "专业分包费",
+}
+
+# 稳定的未分配原因代码
+UnallocatedReasonCode = Literal[
+    "NO_WBS_ALLOCATION",
+    "WBS_ALLOCATION_REMOVED",
+    "WBS_ALLOCATION_INVALID",
+    "SOURCE_CHANGED",
+]
+UNALLOCATED_REASON_LABELS: dict[str, str] = {
+    "NO_WBS_ALLOCATION": "从未建立 WBS 归集关系",
+    "WBS_ALLOCATION_REMOVED": "原 WBS 归集关系已撤销或失效",
+    "WBS_ALLOCATION_INVALID": "WBS 归集关系不满足当前项目或有效性约束",
+    "SOURCE_CHANGED": "来源已变化，保留记录但不计入有效成本",
+}
+
+
+class UnallocatedCostLine(BaseModel):
+    """未分配成本明细的统一行：保留各自真实业务凭据，不拼接虚构来源记录。"""
+
+    category: UnallocatedCategory
+    category_label: str
+    business_date: str = ""
+    business_date_status: Literal["ok", "empty", "invalid"] = "ok"
+    allocation_created_at: str | None = None
+    source_code: str = ""
+    source_name: str = ""
+    amount: Decimal = ZERO
+    valid_status: str = "valid"
+    valid_status_label: str = "有效"
+    counted: bool = True
+    source_record_id: str = ""
+    unallocated_reason: str = ""
+    unallocated_reason_label: str = ""
+    # 材料凭据
+    material_allocation_id: str | None = None
+    material_log_no: str | None = None
+    material_log_date: str | None = None
+    material_code: str | None = None
+    material_name: str | None = None
+    material_specification: str | None = None
+    material_quantity: Decimal | None = None
+    material_reversed_amount: Decimal | None = None
+    # 人工费凭据
+    labor_allocation_id: str | None = None
+    labor_expense_id: str | None = None
+    labor_expense_code: str | None = None
+    labor_expense_name: str | None = None
+    labor_wage_id: str | None = None
+    labor_conversion_id: str | None = None
+    labor_source_changed: bool = False
+    # 专业分包费凭据
+    subcontract_expense_id: str | None = None
+    subcontract_expense_code: str | None = None
+    subcontract_expense_name: str | None = None
+    subcontract_payee: str | None = None
+    subcontract_allocation_status: str | None = None
+    note: str = ""
+
+
+class UnallocatedCategorySummary(BaseModel):
+    """单一来源的未分配汇总与核对。"""
+
+    category: UnallocatedCategory
+    category_label: str
+    available: bool = True
+    reason: str = ""
+    unallocated_cost: Decimal = ZERO
+    unallocated_count: int = 0
+    project_cost: Decimal = ZERO
+    allocated_cost: Decimal = ZERO
+    conserved: bool = True
+    # 来源已变更（仅人工费）：单独披露，不计入有效未分配金额
+    source_changed_cost: Decimal = ZERO
+    source_changed_count: int = 0
+
+
+class UnallocatedCostBreakdown(BaseModel):
+    """项目级 WBS 未分配实际成本明细穿透（材料 / 人工费 / 专业分包费）。"""
+
+    project_id: str
+    categories: list[UnallocatedCategorySummary] = Field(default_factory=list)
+    lines: list[UnallocatedCostLine] = Field(default_factory=list)
+    project_material_cost: Decimal = ZERO
+    project_labor_cost: Decimal = ZERO
+    project_subcontract_cost: Decimal = ZERO
+    project_actual_cost: Decimal = ZERO
+    project_wbs_allocated_cost: Decimal = ZERO
+    project_wbs_unallocated_cost: Decimal = ZERO
+    project_consistent: bool = True
+    source_changed_labor_cost: Decimal = ZERO
+    source_changed_labor_count: int = 0
+    rule: str = UNALLOCATED_BREAKDOWN_RULE
+    boundary: str = UNALLOCATED_BREAKDOWN_BOUNDARY
 
 
 class ActualCostTree(BaseModel):
@@ -1806,6 +1928,341 @@ class ActualCostService:
             project_wbs_allocated_cost=allocated,
             project_wbs_unallocated_cost=unallocated,
             project_consistent=_money(allocated + unallocated) == tree.project_actual_cost,
+        )
+
+    # -- 项目级 WBS 未分配实际成本明细穿透（P1-INTEGRATION-047） -----------
+
+    def unallocated_breakdown(self, project_id: str) -> UnallocatedCostBreakdown:
+        """返回项目级 WBS 未分配实际成本明细、三类分类汇总与金额守恒核对。
+
+        三类来源分别读取，单一来源读取失败时独立标记不可用并给出原因，其余来源照常展示；
+        不因明细查询失败而返回看似核对成功的 0 元。只读，不修改任何上游数据。
+        """
+        self._projects.get(project_id)
+        tasks = self._wbs.list_tasks(project_id)
+        known = {task.id for task in tasks}
+
+        lines: list[UnallocatedCostLine] = []
+        categories: list[UnallocatedCategorySummary] = []
+        project_material = ZERO
+        project_labor = ZERO
+        project_subcontract = ZERO
+
+        def build(
+            category: UnallocatedCategory,
+            reader: Callable[[], tuple[list[UnallocatedCostLine], UnallocatedCategorySummary]],
+        ) -> UnallocatedCategorySummary:
+            label = UNALLOCATED_CATEGORY_LABELS[category]
+            try:
+                built_lines, summary = reader()
+            except Exception as exc:  # 单一来源不可用：独立标记，其余来源照常展示
+                categories.append(
+                    UnallocatedCategorySummary(
+                        category=category,
+                        category_label=label,
+                        available=False,
+                        reason=f"{label}未分配明细不可用：{type(exc).__name__}",
+                        conserved=False,
+                    )
+                )
+                return categories[-1]
+            lines.extend(built_lines)
+            categories.append(summary)
+            return summary
+
+        def read_material() -> tuple[list[UnallocatedCostLine], UnallocatedCategorySummary]:
+            material_lines, material_summary = self._unallocated_material(project_id, known)
+            return material_lines, UnallocatedCategorySummary(
+                category="material",
+                category_label=UNALLOCATED_CATEGORY_LABELS["material"],
+                unallocated_cost=_money(material_summary["unallocated"]),
+                unallocated_count=material_summary["unallocated_count"],
+                project_cost=_money(material_summary["allocated"]),
+                allocated_cost=_money(material_summary["wbs_allocated"]),
+                conserved=_money(
+                    material_summary["wbs_allocated"] + material_summary["unallocated"]
+                )
+                == _money(material_summary["allocated"]),
+            )
+
+        def read_labor() -> tuple[list[UnallocatedCostLine], UnallocatedCategorySummary]:
+            labor_lines, labor_summary = self._unallocated_labor(project_id, known)
+            return labor_lines, UnallocatedCategorySummary(
+                category="labor",
+                category_label=UNALLOCATED_CATEGORY_LABELS["labor"],
+                unallocated_cost=_money(labor_summary["unallocated"]),
+                unallocated_count=labor_summary["unallocated_count"],
+                project_cost=_money(labor_summary["allocated"]),
+                allocated_cost=_money(labor_summary["wbs_allocated"]),
+                conserved=_money(labor_summary["wbs_allocated"] + labor_summary["unallocated"])
+                == _money(labor_summary["allocated"]),
+                source_changed_cost=_money(labor_summary["changed_amount"]),
+                source_changed_count=labor_summary["changed_count"],
+            )
+
+        def read_subcontract() -> tuple[list[UnallocatedCostLine], UnallocatedCategorySummary]:
+            sub_lines, sub_summary = self._unallocated_subcontract(project_id, known)
+            return sub_lines, UnallocatedCategorySummary(
+                category="subcontract",
+                category_label=UNALLOCATED_CATEGORY_LABELS["subcontract"],
+                unallocated_cost=_money(sub_summary["unallocated"]),
+                unallocated_count=sub_summary["unallocated_count"],
+                project_cost=_money(sub_summary["allocated"]),
+                allocated_cost=_money(sub_summary["wbs_allocated"]),
+                conserved=_money(sub_summary["wbs_allocated"] + sub_summary["unallocated"])
+                == _money(sub_summary["allocated"]),
+            )
+
+        material_summary = build("material", read_material)
+        labor_summary = build("labor", read_labor)
+        subcontract_summary = build("subcontract", read_subcontract)
+        project_material = _money(material_summary.project_cost)
+        project_labor = _money(labor_summary.project_cost)
+        project_subcontract = _money(subcontract_summary.project_cost)
+
+        all_available = all(item.available for item in categories)
+        allocated = _money(
+            material_summary.allocated_cost
+            + labor_summary.allocated_cost
+            + subcontract_summary.allocated_cost
+        )
+        unallocated = _money(
+            material_summary.unallocated_cost
+            + labor_summary.unallocated_cost
+            + subcontract_summary.unallocated_cost
+        )
+        project_actual = _money(project_material + project_labor + project_subcontract)
+        return UnallocatedCostBreakdown(
+            project_id=project_id,
+            categories=categories,
+            lines=sorted(lines, key=lambda line: (line.business_date, line.source_code)),
+            project_material_cost=project_material,
+            project_labor_cost=project_labor,
+            project_subcontract_cost=project_subcontract,
+            project_actual_cost=project_actual,
+            project_wbs_allocated_cost=allocated,
+            project_wbs_unallocated_cost=unallocated,
+            project_consistent=all_available and _money(allocated + unallocated) == project_actual,
+            source_changed_labor_cost=labor_summary.source_changed_cost,
+            source_changed_labor_count=labor_summary.source_changed_count,
+        )
+
+    def _unallocated_material(
+        self, project_id: str, known: set[str]
+    ) -> tuple[list[UnallocatedCostLine], dict[str, Any]]:
+        """未分配材料：没有有效 WBS 任务归属的材料成本归集记录净额。"""
+        records = self._materials.list_all(project_id)
+        reversals = self._materials.list_reversals(project_id)
+        by_original: dict[str, list[MaterialCostReversalRecord]] = {}
+        for reversal in reversals:
+            by_original.setdefault(reversal.original_allocation_id, []).append(reversal)
+        lines: list[UnallocatedCostLine] = []
+        wbs_allocated = ZERO
+        unallocated = ZERO
+        unallocated_count = 0
+        for record in records:
+            related = by_original.get(record.id, [])
+            reversed_amount = _money(sum((item.amount for item in related), ZERO))
+            reversed_quantity = sum((item.quantity for item in related), Decimal("0.000"))
+            net = _money(record.amount - reversed_amount)
+            if record.wbs_task_id and record.wbs_task_id in known:
+                wbs_allocated = _money(wbs_allocated + net)
+                continue
+            unallocated = _money(unallocated + net)
+            unallocated_count += 1
+            lines.append(
+                self._unallocated_material_line(record, reversed_amount, reversed_quantity, net)
+            )
+        return lines, {
+            "allocated": _money(wbs_allocated + unallocated),
+            "wbs_allocated": wbs_allocated,
+            "unallocated": unallocated,
+            "unallocated_count": unallocated_count,
+        }
+
+    @staticmethod
+    def _unallocated_material_line(
+        record: MaterialCostAllocationRecord,
+        reversed_amount: Decimal,
+        reversed_quantity: Decimal,
+        net: Decimal,
+    ) -> UnallocatedCostLine:
+        reversed_ = reversed_amount > ZERO
+        if record.wbs_task_id is None:
+            reason = "NO_WBS_ALLOCATION"
+        else:
+            reason = "WBS_ALLOCATION_INVALID"
+        note = f"施工日志 {record.log_no}，来源 {record.price_source}".strip("，")
+        if reversed_:
+            note = f"{note}；已冲正 {reversed_amount}，按净额 {net} 计入"
+        return UnallocatedCostLine(
+            category="material",
+            category_label=UNALLOCATED_CATEGORY_LABELS["material"],
+            business_date=record.log_date,
+            source_code=record.log_no,
+            source_name=f"{record.material_code} {record.material_name}".strip(),
+            amount=net,
+            valid_status="reversed" if reversed_ else "valid",
+            valid_status_label=(f"部分冲正 {reversed_amount}，按净额计入" if reversed_ else "有效"),
+            counted=True,
+            source_record_id=record.id,
+            unallocated_reason=reason,
+            unallocated_reason_label=UNALLOCATED_REASON_LABELS[reason],
+            material_allocation_id=record.id,
+            material_log_no=record.log_no,
+            material_log_date=record.log_date,
+            material_code=record.material_code,
+            material_name=record.material_name,
+            material_specification=record.specification,
+            material_quantity=_money_quantity(record.quantity - reversed_quantity),
+            material_reversed_amount=reversed_amount,
+            note=note,
+        )
+
+    def _unallocated_labor(
+        self, project_id: str, known: set[str]
+    ) -> tuple[list[UnallocatedCostLine], dict[str, Any]]:
+        """未分配人工费：没有有效 WBS 任务归属的人工费分摊记录。"""
+        records = self._labor.list_records(project_id)
+        expenses = {expense.id: expense for expense in self._costs.list_expenses(project_id)}
+        lines: list[UnallocatedCostLine] = []
+        wbs_allocated = ZERO
+        unallocated = ZERO
+        unallocated_count = 0
+        changed = [item for item in records if item.source_changed]
+        for record in records:
+            if record.source_changed:
+                # 来源已变化：保留可追溯信息，但单独披露，不计入有效未分配金额
+                lines.append(self._unallocated_labor_line(record, expenses))
+                continue
+            if record.wbs_task_id in known:
+                wbs_allocated = _money(wbs_allocated + record.amount)
+                continue
+            unallocated = _money(unallocated + record.amount)
+            unallocated_count += 1
+            lines.append(self._unallocated_labor_line(record, expenses))
+        return lines, {
+            "allocated": _money(wbs_allocated + unallocated),
+            "wbs_allocated": wbs_allocated,
+            "unallocated": unallocated,
+            "unallocated_count": unallocated_count,
+            "changed_count": len(changed),
+            "changed_amount": _money(sum((item.amount for item in changed), ZERO)),
+        }
+
+    @staticmethod
+    def _unallocated_labor_line(
+        record: LaborCostAllocationRecord, expenses: dict[str, Any]
+    ) -> UnallocatedCostLine:
+        """人工费未分配明细：业务日期取来源支出 spent_on，登记时间取 created_at。"""
+        expense = expenses.get(record.expense_id)
+        spent_on = getattr(expense, "spent_on", None)
+        raw_date = spent_on.isoformat() if spent_on is not None else ""
+        business_date, date_status, date_note = _resolve_business_date(raw_date)
+        if record.source_changed:
+            reason = "SOURCE_CHANGED"
+            note = record.source_changed_reason or "来源已变化"
+        elif record.wbs_task_id is None:
+            reason = "NO_WBS_ALLOCATION"
+            note = record.note
+        else:
+            reason = "WBS_ALLOCATION_INVALID"
+            note = record.note
+        if date_note:
+            note = f"{note}；{date_note}" if note else date_note
+        return UnallocatedCostLine(
+            category="labor",
+            category_label=UNALLOCATED_CATEGORY_LABELS["labor"],
+            business_date=business_date,
+            business_date_status=date_status,
+            allocation_created_at=record.created_at.isoformat(),
+            source_code=record.expense_code,
+            source_name=record.expense_name,
+            amount=record.amount,
+            valid_status="source_changed" if record.source_changed else "valid",
+            valid_status_label=("来源已变更，不计入有效成本" if record.source_changed else "有效"),
+            counted=not record.source_changed,
+            source_record_id=record.id,
+            unallocated_reason=reason,
+            unallocated_reason_label=UNALLOCATED_REASON_LABELS[reason],
+            labor_allocation_id=record.id,
+            labor_expense_id=record.expense_id,
+            labor_expense_code=record.expense_code,
+            labor_expense_name=record.expense_name,
+            labor_wage_id=record.wage_id,
+            labor_conversion_id=record.labor_conversion_id,
+            labor_source_changed=record.source_changed,
+            note=note,
+        )
+
+    def _unallocated_subcontract(
+        self, project_id: str, known: set[str]
+    ) -> tuple[list[UnallocatedCostLine], dict[str, Any]]:
+        """未分配专业分包费：已确认但没有有效 WBS 归集记录的专业分包费支出。"""
+        index = self._subcontract_wbs_index(project_id, known)
+        confirmed = [
+            expense
+            for expense, _subject in self._subcontract_expenses(project_id)
+            if expense.status == "confirmed"
+        ]
+        # 历史归集记录（含被取代的），用于区分“从未归集”与“归集已撤销/失效”
+        history: list[Any] = []
+        if self._subcontract_wbs is not None:
+            list_records = getattr(self._subcontract_wbs, "list_records", None)
+            history = list_records(project_id) if callable(list_records) else []
+        history_by_expense: dict[str, list[Any]] = {}
+        for item in history:
+            history_by_expense.setdefault(item.expense_id, []).append(item)
+        lines: list[UnallocatedCostLine] = []
+        wbs_allocated = ZERO
+        unallocated = ZERO
+        unallocated_count = 0
+        for expense in confirmed:
+            entry = index.get(expense.id)
+            task = entry[1] if entry is not None else None
+            if task is not None:
+                wbs_allocated = _money(wbs_allocated + expense.amount)
+                continue
+            unallocated = _money(unallocated + expense.amount)
+            unallocated_count += 1
+            past = history_by_expense.get(expense.id, [])
+            if past:
+                reason: UnallocatedReasonCode = "WBS_ALLOCATION_REMOVED"
+            else:
+                reason = "NO_WBS_ALLOCATION"
+            lines.append(self._unallocated_subcontract_line(expense, reason))
+        return lines, {
+            "allocated": _money(wbs_allocated + unallocated),
+            "wbs_allocated": wbs_allocated,
+            "unallocated": unallocated,
+            "unallocated_count": unallocated_count,
+        }
+
+    @staticmethod
+    def _unallocated_subcontract_line(
+        expense: Any, reason: UnallocatedReasonCode
+    ) -> UnallocatedCostLine:
+        return UnallocatedCostLine(
+            category="subcontract",
+            category_label=UNALLOCATED_CATEGORY_LABELS["subcontract"],
+            business_date=expense.spent_on.isoformat() if expense.spent_on else "",
+            source_code=expense.code,
+            source_name=expense.name,
+            amount=_money(expense.amount),
+            valid_status="corrected" if expense.corrected_at is not None else "valid",
+            valid_status_label=(
+                "支出已更正，按更正后金额" if expense.corrected_at is not None else "有效"
+            ),
+            counted=True,
+            source_record_id=expense.id,
+            unallocated_reason=reason,
+            unallocated_reason_label=UNALLOCATED_REASON_LABELS[reason],
+            subcontract_expense_id=expense.id,
+            subcontract_expense_code=expense.code,
+            subcontract_expense_name=expense.name,
+            subcontract_payee=expense.payee,
+            subcontract_allocation_status="unallocated",
+            note=expense.payee,
         )
 
     @staticmethod

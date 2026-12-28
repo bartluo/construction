@@ -12,6 +12,7 @@ import {
   type ActualCostTree,
 } from "@/lib/api-client";
 import { SubcontractWbsAllocationPanel } from "./subcontract-wbs-allocation-panel";
+import { UnallocatedCostBreakdownPanel } from "./unallocated-cost-breakdown-panel";
 import { WbsCostBreakdownPanel } from "./wbs-cost-breakdown-panel";
 
 function money(value: string | null | undefined): string {
@@ -45,11 +46,13 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
   const [reloadToken, setReloadToken] = useState(0);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [showUnallocated, setShowUnallocated] = useState(false);
 
   useEffect(() => {
     setState({ phase: "idle" });
     setCollapsed(new Set());
     setSelectedId(null);
+    setShowUnallocated(false);
   }, [projectId]);
 
   useEffect(() => {
@@ -210,7 +213,22 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
             {money(data.wbs_unallocated_labor_cost)}；来源已变更{" "}
             {money(data.source_changed_labor_amount)}（{data.source_changed_labor_count} 条）不计入有效成本。
           </p>
+          <Button
+            type="button"
+            variant="outline"
+            className="mt-2"
+            aria-label="查看 WBS 未分配成本明细"
+            onClick={() => setShowUnallocated(true)}
+          >
+            查看 WBS 未分配成本明细
+          </Button>
         </div>
+      ) : null}
+      {showUnallocated ? (
+        <UnallocatedCostBreakdownPanel
+          projectId={projectId}
+          onClose={() => setShowUnallocated(false)}
+        />
       ) : null}
       <DataTable
         rows={rows}

@@ -1284,6 +1284,89 @@ export function getWbsCostBreakdown(projectId: string, taskId: string) {
   );
 }
 
+// ---------------- 项目级 WBS 未分配实际成本明细穿透（P1-INTEGRATION-047） ----------------
+
+export type UnallocatedCategory = "material" | "labor" | "subcontract";
+
+export interface UnallocatedCostLine {
+  category: UnallocatedCategory;
+  category_label: string;
+  business_date: string;
+  business_date_status: "ok" | "empty" | "invalid";
+  allocation_created_at: string | null;
+  source_code: string;
+  source_name: string;
+  amount: string;
+  valid_status: string;
+  valid_status_label: string;
+  counted: boolean;
+  source_record_id: string;
+  unallocated_reason: string;
+  unallocated_reason_label: string;
+  material_allocation_id: string | null;
+  material_log_no: string | null;
+  material_log_date: string | null;
+  material_code: string | null;
+  material_name: string | null;
+  material_specification: string | null;
+  material_quantity: string | null;
+  material_reversed_amount: string | null;
+  labor_allocation_id: string | null;
+  labor_expense_id: string | null;
+  labor_expense_code: string | null;
+  labor_expense_name: string | null;
+  labor_wage_id: string | null;
+  labor_conversion_id: string | null;
+  labor_source_changed: boolean;
+  subcontract_expense_id: string | null;
+  subcontract_expense_code: string | null;
+  subcontract_expense_name: string | null;
+  subcontract_payee: string | null;
+  subcontract_allocation_status: string | null;
+  note: string;
+}
+
+export interface UnallocatedCategorySummary {
+  category: UnallocatedCategory;
+  category_label: string;
+  available: boolean;
+  reason: string;
+  unallocated_cost: string;
+  unallocated_count: number;
+  project_cost: string;
+  allocated_cost: string;
+  conserved: boolean;
+  source_changed_cost: string;
+  source_changed_count: number;
+}
+
+export interface UnallocatedCostBreakdown {
+  project_id: string;
+  categories: UnallocatedCategorySummary[];
+  lines: UnallocatedCostLine[];
+  project_material_cost: string;
+  project_labor_cost: string;
+  project_subcontract_cost: string;
+  project_actual_cost: string;
+  project_wbs_allocated_cost: string;
+  project_wbs_unallocated_cost: string;
+  project_consistent: boolean;
+  source_changed_labor_cost: string;
+  source_changed_labor_count: number;
+  rule: string;
+  boundary: string;
+}
+
+export function getUnallocatedCostBreakdown(
+  projectId: string,
+  category?: UnallocatedCategory,
+) {
+  const query = category ? `?category=${encodeURIComponent(category)}` : "";
+  return apiGetEnvelope<UnallocatedCostBreakdown>(
+    `${projectPath(projectId)}/actual-costs/wbs-tree/unallocated-breakdown${query}`,
+  );
+}
+
 /** 项目预算与综合实际成本执行对比（P1-INTEGRATION-024）：只读，实际成本来自 023。 */
 export interface BudgetComparison {
   project_id: string;

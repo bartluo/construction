@@ -10,6 +10,7 @@ vi.mock("@/lib/api-client", async (importOriginal) => {
     ...original,
     getActualCostTree: vi.fn(),
     getWbsCostBreakdown: vi.fn(),
+    getUnallocatedCostBreakdown: vi.fn(),
     listSubcontractAllocatableExpenses: vi.fn(),
     allocateSubcontractExpense: vi.fn(),
   };

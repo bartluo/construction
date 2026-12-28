@@ -13,7 +13,8 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query, Request
 
 from app.api.projects import NOTICE, result
-from app.modules.actual_cost import ActualCostService
+from app.core.exceptions import BusinessRuleError
+from app.modules.actual_cost import UNALLOCATED_CATEGORY_LABELS, ActualCostService
 
 router = APIRouter(prefix="/projects/{project_id}/actual-costs", tags=["actual cost"])
 
@@ -34,6 +35,31 @@ def get_wbs_tree(project_id: str, svc: ServiceDep) -> dict[str, Any]:
 def get_wbs_node_breakdown(project_id: str, task_id: str, svc: ServiceDep) -> dict[str, Any]:
     """WBS 节点综合实际成本明细穿透：直接明细 + 后代汇总 + 金额核对（只读）。"""
     return result(svc.node_breakdown(project_id, task_id))
+
+
+@router.get("/wbs-tree/unallocated-breakdown", description=NOTICE)
+def get_wbs_unallocated_breakdown(
+    project_id: str,
+    svc: ServiceDep,
+    category: str | None = Query(
+        default=None,
+        description="按成本类别筛选：material / labor / subcontract",
+    ),
+) -> dict[str, Any]:
+    """项目级 WBS 未分配实际成本明细穿透：三类未分配明细、分类汇总与金额守恒核对（只读）。
+
+    ``category`` 仅筛选返回的 ``lines``；分类汇总与项目总额始终基于完整数据，不受筛选影响。
+    """
+    data = svc.unallocated_breakdown(project_id)
+    if category:
+        if category not in UNALLOCATED_CATEGORY_LABELS:
+            raise BusinessRuleError("成本类别只能是 material、labor 或 subcontract")
+        data = data.model_copy(
+            update={
+                "lines": [line for line in data.lines if line.category == category],
+            }
+        )
+    return result(data)
 
 
 @router.get("/budget-comparison", description=NOTICE)
