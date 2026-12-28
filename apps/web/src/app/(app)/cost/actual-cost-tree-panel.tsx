@@ -11,6 +11,7 @@ import {
   type ActualCostNode,
   type ActualCostTree,
 } from "@/lib/api-client";
+import { ProjectCostLedgerPanel } from "./project-cost-ledger-panel";
 import { SubcontractWbsAllocationPanel } from "./subcontract-wbs-allocation-panel";
 import { UnallocatedCostBreakdownPanel } from "./unallocated-cost-breakdown-panel";
 import { WbsCostBreakdownPanel } from "./wbs-cost-breakdown-panel";
@@ -47,12 +48,14 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showUnallocated, setShowUnallocated] = useState(false);
+  const [showLedger, setShowLedger] = useState(false);
 
   useEffect(() => {
     setState({ phase: "idle" });
     setCollapsed(new Set());
     setSelectedId(null);
     setShowUnallocated(false);
+    setShowLedger(false);
   }, [projectId]);
 
   useEffect(() => {
@@ -213,21 +216,36 @@ export function ActualCostTreePanel({ projectId }: ActualCostTreePanelProps) {
             {money(data.wbs_unallocated_labor_cost)}；来源已变更{" "}
             {money(data.source_changed_labor_amount)}（{data.source_changed_labor_count} 条）不计入有效成本。
           </p>
-          <Button
-            type="button"
-            variant="outline"
-            className="mt-2"
-            aria-label="查看 WBS 未分配成本明细"
-            onClick={() => setShowUnallocated(true)}
-          >
-            查看 WBS 未分配成本明细
-          </Button>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              aria-label="查看 WBS 未分配成本明细"
+              onClick={() => setShowUnallocated(true)}
+            >
+              查看 WBS 未分配成本明细
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              aria-label="查看实际成本综合明细台账"
+              onClick={() => setShowLedger(true)}
+            >
+              查看实际成本综合明细台账
+            </Button>
+          </div>
         </div>
       ) : null}
       {showUnallocated ? (
         <UnallocatedCostBreakdownPanel
           projectId={projectId}
           onClose={() => setShowUnallocated(false)}
+        />
+      ) : null}
+      {showLedger ? (
+        <ProjectCostLedgerPanel
+          projectId={projectId}
+          onClose={() => setShowLedger(false)}
         />
       ) : null}
       <DataTable

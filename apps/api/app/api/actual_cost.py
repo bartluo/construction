@@ -62,6 +62,44 @@ def get_wbs_unallocated_breakdown(
     return result(data)
 
 
+@router.get("/cost-ledger", description=NOTICE)
+def get_project_cost_ledger(
+    project_id: str,
+    svc: ServiceDep,
+    category: str | None = Query(default=None, description="成本类别：material/labor/subcontract"),
+    date_from: str | None = Query(default=None, description="业务日期起（含）YYYY-MM-DD"),
+    date_to: str | None = Query(default=None, description="业务日期止（含）YYYY-MM-DD"),
+    wbs_task_id: str | None = Query(default=None, description="WBS 任务 ID"),
+    allocation_status: str | None = Query(
+        default=None, description="分配状态：allocated/unallocated"
+    ),
+    valid_status: str | None = Query(
+        default=None, description="有效状态：valid/source_changed/reversed/corrected"
+    ),
+    keyword: str | None = Query(default=None, description="来源编号、名称或业务凭据关键字"),
+    page: int | None = Query(default=None, ge=1, description="分页页码（从 1 开始）"),
+    page_size: int | None = Query(default=None, ge=1, le=500, description="每页条数"),
+) -> dict[str, Any]:
+    """项目实际成本综合明细台账（材料 / 人工费 / 专业分包费统一只读查询）。
+
+    筛选与分页只影响返回的 ``lines``；分类汇总、项目总额与守恒核对始终基于完整数据。
+    """
+    return result(
+        svc.project_cost_ledger(
+            project_id,
+            category=category,
+            date_from=date_from,
+            date_to=date_to,
+            wbs_task_id=wbs_task_id,
+            allocation_status=allocation_status,
+            valid_status=valid_status,
+            keyword=keyword,
+            page=page,
+            page_size=page_size,
+        )
+    )
+
+
 @router.get("/budget-comparison", description=NOTICE)
 def get_budget_comparison(project_id: str, svc: ServiceDep) -> dict[str, Any]:
     return result(svc.budget_comparison(project_id))

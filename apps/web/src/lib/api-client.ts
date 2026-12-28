@@ -1357,6 +1357,120 @@ export interface UnallocatedCostBreakdown {
   boundary: string;
 }
 
+/** 项目实际成本综合明细台账（P1-INTEGRATION-048）：三类来源统一只读查询。 */
+export type LedgerCategory = "material" | "labor" | "subcontract";
+export type LedgerAllocationStatus = "allocated" | "unallocated";
+export type LedgerValidStatus = "valid" | "source_changed" | "reversed" | "corrected";
+
+export interface ProjectCostLedgerLine {
+  category: LedgerCategory;
+  category_label: string;
+  business_date: string;
+  business_date_status: "ok" | "empty" | "invalid";
+  allocation_created_at: string | null;
+  source_code: string;
+  source_name: string;
+  amount: string;
+  wbs_task_id: string | null;
+  wbs_task_code: string | null;
+  wbs_task_name: string | null;
+  allocation_status: LedgerAllocationStatus;
+  allocation_status_label: string;
+  valid_status: LedgerValidStatus;
+  valid_status_label: string;
+  counted: boolean;
+  source_record_id: string;
+  source_reference: string;
+  note: string;
+  material_allocation_id: string | null;
+  material_log_no: string | null;
+  material_log_date: string | null;
+  material_code: string | null;
+  material_name: string | null;
+  material_specification: string | null;
+  material_quantity: string | null;
+  material_reversed_amount: string | null;
+  labor_allocation_id: string | null;
+  labor_expense_id: string | null;
+  labor_expense_code: string | null;
+  labor_expense_name: string | null;
+  labor_wage_id: string | null;
+  labor_conversion_id: string | null;
+  labor_source_changed: boolean;
+  subcontract_expense_id: string | null;
+  subcontract_expense_code: string | null;
+  subcontract_expense_name: string | null;
+  subcontract_payee: string | null;
+  subcontract_allocation_record_id: string | null;
+  subcontract_allocation_operation: string | null;
+}
+
+export interface LedgerCategorySummary {
+  category: LedgerCategory;
+  category_label: string;
+  available: boolean;
+  reason: string;
+  project_cost: string;
+  allocated_cost: string;
+  unallocated_cost: string;
+  allocated_count: number;
+  unallocated_count: number;
+  source_changed_cost: string;
+  source_changed_count: number;
+  line_count: number;
+  conserved: boolean;
+}
+
+export interface ProjectCostLedger {
+  project_id: string;
+  categories: LedgerCategorySummary[];
+  lines: ProjectCostLedgerLine[];
+  total_lines: number;
+  page: number | null;
+  page_size: number | null;
+  project_material_cost: string;
+  project_labor_cost: string;
+  project_subcontract_cost: string;
+  project_actual_cost: string;
+  allocated_cost: string;
+  unallocated_cost: string;
+  source_changed_labor_cost: string;
+  source_changed_labor_count: number;
+  reconciled: boolean;
+  reconcile_message: string;
+  rule: string;
+  boundary: string;
+}
+
+export interface ProjectCostLedgerQuery {
+  category?: LedgerCategory;
+  date_from?: string;
+  date_to?: string;
+  wbs_task_id?: string;
+  allocation_status?: LedgerAllocationStatus;
+  valid_status?: LedgerValidStatus;
+  keyword?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export function getProjectCostLedger(projectId: string, query: ProjectCostLedgerQuery = {}) {
+  const params = new URLSearchParams();
+  if (query.category) params.set("category", query.category);
+  if (query.date_from) params.set("date_from", query.date_from);
+  if (query.date_to) params.set("date_to", query.date_to);
+  if (query.wbs_task_id) params.set("wbs_task_id", query.wbs_task_id);
+  if (query.allocation_status) params.set("allocation_status", query.allocation_status);
+  if (query.valid_status) params.set("valid_status", query.valid_status);
+  if (query.keyword) params.set("keyword", query.keyword);
+  if (query.page) params.set("page", String(query.page));
+  if (query.page_size) params.set("page_size", String(query.page_size));
+  const search = params.toString();
+  return apiGetEnvelope<ProjectCostLedger>(
+    `${projectPath(projectId)}/actual-costs/cost-ledger${search ? `?${search}` : ""}`,
+  );
+}
+
 export function getUnallocatedCostBreakdown(
   projectId: string,
   category?: UnallocatedCategory,

@@ -505,6 +505,132 @@ class UnallocatedCostBreakdown(BaseModel):
     boundary: str = UNALLOCATED_BREAKDOWN_BOUNDARY
 
 
+# ---------------------------------------------------------------------------
+# 项目实际成本综合明细台账（P1-INTEGRATION-048）
+# ---------------------------------------------------------------------------
+
+LEDGER_RULE = (
+    "项目实际成本综合明细台账统一展示材料费、人工费、专业分包费三类实际成本来源："
+    "材料按归集净额（归集金额 − 冲正金额，业务日期取施工日志 log_date）；"
+    "人工费按分摊记录金额（业务日期取来源支出 spent_on，登记时间取 allocation_created_at，"
+    "source_changed=true 保留但不计入有效成本）；专业分包费仅统计已确认（confirmed）的"
+    "subcontract 科目支出（业务日期取 spent_on）。有有效 WBS 任务归属标记为已分配，否则为未分配；"
+    "不做自动分摊、不推断归属、不修改任何上游业务数据。"
+)
+LEDGER_BOUNDARY = (
+    "本台账为只读综合查询，不创建、修改或删除材料归集、冲正、人工费分摊、成本支出或专业分包费"
+    "归集记录，不自动分配、不确认成本、不生成付款/发票/结算。数据仅保存在服务进程内存。"
+)
+
+LedgerCategory = Literal["material", "labor", "subcontract"]
+AllocationStatus = Literal["allocated", "unallocated"]
+LedgerValidStatus = Literal["valid", "source_changed", "reversed", "corrected"]
+LEDGER_CATEGORY_LABELS: dict[str, str] = {
+    "material": "材料费",
+    "labor": "人工费",
+    "subcontract": "专业分包费",
+}
+LEDGER_ALLOCATION_STATUS_LABELS: dict[str, str] = {
+    "allocated": "已分配",
+    "unallocated": "未分配",
+}
+LEDGER_VALID_STATUS_LABELS: dict[str, str] = {
+    "valid": "有效",
+    "source_changed": "来源已变更",
+    "reversed": "已冲正",
+    "corrected": "已更正",
+}
+
+
+class ProjectCostLedgerLine(BaseModel):
+    """综合台账统一明细行：保留三类来源各自的真实凭据，不拼接虚构来源记录。"""
+
+    category: LedgerCategory
+    category_label: str
+    business_date: str = ""
+    business_date_status: Literal["ok", "empty", "invalid"] = "ok"
+    allocation_created_at: str | None = None
+    source_code: str = ""
+    source_name: str = ""
+    amount: Decimal = ZERO
+    wbs_task_id: str | None = None
+    wbs_task_code: str | None = None
+    wbs_task_name: str | None = None
+    allocation_status: AllocationStatus = "unallocated"
+    allocation_status_label: str = ""
+    valid_status: LedgerValidStatus = "valid"
+    valid_status_label: str = ""
+    counted: bool = True
+    source_record_id: str = ""
+    source_reference: str = ""
+    note: str = ""
+    # 材料凭据
+    material_allocation_id: str | None = None
+    material_log_no: str | None = None
+    material_log_date: str | None = None
+    material_code: str | None = None
+    material_name: str | None = None
+    material_specification: str | None = None
+    material_quantity: Decimal | None = None
+    material_reversed_amount: Decimal | None = None
+    # 人工费凭据
+    labor_allocation_id: str | None = None
+    labor_expense_id: str | None = None
+    labor_expense_code: str | None = None
+    labor_expense_name: str | None = None
+    labor_wage_id: str | None = None
+    labor_conversion_id: str | None = None
+    labor_source_changed: bool = False
+    # 专业分包费凭据
+    subcontract_expense_id: str | None = None
+    subcontract_expense_code: str | None = None
+    subcontract_expense_name: str | None = None
+    subcontract_payee: str | None = None
+    subcontract_allocation_record_id: str | None = None
+    subcontract_allocation_operation: str | None = None
+
+
+class LedgerCategorySummary(BaseModel):
+    """单一来源的台账分类汇总与核对（始终基于完整数据，不受筛选与分页影响）。"""
+
+    category: LedgerCategory
+    category_label: str
+    available: bool = True
+    reason: str = ""
+    project_cost: Decimal = ZERO
+    allocated_cost: Decimal = ZERO
+    unallocated_cost: Decimal = ZERO
+    allocated_count: int = 0
+    unallocated_count: int = 0
+    source_changed_cost: Decimal = ZERO
+    source_changed_count: int = 0
+    line_count: int = 0
+    conserved: bool = True
+
+
+class ProjectCostLedger(BaseModel):
+    """项目实际成本综合明细台账（P1-INTEGRATION-048）。"""
+
+    project_id: str
+    categories: list[LedgerCategorySummary] = Field(default_factory=list)
+    lines: list[ProjectCostLedgerLine] = Field(default_factory=list)
+    total_lines: int = 0
+    page: int | None = None
+    page_size: int | None = None
+    project_material_cost: Decimal = ZERO
+    project_labor_cost: Decimal = ZERO
+    project_subcontract_cost: Decimal = ZERO
+    project_actual_cost: Decimal = ZERO
+    allocated_cost: Decimal = ZERO
+    unallocated_cost: Decimal = ZERO
+    source_changed_labor_cost: Decimal = ZERO
+    source_changed_labor_count: int = 0
+    reconciled: bool = True
+    reconcile_message: str = ""
+    rule: str = LEDGER_RULE
+    boundary: str = LEDGER_BOUNDARY
+
+
 class ActualCostTree(BaseModel):
     """项目级 WBS 实际成本综合树。"""
 
@@ -2264,6 +2390,427 @@ class ActualCostService:
             subcontract_allocation_status="unallocated",
             note=expense.payee,
         )
+
+    # -- 项目实际成本综合明细台账（P1-INTEGRATION-048） ---------------------
+
+    def project_cost_ledger(
+        self,
+        project_id: str,
+        *,
+        category: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        wbs_task_id: str | None = None,
+        allocation_status: str | None = None,
+        valid_status: str | None = None,
+        keyword: str | None = None,
+        page: int | None = None,
+        page_size: int | None = None,
+    ) -> ProjectCostLedger:
+        """项目实际成本综合明细台账：三类来源统一展示 + 汇总核对 + 筛选/分页。
+
+        筛选只改变 ``lines``；``categories`` 汇总与项目总额始终基于完整数据。
+        单一来源读取失败时该类标记不可用、``reconciled=false`` 并给出原因，其余来源照常展示。
+        """
+        self._projects.get(project_id)
+        if category and category not in LEDGER_CATEGORY_LABELS:
+            raise BusinessRuleError("成本类别只能是 material、labor 或 subcontract")
+        if allocation_status and allocation_status not in LEDGER_ALLOCATION_STATUS_LABELS:
+            raise BusinessRuleError("分配状态只能是 allocated 或 unallocated")
+        if valid_status and valid_status not in LEDGER_VALID_STATUS_LABELS:
+            raise BusinessRuleError("有效状态只能是 valid、source_changed、reversed 或 corrected")
+        tasks = {task.id: task for task in self._wbs.list_tasks(project_id)}
+
+        lines: list[ProjectCostLedgerLine] = []
+        categories: list[LedgerCategorySummary] = []
+
+        def build(
+            cat: LedgerCategory,
+            reader: Callable[[], tuple[list[ProjectCostLedgerLine], LedgerCategorySummary]],
+        ) -> LedgerCategorySummary:
+            label = LEDGER_CATEGORY_LABELS[cat]
+            try:
+                built_lines, summary = reader()
+            except Exception as exc:  # 单一来源不可用：独立标记，其余来源照常展示
+                categories.append(
+                    LedgerCategorySummary(
+                        category=cat,
+                        category_label=label,
+                        available=False,
+                        reason=f"{label}台账不可用：{type(exc).__name__}",
+                        conserved=False,
+                    )
+                )
+                return categories[-1]
+            lines.extend(built_lines)
+            categories.append(summary)
+            return summary
+
+        def read_material() -> tuple[list[ProjectCostLedgerLine], LedgerCategorySummary]:
+            built, allocated, unallocated, allocated_count, unallocated_count = (
+                self._ledger_material(project_id, tasks)
+            )
+            return built, LedgerCategorySummary(
+                category="material",
+                category_label=LEDGER_CATEGORY_LABELS["material"],
+                project_cost=_money(allocated + unallocated),
+                allocated_cost=allocated,
+                unallocated_cost=unallocated,
+                allocated_count=allocated_count,
+                unallocated_count=unallocated_count,
+                line_count=len(built),
+            )
+
+        def read_labor() -> tuple[list[ProjectCostLedgerLine], LedgerCategorySummary]:
+            built, allocated, unallocated, changed_amount, changed_count = self._ledger_labor(
+                project_id, tasks
+            )
+            return built, LedgerCategorySummary(
+                category="labor",
+                category_label=LEDGER_CATEGORY_LABELS["labor"],
+                project_cost=_money(allocated + unallocated),
+                allocated_cost=allocated,
+                unallocated_cost=unallocated,
+                allocated_count=sum(
+                    1 for line in built if line.allocation_status == "allocated" and line.counted
+                ),
+                unallocated_count=sum(
+                    1 for line in built if line.allocation_status == "unallocated" and line.counted
+                ),
+                source_changed_cost=changed_amount,
+                source_changed_count=changed_count,
+                line_count=len(built),
+            )
+
+        def read_subcontract() -> tuple[list[ProjectCostLedgerLine], LedgerCategorySummary]:
+            built, allocated, unallocated, allocated_count, unallocated_count = (
+                self._ledger_subcontract(project_id, tasks)
+            )
+            return built, LedgerCategorySummary(
+                category="subcontract",
+                category_label=LEDGER_CATEGORY_LABELS["subcontract"],
+                project_cost=_money(allocated + unallocated),
+                allocated_cost=allocated,
+                unallocated_cost=unallocated,
+                allocated_count=allocated_count,
+                unallocated_count=unallocated_count,
+                line_count=len(built),
+            )
+
+        build("material", read_material)
+        build("labor", read_labor)
+        build("subcontract", read_subcontract)
+
+        project_material = _money(categories[0].project_cost)
+        project_labor = _money(categories[1].project_cost)
+        project_subcontract = _money(categories[2].project_cost)
+        project_actual = _money(project_material + project_labor + project_subcontract)
+        allocated_total = _money(sum((item.allocated_cost for item in categories), ZERO))
+        unallocated_total = _money(sum((item.unallocated_cost for item in categories), ZERO))
+        all_available = all(item.available for item in categories)
+        reconciled = all_available and _money(allocated_total + unallocated_total) == project_actual
+        # 各类守恒：已分配 + 未分配 必须等于该来源的项目实际成本（分类汇总基于完整数据）
+        for item in categories:
+            if item.available:
+                item.conserved = _money(item.allocated_cost + item.unallocated_cost) == _money(
+                    item.project_cost
+                )
+        changed_amount = categories[1].source_changed_cost
+        changed_count = categories[1].source_changed_count
+
+        filtered = self._filter_ledger_lines(
+            lines,
+            category=category,
+            date_from=date_from,
+            date_to=date_to,
+            wbs_task_id=wbs_task_id,
+            allocation_status=allocation_status,
+            valid_status=valid_status,
+            keyword=keyword,
+        )
+        ordered = sorted(
+            filtered,
+            key=lambda line: (
+                line.business_date,
+                line.source_code,
+                line.category,
+                line.source_record_id,
+            ),
+        )
+        total_lines = len(ordered)
+        paged = ordered
+        if page is not None and page_size is not None:
+            start = (page - 1) * page_size
+            paged = ordered[start : start + page_size]
+        return ProjectCostLedger(
+            project_id=project_id,
+            categories=categories,
+            lines=paged,
+            total_lines=total_lines,
+            page=page,
+            page_size=page_size,
+            project_material_cost=project_material,
+            project_labor_cost=project_labor,
+            project_subcontract_cost=project_subcontract,
+            project_actual_cost=project_actual,
+            allocated_cost=allocated_total,
+            unallocated_cost=unallocated_total,
+            source_changed_labor_cost=changed_amount,
+            source_changed_labor_count=changed_count,
+            reconciled=reconciled,
+            reconcile_message=("" if reconciled else "来源不可用或金额核对不成立，请查看分类原因"),
+        )
+
+    @staticmethod
+    def _ledger_task(
+        tasks: dict[str, Any], task_id: str | None
+    ) -> tuple[bool, str | None, str | None, str | None]:
+        """返回 (是否有效分配, task_id, task_code, task_name)。"""
+        if task_id and task_id in tasks:
+            task = tasks[task_id]
+            return True, task_id, task.code, task.name
+        return False, None, None, None
+
+    def _ledger_material(
+        self, project_id: str, tasks: dict[str, Any]
+    ) -> tuple[list[ProjectCostLedgerLine], Decimal, Decimal, int, int]:
+        records = self._materials.list_all(project_id)
+        reversals = self._materials.list_reversals(project_id)
+        by_original: dict[str, list[MaterialCostReversalRecord]] = {}
+        for reversal in reversals:
+            by_original.setdefault(reversal.original_allocation_id, []).append(reversal)
+        lines: list[ProjectCostLedgerLine] = []
+        allocated = ZERO
+        unallocated = ZERO
+        allocated_count = 0
+        unallocated_count = 0
+        for record in records:
+            related = by_original.get(record.id, [])
+            reversed_amount = _money(sum((item.amount for item in related), ZERO))
+            reversed_quantity = sum((item.quantity for item in related), Decimal("0.000"))
+            net = _money(record.amount - reversed_amount)
+            is_allocated, task_id, task_code, task_name = self._ledger_task(
+                tasks, record.wbs_task_id
+            )
+            if is_allocated:
+                allocated = _money(allocated + net)
+                allocated_count += 1
+            else:
+                unallocated = _money(unallocated + net)
+                unallocated_count += 1
+            reversed_ = reversed_amount > ZERO
+            lines.append(
+                ProjectCostLedgerLine(
+                    category="material",
+                    category_label=LEDGER_CATEGORY_LABELS["material"],
+                    business_date=record.log_date,
+                    source_code=record.log_no,
+                    source_name=f"{record.material_code} {record.material_name}".strip(),
+                    amount=net,
+                    wbs_task_id=task_id,
+                    wbs_task_code=task_code,
+                    wbs_task_name=task_name,
+                    allocation_status="allocated" if is_allocated else "unallocated",
+                    allocation_status_label=LEDGER_ALLOCATION_STATUS_LABELS[
+                        "allocated" if is_allocated else "unallocated"
+                    ],
+                    valid_status="reversed" if reversed_ else "valid",
+                    valid_status_label=(
+                        f"已冲正 {reversed_amount}，按净额计入" if reversed_ else "有效"
+                    ),
+                    counted=True,
+                    source_record_id=record.id,
+                    source_reference=record.log_no,
+                    material_allocation_id=record.id,
+                    material_log_no=record.log_no,
+                    material_log_date=record.log_date,
+                    material_code=record.material_code,
+                    material_name=record.material_name,
+                    material_specification=record.specification,
+                    material_quantity=_money_quantity(record.quantity - reversed_quantity),
+                    material_reversed_amount=reversed_amount,
+                    note=(
+                        f"施工日志 {record.log_no}"
+                        + (f"；已冲正 {reversed_amount}，按净额 {net} 计入" if reversed_ else "")
+                    ),
+                )
+            )
+        return lines, allocated, unallocated, allocated_count, unallocated_count
+
+    def _ledger_labor(
+        self, project_id: str, tasks: dict[str, Any]
+    ) -> tuple[list[ProjectCostLedgerLine], Decimal, Decimal, Decimal, int]:
+        records = self._labor.list_records(project_id)
+        expenses = {expense.id: expense for expense in self._costs.list_expenses(project_id)}
+        lines: list[ProjectCostLedgerLine] = []
+        allocated = ZERO
+        unallocated = ZERO
+        changed = ZERO
+        changed_count = 0
+        for record in records:
+            expense = expenses.get(record.expense_id)
+            spent_on = getattr(expense, "spent_on", None)
+            raw_date = spent_on.isoformat() if spent_on is not None else ""
+            business_date, date_status, date_note = _resolve_business_date(raw_date)
+            is_allocated, task_id, task_code, task_name = self._ledger_task(
+                tasks, record.wbs_task_id
+            )
+            if record.source_changed:
+                changed = _money(changed + record.amount)
+                changed_count += 1
+                counted = False
+            else:
+                counted = True
+                if is_allocated:
+                    allocated = _money(allocated + record.amount)
+                else:
+                    unallocated = _money(unallocated + record.amount)
+            note = record.source_changed_reason or record.note
+            if date_note:
+                note = f"{note}；{date_note}" if note else date_note
+            lines.append(
+                ProjectCostLedgerLine(
+                    category="labor",
+                    category_label=LEDGER_CATEGORY_LABELS["labor"],
+                    business_date=business_date,
+                    business_date_status=date_status,
+                    allocation_created_at=record.created_at.isoformat(),
+                    source_code=record.expense_code,
+                    source_name=record.expense_name,
+                    amount=record.amount,
+                    wbs_task_id=task_id,
+                    wbs_task_code=task_code,
+                    wbs_task_name=task_name,
+                    allocation_status="allocated" if is_allocated else "unallocated",
+                    allocation_status_label=LEDGER_ALLOCATION_STATUS_LABELS[
+                        "allocated" if is_allocated else "unallocated"
+                    ],
+                    valid_status="source_changed" if record.source_changed else "valid",
+                    valid_status_label=(
+                        "来源已变更，不计入有效成本" if record.source_changed else "有效"
+                    ),
+                    counted=counted,
+                    source_record_id=record.id,
+                    source_reference=record.expense_id,
+                    labor_allocation_id=record.id,
+                    labor_expense_id=record.expense_id,
+                    labor_expense_code=record.expense_code,
+                    labor_expense_name=record.expense_name,
+                    labor_wage_id=record.wage_id,
+                    labor_conversion_id=record.labor_conversion_id,
+                    labor_source_changed=record.source_changed,
+                    note=note,
+                )
+            )
+        return lines, allocated, unallocated, changed, changed_count
+
+    def _ledger_subcontract(
+        self, project_id: str, tasks: dict[str, Any]
+    ) -> tuple[list[ProjectCostLedgerLine], Decimal, Decimal, int, int]:
+        index = self._subcontract_wbs_index(project_id, set(tasks))
+        confirmed = [
+            expense
+            for expense, _subject in self._subcontract_expenses(project_id)
+            if expense.status == "confirmed"
+        ]
+        lines: list[ProjectCostLedgerLine] = []
+        allocated = ZERO
+        unallocated = ZERO
+        allocated_count = 0
+        unallocated_count = 0
+        for expense in confirmed:
+            entry = index.get(expense.id)
+            task = entry[1] if entry is not None else None
+            record = entry[0] if entry is not None else None
+            if task is not None:
+                is_allocated = True
+                task_id, task_code, task_name = task.id, task.code, task.name
+                allocated = _money(allocated + expense.amount)
+                allocated_count += 1
+            else:
+                is_allocated = False
+                task_id = task_code = task_name = None
+                unallocated = _money(unallocated + expense.amount)
+                unallocated_count += 1
+            corrected = expense.corrected_at is not None
+            lines.append(
+                ProjectCostLedgerLine(
+                    category="subcontract",
+                    category_label=LEDGER_CATEGORY_LABELS["subcontract"],
+                    business_date=expense.spent_on.isoformat() if expense.spent_on else "",
+                    source_code=expense.code,
+                    source_name=expense.name,
+                    amount=_money(expense.amount),
+                    wbs_task_id=task_id,
+                    wbs_task_code=task_code,
+                    wbs_task_name=task_name,
+                    allocation_status="allocated" if is_allocated else "unallocated",
+                    allocation_status_label=LEDGER_ALLOCATION_STATUS_LABELS[
+                        "allocated" if is_allocated else "unallocated"
+                    ],
+                    valid_status="corrected" if corrected else "valid",
+                    valid_status_label=("支出已更正，按更正后金额" if corrected else "有效"),
+                    counted=True,
+                    source_record_id=expense.id,
+                    source_reference=(record.id if record is not None else expense.id),
+                    subcontract_expense_id=expense.id,
+                    subcontract_expense_code=expense.code,
+                    subcontract_expense_name=expense.name,
+                    subcontract_payee=expense.payee,
+                    subcontract_allocation_record_id=(record.id if record is not None else None),
+                    subcontract_allocation_operation=(
+                        getattr(record, "operation", None) if record is not None else None
+                    ),
+                    note=expense.payee,
+                )
+            )
+        return lines, allocated, unallocated, allocated_count, unallocated_count
+
+    @staticmethod
+    def _filter_ledger_lines(
+        lines: list[ProjectCostLedgerLine],
+        *,
+        category: str | None,
+        date_from: str | None,
+        date_to: str | None,
+        wbs_task_id: str | None,
+        allocation_status: str | None,
+        valid_status: str | None,
+        keyword: str | None,
+    ) -> list[ProjectCostLedgerLine]:
+        result = list(lines)
+        if category:
+            result = [line for line in result if line.category == category]
+        if date_from:
+            result = [
+                line
+                for line in result
+                if line.business_date_status == "ok" and line.business_date >= date_from
+            ]
+        if date_to:
+            result = [
+                line
+                for line in result
+                if line.business_date_status == "ok" and line.business_date <= date_to
+            ]
+        if wbs_task_id:
+            result = [line for line in result if line.wbs_task_id == wbs_task_id]
+        if allocation_status:
+            result = [line for line in result if line.allocation_status == allocation_status]
+        if valid_status:
+            result = [line for line in result if line.valid_status == valid_status]
+        if keyword:
+            needle = keyword.strip().lower()
+            result = [
+                line
+                for line in result
+                if needle in (line.source_code or "").lower()
+                or needle in (line.source_name or "").lower()
+                or needle in (line.source_reference or "").lower()
+                or needle in (line.source_record_id or "").lower()
+                or needle in (line.note or "").lower()
+            ]
+        return result
 
     @staticmethod
     def _is_descendant(nodes: list[ActualCostNode], ancestor_id: str, task_id: str) -> bool:
