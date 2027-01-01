@@ -34,11 +34,20 @@ def client(client: TestClient) -> Iterator[TestClient]:
     # 复用应用工厂注入的只读关联解析器，保证跨模块关联校验与生产一致
     client.app.state.document_repository = InMemoryDocumentRepository(
         link_resolver=build_document_link_resolver(client.app),
+        clock=_frozen_now,
     )
     try:
         yield client
     finally:
         client.app.state.document_repository = original
+
+
+# 固定时钟：资料模块的“今天”取此值，测试不依赖实际运行日期
+_FROZEN_DATE = datetime(2026, 6, 30, tzinfo=UTC)
+
+
+def _frozen_now() -> datetime:
+    return _FROZEN_DATE
 
 
 def _new_project(client: TestClient, code: str) -> str:

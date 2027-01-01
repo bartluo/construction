@@ -547,7 +547,16 @@ def test_attendance_time_logic_on_create(client: TestClient, project_id: str) ->
 
 
 # ==================== 18. 请假审批与考勤统计 ====================
-def test_leave_approval_and_statistics(client: TestClient, project_id: str) -> None:
+def test_leave_approval_and_statistics(
+    client: TestClient, project_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 冻结测试时钟：请假日期与统计月份都基于同一固定日期，避免跨月/跨年导致统计过滤失效
+    fixed = datetime(2026, 6, 30, tzinfo=UTC)
+    import app.modules.labor as labor_module
+
+    monkeypatch.setattr(labor_module, "_today", lambda: fixed.date())
+    monkeypatch.setattr(labor_module, "_now", lambda: fixed)
+
     person = _active_person(client, project_id)
     leave = dict(
         _data(
@@ -556,8 +565,8 @@ def test_leave_approval_and_statistics(client: TestClient, project_id: str) -> N
                 json={
                     "person_id": person["id"],
                     "leave_type": "sick",
-                    "start_date": _days(-2).isoformat(),
-                    "end_date": _days(-1).isoformat(),
+                    "start_date": "2026-06-28",
+                    "end_date": "2026-06-29",
                     "hours": "16",
                     "reason": "生病",
                 },
@@ -567,7 +576,7 @@ def test_leave_approval_and_statistics(client: TestClient, project_id: str) -> N
     )
     assert leave["status"] == "pending"
     # 未审批时统计不含请假
-    stats = _data(client.get(_url(project_id, "/statistics"), params={"month": _month()}))
+    stats = _data(client.get(_url(project_id, "/statistics"), params={"month": "2026-06"}))
     assert stats["leave_count"] == 0
     _data(
         client.post(
@@ -575,7 +584,7 @@ def test_leave_approval_and_statistics(client: TestClient, project_id: str) -> N
             json={"result": "approved", "approver": "项目经理"},
         )
     )
-    stats = _data(client.get(_url(project_id, "/statistics"), params={"month": _month()}))
+    stats = _data(client.get(_url(project_id, "/statistics"), params={"month": "2026-06"}))
     assert stats["leave_count"] == 2
     # 请假日期可创建请假考勤
     _data(
@@ -583,7 +592,7 @@ def test_leave_approval_and_statistics(client: TestClient, project_id: str) -> N
             _url(project_id, "/attendance"),
             json={
                 "person_id": person["id"],
-                "attendance_date": _days(-2).isoformat(),
+                "attendance_date": "2026-06-28",
                 "status": "leave",
             },
         ),
