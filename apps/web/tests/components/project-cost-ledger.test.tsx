@@ -320,7 +320,7 @@ describe("ProjectCostLedgerPanel", () => {
 
     await waitFor(() => {
       const lastCall = mockedGetLedger.mock.calls.at(-1);
-      expect(lastCall?.[1]).toEqual({});
+      expect(lastCall?.[1]).toEqual({ page: 1, page_size: 20 });
     });
   });
 
@@ -468,8 +468,265 @@ describe("ProjectCostLedgerPanel", () => {
 
     fireEvent.click(screen.getByLabelText("清空筛选条件"));
     await waitFor(() => {
-      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toEqual({});
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toEqual({ page: 1, page_size: 20 });
     });
     expect(screen.queryByText("已更正分包")).not.toBeInTheDocument();
   });
+
+  // ==================== P1-INTEGRATION-049：服务端分页 ====================
+
+  it("首次加载传入 page=1、page_size=20", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20)));
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("实际成本综合明细台账");
+
+    const firstCall = mockedGetLedger.mock.calls[0];
+    expect(firstCall?.[1]).toMatchObject({ page: 1, page_size: 20 });
+    expect(screen.getByText("第 1 / 3 页")).toBeInTheDocument();
+    expect(screen.getByText("共 45 条")).toBeInTheDocument();
+  });
+
+  it("上一页、下一页请求参数正确", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({ page: 2, page_size: 20 });
+    });
+    await screen.findByText("第 2 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("上一页"));
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({ page: 1, page_size: 20 });
+    });
+    await screen.findByText("第 1 / 3 页");
+  });
+
+  it("切换每页条数回到第一页", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await screen.findByText("第 2 / 3 页");
+
+    fireEvent.change(screen.getByLabelText("每页条数"), { target: { value: "50" } });
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({ page: 1, page_size: 50 });
+    });
+    await screen.findByText("第 1 / 1 页");
+  });
+
+  it("修改成本类别、日期、WBS、分配状态、有效状态和关键字后回到第一页", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(
+        pagedLedger(45, query.page ?? 1, query.page_size ?? 20, 3, {
+          wbs_task_id: "t1",
+          wbs_task_code: "1",
+          wbs_task_name: "主体结构",
+          allocation_status: "allocated",
+          allocation_status_label: "已分配",
+        }),
+      ),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await screen.findByText("第 2 / 3 页");
+
+    fireEvent.change(screen.getByLabelText("按成本类别筛选"), { target: { value: "material" } });
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({
+        category: "material",
+        page: 1,
+        page_size: 20,
+      });
+    });
+
+    fireEvent.change(screen.getByLabelText("业务日期起"), { target: { value: "2026-02-01" } });
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({ date_from: "2026-02-01", page: 1 });
+    });
+
+    fireEvent.change(screen.getByLabelText("按 WBS 任务筛选"), { target: { value: "t1" } });
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({ wbs_task_id: "t1", page: 1 });
+    });
+
+    fireEvent.change(screen.getByLabelText("按分配状态筛选"), { target: { value: "allocated" } });
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({ allocation_status: "allocated", page: 1 });
+    });
+
+    fireEvent.change(screen.getByLabelText("按有效状态筛选"), { target: { value: "reversed" } });
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({ valid_status: "reversed", page: 1 });
+    });
+
+    fireEvent.change(screen.getByLabelText("按关键字筛选"), { target: { value: "LOG-001" } });
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({ keyword: "LOG-001", page: 1 });
+    });
+  });
+
+  it("清空筛选后恢复第一页完整查询", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.change(screen.getByLabelText("按成本类别筛选"), { target: { value: "material" } });
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({ category: "material" });
+    });
+
+    fireEvent.click(screen.getByLabelText("清空筛选条件"));
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toEqual({ page: 1, page_size: 20 });
+    });
+  });
+
+  it("最后一页禁用下一页", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await screen.findByText("第 2 / 3 页");
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await screen.findByText("第 3 / 3 页");
+
+    expect(screen.getByLabelText("下一页")).toBeDisabled();
+    expect(screen.getByLabelText("上一页")).toBeEnabled();
+  });
+
+  it("第一页禁用上一页", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20)));
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    expect(screen.getByLabelText("上一页")).toBeDisabled();
+    expect(screen.getByLabelText("下一页")).toBeEnabled();
+  });
+
+  it("空数据正确展示且分页显示第 1 / 1 页", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(0, 1, 20, 0)));
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("暂无符合条件的成本记录");
+    expect(screen.getByText("第 1 / 1 页")).toBeInTheDocument();
+    expect(screen.getByText("共 0 条")).toBeInTheDocument();
+    expect(screen.getByLabelText("上一页")).toBeDisabled();
+    expect(screen.getByLabelText("下一页")).toBeDisabled();
+  });
+
+  it("连续快速翻页时迟到响应不能覆盖最新页面", async () => {
+    const page2 = deferred<{ data: api.ProjectCostLedger }>();
+    const page3 = deferred<{ data: api.ProjectCostLedger }>();
+    mockedGetLedger.mockImplementationOnce(() => resolve(pagedLedger(45, 1, 20)));
+    mockedGetLedger.mockImplementationOnce(() => page2.promise);
+    mockedGetLedger.mockImplementationOnce(() => page3.promise);
+
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    fireEvent.click(screen.getByLabelText("下一页"));
+
+    // 第 3 页先返回
+    await act(async () => {
+      page3.resolve({ data: pagedLedger(45, 3, 20) });
+      await Promise.resolve();
+    });
+    await screen.findByText("第 3 / 3 页");
+
+    // 第 2 页迟到，不应覆盖第 3 页
+    await act(async () => {
+      page2.resolve({ data: pagedLedger(45, 2, 20) });
+      await Promise.resolve();
+    });
+    expect(screen.getByText("第 3 / 3 页")).toBeInTheDocument();
+    expect(screen.queryByText("第 2 / 3 页")).not.toBeInTheDocument();
+  });
+
+  it("分页切换时项目汇总金额和守恒状态保持后端返回值", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+    expect(screen.getByText("3,100.00")).toBeInTheDocument();
+    expect(screen.getAllByText("核对一致").length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await screen.findByText("第 2 / 3 页");
+    expect(screen.getByText("3,100.00")).toBeInTheDocument();
+    expect(screen.getAllByText("核对一致").length).toBeGreaterThan(0);
+  });
+
+  it("项目切换后页码和旧数据清空", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20)),
+    );
+    const { rerender } = render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await screen.findByText("第 2 / 3 页");
+
+    rerender(<ProjectCostLedgerPanel projectId="p2" />);
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({ page: 1, page_size: 20 });
+    });
+    await screen.findByText("第 1 / 3 页");
+  });
+
+  it("请求失败后重试能正确恢复", async () => {
+    mockedGetLedger.mockImplementationOnce(() => Promise.reject(new Error("boom")));
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText(/实际成本综合明细台账加载失败/);
+
+    mockedGetLedger.mockImplementationOnce(() => resolve(pagedLedger(45, 1, 20)));
+    fireEvent.click(screen.getByLabelText("重试"));
+    await screen.findByText("第 1 / 3 页");
+    expect(screen.getByText("共 45 条")).toBeInTheDocument();
+  });
 });
+
+// 分页测试辅助：避免与既有 ledger 默认 total_lines 冲突
+function pagedLedger(
+  total: number,
+  currentPage: number,
+  currentPageSize: number,
+  lineCount = currentPageSize,
+  overrides: Partial<api.ProjectCostLedgerLine> = {},
+): api.ProjectCostLedger {
+  const lines = Array.from({ length: lineCount }, (_, index) =>
+    line("material", {
+      amount: "10.00",
+      source_code: `PG-${currentPage}-${index}`,
+      source_name: `第${currentPage}页记录${index}`,
+      source_record_id: `pg-${currentPage}-${index}`,
+      ...overrides,
+    }),
+  );
+  return ledger({
+    lines,
+    total_lines: total,
+    page: currentPage,
+    page_size: currentPageSize,
+    project_actual_cost: "3100.00",
+    allocated_cost: "1700.00",
+    unallocated_cost: "1400.00",
+    reconciled: true,
+  });
+}

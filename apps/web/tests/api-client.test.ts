@@ -1,6 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiClientError, apiGet, fetchHealth, listProjects, createProject, updateProjectMember, removeProjectMember } from "@/lib/api-client";
+import {
+  ApiClientError,
+  apiGet,
+  fetchHealth,
+  listProjects,
+  createProject,
+  updateProjectMember,
+  removeProjectMember,
+  getProjectCostLedger,
+} from "@/lib/api-client";
 
 describe("API Client", () => {
   afterEach(() => {
@@ -66,5 +75,54 @@ describe("API Client", () => {
     await expect(
       apiGet("/api/v1/health", { baseUrl: "http://local" }),
     ).rejects.toBeInstanceOf(ApiClientError);
+  });
+
+  it("台账分页参数与筛选参数正确序列化共存", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ data: { project_id: "p1" }, request_id: "req-ledger" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getProjectCostLedger("p1", {
+      page: 2,
+      page_size: 20,
+      category: "material",
+      date_from: "2026-02-01",
+      date_to: "2026-02-28",
+      wbs_task_id: "t1",
+      allocation_status: "allocated",
+      valid_status: "corrected",
+      keyword: "LOG-001",
+    });
+
+    const url = fetchMock.mock.calls[0][0] as string;
+    expect(url.startsWith("/api/v1/projects/p1/actual-costs/cost-ledger?")).toBe(true);
+    const params = new URLSearchParams(url.split("?")[1]);
+    expect(params.get("page")).toBe("2");
+    expect(params.get("page_size")).toBe("20");
+    expect(params.get("category")).toBe("material");
+    expect(params.get("date_from")).toBe("2026-02-01");
+    expect(params.get("date_to")).toBe("2026-02-28");
+    expect(params.get("wbs_task_id")).toBe("t1");
+    expect(params.get("allocation_status")).toBe("allocated");
+    expect(params.get("valid_status")).toBe("corrected");
+    expect(params.get("keyword")).toBe("LOG-001");
+  });
+
+  it("台账未传分页参数时不附加 page/page_size", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ data: { project_id: "p1" }, request_id: "req-ledger" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getProjectCostLedger("p1", { category: "labor" });
+
+    const url = fetchMock.mock.calls[0][0] as string;
+    const params = new URLSearchParams(url.split("?")[1]);
+    expect(params.get("category")).toBe("labor");
+    expect(params.has("page")).toBe(false);
+    expect(params.has("page_size")).toBe(false);
   });
 });

@@ -25,7 +25,7 @@ function money(value: string | null | undefined): string {
 
 type LoadState =
   | { phase: "idle" }
-  | { phase: "loading" }
+  | { phase: "loading"; data?: ProjectCostLedger }
   | { phase: "ready"; data: ProjectCostLedger }
   | { phase: "error"; message: string };
 
@@ -53,6 +53,10 @@ const VALID_OPTIONS: Array<{ value: ValidFilter; label: string }> = [
   { value: "reversed", label: "已冲正" },
   { value: "corrected", label: "已更正" },
 ];
+
+const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
+const DEFAULT_PAGE = 1;
+const DEFAULT_PAGE_SIZE = 20;
 
 interface LedgerTaskOption {
   id: string;
@@ -124,6 +128,8 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
   const [wbsTaskId, setWbsTaskId] = useState("");
   const [keyword, setKeyword] = useState("");
   const [tasks, setTasks] = useState<LedgerTaskOption[]>([]);
+  const [page, setPage] = useState(DEFAULT_PAGE);
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
   const requestSeq = useRef(0);
 
   useEffect(() => {
@@ -136,10 +142,12 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
     setWbsTaskId("");
     setKeyword("");
     setTasks([]);
+    setPage(DEFAULT_PAGE);
+    setPageSize(DEFAULT_PAGE_SIZE);
     requestSeq.current += 1;
   }, [projectId]);
 
-  const query = useMemo<ProjectCostLedgerQuery>(() => {
+  const filters = useMemo<ProjectCostLedgerQuery>(() => {
     const result: ProjectCostLedgerQuery = {};
     if (category !== "all") result.category = category;
     if (allocation !== "all") result.allocation_status = allocation;
@@ -151,14 +159,29 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
     return result;
   }, [category, allocation, validStatus, dateFrom, dateTo, wbsTaskId, keyword]);
 
+  // 分页参数始终成对传递，满足后端「page 与 page_size 必须同时提供或同时省略」契约
+  const query = useMemo<ProjectCostLedgerQuery>(
+    () => ({ ...filters, page, page_size: pageSize }),
+    [filters, page, pageSize],
+  );
+
   useEffect(() => {
     if (!projectId) return;
     const seq = (requestSeq.current += 1);
-    setState({ phase: "loading" });
+    setState((previous) => ({
+      phase: "loading",
+      data: previous.phase === "ready" || previous.phase === "loading" ? previous.data : undefined,
+    }));
     getProjectCostLedger(projectId, query)
       .then((result) => {
         if (seq !== requestSeq.current) return;
         setState({ phase: "ready", data: result.data });
+        // 总记录数变化导致当前页越界时收敛到最后一页
+        const pageSizeValue = query.page_size ?? 20;
+        const maxPage = Math.max(1, Math.ceil(result.data.total_lines / pageSizeValue));
+        if ((query.page ?? 1) > maxPage) {
+          setPage(maxPage);
+        }
         if (!query.wbs_task_id) {
           setTasks((previous) => {
             const map = new Map(previous.map((item) => [item.id, item]));
@@ -181,8 +204,18 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
       });
   }, [projectId, reloadToken, query]);
 
-  const data = state.phase === "ready" ? state.data : null;
+  const data =
+    state.phase === "ready"
+      ? state.data
+      : state.phase === "loading"
+        ? (state.data ?? null)
+        : null;
   const unavailable = (data?.categories ?? []).filter((item) => !item.available);
+  const totalLines = data?.total_lines ?? 0;
+  const totalPages = Math.max(1, Math.ceil(totalLines / pageSize));
+  const currentPage = Math.min(page, totalPages);
+  const hasPrev = currentPage > 1;
+  const hasNext = currentPage < totalPages;
   const hasFilters =
     category !== "all" ||
     allocation !== "all" ||
@@ -192,6 +225,16 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
     Boolean(wbsTaskId) ||
     Boolean(keyword.trim());
 
+  // 任何筛选条件变化都回到第一页（filters 仅在其依赖变化时重建）
+  const firstRenderRef = useRef(true);
+  useEffect(() => {
+    if (firstRenderRef.current) {
+      firstRenderRef.current = false;
+      return;
+    }
+    setPage(DEFAULT_PAGE);
+  }, [filters]);
+
   function clearFilters() {
     setCategory("all");
     setAllocation("all");
@@ -200,6 +243,12 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
     setDateTo("");
     setWbsTaskId("");
     setKeyword("");
+    setPage(DEFAULT_PAGE);
+  }
+
+  function changePageSize(nextSize: number) {
+    setPageSize(nextSize);
+    setPage(DEFAULT_PAGE);
   }
 
   return (
@@ -518,6 +567,54 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
               },
             ]}
           />
+
+          <section
+            aria-label="实际成本综合明细台账分页"
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex items-center gap-2">
+              <span aria-label="当前页码">
+                第 {currentPage} / {totalPages} 页
+              </span>
+              <span aria-label="总记录数">共 {totalLines} 条</span>
+              <label className="flex items-center gap-1">
+                <span className="text-muted-foreground">每页</span>
+                <select
+                  aria-label="每页条数"
+                  className="rounded border px-2 py-1 text-sm"
+                  value={pageSize}
+                  onChange={(event) => changePageSize(Number(event.target.value))}
+                >
+                  {PAGE_SIZE_OPTIONS.map((size) => (
+                    <option key={size} value={size}>
+                      {size}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-muted-foreground">条</span>
+              </label>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                aria-label="上一页"
+                disabled={!hasPrev}
+                onClick={() => setPage((value) => Math.max(1, value - 1))}
+              >
+                上一页
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                aria-label="下一页"
+                disabled={!hasNext}
+                onClick={() => setPage((value) => value + 1)}
+              >
+                下一页
+              </Button>
+            </div>
+          </section>
         </>
       ) : null}
     </div>
