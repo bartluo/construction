@@ -664,9 +664,17 @@ class CostLedgerExport(BaseModel):
 
 
 def ledger_export_csv(export: CostLedgerExport) -> bytes:
-    """生成带 UTF-8 BOM 的 CSV 字节流，金额直接使用后端 Decimal 的两位小数字符串。"""
+    """生成带 UTF-8 BOM 的 CSV 字节流，金额直接使用后端 Decimal 的两位小数字符串。
+
+    文件顶部以 ``# `` 开头的元信息行标记项目标识、生成时间与当前筛选条件，
+    随后是固定表头与明细行；Excel 可直接打开，中文不乱码。
+    """
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow(["# 项目标识", export.project_id])
+    writer.writerow(["# 生成时间", export.generated_at])
+    writer.writerow(["# 筛选条件", _ledger_filter_text(export.filters)])
+    writer.writerow(["# 导出记录数", str(export.total_lines)])
     writer.writerow(LEDGER_EXPORT_COLUMNS)
     for line in export.lines:
         writer.writerow(
@@ -686,6 +694,21 @@ def ledger_export_csv(export: CostLedgerExport) -> bytes:
             ]
         )
     return ("\ufeff" + buffer.getvalue()).encode("utf-8")
+
+
+def _ledger_filter_text(filters: dict[str, str]) -> str:
+    """把筛选条件渲染为人类可读文本（未设置项标注为「全部」）。"""
+    labels = (
+        ("category", "成本类别"),
+        ("date_from", "业务日期起"),
+        ("date_to", "业务日期止"),
+        ("wbs_task_id", "WBS任务"),
+        ("allocation_status", "分配状态"),
+        ("valid_status", "有效状态"),
+        ("keyword", "关键字"),
+    )
+    parts = [f"{label}={filters.get(key) or '全部'}" for key, label in labels]
+    return "；".join(parts)
 
 
 class ActualCostTree(BaseModel):

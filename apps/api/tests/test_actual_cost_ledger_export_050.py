@@ -76,12 +76,25 @@ def _rows(response: Any) -> list[list[str]]:
     return list(csv.reader(io.StringIO(text)))
 
 
+def _meta(response: Any) -> dict[str, str]:
+    """顶部 ``# `` 元信息行（项目标识 / 生成时间 / 筛选条件 / 导出记录数）。"""
+    meta: dict[str, str] = {}
+    for row in _rows(response):
+        if row and row[0].startswith("# "):
+            meta[row[0][2:]] = row[1] if len(row) > 1 else ""
+    return meta
+
+
 def _header(response: Any) -> list[str]:
-    return _rows(response)[0]
+    return next(row for row in _rows(response) if row and not row[0].startswith("# "))
 
 
 def _body(response: Any) -> list[list[str]]:
-    return _rows(response)[1:]
+    rows = _rows(response)
+    header_index = next(
+        index for index, row in enumerate(rows) if row and not row[0].startswith("# ")
+    )
+    return rows[header_index + 1 :]
 
 
 def _by_category(response: Any) -> dict[str, list[list[str]]]:
@@ -271,6 +284,26 @@ def test_export_utf8_bom_and_filename(client: TestClient) -> None:
     assert fx["project"] in disposition
     assert disposition.endswith('.csv"')
     assert "材料费" in response.content.decode("utf-8-sig")
+
+
+def test_export_marks_project_generated_at_and_filters(client: TestClient) -> None:
+    fx = _mixed_project(client)
+    response = _export(
+        client,
+        fx["project"],
+        category="material",
+        date_from="2026-02-01",
+        allocation_status="allocated",
+    )
+    meta = _meta(response)
+    assert meta["项目标识"] == fx["project"]
+    assert meta["生成时间"]
+    assert meta["导出记录数"] == "1"
+    filters_text = meta["筛选条件"]
+    assert "成本类别=material" in filters_text
+    assert "业务日期起=2026-02-01" in filters_text
+    assert "分配状态=allocated" in filters_text
+    assert "有效状态=全部" in filters_text
 
 
 # ==================== 10. 空结果导出行为明确 ====================
