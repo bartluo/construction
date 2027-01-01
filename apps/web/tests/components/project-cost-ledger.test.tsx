@@ -411,4 +411,65 @@ describe("ProjectCostLedgerPanel", () => {
     expect(screen.getByText("核对不成立或不可核对")).toBeInTheDocument();
     expect(screen.getByText(/材料费来源不可用：材料费台账不可用：RuntimeError/)).toBeInTheDocument();
   });
+
+  it.each([
+    ["valid", "有效"],
+    ["source_changed", "来源已变更"],
+    ["reversed", "已冲正"],
+    ["corrected", "已更正"],
+  ] as const)("有效状态筛选 %s 传递对应参数", async (status, label) => {
+    mockedGetLedger.mockImplementation(() => resolve(ledger()));
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("实际成本综合明细台账");
+
+    const select = screen.getByLabelText("按有效状态筛选");
+    expect(select).toHaveTextContent(label);
+    fireEvent.change(select, { target: { value: status } });
+
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({
+        valid_status: status,
+      });
+    });
+  });
+
+  it("已更正专业分包费可被独立筛出", async () => {
+    const correctedLine = line("subcontract", {
+      valid_status: "corrected",
+      valid_status_label: "支出已更正，按更正后金额",
+      subcontract_expense_code: "SUB-CO",
+      subcontract_expense_name: "已更正分包",
+      amount: "600.00",
+      source_record_id: "sub-exp-co",
+      source_code: "SUB-CO",
+      source_name: "已更正分包",
+    });
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(
+        ledger({
+          lines: query.valid_status === "corrected" ? [correctedLine] : ledger().lines,
+        }),
+      ),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("实际成本综合明细台账");
+
+    fireEvent.change(screen.getByLabelText("按有效状态筛选"), {
+      target: { value: "corrected" },
+    });
+
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({
+        valid_status: "corrected",
+      });
+    });
+    expect(screen.getByText("已更正分包")).toBeInTheDocument();
+    expect(screen.getByText("支出已更正，按更正后金额")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText("清空筛选条件"));
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toEqual({});
+    });
+    expect(screen.queryByText("已更正分包")).not.toBeInTheDocument();
+  });
 });

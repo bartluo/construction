@@ -2419,6 +2419,8 @@ class ActualCostService:
             raise BusinessRuleError("分配状态只能是 allocated 或 unallocated")
         if valid_status and valid_status not in LEDGER_VALID_STATUS_LABELS:
             raise BusinessRuleError("有效状态只能是 valid、source_changed、reversed 或 corrected")
+        if (page is None) != (page_size is None):
+            raise BusinessRuleError("分页参数 page 与 page_size 必须同时提供或同时省略")
         tasks = {task.id: task for task in self._wbs.list_tasks(project_id)}
 
         lines: list[ProjectCostLedgerLine] = []

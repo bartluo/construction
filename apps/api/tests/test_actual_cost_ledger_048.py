@@ -427,3 +427,80 @@ def test_ledger_invalid_filter_rejected(client: TestClient) -> None:
     fx = _mixed_project(client)
     bad = client.get(_ledger_url(fx["project"]), params={"category": "unknown"})
     assert bad.status_code >= 400
+
+
+# ==================== 048-FIX-01：分页参数契约 ====================
+
+
+def test_ledger_pagination_params_omitted_returns_full(client: TestClient) -> None:
+    fx = _mixed_project(client)
+    data = _ledger(client, fx["project"])
+    assert data["page"] is None
+    assert data["page_size"] is None
+    assert data["total_lines"] == 5
+    assert len(data["lines"]) == 5
+
+
+def test_ledger_pagination_both_params_ok(client: TestClient) -> None:
+    fx = _mixed_project(client)
+    data = _ledger(client, fx["project"], page=2, page_size=2)
+    assert data["page"] == 2
+    assert data["page_size"] == 2
+    assert data["total_lines"] == 5
+    assert len(data["lines"]) == 2
+
+
+@pytest.mark.parametrize("params", [{"page": 1}, {"page_size": 2}])
+def test_ledger_pagination_partial_params_rejected(
+    client: TestClient, params: dict[str, Any]
+) -> None:
+    fx = _mixed_project(client)
+    response = client.get(_ledger_url(fx["project"]), params=params)
+    assert 400 <= response.status_code < 500
+    body = response.json()
+    assert "同时提供" in str(body) or "同时省略" in str(body)
+
+
+def test_ledger_pagination_keeps_summary_consistent(client: TestClient) -> None:
+    fx = _mixed_project(client)
+    full = _ledger(client, fx["project"])
+    chunk = _ledger(client, fx["project"], page=1, page_size=2)
+    for key in (
+        "categories",
+        "total_lines",
+        "project_material_cost",
+        "project_labor_cost",
+        "project_subcontract_cost",
+        "project_actual_cost",
+        "allocated_cost",
+        "unallocated_cost",
+        "source_changed_labor_cost",
+        "reconciled",
+    ):
+        assert chunk[key] == full[key]
+    assert _money(chunk["allocated_cost"]) + _money(chunk["unallocated_cost"]) == _money(
+        chunk["project_actual_cost"]
+    )
+
+
+def test_ledger_valid_status_corrected_filters_only_corrected(client: TestClient) -> None:
+    ctx = _labor_context(client)
+    project = ctx["project"]
+    task = _task(client, project, "1", "主体结构")
+    corrected = _subcontract_expense(client, project, tag="CO", amount="800.00")
+    _allocate(client, project, corrected["expense_id"], task["id"])
+    client.post(
+        f"{BASE}/{project}/cost/expenses/{corrected['expense_id']}/corrections",
+        json={"corrected_amount": "600.00", "reason": "结算调整"},
+    )
+    plain = _subcontract_expense(client, project, tag="PL", amount="300.00")
+    _allocate(client, project, plain["expense_id"], task["id"])
+
+    data = _ledger(client, project, valid_status="corrected")
+    assert len(data["lines"]) == 1
+    assert data["lines"][0]["valid_status"] == "corrected"
+    assert data["lines"][0]["source_record_id"] == corrected["expense_id"]
+    assert _money(data["lines"][0]["amount"]) == Decimal("600.00")
+
+    reversed_only = _ledger(client, project, valid_status="reversed")
+    assert reversed_only["lines"] == []

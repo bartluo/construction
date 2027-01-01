@@ -50,7 +50,8 @@ const VALID_OPTIONS: Array<{ value: ValidFilter; label: string }> = [
   { value: "all", label: "全部有效状态" },
   { value: "valid", label: "有效" },
   { value: "source_changed", label: "来源已变更" },
-  { value: "reversed", label: "已冲正或更正" },
+  { value: "reversed", label: "已冲正" },
+  { value: "corrected", label: "已更正" },
 ];
 
 interface LedgerTaskOption {
