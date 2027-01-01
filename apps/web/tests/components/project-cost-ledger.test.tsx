@@ -6,10 +6,42 @@ import * as api from "@/lib/api-client";
 
 vi.mock("@/lib/api-client", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/lib/api-client")>();
-  return { ...original, getProjectCostLedger: vi.fn() };
+  return { ...original, getProjectCostLedger: vi.fn(), listWbsTasks: vi.fn() };
 });
 
 const mockedGetLedger = api.getProjectCostLedger as unknown as ReturnType<typeof vi.fn>;
+const mockedListWbsTasks = api.listWbsTasks as unknown as ReturnType<typeof vi.fn>;
+
+function wbsTask(overrides: Partial<api.WbsTask> = {}): api.WbsTask {
+  return {
+    id: "t1",
+    project_id: "p1",
+    code: "1",
+    name: "主体结构",
+    parent_id: null,
+    level: 1,
+    order_index: 0,
+    planned_start: null,
+    planned_end: null,
+    actual_start: null,
+    actual_end: null,
+    planned_percent: 0,
+    actual_percent: 0,
+    status: "not_started",
+    owner: "",
+    note: "",
+    site_log_ids: [],
+    site_logs: [],
+    material_usages: [],
+    created_at: "2026-01-01T00:00:00",
+    updated_at: "2026-01-01T00:00:00",
+    ...overrides,
+  };
+}
+
+function resolveTasks(items: api.WbsTask[]) {
+  return Promise.resolve({ data: items });
+}
 
 function line(
   category: api.LedgerCategory,
@@ -210,6 +242,10 @@ function deferred<T>() {
 describe("ProjectCostLedgerPanel", () => {
   beforeEach(() => {
     mockedGetLedger.mockReset();
+    mockedListWbsTasks.mockReset();
+    mockedListWbsTasks.mockImplementation(() =>
+      resolveTasks([wbsTask(), wbsTask({ id: "t2", code: "2", name: "砌体工程" })]),
+    );
   });
 
   afterEach(() => {
@@ -699,6 +735,234 @@ describe("ProjectCostLedgerPanel", () => {
     fireEvent.click(screen.getByLabelText("重试"));
     await screen.findByText("第 1 / 3 页");
     expect(screen.getByText("共 45 条")).toBeInTheDocument();
+  });
+
+  // ==================== P1-INTEGRATION-049-FIX-01：WBS 任务选项完整 ====================
+
+  it("初次加载时获得完整 WBS 任务选项（独立于分页明细）", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20, 2)));
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    const select = screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement;
+    const options = Array.from(select.options).map((option) => option.textContent);
+    expect(options).toEqual([
+      "全部任务",
+      "1 主体结构",
+      "2 砌体工程",
+    ]);
+    // 任务列表来自项目级只读 API，而非分页明细
+    expect(mockedListWbsTasks).toHaveBeenCalledWith("p1");
+  });
+
+  it("当前台账第一页未出现的 WBS 任务仍可供筛选", async () => {
+    // 第一页只有材料行（无 wbs_task_id），但任务选项完整
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20, 2)));
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    const select = screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement;
+    const ids = Array.from(select.options).map((option) => option.value);
+    expect(ids).toContain("t1");
+    expect(ids).toContain("t2");
+  });
+
+  it("翻页不改变完整任务选项", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20, 2)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    const before = Array.from(
+      (screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement).options,
+    ).map((option) => option.value);
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await screen.findByText("第 2 / 3 页");
+
+    const after = Array.from(
+      (screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement).options,
+    ).map((option) => option.value);
+    expect(after).toEqual(before);
+    expect(mockedListWbsTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it("筛选条件变化不缩减完整任务选项", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20, 2)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    const before = Array.from(
+      (screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement).options,
+    ).map((option) => option.value);
+
+    fireEvent.change(screen.getByLabelText("按成本类别筛选"), { target: { value: "material" } });
+    fireEvent.change(screen.getByLabelText("按分配状态筛选"), { target: { value: "allocated" } });
+    fireEvent.change(screen.getByLabelText("按有效状态筛选"), { target: { value: "valid" } });
+    fireEvent.change(screen.getByLabelText("按关键字筛选"), { target: { value: "LOG-001" } });
+
+    const after = Array.from(
+      (screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement).options,
+    ).map((option) => option.value);
+    expect(after).toEqual(before);
+  });
+
+  it("项目切换清除旧项目任务选项并加载新项目选项", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20, 2)));
+    mockedListWbsTasks
+      .mockImplementationOnce(() => resolveTasks([wbsTask({ id: "t1", code: "1", name: "主体结构" })]))
+      .mockImplementationOnce(() =>
+        resolveTasks([wbsTask({ id: "t9", code: "9", name: "装饰工程", project_id: "p2" })]),
+      );
+
+    const { rerender } = render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+    expect(
+      Array.from((screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement).options).map(
+        (option) => option.value,
+      ),
+    ).toContain("t1");
+
+    rerender(<ProjectCostLedgerPanel projectId="p2" />);
+    await waitFor(() => {
+      const ids = Array.from(
+        (screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement).options,
+      ).map((option) => option.value);
+      expect(ids).toEqual(["", "t9"]);
+    });
+  });
+
+  it("旧项目迟到响应不能覆盖新项目任务选项", async () => {
+    const oldTasks = deferred<{ data: api.WbsTask[] }>();
+    const newTasks = deferred<{ data: api.WbsTask[] }>();
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20, 2)));
+    mockedListWbsTasks
+      .mockImplementationOnce(() => oldTasks.promise)
+      .mockImplementationOnce(() => newTasks.promise);
+
+    const { rerender } = render(<ProjectCostLedgerPanel projectId="p1" />);
+    rerender(<ProjectCostLedgerPanel projectId="p2" />);
+
+    await act(async () => {
+      newTasks.resolve({ data: [wbsTask({ id: "t9", code: "9", name: "装饰工程", project_id: "p2" })] });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        Array.from((screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement).options).map(
+          (option) => option.value,
+        ),
+      ).toEqual(["", "t9"]);
+    });
+
+    // 旧项目迟到，不应覆盖
+    await act(async () => {
+      oldTasks.resolve({ data: [wbsTask({ id: "t1", code: "1", name: "主体结构" })] });
+      await Promise.resolve();
+    });
+    const ids = Array.from(
+      (screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement).options,
+    ).map((option) => option.value);
+    expect(ids).toEqual(["", "t9"]);
+  });
+
+  it("已选择任务在翻页后保持", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20, 2)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.change(screen.getByLabelText("按 WBS 任务筛选"), { target: { value: "t2" } });
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({
+        wbs_task_id: "t2",
+        page: 1,
+      });
+    });
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({
+        wbs_task_id: "t2",
+        page: 2,
+        page_size: 20,
+      });
+    });
+    expect((screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement).value).toBe("t2");
+  });
+
+  it("新项目不存在的旧任务选择被清除", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20, 2)),
+    );
+    mockedListWbsTasks
+      .mockImplementationOnce(() => resolveTasks([wbsTask({ id: "t1", code: "1", name: "主体结构" })]))
+      .mockImplementationOnce(() =>
+        resolveTasks([wbsTask({ id: "t9", code: "9", name: "装饰工程", project_id: "p2" })]),
+      );
+
+    const { rerender } = render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+    fireEvent.change(screen.getByLabelText("按 WBS 任务筛选"), { target: { value: "t1" } });
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({ wbs_task_id: "t1" });
+    });
+
+    rerender(<ProjectCostLedgerPanel projectId="p2" />);
+    await waitFor(() => {
+      expect((screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement).value).toBe("");
+    });
+  });
+
+  it("WBS 任务选项加载失败展示失败状态并可重试", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20, 2)));
+    mockedListWbsTasks.mockImplementationOnce(() => Promise.reject(new Error("wbs fail")));
+
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByLabelText("WBS 任务选项加载失败");
+    expect(screen.getByText(/WBS 任务选项加载失败：/)).toBeInTheDocument();
+
+    mockedListWbsTasks.mockImplementationOnce(() =>
+      resolveTasks([wbsTask({ id: "t1", code: "1", name: "主体结构" })]),
+    );
+    fireEvent.click(screen.getByLabelText("重试加载 WBS 任务选项"));
+    await waitFor(() => {
+      const ids = Array.from(
+        (screen.getByLabelText("按 WBS 任务筛选") as HTMLSelectElement).options,
+      ).map((option) => option.value);
+      expect(ids).toEqual(["", "t1"]);
+    });
+    expect(screen.queryByLabelText("WBS 任务选项加载失败")).not.toBeInTheDocument();
+  });
+
+  it("WBS 筛选与分页参数同时生效且不重复请求任务列表", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20, 2)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.change(screen.getByLabelText("按 WBS 任务筛选"), { target: { value: "t1" } });
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({
+        wbs_task_id: "t1",
+        page: 1,
+        page_size: 20,
+      });
+    });
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await waitFor(() => {
+      expect(mockedGetLedger.mock.calls.at(-1)?.[1]).toMatchObject({
+        wbs_task_id: "t1",
+        page: 2,
+        page_size: 20,
+      });
+    });
+    expect(mockedListWbsTasks).toHaveBeenCalledTimes(1);
   });
 });
 

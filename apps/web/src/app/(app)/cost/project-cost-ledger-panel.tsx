@@ -8,6 +8,7 @@ import { StatusBadge } from "@/components/ui/status-badge";
 import {
   describeApiError,
   getProjectCostLedger,
+  listWbsTasks,
   type LedgerAllocationStatus,
   type LedgerCategory,
   type LedgerValidStatus,
@@ -63,6 +64,12 @@ interface LedgerTaskOption {
   code: string;
   name: string;
 }
+
+type TasksState =
+  | { phase: "idle" }
+  | { phase: "loading" }
+  | { phase: "ready"; items: LedgerTaskOption[] }
+  | { phase: "error"; message: string };
 
 interface ProjectCostLedgerPanelProps {
   projectId: string;
@@ -127,10 +134,12 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
   const [dateTo, setDateTo] = useState("");
   const [wbsTaskId, setWbsTaskId] = useState("");
   const [keyword, setKeyword] = useState("");
-  const [tasks, setTasks] = useState<LedgerTaskOption[]>([]);
+  const [tasksState, setTasksState] = useState<TasksState>({ phase: "idle" });
+  const [tasksReloadToken, setTasksReloadToken] = useState(0);
   const [page, setPage] = useState(DEFAULT_PAGE);
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
   const requestSeq = useRef(0);
+  const tasksSeq = useRef(0);
 
   useEffect(() => {
     setState({ phase: "idle" });
@@ -141,11 +150,40 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
     setDateTo("");
     setWbsTaskId("");
     setKeyword("");
-    setTasks([]);
+    setTasksState({ phase: "idle" });
     setPage(DEFAULT_PAGE);
     setPageSize(DEFAULT_PAGE_SIZE);
     requestSeq.current += 1;
+    tasksSeq.current += 1;
   }, [projectId]);
+
+  // WBS 任务选项来自项目级只读任务列表，独立于分页明细加载，保证选项完整
+  useEffect(() => {
+    if (!projectId) return;
+    const seq = (tasksSeq.current += 1);
+    setTasksState({ phase: "loading" });
+    listWbsTasks(projectId)
+      .then((result) => {
+        if (seq !== tasksSeq.current) return;
+        const items: LedgerTaskOption[] = result.data.map((task) => ({
+          id: task.id,
+          code: task.code,
+          name: task.name,
+        }));
+        setTasksState({ phase: "ready", items });
+        // 已选任务不属于新项目时清除旧选择
+        setWbsTaskId((previous) =>
+          previous && !items.some((item) => item.id === previous) ? "" : previous,
+        );
+      })
+      .catch((cause: unknown) => {
+        if (seq !== tasksSeq.current) return;
+        setTasksState({
+          phase: "error",
+          message: describeApiError(cause).description,
+        });
+      });
+  }, [projectId, tasksReloadToken]);
 
   const filters = useMemo<ProjectCostLedgerQuery>(() => {
     const result: ProjectCostLedgerQuery = {};
@@ -181,21 +219,6 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
         const maxPage = Math.max(1, Math.ceil(result.data.total_lines / pageSizeValue));
         if ((query.page ?? 1) > maxPage) {
           setPage(maxPage);
-        }
-        if (!query.wbs_task_id) {
-          setTasks((previous) => {
-            const map = new Map(previous.map((item) => [item.id, item]));
-            for (const line of result.data.lines) {
-              if (line.wbs_task_id && line.wbs_task_code && line.wbs_task_name) {
-                map.set(line.wbs_task_id, {
-                  id: line.wbs_task_id,
-                  code: line.wbs_task_code,
-                  name: line.wbs_task_name,
-                });
-              }
-            }
-            return [...map.values()];
-          });
         }
       })
       .catch((cause: unknown) => {
@@ -336,7 +359,7 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
             onChange={(event) => setWbsTaskId(event.target.value)}
           >
             <option value="">全部任务</option>
-            {tasks.map((task) => (
+            {(tasksState.phase === "ready" ? tasksState.items : []).map((task) => (
               <option key={task.id} value={task.id}>
                 {task.code} {task.name}
               </option>
@@ -394,6 +417,28 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
           清空筛选
         </Button>
       </section>
+
+      {tasksState.phase === "loading" ? (
+        <p className="mt-2 text-xs text-muted-foreground">WBS 任务选项加载中…</p>
+      ) : null}
+
+      {tasksState.phase === "error" ? (
+        <div
+          aria-label="WBS 任务选项加载失败"
+          className="mt-2 rounded border p-2 text-xs"
+        >
+          <p>WBS 任务选项加载失败：{tasksState.message}</p>
+          <Button
+            type="button"
+            variant="outline"
+            aria-label="重试加载 WBS 任务选项"
+            className="mt-1"
+            onClick={() => setTasksReloadToken((value) => value + 1)}
+          >
+            重试
+          </Button>
+        </div>
+      ) : null}
 
       {data ? (
         <>
