@@ -34,9 +34,11 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import re
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, Protocol
 
@@ -610,7 +612,6 @@ class LedgerCategorySummary(BaseModel):
 
 class ProjectCostLedger(BaseModel):
     """项目实际成本综合明细台账（P1-INTEGRATION-048）。"""
-
     project_id: str
     categories: list[LedgerCategorySummary] = Field(default_factory=list)
     lines: list[ProjectCostLedgerLine] = Field(default_factory=list)
@@ -629,6 +630,62 @@ class ProjectCostLedger(BaseModel):
     reconcile_message: str = ""
     rule: str = LEDGER_RULE
     boundary: str = LEDGER_BOUNDARY
+
+
+# ---- 台账导出（P1-INTEGRATION-050）：只读、全量筛选结果、UTF-8 BOM CSV ----
+
+LEDGER_EXPORT_MAX_ROWS = 20000
+LEDGER_EXPORT_FILENAME_PREFIX = "project-cost-ledger"
+LEDGER_EXPORT_COLUMNS: tuple[str, ...] = (
+    "成本类别",
+    "业务日期",
+    "来源编号",
+    "来源名称",
+    "金额",
+    "WBS任务编码",
+    "WBS任务名称",
+    "分配状态",
+    "有效状态",
+    "是否计入有效成本",
+    "原始来源凭据",
+    "来源记录ID",
+)
+
+
+class CostLedgerExport(BaseModel):
+    """台账导出结果：全部符合筛选条件的明细 + 生成元信息（只读快照）。"""
+
+    project_id: str
+    generated_at: str = ""
+    filters: dict[str, str] = Field(default_factory=dict)
+    total_lines: int = 0
+    lines: list[ProjectCostLedgerLine] = Field(default_factory=list)
+    unavailable_categories: list[str] = Field(default_factory=list)
+
+
+def ledger_export_csv(export: CostLedgerExport) -> bytes:
+    """生成带 UTF-8 BOM 的 CSV 字节流，金额直接使用后端 Decimal 的两位小数字符串。"""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow(LEDGER_EXPORT_COLUMNS)
+    for line in export.lines:
+        writer.writerow(
+            [
+                line.category_label,
+                line.business_date,
+                line.source_code,
+                line.source_name,
+                f"{line.amount:.2f}",
+                line.wbs_task_code or "",
+                line.wbs_task_name or "",
+                line.allocation_status_label,
+                line.valid_status_label,
+                "是" if line.counted else "否",
+                line.source_reference,
+                line.source_record_id,
+            ]
+        )
+    return ("\ufeff" + buffer.getvalue()).encode("utf-8")
 
 
 class ActualCostTree(BaseModel):
@@ -2392,6 +2449,73 @@ class ActualCostService:
         )
 
     # -- 项目实际成本综合明细台账（P1-INTEGRATION-048） ---------------------
+
+    def export_cost_ledger(
+        self,
+        project_id: str,
+        *,
+        category: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        wbs_task_id: str | None = None,
+        allocation_status: str | None = None,
+        valid_status: str | None = None,
+        keyword: str | None = None,
+    ) -> CostLedgerExport:
+        """导出项目实际成本综合明细台账（P1-INTEGRATION-050，只读）。
+
+        复用 :meth:`project_cost_ledger` 的完整筛选逻辑，**不传分页参数**，因此始终得到
+        符合当前筛选条件的全部明细（``total_lines`` 与 ``lines`` 等长）。汇总、守恒与
+        项目总额沿用原方法返回值，不重新计算。超过导出上限时显式报错，绝不静默截断。
+        """
+        self._validate_export_dates(date_from, date_to)
+        ledger = self.project_cost_ledger(
+            project_id,
+            category=category,
+            date_from=date_from,
+            date_to=date_to,
+            wbs_task_id=wbs_task_id,
+            allocation_status=allocation_status,
+            valid_status=valid_status,
+            keyword=keyword,
+        )
+        if ledger.total_lines > LEDGER_EXPORT_MAX_ROWS:
+            raise BusinessRuleError(
+                f"导出记录数 {ledger.total_lines} 超过导出上限 {LEDGER_EXPORT_MAX_ROWS}，"
+                "请缩小筛选条件后重试"
+            )
+        filters = {
+            "category": category or "",
+            "date_from": date_from or "",
+            "date_to": date_to or "",
+            "wbs_task_id": wbs_task_id or "",
+            "allocation_status": allocation_status or "",
+            "valid_status": valid_status or "",
+            "keyword": keyword or "",
+        }
+        return CostLedgerExport(
+            project_id=project_id,
+            generated_at=datetime.now(UTC).isoformat(),
+            filters=filters,
+            total_lines=ledger.total_lines,
+            lines=ledger.lines,
+            unavailable_categories=[
+                item.category_label for item in ledger.categories if not item.available
+            ],
+        )
+
+    @staticmethod
+    def _validate_export_dates(date_from: str | None, date_to: str | None) -> None:
+        """导出时拒绝非法日期筛选（只校验参数，不改变查询口径）。"""
+        for name, value in (("date_from", date_from), ("date_to", date_to)):
+            if not value:
+                continue
+            try:
+                parsed = date.fromisoformat(value)
+            except ValueError as exc:
+                raise BusinessRuleError(f"{name} 必须是 YYYY-MM-DD 格式的合法日期") from exc
+            if parsed.isoformat() != value:
+                raise BusinessRuleError(f"{name} 必须是 YYYY-MM-DD 格式的合法日期")
 
     def project_cost_ledger(
         self,

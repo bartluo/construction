@@ -6,11 +6,17 @@ import * as api from "@/lib/api-client";
 
 vi.mock("@/lib/api-client", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/lib/api-client")>();
-  return { ...original, getProjectCostLedger: vi.fn(), listWbsTasks: vi.fn() };
+  return {
+    ...original,
+    getProjectCostLedger: vi.fn(),
+    listWbsTasks: vi.fn(),
+    exportProjectCostLedgerCsv: vi.fn(),
+  };
 });
 
 const mockedGetLedger = api.getProjectCostLedger as unknown as ReturnType<typeof vi.fn>;
 const mockedListWbsTasks = api.listWbsTasks as unknown as ReturnType<typeof vi.fn>;
+const mockedExportLedger = api.exportProjectCostLedgerCsv as unknown as ReturnType<typeof vi.fn>;
 
 function wbsTask(overrides: Partial<api.WbsTask> = {}): api.WbsTask {
   return {
@@ -243,8 +249,17 @@ describe("ProjectCostLedgerPanel", () => {
   beforeEach(() => {
     mockedGetLedger.mockReset();
     mockedListWbsTasks.mockReset();
+    mockedExportLedger.mockReset();
     mockedListWbsTasks.mockImplementation(() =>
       resolveTasks([wbsTask(), wbsTask({ id: "t2", code: "2", name: "砌体工程" })]),
+    );
+    mockedExportLedger.mockImplementation(() =>
+      Promise.resolve({
+        blob: new Blob(["\ufeff成本类别\r\n"], { type: "text/csv; charset=utf-8" }),
+        filename: "project-cost-ledger-p1.csv",
+        rowCount: 3,
+        generatedAt: "2026-01-01T00:00:00+00:00",
+      }),
     );
   });
 
@@ -963,6 +978,250 @@ describe("ProjectCostLedgerPanel", () => {
       });
     });
     expect(mockedListWbsTasks).toHaveBeenCalledTimes(1);
+  });
+
+  // ==================== P1-INTEGRATION-050：台账导出 ====================
+
+  it("导出按钮可点击并在导出期间展示加载状态", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20, 2)));
+    const pending = deferred<{
+      blob: Blob;
+      filename: string;
+      rowCount: number;
+      generatedAt: string;
+    }>();
+    mockedExportLedger.mockImplementationOnce(() => pending.promise);
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    const button = screen.getByLabelText("导出筛选结果");
+    fireEvent.click(button);
+    await waitFor(() => {
+      expect(screen.getByLabelText("导出筛选结果")).toBeDisabled();
+      expect(screen.getByLabelText("导出筛选结果").textContent).toContain("导出中");
+    });
+
+    pending.resolve({
+      blob: new Blob(["\ufeff成本类别\r\n"], { type: "text/csv; charset=utf-8" }),
+      filename: "project-cost-ledger-p1.csv",
+      rowCount: 3,
+      generatedAt: "2026-01-01T00:00:00+00:00",
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText("导出筛选结果")).not.toBeDisabled();
+      expect(screen.getByLabelText("导出筛选结果").textContent).toContain("导出筛选结果");
+    });
+  });
+
+  it("导出参数与当前筛选条件一致且不携带分页参数", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20, 2)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await screen.findByText("第 2 / 3 页");
+
+    fireEvent.change(screen.getByLabelText("按成本类别筛选"), { target: { value: "material" } });
+    fireEvent.change(screen.getByLabelText("按分配状态筛选"), { target: { value: "allocated" } });
+    fireEvent.change(screen.getByLabelText("按有效状态筛选"), { target: { value: "valid" } });
+    fireEvent.change(screen.getByLabelText("业务日期起"), { target: { value: "2026-02-01" } });
+    fireEvent.change(screen.getByLabelText("业务日期止"), { target: { value: "2026-02-28" } });
+    fireEvent.change(screen.getByLabelText("按关键字筛选"), { target: { value: "SRC" } });
+    fireEvent.change(screen.getByLabelText("按 WBS 任务筛选"), { target: { value: "t1" } });
+
+    fireEvent.click(screen.getByLabelText("导出筛选结果"));
+    await waitFor(() => {
+      expect(mockedExportLedger).toHaveBeenCalledWith(
+        "p1",
+        expect.objectContaining({
+          category: "material",
+          allocation_status: "allocated",
+          valid_status: "valid",
+          date_from: "2026-02-01",
+          date_to: "2026-02-28",
+          keyword: "SRC",
+          wbs_task_id: "t1",
+        }),
+      );
+    });
+    const exportQuery = mockedExportLedger.mock.calls.at(-1)?.[1] as Record<string, unknown>;
+    expect(exportQuery).not.toHaveProperty("page");
+    expect(exportQuery).not.toHaveProperty("page_size");
+  });
+
+  it("导出不受当前页码影响", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20, 2)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await screen.findByText("第 2 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("导出筛选结果"));
+    await waitFor(() => {
+      expect(mockedExportLedger).toHaveBeenCalledWith("p1", {});
+    });
+    const exportQuery = mockedExportLedger.mock.calls.at(-1)?.[1] as Record<string, unknown>;
+    expect(exportQuery).not.toHaveProperty("page");
+  });
+
+  it("导出不受每页条数影响", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20, 2)));
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.change(screen.getByLabelText("每页条数"), { target: { value: "50" } });
+    fireEvent.click(screen.getByLabelText("导出筛选结果"));
+    await waitFor(() => {
+      expect(mockedExportLedger).toHaveBeenCalledWith("p1", {});
+    });
+    const exportQuery = mockedExportLedger.mock.calls.at(-1)?.[1] as Record<string, unknown>;
+    expect(exportQuery).not.toHaveProperty("page_size");
+  });
+
+  it("导出失败明确提示且不展示成功结果", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20, 2)));
+    mockedExportLedger.mockImplementationOnce(() =>
+      Promise.reject(new api.ApiClientError(422, "BUSINESS_RULE_VIOLATED", "超过导出上限")),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("导出筛选结果"));
+    await screen.findByLabelText("台账导出失败");
+    expect(screen.getByText(/台账导出失败：/)).toBeInTheDocument();
+    expect(screen.queryByLabelText("台账导出结果")).not.toBeInTheDocument();
+  });
+
+  it("导出期间重复点击不会重复请求", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20, 2)));
+    const pending = deferred<{
+      blob: Blob;
+      filename: string;
+      rowCount: number;
+      generatedAt: string;
+    }>();
+    mockedExportLedger.mockImplementationOnce(() => pending.promise);
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("导出筛选结果"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("导出筛选结果")).toBeDisabled();
+    });
+    fireEvent.click(screen.getByLabelText("导出筛选结果"));
+    fireEvent.click(screen.getByLabelText("导出筛选结果"));
+    expect(mockedExportLedger).toHaveBeenCalledTimes(1);
+  });
+
+  it("项目切换后旧项目导出请求失效", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20, 2)));
+    const oldExport = deferred<{
+      blob: Blob;
+      filename: string;
+      rowCount: number;
+      generatedAt: string;
+    }>();
+    mockedExportLedger.mockImplementationOnce(() => oldExport.promise);
+
+    const { rerender } = render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+    fireEvent.click(screen.getByLabelText("导出筛选结果"));
+
+    rerender(<ProjectCostLedgerPanel projectId="p2" />);
+    await waitFor(() => {
+      expect(screen.getByLabelText("导出筛选结果")).not.toBeDisabled();
+    });
+
+    oldExport.resolve({
+      blob: new Blob(["\ufeffold\r\n"], { type: "text/csv; charset=utf-8" }),
+      filename: "project-cost-ledger-p1.csv",
+      rowCount: 99,
+      generatedAt: "2026-01-01T00:00:00+00:00",
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByLabelText("台账导出结果")).not.toBeInTheDocument();
+    expect(screen.queryByText("已导出 99 条记录")).not.toBeInTheDocument();
+  });
+
+  it("空结果导出给出明确提示", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(0, 1, 20, 0)));
+    mockedExportLedger.mockImplementationOnce(() =>
+      Promise.resolve({
+        blob: new Blob(["\ufeff成本类别\r\n"], { type: "text/csv; charset=utf-8" }),
+        filename: "project-cost-ledger-p1.csv",
+        rowCount: 0,
+        generatedAt: "2026-01-01T00:00:00+00:00",
+      }),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 1 页");
+
+    fireEvent.click(screen.getByLabelText("导出筛选结果"));
+    await screen.findByLabelText("台账导出结果");
+    expect(screen.getByText(/没有可导出的记录/)).toBeInTheDocument();
+  });
+
+  it("导出使用 CSV 文件名并触发下载", async () => {
+    mockedGetLedger.mockImplementation(() => resolve(pagedLedger(45, 1, 20, 2)));
+    const createUrl = vi.fn(() => "blob:ledger");
+    const revokeUrl = vi.fn();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = createUrl;
+    URL.revokeObjectURL = revokeUrl;
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const created: HTMLAnchorElement[] = [];
+    const originalCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation(((tag: string) => {
+      const element = originalCreateElement(tag);
+      if (tag === "a") created.push(element as HTMLAnchorElement);
+      return element;
+    }) as typeof document.createElement);
+
+    try {
+      render(<ProjectCostLedgerPanel projectId="p1" />);
+      await screen.findByText("第 1 / 3 页");
+      fireEvent.click(screen.getByLabelText("导出筛选结果"));
+      await screen.findByLabelText("台账导出结果");
+
+      expect(created.length).toBeGreaterThan(0);
+      const link = created[created.length - 1];
+      expect(link.download).toBe("project-cost-ledger-p1.csv");
+      expect(clickSpy).toHaveBeenCalled();
+      expect(createUrl).toHaveBeenCalled();
+      expect(revokeUrl).toHaveBeenCalledWith("blob:ledger");
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+      clickSpy.mockRestore();
+    }
+  });
+
+  it("导出不改变当前台账数据与分页状态", async () => {
+    mockedGetLedger.mockImplementation((_id: string, query: api.ProjectCostLedgerQuery) =>
+      resolve(pagedLedger(45, query.page ?? 1, query.page_size ?? 20, 2)),
+    );
+    render(<ProjectCostLedgerPanel projectId="p1" />);
+    await screen.findByText("第 1 / 3 页");
+
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await screen.findByText("第 2 / 3 页");
+    const callsBefore = mockedGetLedger.mock.calls.length;
+    const pageBefore = screen.getByText("第 2 / 3 页").textContent;
+
+    fireEvent.click(screen.getByLabelText("导出筛选结果"));
+    await screen.findByLabelText("台账导出结果");
+
+    expect(screen.getByText("第 2 / 3 页").textContent).toBe(pageBefore);
+    expect(screen.getByText("共 45 条")).toBeInTheDocument();
+    expect(mockedGetLedger.mock.calls.length).toBe(callsBefore);
   });
 });
 

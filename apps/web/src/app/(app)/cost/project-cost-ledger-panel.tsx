@@ -7,6 +7,7 @@ import { DataTable } from "@/components/ui/data-table";
 import { StatusBadge } from "@/components/ui/status-badge";
 import {
   describeApiError,
+  exportProjectCostLedgerCsv,
   getProjectCostLedger,
   listWbsTasks,
   type LedgerAllocationStatus,
@@ -69,6 +70,12 @@ type TasksState =
   | { phase: "idle" }
   | { phase: "loading" }
   | { phase: "ready"; items: LedgerTaskOption[] }
+  | { phase: "error"; message: string };
+
+type ExportState =
+  | { phase: "idle" }
+  | { phase: "exporting" }
+  | { phase: "done"; rowCount: number; empty: boolean }
   | { phase: "error"; message: string };
 
 interface ProjectCostLedgerPanelProps {
@@ -138,8 +145,10 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
   const [tasksReloadToken, setTasksReloadToken] = useState(0);
   const [page, setPage] = useState(DEFAULT_PAGE);
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
+  const [exportState, setExportState] = useState<ExportState>({ phase: "idle" });
   const requestSeq = useRef(0);
   const tasksSeq = useRef(0);
+  const exportSeq = useRef(0);
 
   useEffect(() => {
     setState({ phase: "idle" });
@@ -153,8 +162,10 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
     setTasksState({ phase: "idle" });
     setPage(DEFAULT_PAGE);
     setPageSize(DEFAULT_PAGE_SIZE);
+    setExportState({ phase: "idle" });
     requestSeq.current += 1;
     tasksSeq.current += 1;
+    exportSeq.current += 1;
   }, [projectId]);
 
   // WBS 任务选项来自项目级只读任务列表，独立于分页明细加载，保证选项完整
@@ -274,11 +285,54 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
     setPage(DEFAULT_PAGE);
   }
 
+  /**
+   * 导出当前筛选条件下的全部明细（不受分页影响）。
+   * 使用请求序号隔离项目切换后的迟到响应；导出失败明确提示，不生成不完整文件。
+   */
+  function handleExport() {
+    if (exportState.phase === "exporting") return;
+    const seq = (exportSeq.current += 1);
+    const targetProject = projectId;
+    setExportState({ phase: "exporting" });
+    exportProjectCostLedgerCsv(targetProject, filters)
+      .then((result) => {
+        if (seq !== exportSeq.current || targetProject !== projectId) return;
+        if (typeof document !== "undefined" && typeof URL.createObjectURL === "function") {
+          const url = URL.createObjectURL(result.blob);
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = result.filename;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          URL.revokeObjectURL(url);
+        }
+        setExportState({
+          phase: "done",
+          rowCount: result.rowCount,
+          empty: result.rowCount === 0,
+        });
+      })
+      .catch((cause: unknown) => {
+        if (seq !== exportSeq.current || targetProject !== projectId) return;
+        setExportState({ phase: "error", message: describeApiError(cause).description });
+      });
+  }
+
   return (
     <div aria-label="实际成本综合明细台账" className="rounded-lg border p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-medium">实际成本综合明细台账</h3>
         <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            aria-label="导出筛选结果"
+            disabled={exportState.phase === "exporting"}
+            onClick={handleExport}
+          >
+            {exportState.phase === "exporting" ? "导出中…" : "导出筛选结果"}
+          </Button>
           <Button
             type="button"
             variant="outline"
@@ -294,6 +348,26 @@ export function ProjectCostLedgerPanel({ projectId, onClose }: ProjectCostLedger
           ) : null}
         </div>
       </div>
+
+      {exportState.phase === "error" ? (
+        <div
+          aria-label="台账导出失败"
+          className="mt-3 rounded border p-3 text-sm"
+        >
+          <p>台账导出失败：{exportState.message}</p>
+        </div>
+      ) : null}
+
+      {exportState.phase === "done" ? (
+        <div
+          aria-label="台账导出结果"
+          className="mt-3 rounded border p-3 text-sm"
+        >
+          {exportState.empty
+            ? "当前筛选条件下没有可导出的记录，已导出仅含表头的 CSV 文件"
+            : `已导出 ${exportState.rowCount} 条记录`}
+        </div>
+      ) : null}
 
       {state.phase === "error" ? (
         <div aria-label="实际成本综合明细台账失败" className="mt-3 rounded border p-3 text-sm">

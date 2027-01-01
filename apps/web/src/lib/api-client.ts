@@ -1471,6 +1471,102 @@ export function getProjectCostLedger(projectId: string, query: ProjectCostLedger
   );
 }
 
+/** 台账导出查询：仅筛选条件，不接受分页参数（导出始终为全量筛选结果）。 */
+export interface ProjectCostLedgerExportQuery {
+  category?: LedgerCategory;
+  date_from?: string;
+  date_to?: string;
+  wbs_task_id?: string;
+  allocation_status?: LedgerAllocationStatus;
+  valid_status?: LedgerValidStatus;
+  keyword?: string;
+}
+
+export interface ProjectCostLedgerExportResult {
+  blob: Blob;
+  filename: string;
+  rowCount: number;
+  generatedAt: string | null;
+}
+
+function ledgerExportFilename(projectId: string): string {
+  return `project-cost-ledger-${projectId}.csv`;
+}
+
+function filenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const match = /filename="?([^";]+)"?/i.exec(header);
+  return match?.[1] ? decodeURIComponent(match[1]) : fallback;
+}
+
+/**
+ * 导出当前筛选条件下的全部台账明细（UTF-8 BOM CSV，服务端生成，不受分页影响）。
+ *
+ * 不传 `page` / `page_size`；返回文件内容与元信息，由调用方决定如何下载。
+ */
+export async function exportProjectCostLedgerCsv(
+  projectId: string,
+  query: ProjectCostLedgerExportQuery = {},
+  options: ApiClientOptions & { signal?: AbortSignal; requestId?: string } = {},
+): Promise<ProjectCostLedgerExportResult> {
+  const params = new URLSearchParams();
+  if (query.category) params.set("category", query.category);
+  if (query.date_from) params.set("date_from", query.date_from);
+  if (query.date_to) params.set("date_to", query.date_to);
+  if (query.wbs_task_id) params.set("wbs_task_id", query.wbs_task_id);
+  if (query.allocation_status) params.set("allocation_status", query.allocation_status);
+  if (query.valid_status) params.set("valid_status", query.valid_status);
+  if (query.keyword) params.set("keyword", query.keyword);
+  const search = params.toString();
+  const baseUrl = options.baseUrl ?? getApiBaseUrl();
+  const requestId = options.requestId ?? createRequestId();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const abortFromCaller = () => controller.abort();
+  options.signal?.addEventListener("abort", abortFromCaller);
+  try {
+    const response = await fetch(
+      `${baseUrl}${projectPath(projectId)}/actual-costs/cost-ledger/export${search ? `?${search}` : ""}`,
+      {
+        method: "GET",
+        headers: { Accept: "text/csv", "X-Request-Id": requestId },
+        signal: controller.signal,
+      },
+    );
+    if (!response.ok) {
+      const body = (await response.json().catch(() => ({}))) as ApiErrorBody;
+      throw new ApiClientError(
+        response.status,
+        body.error?.code ?? DEFAULT_ERROR_CODE[response.status] ?? "HTTP_ERROR",
+        body.error?.message ?? `导出失败：${response.status}`,
+        body.request_id ?? requestId,
+      );
+    }
+    const blob = await response.blob();
+    const rowCountHeader = response.headers.get("X-Export-Row-Count");
+    return {
+      blob,
+      filename: filenameFromDisposition(
+        response.headers.get("Content-Disposition"),
+        ledgerExportFilename(projectId),
+      ),
+      rowCount: rowCountHeader ? Number(rowCountHeader) : 0,
+      generatedAt: response.headers.get("X-Export-Generated-At"),
+    };
+  } catch (error) {
+    if (error instanceof ApiClientError) {
+      throw error;
+    }
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw new ApiClientError(408, "TIMEOUT", "导出请求超时", requestId);
+    }
+    throw new ApiClientError(502, "NETWORK_ERROR", "无法连接 API 服务", requestId);
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", abortFromCaller);
+  }
+}
+
 export function getUnallocatedCostBreakdown(
   projectId: string,
   category?: UnallocatedCategory,

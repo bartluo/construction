@@ -10,11 +10,16 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app.api.projects import NOTICE, result
 from app.core.exceptions import BusinessRuleError
-from app.modules.actual_cost import UNALLOCATED_CATEGORY_LABELS, ActualCostService
+from app.modules.actual_cost import (
+    LEDGER_EXPORT_FILENAME_PREFIX,
+    UNALLOCATED_CATEGORY_LABELS,
+    ActualCostService,
+    ledger_export_csv,
+)
 
 router = APIRouter(prefix="/projects/{project_id}/actual-costs", tags=["actual cost"])
 
@@ -97,6 +102,49 @@ def get_project_cost_ledger(
             page=page,
             page_size=page_size,
         )
+    )
+
+
+@router.get("/cost-ledger/export", description=NOTICE)
+def export_project_cost_ledger(
+    project_id: str,
+    svc: ServiceDep,
+    category: str | None = Query(default=None, description="成本类别：material/labor/subcontract"),
+    date_from: str | None = Query(default=None, description="业务日期起（含）YYYY-MM-DD"),
+    date_to: str | None = Query(default=None, description="业务日期止（含）YYYY-MM-DD"),
+    wbs_task_id: str | None = Query(default=None, description="WBS 任务 ID"),
+    allocation_status: str | None = Query(
+        default=None, description="分配状态：allocated/unallocated"
+    ),
+    valid_status: str | None = Query(
+        default=None, description="有效状态：valid/source_changed/reversed/corrected"
+    ),
+    keyword: str | None = Query(default=None, description="来源编号、名称或业务凭据关键字"),
+) -> Response:
+    """导出当前筛选条件下的全部实际成本综合明细台账（只读，UTF-8 BOM CSV）。
+
+    不受分页限制；超过导出上限时返回 422 并明确说明，不生成截断文件。
+    """
+    export = svc.export_cost_ledger(
+        project_id,
+        category=category,
+        date_from=date_from,
+        date_to=date_to,
+        wbs_task_id=wbs_task_id,
+        allocation_status=allocation_status,
+        valid_status=valid_status,
+        keyword=keyword,
+    )
+    body = ledger_export_csv(export)
+    filename = f"{LEDGER_EXPORT_FILENAME_PREFIX}-{project_id}.csv"
+    return Response(
+        content=body,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Export-Row-Count": str(export.total_lines),
+            "X-Export-Generated-At": export.generated_at,
+        },
     )
 
 
